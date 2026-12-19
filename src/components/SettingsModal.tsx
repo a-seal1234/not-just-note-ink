@@ -1213,6 +1213,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <TouchSettingsTab
                 value={localSettings.touchGestures ?? DEFAULT_TOUCH_GESTURE_SETTINGS}
                 onChange={(nextTouch) => handleChange('touchGestures', nextTouch)}
+                touchPanOnly={localSettings.touchPanOnly}
+                onTouchPanOnlyChange={(next) => handleChange('touchPanOnly', next)}
                 onOpenModifierKeys={() => setActiveTab('modifiers')}
                 onShowToast={onShowToast}
               />

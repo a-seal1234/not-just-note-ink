@@ -11,6 +11,7 @@ import {
 import {
   ModifierAction,
   resolveEffectiveSingleSwipeAction,
+  resolveEffectiveTouchPanOnly,
 } from '../../types/settings';
 import {
   CanvasNavigationHandle,
@@ -46,7 +47,13 @@ import { multiplayerService } from '../../services/multiplayerService';
 import { isWorkspaceInteractionActive } from '../../utils/workspacePointerGuard';
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
 import { recoveryService } from '../../services/recoveryService';
-import { toolStoreActions, uiStoreActions, useToolStore, useUiStore } from '../../stores';
+import {
+  toolStoreActions,
+  uiStoreActions,
+  useDocumentStore,
+  useToolStore,
+  useUiStore,
+} from '../../stores';
 import { isWebEngineMode } from '../../utils/engineTransport';
 import { extractCoalescedEvents, extractPredictedEvents } from './types';
 
@@ -1636,6 +1643,11 @@ export function useCanvasPointerHandlers({
       lastPenActivityMsRef.current =
         typeof performance !== 'undefined' ? performance.now() : Date.now();
       isPenInContactRef.current = true;
+      // Palm / pen priority: if a pen lands while a 1-finger touch pan is active,
+      // cancel the touch pan cleanly so the pen draws immediately.
+      touchLongPressCleanupRef.current?.();
+      touchLongPressCleanupRef.current = null;
+      navigation?.cancelActiveNavDrag?.();
       restoreTouchSwappedTool();
     } else if (e.pointerType === 'touch') {
       // Per W3C Pointer Events, `isPrimary === true` on touch pointerdown starts a fresh contact
@@ -1674,7 +1686,18 @@ export function useCanvasPointerHandlers({
     const touchGestures = useUiStore.getState().appSettings.touchGestures;
 
     if (e.pointerType === 'touch') {
-      const singleAction = resolveEffectiveSingleSwipeAction(touchGestures);
+      const appSettings = useUiStore.getState().appSettings;
+      const docState = useDocumentStore.getState();
+      const activeDoc = docState.activeDocumentId
+        ? docState.documents.find((d) => d.id === docState.activeDocumentId)
+        : undefined;
+      const touchPanOnly = resolveEffectiveTouchPanOnly(
+        appSettings?.touchPanOnly,
+        activeDoc?.notebook != null
+      );
+      const singleAction = touchPanOnly
+        ? 'move-canvas'
+        : resolveEffectiveSingleSwipeAction(touchGestures);
       const touchNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const multiTouchActive = activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive();
       const isDrawingSingleAction =

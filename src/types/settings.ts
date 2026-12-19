@@ -334,6 +334,11 @@ export interface AppSettings {
    *  (palm/finger UI taps and two-finger pan/zoom still work). Defaults to
    *  true on Android at first load; ignored on desktop. */
   stylusOnlyDrawing: boolean;
+  /** When true, single-finger touch on the canvas smoothly pans/scrolls the
+   *  viewport instead of drawing (pen and mouse draw normally; two-finger
+   *  pinch/zoom continues working). When undefined, defaults to `true` in
+   *  notebook mode and `false` in canvas mode. */
+  touchPanOnly?: boolean;
   useNativeRustAcceleration: boolean;
   preview3DMaxResolution: Preview3DMaxResolution;
   preview3DAntialias: boolean;
@@ -711,6 +716,8 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.stylusOnlyDrawing === 'boolean'
           ? parsed.stylusOnlyDrawing
           : DEFAULT_APP_SETTINGS.stylusOnlyDrawing;
+      const validTouchPanOnly: boolean | undefined =
+        typeof parsed.touchPanOnly === 'boolean' ? parsed.touchPanOnly : undefined;
       // 'webgl2' is a legacy WebGL-renderer value; the DX12 engine treats it exactly like 'auto'.
       const validRenderBackend: RenderBackend = ['auto', 'canvas2d'].includes(
         parsed.renderBackend
@@ -888,6 +895,7 @@ export function loadAppSettings(): AppSettings {
         scratchDiskCompression: validScratchDiskCompression,
         cpuWorkerThreads: validCpuWorkerThreads,
         stylusOnlyDrawing: validStylusOnlyDrawing,
+        ...(validTouchPanOnly !== undefined ? { touchPanOnly: validTouchPanOnly } : {}),
         useNativeRustAcceleration: validUseNativeRustAcceleration,
         preview3DMaxResolution: validPreview3DMaxResolution,
         preview3DAntialias: validPreview3DAntialias,
@@ -1013,6 +1021,13 @@ export function reconcileAppearanceSettings(
     ...next,
     appearance: sanitizedAppearance,
   };
+}
+
+export function resolveEffectiveTouchPanOnly(
+  touchPanOnly: boolean | undefined,
+  isNotebookMode: boolean
+): boolean {
+  return typeof touchPanOnly === 'boolean' ? touchPanOnly : isNotebookMode;
 }
 
 export function saveAppSettings(settings: AppSettings): void {

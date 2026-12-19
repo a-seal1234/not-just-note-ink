@@ -36,7 +36,11 @@ import type { CloneSourceIndicator } from '../hooks/drawing/useRetouchTool';
 import type { QuickShapePreviewState } from '../utils/quickShapeEngine';
 import { CollabPeer } from '../types/multiplayer';
 import { RecentDocument } from '../utils/recentDocumentsManager';
-import { ModifierAction, ResizeCanvasOptions } from '../types/settings';
+import {
+  ModifierAction,
+  ResizeCanvasOptions,
+  resolveEffectiveTouchPanOnly,
+} from '../types/settings';
 import { applyAppearanceTokens } from '../utils/themeEngine';
 import { CanvasNavigationHandle } from '../hooks/useCanvasNavigation';
 import {
@@ -780,6 +784,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     const isFocusModeActive = palettesHidden && hasOpenDocument && appView === 'workspace';
     const hideHeaderNow = isFocusModeActive && hideHeaderInFocus;
     const stylusOnlyDrawing = useUiStore((s) => s.appSettings.stylusOnlyDrawing);
+    const touchPanOnlySetting = useUiStore((s) => s.appSettings.touchPanOnly);
 
     useEffect(() => {
       void applyInterfaceScale(interfaceScale);
@@ -1612,31 +1617,69 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
                   )}
               </div>
 
-              {/* TASK-214 — PDF text selection toggle (notebook chrome).
-                  Visible only when the document has PdfLinked layers; switches
-                  the transparent text layer between drawing (pointer-events:
-                  none) and text selection (pointer-events: auto). */}
-              {hasOpenDocument && hasPdfLinkedLayers(layers) && (
-                <div
-                  data-testid="pdf-text-select-toggle"
-                  className="flex items-center gap-1.5 px-2 py-1 bg-ui-header border-t border-ui-subtle shrink-0"
-                >
-                  <button
-                    type="button"
-                    data-testid="pdf-text-select-mode-button"
-                    aria-pressed={pdfTextSelectMode}
-                    onClick={() => setPdfTextSelectMode((v) => !v)}
-                    title={pdfTextSelectMode ? t('Disable PDF text selection') : t('Enable PDF text selection')}
-                    className={`px-2 py-0.5 rounded-ui-xs text-[10px] font-ui-mono transition-colors cursor-pointer border ${
-                      pdfTextSelectMode
-                        ? 'bg-ui-accent-subtle border-ui-accent text-ui-primary'
-                        : 'bg-ui-input border-ui-subtle text-ui-muted hover:text-ui-primary'
-                    }`}
-                  >
-                    {pdfTextSelectMode ? t('Text Select: ON') : t('Text Select: OFF')}
-                  </button>
-                </div>
-              )}
+              {/* TASK-214 — PDF text selection + Finger Pan toggle (notebook chrome).
+                  Finger Pan (Pen-Only Draw) defaults to ON in notebook mode and lets
+                  users toggle back to finger drawing. Text Select stays visible only
+                  when the document has PdfLinked layers. */}
+              {hasOpenDocument &&
+                (activeNotebook != null ||
+                  (activeDocument?.notebook?.pages.length ?? 0) > 0 ||
+                  hasPdfLinkedLayers(layers)) && (() => {
+                  const isNotebookMode =
+                    activeNotebook != null ||
+                    (activeDocument?.notebook?.pages.length ?? 0) > 0;
+                  const effectiveTouchPanOnly = resolveEffectiveTouchPanOnly(
+                    touchPanOnlySetting,
+                    isNotebookMode
+                  );
+                  return (
+                    <div
+                      data-testid="pdf-text-select-toggle"
+                      className="flex items-center gap-1.5 px-2 py-1 bg-ui-header border-t border-ui-subtle shrink-0"
+                    >
+                      <button
+                        type="button"
+                        data-testid="touch-pan-only-toggle-button"
+                        aria-pressed={effectiveTouchPanOnly}
+                        onClick={() => {
+                          const current = useUiStore.getState().appSettings;
+                          uiStoreActions.updateAppSettings({
+                            ...current,
+                            touchPanOnly: !effectiveTouchPanOnly,
+                          });
+                        }}
+                        title={
+                          effectiveTouchPanOnly
+                            ? t('Finger pan enabled (pen-only draw). Click to allow finger drawing.')
+                            : t('Finger pan disabled (finger draws). Click to pan with one finger.')
+                        }
+                        className={`px-2 py-0.5 rounded-ui-xs text-[10px] font-ui-mono transition-colors cursor-pointer border ${
+                          effectiveTouchPanOnly
+                            ? 'bg-ui-accent-subtle border-ui-accent text-ui-primary'
+                            : 'bg-ui-input border-ui-subtle text-ui-muted hover:text-ui-primary'
+                        }`}
+                      >
+                        {effectiveTouchPanOnly ? t('Finger Pan: ON') : t('Finger Pan: OFF')}
+                      </button>
+                      {hasPdfLinkedLayers(layers) && (
+                        <button
+                          type="button"
+                          data-testid="pdf-text-select-mode-button"
+                          aria-pressed={pdfTextSelectMode}
+                          onClick={() => setPdfTextSelectMode((v) => !v)}
+                          title={pdfTextSelectMode ? t('Disable PDF text selection') : t('Enable PDF text selection')}
+                          className={`px-2 py-0.5 rounded-ui-xs text-[10px] font-ui-mono transition-colors cursor-pointer border ${
+                            pdfTextSelectMode
+                              ? 'bg-ui-accent-subtle border-ui-accent text-ui-primary'
+                              : 'bg-ui-input border-ui-subtle text-ui-muted hover:text-ui-primary'
+                          }`}
+                        >
+                          {pdfTextSelectMode ? t('Text Select: ON') : t('Text Select: OFF')}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
               {/* TASK-214 — notebook page navigation / thumbnail chrome.
                   Visible only when the document is a notebook or has >1 page
