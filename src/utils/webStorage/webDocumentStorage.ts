@@ -461,6 +461,66 @@ export class WebDocumentStorage {
     await this.deps.client.closeDoc(sanitizeStorageKey(docId));
   }
 
+  // ---- TASK-214 — notebook round-trip metadata + Page-1 thumbnail ----
+
+  /**
+   * Read `doc-meta.json` (the display-metadata carrier that travels WITH the
+   * document). Returns `{ title, meta }` or `null` when absent/unparsable.
+   * The notebook model rides `meta` (see webStorage/notebookMeta.ts), so the
+   * reopen path can restore a multi-page document even when the catalog was
+   * wiped (cleared site data) — OPFS bytes are the source of truth.
+   */
+  async readDocumentMeta(
+    docId: string
+  ): Promise<{ title: string; meta: Record<string, unknown> | null } | null> {
+    const bytes = await this.deps.client.readFile(
+      sanitizeStorageKey(docId),
+      OPFS_DOC_META_FILE
+    );
+    if (!bytes || bytes.byteLength === 0) return null;
+    try {
+      const parsed = JSON.parse(decoder.decode(bytes)) as {
+        title?: unknown;
+        meta?: unknown;
+      };
+      const title = typeof parsed.title === 'string' ? parsed.title : '';
+      const meta =
+        parsed.meta && typeof parsed.meta === 'object'
+          ? (parsed.meta as Record<string, unknown>)
+          : null;
+      return { title, meta };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Standalone Page-1 thumbnail write: `thumbnail.png` + catalog entry
+   * (title/meta preserved). Used by the fire-and-forget PDF-notebook creation
+   * path, which runs before any checkpoint exists. Requires the document
+   * write lock like every other write path (callers treat failures as
+   * best-effort — the next save re-derives the thumbnail).
+   */
+  async saveThumbnail(docId: string, bytes: Uint8Array): Promise<void> {
+    const key = sanitizeStorageKey(docId);
+    if (!bytes || bytes.byteLength === 0) return;
+    await this.deps.client.writeFile(key, OPFS_THUMBNAIL_FILE, bytes);
+    const existing = await this.getDocument(key);
+    await this.safePutCatalogEntry({
+      docId: key,
+      title: existing?.title ?? key,
+      updatedAt: existing?.updatedAt ?? Date.now(),
+      schemaVersion: WEB_STORAGE_SCHEMA_VERSION,
+      thumbnail: bytes,
+      meta: existing?.meta ?? null,
+    });
+  }
+
+  /** Read the stored Page-1 thumbnail (`thumbnail.png`); null when absent. */
+  async readThumbnail(docId: string): Promise<Uint8Array | null> {
+    return this.deps.client.readFile(sanitizeStorageKey(docId), OPFS_THUMBNAIL_FILE);
+  }
+
   // ---- PDF byte-range access (legacy source.pdf + TASK-214 multi-source) ----
 
   /**

@@ -13,6 +13,7 @@ import {
   CanvasTextureSettings,
   InkTimelapseMetadata,
   AnimationTimeline,
+  NotebookDocumentMeta,
 } from '../types/editor';
 import { PerspectiveRuler, StraightRuler } from '../types/perspective';
 import { deflateAsync, inflateAsync } from '../utils/asyncCompression';
@@ -21,6 +22,9 @@ import { isNativeCanvasActive, nativeRecoveryCheckpoint } from '../utils/nativeE
 // TASK-210: web persistence branch — OPFS WAL/checkpoint via the storage facade,
 // and the engine `.ink` serialize binding for best-effort raster snapshots.
 import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
+// TASK-214: notebook metadata carrier — autosave checkpoints must never drop
+// the frontend notebook model (pages/sources/activePageIndex) from doc-meta.
+import { buildNotebookDocMeta } from '../utils/webStorage/notebookMeta';
 import { webSerializeInk } from '../utils/wasmEngineClient';
 // TASK-209: WAL frame format moved to utils/webStorage/walFormat (shared with the
 // web OPFS storage stack). Local imports for the entry types used below.
@@ -63,6 +67,12 @@ export interface DocumentManifest {
   straightRuler?: StraightRuler | null;
   animationTimeline?: AnimationTimeline | null;
   canvasTexture?: CanvasTextureSettings | null;
+  /**
+   * TASK-214 — frontend notebook model for multi-page `.noteink` documents.
+   * Rides the manifest so web checkpoints/initSession can rebuild the
+   * `doc-meta.json` notebook metadata carrier (autosave never drops it).
+   */
+  notebook?: NotebookDocumentMeta | null;
 }
 
 export interface CrashedSessionInfo {
@@ -595,6 +605,18 @@ class RecoveryService {
               {
                 manifest: safeManifest,
                 title: safeManifest.documentName,
+                // TASK-214 — the notebook model rides doc-meta from the very
+                // first checkpoint (a fresh PDF/notebook tab is persisted as a
+                // notebook even before its first explicit save).
+                meta: buildNotebookDocMeta({
+                  name: safeManifest.documentName,
+                  dimensions: {
+                    width: safeManifest.width,
+                    height: safeManifest.height,
+                    dpi: safeManifest.dpi,
+                  },
+                  notebook: safeManifest.notebook ?? null,
+                }),
               },
               // TASK-214 §4.2 — recovery-side saves never bundle PDF sources.
               { includeSources: false }
@@ -926,6 +948,18 @@ class RecoveryService {
       }
     }
 
+    // TASK-214 — the notebook model rides EVERY checkpoint so autosave never
+    // drops pages/sources/activePageIndex from doc-meta.json.
+    const notebookMeta = buildNotebookDocMeta({
+      name: safeManifest.documentName,
+      dimensions: {
+        width: safeManifest.width,
+        height: safeManifest.height,
+        dpi: safeManifest.dpi,
+      },
+      notebook: safeManifest.notebook ?? null,
+    });
+
     await webDocumentStorage.saveDocument(
       sessionId,
       {
@@ -933,6 +967,7 @@ class RecoveryService {
         title: safeManifest.documentName,
         strokes: strokesByLayer,
         inkBytes,
+        meta: notebookMeta,
       },
       // TASK-214 (DESIGN.md §4.2) — recovery checkpoints NEVER re-pack
       // embedded PDFs: `includeSources: false` keeps the stored

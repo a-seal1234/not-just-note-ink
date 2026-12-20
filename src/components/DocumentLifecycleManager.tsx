@@ -16,6 +16,13 @@ import {
   buildNotebookMetaFromOptions,
   createPdfLinkedLayer,
 } from '../utils/notebookModel';
+// TASK-214 — notebook round-trip: doc-meta metadata carrier + `.noteink`
+// ZIP content detection (web save/reopen paths).
+import {
+  buildNotebookDocMeta,
+  extractNotebookFromDocMeta,
+} from '../utils/webStorage/notebookMeta';
+import { detectNoteinkFile } from '../utils/noteinkFileFormat';
 import { ingestPdfFile, type PdfIngestSourceMeta } from '../services/pdfIngest';
 import { getPdfRendererClient } from '../services/pdf';
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
@@ -273,6 +280,13 @@ interface ProcessFileOptions {
   fileSizeHint?: number;
   /** When true, rethrows errors to the caller instead of showing an alertDialog (used by Recent fallback). */
   rethrowOnError?: boolean;
+  /**
+   * TASK-214 — restored frontend notebook model for a multi-page `.noteink`
+   * document (OPFS reopen via doc-meta, or `.noteink` ZIP content detection).
+   * Attached to the committed `DocumentTab` so `NotebookPageNav` / page
+   * switching / PdfLinked overlays work immediately after cold start.
+   */
+  notebook?: NotebookDocumentMeta | null;
 }
 
 interface NativePickOpenPathResponse {
@@ -1236,6 +1250,34 @@ export function useDocumentLifecycle({
         return;
       }
 
+      // TASK-214 — `.noteink` round-trip: detect notebook bundles by CONTENT
+      // (ZIP magic + `noteink-v1` manifest.json), not just the display-name
+      // suffix. The OPFS reopen path passes `options.notebook` (the doc-meta
+      // carrier) and skips detection entirely; file opens without a known
+      // extension are probed so a suffix-less `.noteink` still routes here.
+      // When the bundle carries an engine-openable active-page snapshot
+      // (`pages/<pageId>.ink`), that snapshot becomes the open target and the
+      // notebook model rides along on the committed tab.
+      let noteinkNotebook: NotebookDocumentMeta | null = options?.notebook ?? null;
+      let noteinkPdfSources: Record<string, Uint8Array> | null = null;
+      let openTargetFile: File = file;
+      if (!noteinkNotebook) {
+        const detected = await detectNoteinkFile(file).catch(() => null);
+        if (detected?.activePageInk) {
+          noteinkNotebook = detected.notebook;
+          noteinkPdfSources = detected.pdfSources;
+          const noteinkStem = sanitizeDocumentStem(
+            file.name.replace(/\.noteink$/i, ''),
+            'Untitled'
+          );
+          openTargetFile = new File(
+            [detected.activePageInk as unknown as BlobPart],
+            `${noteinkStem}.ink`,
+            { type: 'application/octet-stream' }
+          );
+        }
+      }
+
       let nativeOpenedDocId: string | null = null;
       let committedNewDoc = false;
       let insertedPlaceholderDocId: string | null = null;
@@ -1254,6 +1296,16 @@ export function useDocumentLifecycle({
           options?.docId && !alreadyOpenId
             ? options.docId
             : `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        // TASK-214 — re-ingest bundled `.noteink` PDF sources into OPFS under
+        // the new docId so PdfLinked overlays resolve them without re-importing
+        // the PDF. (OPFS reopens already carry sources/pdf/* under the same id.)
+        if (noteinkPdfSources) {
+          for (const [sourceId, bytes] of Object.entries(noteinkPdfSources)) {
+            await webDocumentStorage.writePdf(newDocId, bytes, sourceId).catch((err) => {
+              console.warn('[noteink] Failed to store bundled PDF source:', err);
+            });
+          }
+        }
         const fileHandle = options?.handle ?? undefined;
         const fileWithPath = file as FileWithOptionalPath;
         const candidateSourcePath = options?.sourcePath || fileWithPath.path || null;
@@ -1287,7 +1339,9 @@ export function useDocumentLifecycle({
         // switch to 'workspace', await engine readiness, and flip cachedNativeActive.
         if (isWebEngineMode() && !isEngineBackendActive()) {
           const placeholderName =
-            sanitizeDocumentStem(file.name, 'Untitled') || 'Untitled';
+            noteinkNotebook?.name?.trim() ||
+            sanitizeDocumentStem(file.name, 'Untitled') ||
+            'Untitled';
           const placeholderTab: DocumentTab = {
             id: newDocId,
             name: placeholderName,
@@ -1364,7 +1418,7 @@ export function useDocumentLifecycle({
             workTimeMs: nativeRes.doc.workTimeMs,
           };
         } else {
-          doc = await openFile(file, newDocId);
+          doc = await openFile(openTargetFile, newDocId);
           openedDirectlyInRust = isNativeCanvasActive();
           if (openedDirectlyInRust) {
             nativeOpenedDocId = newDocId;
@@ -1454,9 +1508,13 @@ export function useDocumentLifecycle({
             ? activeLayerIdRef.current
             : '';
 
+        // TASK-214 — the restored notebook model (OPFS doc-meta carrier or
+        // `.noteink` ZIP detection) rides the committed tab: NotebookPageNav,
+        // page switching and PdfLinked overlays all read `doc.notebook`.
+        const resolvedDocName = noteinkNotebook?.name?.trim() || doc.name;
         const newDoc: DocumentTab = {
           id: newDocId,
-          name: doc.name,
+          name: resolvedDocName,
           dimensions: doc.dimensions,
           colorMode: doc.colorMode,
           layers: doc.layers,
@@ -1468,6 +1526,7 @@ export function useDocumentLifecycle({
           sourcePath: resolvedSourcePath ?? undefined,
           savedFileInfo: initialSavedInfo ?? undefined,
           workTimeMs: restoredWorkTimeMs,
+          notebook: noteinkNotebook ?? undefined,
         };
 
         artworkTimeTracker.initDocument(newDocId, restoredWorkTimeMs);
@@ -1501,7 +1560,7 @@ export function useDocumentLifecycle({
           dimensions: doc.dimensions,
           colorMode: doc.colorMode,
           canvasTexture: safeCanvasTexture,
-          documentName: doc.name,
+          documentName: resolvedDocName,
           activeLayerId: resolvedActiveLayerId,
           savedFileInfo: initialSavedInfo,
           perspectiveRuler: doc.perspectiveRuler ?? null,
@@ -1518,7 +1577,7 @@ export function useDocumentLifecycle({
 
         saveRecentDocument({
           id: newDocId,
-          title: file.name,
+          title: noteinkNotebook ? resolvedDocName : file.name,
           path:
             resolvedSourcePath ||
             `C:\\Users\\Artist\\Documents\\InkStudio\\${file.name}`,
@@ -2419,9 +2478,40 @@ export function useDocumentLifecycle({
               straightRuler: docData.straightRuler ?? null,
               animationTimeline: docData.animationTimeline ?? null,
             };
+            // TASK-214 — persist the notebook model alongside the ink snapshot
+            // so multi-page state survives OPFS save + reopen (doc-meta carrier).
+            const notebookMetaPayload = buildNotebookDocMeta({
+              name: cleanNameForSave,
+              dimensions: docDims,
+              notebook: targetDoc.notebook ?? null,
+            });
+            // TASK-214 — page consistency: when saving on Page 2+, also write
+            // the active page's ink to `pages/<activePageId>.ink` so pages
+            // never overwrite each other on reopen (the snapshot carries the
+            // active page; `pages/*.ink` carries the inactive pages).
+            if (targetDoc.notebook && targetDoc.notebook.pages.length > 0) {
+              const nbPages = targetDoc.notebook.pages;
+              const activeIndex = Math.max(
+                0,
+                Math.min(nbPages.length - 1, targetDoc.notebook.activePageIndex ?? 0)
+              );
+              const activePage = nbPages[activeIndex];
+              if (activePage && activeIndex > 0) {
+                try {
+                  await webDocumentStorage.writePageInk(docId, activePage.id, inkBytes);
+                } catch (err) {
+                  console.warn('[webStorage] Failed to persist active page ink:', err);
+                }
+              }
+            }
             await webDocumentStorage.saveDocument(
               docId,
-              { manifest, title: cleanNameForSave, inkBytes },
+              {
+                manifest,
+                title: cleanNameForSave,
+                inkBytes,
+                meta: notebookMetaPayload,
+              },
               { truncateWal: true }
             );
             applySavedMetadata(
@@ -2946,6 +3036,10 @@ export function useDocumentLifecycle({
   // TASK-210 — open a stored OPFS document from the web catalog: read its
   // `.ink` raster snapshot and route it through the standard file-open flow
   // (handleProcessFile → openNativeDocumentBytes → open_ink_bytes on web).
+  // TASK-214 — the notebook model rides `doc-meta.json` (the carrier that
+  // travels WITH the bundle), so a multi-page `.noteink` document is restored
+  // with all pages / active page / PdfLinked sources even when the OPFS
+  // display name lacks the `.noteink` suffix or the catalog was wiped.
   const handleOpenSavedDocument = useCallback(
     async (docId: string, title: string) => {
       // TASK-210 — if this document is already open in a tab, switch to it
@@ -2961,10 +3055,19 @@ export function useDocumentLifecycle({
           showToast(t('This saved document has no raster snapshot to open'));
           return;
         }
+        // Defensive: a missing/corrupt doc-meta degrades to a plain
+        // single-page open (the document still opens — no notebook chrome).
+        let notebook: NotebookDocumentMeta | null = null;
+        try {
+          const docMeta = await webDocumentStorage.readDocumentMeta(docId);
+          notebook = extractNotebookFromDocMeta(docMeta?.meta);
+        } catch (err) {
+          console.warn('[webStorage] doc-meta read failed; opening as single page:', err);
+        }
         const file = new File([stored.inkBytes as unknown as BlobPart], `${docId}.ink`, {
           type: 'application/octet-stream',
         });
-        await handleProcessFile(file, { docId });
+        await handleProcessFile(file, { docId, notebook });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         void uiStoreActions.alertDialog({
@@ -3433,6 +3536,9 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
           canvasTexture: isStillActive
             ? storeState.canvasTexture ?? null
             : doc?.canvasTexture ?? null,
+          // TASK-214 — the notebook model rides every manifest so web
+          // checkpoints/initSession rebuild doc-meta without dropping pages.
+          notebook: doc?.notebook ?? null,
         };
       });
     }, [activeDocumentId]);
