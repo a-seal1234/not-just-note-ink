@@ -1231,6 +1231,11 @@ export function useDocumentLifecycle({
 
       let nativeOpenedDocId: string | null = null;
       let committedNewDoc = false;
+      let insertedPlaceholderDocId: string | null = null;
+      let priorActiveIdBeforePlaceholder: string | null = null;
+      let priorAppViewBeforePlaceholder: 'home' | 'workspace' = useUiStore.getState().appView;
+      let priorSnapshotLayers: LayerItem[] | null = null;
+      let priorSnapshotActiveLayerId = '';
 
       try {
         uiStoreActions.setLoading(true, t('Loading {name}...', { name: file.name }));
@@ -1254,6 +1259,54 @@ export function useDocumentLifecycle({
         const isNativeZeroCopyFormat =
           isNativeZeroCopyOpenFormat(file.name) ||
           (realDiskPath !== null && isNativeZeroCopyOpenFormat(realDiskPath));
+
+        // Capture any unsynced layer state belonging to the currently active tab before switching
+        // (and before any cold-start placeholder tab replaces activeDocumentId).
+        priorActiveIdBeforePlaceholder = useDocumentStore.getState().activeDocumentId;
+        priorAppViewBeforePlaceholder = useUiStore.getState().appView;
+        const canSnapshotPrior =
+          Boolean(priorActiveIdBeforePlaceholder) &&
+          layersSessionIdRef.current === priorActiveIdBeforePlaceholder &&
+          layersRef.current.length > 0;
+        priorSnapshotLayers = canSnapshotPrior ? layersRef.current : null;
+        priorSnapshotActiveLayerId = canSnapshotPrior ? activeLayerIdRef.current : '';
+
+        // Cold-start web guard: on WelcomeScreen (before CanvasArea has ever mounted),
+        // `useWasmCanvasMount` has not yet called `startWebEngine(canvas)`, so calling
+        // `open_ink_bytes` / `native_engine_open_file_bytes` throws
+        // "wasm engine init not started". AppShell only mounts CanvasArea when
+        // `hasOpenDocument && appView === 'workspace'`, so commit a lightweight
+        // placeholder tab while `isLoadingFile` is true (blocking auto-hydration),
+        // switch to 'workspace', await engine readiness, and flip cachedNativeActive.
+        if (isWebEngineMode() && !isEngineBackendActive()) {
+          const placeholderName =
+            sanitizeDocumentStem(file.name, 'Untitled') || 'Untitled';
+          const placeholderTab: DocumentTab = {
+            id: newDocId,
+            name: placeholderName,
+            dimensions: { width: 800, height: 600, dpi: 72 },
+            colorMode: 'color',
+            layers: [],
+            activeLayerId: '',
+            perspectiveRuler: null,
+            straightRuler: null,
+            animation: null,
+            workTimeMs: 0,
+          };
+          insertedPlaceholderDocId = newDocId;
+          documentStoreActions.commitDocumentState({
+            documents: (prev) => [...prev.filter((d) => d.id !== newDocId), placeholderTab],
+            activeDocumentId: newDocId,
+            documentName: placeholderName,
+            activeLayerId: '',
+          });
+          uiStoreActions.setAppView('workspace');
+          const ready = await waitForWebEngineReady(20_000);
+          if (!ready) {
+            throw new Error('Web engine did not become ready in time');
+          }
+          await initNativeEngineBridge();
+        }
 
         let doc: LoadedDocument;
         let openedDirectlyInRust = false;
@@ -1376,13 +1429,23 @@ export function useDocumentLifecycle({
         });
 
         // Capture any unsynced layer state belonging to the currently active tab before switching.
-        const prevActiveId = useDocumentStore.getState().activeDocumentId;
-        const canSnapshotPrev =
-          Boolean(prevActiveId) &&
-          layersSessionIdRef.current === prevActiveId &&
-          layersRef.current.length > 0;
-        const prevSnapshotLayers = canSnapshotPrev ? layersRef.current : null;
-        const prevSnapshotActiveLayerId = canSnapshotPrev ? activeLayerIdRef.current : '';
+        const prevActiveId = insertedPlaceholderDocId
+          ? priorActiveIdBeforePlaceholder
+          : useDocumentStore.getState().activeDocumentId;
+        const prevSnapshotLayers = insertedPlaceholderDocId
+          ? priorSnapshotLayers
+          : (() => {
+              const canSnapshotPrev =
+                Boolean(prevActiveId) &&
+                layersSessionIdRef.current === prevActiveId &&
+                layersRef.current.length > 0;
+              return canSnapshotPrev ? layersRef.current : null;
+            })();
+        const prevSnapshotActiveLayerId = insertedPlaceholderDocId
+          ? priorSnapshotActiveLayerId
+          : prevSnapshotLayers
+            ? activeLayerIdRef.current
+            : '';
 
         const newDoc: DocumentTab = {
           id: newDocId,
@@ -1425,7 +1488,7 @@ export function useDocumentLifecycle({
                       : d
                   )
                 : prev;
-            return [...syncedPrev, newDoc];
+            return [...syncedPrev.filter((d) => d.id !== newDocId), newDoc];
           },
           activeDocumentId: newDocId,
           dimensions: doc.dimensions,
@@ -1476,6 +1539,25 @@ export function useDocumentLifecycle({
               : t('Opened {name}', { name: file.name })
         );
       } catch (err: unknown) {
+        if (insertedPlaceholderDocId && !committedNewDoc) {
+          const remaining = useDocumentStore
+            .getState()
+            .documents.filter((d) => d.id !== insertedPlaceholderDocId);
+          const restoredActiveId =
+            priorActiveIdBeforePlaceholder &&
+            remaining.some((d) => d.id === priorActiveIdBeforePlaceholder)
+              ? priorActiveIdBeforePlaceholder
+              : remaining[remaining.length - 1]?.id ?? null;
+          documentStoreActions.commitDocumentState({
+            documents: remaining,
+            activeDocumentId: restoredActiveId,
+          });
+          if (remaining.length === 0) {
+            uiStoreActions.setAppView('home');
+          } else {
+            uiStoreActions.setAppView(priorAppViewBeforePlaceholder);
+          }
+        }
         if (nativeOpenedDocId && !committedNewDoc && isNativeCanvasActive()) {
           const fallbackActiveId = useDocumentStore.getState().activeDocumentId;
           if (fallbackActiveId && fallbackActiveId !== nativeOpenedDocId) {

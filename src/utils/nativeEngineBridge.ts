@@ -2583,10 +2583,18 @@ export async function openNativeDocumentFromPath(
   docId: string,
   path: string
 ): Promise<NativeOpenDocumentResult> {
-  const openPromise = invokeNative<NativeOpenDocumentResult>('native_engine_open_file', {
-    docId,
-    path,
-  }).finally(() => {
+  const openPromise = (async () => {
+    if (isWebEngineMode() && !isEngineBackendActive()) {
+      const ready = await waitForWebEngineReady(20_000);
+      if (!ready) {
+        throw new Error('Web engine did not become ready in time');
+      }
+    }
+    return invokeNative<NativeOpenDocumentResult>('native_engine_open_file', {
+      docId,
+      path,
+    });
+  })().finally(() => {
     if (inFlightOpenPromises.get(docId) === openPromise) {
       inFlightOpenPromises.delete(docId);
     }
@@ -2601,6 +2609,15 @@ export async function openNativeDocumentBytes(
   bytes: Uint8Array
 ): Promise<NativeOpenDocumentResult> {
   const openPromise = (async () => {
+    // Web cold-start: wait for the WASM engine spawned by CanvasArea mount
+    // before touching open_ink_bytes / webInvoke (which reject with
+    // "wasm engine init not started" if called before initWasmEngine).
+    if (isWebEngineMode() && !isEngineBackendActive()) {
+      const ready = await waitForWebEngineReady(20_000);
+      if (!ready) {
+        throw new Error('Web engine did not become ready in time');
+      }
+    }
     // TASK-210 — web branch: route `.ink` opens through the dedicated
     // `open_ink_bytes` wasm binding (raw bytes borrowed as &[u8], no JSON
     // bloat) instead of the `native_engine_open_file_bytes` dispatch stub.
