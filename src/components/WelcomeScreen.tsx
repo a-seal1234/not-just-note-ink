@@ -1,12 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bug,
+  Download,
   FilePlus,
   FolderOpen,
   Globe,
+  MoreHorizontal,
+  Pencil,
   Plus,
   Search,
   Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import { uiStoreActions, useUiStore } from '../stores';
@@ -144,6 +148,117 @@ const GREETING_VARIANTS: readonly { named: string; plain: string }[] = [
   { named: 'The canvas missed you, {name}', plain: 'The canvas missed you' },
 ];
 
+export type ProjectKind = 'notebook' | 'canvas';
+export type ProjectFilter = 'all' | 'notebooks' | 'canvases';
+
+export interface UnifiedProjectItem extends RecentDocument {
+  source: 'opfs' | 'local';
+  kind: ProjectKind;
+  opfsEntry?: WebCatalogEntry;
+}
+
+function inferProjectKind(
+  doc: Pick<RecentDocument, 'title' | 'fileType'>,
+  opfsMeta?: Record<string, unknown> | null
+): ProjectKind {
+  if (opfsMeta && typeof opfsMeta === 'object') {
+    if (opfsMeta.mode === 'notebook' || opfsMeta.kind === 'notebook') return 'notebook';
+    if (opfsMeta.hasNotebook === true || opfsMeta.isNotebook === true) return 'notebook';
+    if (opfsMeta.notebook != null && opfsMeta.notebook !== false) return 'notebook';
+    if (typeof opfsMeta.pageCount === 'number' && opfsMeta.pageCount > 1) return 'notebook';
+  }
+  const ext = (
+    doc.fileType ||
+    (doc.title && doc.title.includes('.') ? doc.title.slice(doc.title.lastIndexOf('.')) : '')
+  )
+    .toLowerCase()
+    .trim();
+  if (ext === '.noteink' || ext === '.pdf') return 'notebook';
+  return 'canvas';
+}
+
+/**
+ * Unify OPFS saved documents and local recent projects into a single list:
+ * - On Web (`isWebCatalog = true`), OPFS is the Source of Truth with NO history
+ *   truncation (older OPFS files are never dropped).
+ * - Deduplicates strictly by `docId` (`doc.id === opfs.docId`). When both sources
+ *   contain the same id, OPFS title/updatedAt win while local thumbnail/dimensions/pin
+ *   metadata are preserved.
+ * - Sorted descending by `lastOpened` (`updatedAt` / `lastModified`).
+ */
+export function mergeProjectEntries(
+  recentDocs: readonly RecentDocument[],
+  opfsDocs: readonly WebCatalogEntry[],
+  isWebCatalog: boolean
+): UnifiedProjectItem[] {
+  const recentById = new Map<string, RecentDocument>();
+  for (const doc of recentDocs) {
+    if (!doc?.id) continue;
+    const existing = recentById.get(doc.id);
+    if (!existing || (doc.lastOpened ?? 0) > (existing.lastOpened ?? 0)) {
+      recentById.set(doc.id, doc);
+    }
+  }
+
+  const unified = new Map<string, UnifiedProjectItem>();
+
+  if (isWebCatalog) {
+    for (const entry of opfsDocs) {
+      if (!entry?.docId) continue;
+      const recent = recentById.get(entry.docId);
+      const meta = entry.meta ?? null;
+      const metaWidth =
+        typeof meta?.width === 'number' && meta.width > 0 ? meta.width : recent?.width;
+      const metaHeight =
+        typeof meta?.height === 'number' && meta.height > 0 ? meta.height : recent?.height;
+      const metaDpi =
+        typeof meta?.dpi === 'number' && meta.dpi > 0 ? meta.dpi : recent?.dpi;
+      const metaSize =
+        typeof meta?.size === 'number' && meta.size > 0
+          ? meta.size
+          : recent?.size ?? 0;
+      const metaFileType =
+        typeof meta?.fileType === 'string' && meta.fileType.trim()
+          ? meta.fileType
+          : recent?.fileType;
+      const resolvedTitle = entry.title || recent?.title || entry.docId;
+      const resolvedUpdatedAt = Math.max(entry.updatedAt ?? 0, recent?.lastOpened ?? 0);
+
+      unified.set(entry.docId, {
+        id: entry.docId,
+        title: resolvedTitle,
+        path: recent?.path ?? '',
+        size: metaSize,
+        coverUrl: recent?.coverUrl,
+        lastOpened: resolvedUpdatedAt,
+        isStarred: Boolean(recent?.isStarred),
+        fileType: metaFileType,
+        width: metaWidth,
+        height: metaHeight,
+        dpi: metaDpi,
+        isSaved: true,
+        handle: recent?.handle,
+        source: 'opfs',
+        kind: inferProjectKind({ title: resolvedTitle, fileType: metaFileType }, meta),
+        opfsEntry: entry,
+      });
+    }
+  }
+
+  for (const [docId, doc] of recentById) {
+    if (unified.has(docId)) continue;
+    unified.set(docId, {
+      ...doc,
+      source: 'local',
+      kind: inferProjectKind(doc),
+    });
+  }
+
+  return Array.from(unified.values()).sort(
+    (a, b) => (b.lastOpened ?? 0) - (a.lastOpened ?? 0)
+  );
+}
+
 function formatExtensionTag(doc: RecentDocument): string {
   const raw =
     doc.fileType ||
@@ -198,9 +313,11 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 
   const [documents, setDocuments] = useState<RecentDocument[]>([]);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [projectFilter, setProjectFilter] = useState<ProjectFilter>('all');
+  const [openMenuDocId, setOpenMenuDocId] = useState<string | null>(null);
   const [deleteTargetDoc, setDeleteTargetDoc] = useState<RecentDocument | null>(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState<boolean>(false);
-  // TASK-210 — web OPFS catalog state (saved documents + storage quota).
+  // TASK-210 — web OPFS catalog state (merged into Recent Projects as Source of Truth).
   const isWebCatalog = isWebEngineMode();
   const [savedDocs, setSavedDocs] = useState<WebCatalogEntry[]>([]);
   const [quotaInfo, setQuotaInfo] = useState<StorageEstimateInfo | null>(null);
@@ -246,12 +363,15 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     });
   };
 
-  const handleToggleStar = async (doc: RecentDocument, e: React.MouseEvent) => {
+  const handleToggleStar = async (doc: UnifiedProjectItem, e: React.MouseEvent) => {
     e.stopPropagation();
     const newStarred = await toggleStarDocument(doc.id);
-    setDocuments((prev) =>
-      prev.map((d) => (d.id === doc.id ? { ...d, isStarred: newStarred } : d))
-    );
+    setDocuments((prev) => {
+      if (prev.some((d) => d.id === doc.id)) {
+        return prev.map((d) => (d.id === doc.id ? { ...d, isStarred: newStarred } : d));
+      }
+      return [...prev, { ...doc, isStarred: newStarred }];
+    });
     showToast(
       newStarred
         ? t('Pinned "{title}"', { title: doc.title })
@@ -259,18 +379,13 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     );
   };
 
-  const handleOpenDelete = (doc: RecentDocument, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setDeleteTargetDoc(doc);
-    setIsDeleteModalOpen(true);
-  };
-
   const handleHideFromApp = async (doc: RecentDocument) => {
     setIsDeleteModalOpen(false);
+    setOpenMenuDocId(null);
     await removeRecentDocument(doc.id);
     setDocuments((prev) => prev.filter((d) => d.id !== doc.id));
     setDeleteTargetDoc(null);
-    showToast(t('Removed "{title}"', { title: doc.title }));
+    showToast(t('Removed "{title}" from recent', { title: doc.title }));
   };
 
   const handlePermanentDelete = async (doc: RecentDocument) => {
@@ -342,15 +457,31 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   };
 
   const handleDeleteSaved = async (doc: WebCatalogEntry) => {
+    setOpenMenuDocId(null);
     if (!window.confirm(t('Delete "{title}"? This cannot be undone.', { title: doc.title }))) {
       return;
     }
     try {
       await webDocumentStorage.deleteDocument(doc.docId);
+      await removeRecentDocument(doc.docId).catch(() => undefined);
+      setDocuments((prev) => prev.filter((d) => d.id !== doc.docId));
       await reloadSavedDocs();
       showToast(t('Deleted "{title}"', { title: doc.title }));
     } catch {
       showToast(t('Delete failed'));
+    }
+  };
+
+  const handleOpenProject = (doc: UnifiedProjectItem) => {
+    setOpenMenuDocId(null);
+    if (doc.source === 'opfs' && doc.opfsEntry) {
+      handleOpenSaved(doc.opfsEntry);
+      return;
+    }
+    if (onSelectRecentDocument) {
+      onSelectRecentDocument(doc);
+    } else {
+      onOpenFile();
     }
   };
 
@@ -393,17 +524,24 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     input.click();
   };
 
+  const unifiedDocs = useMemo(
+    () => mergeProjectEntries(documents, savedDocs, isWebCatalog),
+    [documents, savedDocs, isWebCatalog]
+  );
+
   const cleanQuery = searchQuery.trim().toLowerCase();
   const filtered = useMemo(
     () =>
-      documents.filter((doc) => {
+      unifiedDocs.filter((doc) => {
+        if (projectFilter === 'notebooks' && doc.kind !== 'notebook') return false;
+        if (projectFilter === 'canvases' && doc.kind !== 'canvas') return false;
         if (!cleanQuery) return true;
         return (
           doc.title.toLowerCase().includes(cleanQuery) ||
           doc.path.toLowerCase().includes(cleanQuery)
         );
       }),
-    [cleanQuery, documents]
+    [cleanQuery, projectFilter, unifiedDocs]
   );
 
   const starredDocs = useMemo(() => filtered.filter((d) => d.isStarred), [filtered]);
@@ -734,29 +872,120 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                   doc={doc}
                   cardPad={layout.cardPad}
                   surfaceClass={surfaceCardChrome}
-                  onSelect={() =>
-                    onSelectRecentDocument ? onSelectRecentDocument(doc) : onOpenFile()
-                  }
+                  isMenuOpen={openMenuDocId === `starred-${doc.id}`}
+                  onToggleMenu={(e) => {
+                    e.stopPropagation();
+                    setOpenMenuDocId((cur) =>
+                      cur === `starred-${doc.id}` ? null : `starred-${doc.id}`
+                    );
+                  }}
+                  onCloseMenu={() => setOpenMenuDocId(null)}
+                  onSelect={() => handleOpenProject(doc)}
                   onToggleStar={(e) => handleToggleStar(doc, e)}
-                  onDelete={(e) => handleOpenDelete(doc, e)}
+                  onRename={
+                    doc.opfsEntry
+                      ? () => {
+                          setOpenMenuDocId(null);
+                          void handleRenameSaved(doc.opfsEntry!);
+                        }
+                      : undefined
+                  }
+                  onExportBackup={
+                    doc.opfsEntry
+                      ? () => {
+                          setOpenMenuDocId(null);
+                          void handleExportBackup(doc.opfsEntry!);
+                        }
+                      : undefined
+                  }
+                  onDelete={() => {
+                    if (doc.source === 'opfs' && doc.opfsEntry) {
+                      void handleDeleteSaved(doc.opfsEntry);
+                    } else {
+                      void handleHideFromApp(doc);
+                    }
+                  }}
                 />
               ))}
             </div>
           </section>
         )}
 
-        {/* 3. Recent Projects Gallery */}
-        <section aria-label={t('Recent Projects')} className="space-y-2.5 flex-1 flex flex-col">
-          <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5">
-            <h2 className="text-[10.5px] font-medium uppercase tracking-[0.08em] text-ui-muted">
-              {t('Recent Projects')}
-            </h2>
-            <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-              {filtered.length === 1
-                ? t('{n} file', { n: filtered.length })
-                : t('{n} files', { n: filtered.length })}
-            </span>
+        {/* 3. Unified Recent Projects Gallery (OPFS is Source of Truth on Web) */}
+        <section
+          aria-label={t('Recent Projects')}
+          data-testid="welcome-recent-projects"
+          className="space-y-2.5 flex-1 flex flex-col"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ui-subtle pb-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[10.5px] font-medium uppercase tracking-[0.08em] text-ui-muted">
+                {t('Recent Projects')}
+              </h2>
+              <div
+                className="inline-flex bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm gap-0.5"
+                role="group"
+                aria-label={t('Filter projects')}
+                data-testid="welcome-project-filters"
+              >
+                {(
+                  [
+                    { id: 'all', label: t('All') },
+                    { id: 'notebooks', label: t('Notebooks') },
+                    { id: 'canvases', label: t('Canvases') },
+                  ] as const
+                ).map((chip) => {
+                  const active = projectFilter === chip.id;
+                  return (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      data-testid={`welcome-filter-${chip.id}`}
+                      aria-pressed={active}
+                      onClick={() => setProjectFilter(chip.id)}
+                      className={`px-2 py-0.5 rounded-ui-xs text-[10px] transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-ui-control-active text-ui-primary font-medium'
+                          : 'text-ui-muted hover:text-ui-primary'
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
+                {filtered.length === 1
+                  ? t('{n} file', { n: filtered.length })
+                  : t('{n} files', { n: filtered.length })}
+              </span>
+              {isWebCatalog && (
+                <button
+                  type="button"
+                  data-testid="welcome-import-backup-btn"
+                  onClick={handleImportBackupClick}
+                  className="h-[var(--ui-control-height)] px-2.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-primary transition-colors cursor-pointer"
+                >
+                  {t('Import Backup')}
+                </button>
+              )}
+            </div>
           </div>
+
+          {isWebCatalog && quotaInfo?.warn && (
+            <div
+              role="alert"
+              data-testid="welcome-quota-warning"
+              className="rounded-ui-sm border border-ui-subtle bg-ui-panel/90 px-3 py-2 text-[11px] text-ui-primary"
+            >
+              {t('Storage is {pct}% full — consider exporting a backup.', {
+                pct: Math.round((quotaInfo.usage / (quotaInfo.quota || 1)) * 100),
+              })}
+            </div>
+          )}
 
           {filtered.length === 0 ? (
             <div
@@ -771,18 +1000,23 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
               <p className="text-xs font-medium text-ui-primary">
                 {cleanQuery
                   ? t('No projects matching "{query}"', { query: searchQuery.trim() })
-                  : t('Your drafting table is clear')}
+                  : projectFilter !== 'all'
+                    ? t('No matching projects in this view')
+                    : t('Your drafting table is clear')}
               </p>
               <p className="text-[11px] text-ui-muted mt-1 max-w-sm">
-                {cleanQuery
-                  ? t('Try a different filename or clear the search filter.')
+                {cleanQuery || projectFilter !== 'all'
+                  ? t('Try a different filter or clear the search.')
                   : t('Pick a quick-start sheet above or open an existing .ink, .psd, or image file.')}
               </p>
               <div className="flex items-center gap-2 mt-4">
-                {cleanQuery ? (
+                {cleanQuery || projectFilter !== 'all' ? (
                   <button
                     type="button"
-                    onClick={() => setSearchQuery('')}
+                    onClick={() => {
+                      setSearchQuery('');
+                      setProjectFilter('all');
+                    }}
                     className="h-[var(--ui-control-height)] px-3 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-primary transition-colors cursor-pointer"
                   >
                     {t('Clear Filter')}
@@ -817,109 +1051,44 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                   doc={doc}
                   cardPad={layout.cardPad}
                   surfaceClass={surfaceCardChrome}
-                  onSelect={() =>
-                    onSelectRecentDocument ? onSelectRecentDocument(doc) : onOpenFile()
-                  }
+                  isMenuOpen={openMenuDocId === `recent-${doc.id}`}
+                  onToggleMenu={(e) => {
+                    e.stopPropagation();
+                    setOpenMenuDocId((cur) =>
+                      cur === `recent-${doc.id}` ? null : `recent-${doc.id}`
+                    );
+                  }}
+                  onCloseMenu={() => setOpenMenuDocId(null)}
+                  onSelect={() => handleOpenProject(doc)}
                   onToggleStar={(e) => handleToggleStar(doc, e)}
-                  onDelete={(e) => handleOpenDelete(doc, e)}
+                  onRename={
+                    doc.opfsEntry
+                      ? () => {
+                          setOpenMenuDocId(null);
+                          void handleRenameSaved(doc.opfsEntry!);
+                        }
+                      : undefined
+                  }
+                  onExportBackup={
+                    doc.opfsEntry
+                      ? () => {
+                          setOpenMenuDocId(null);
+                          void handleExportBackup(doc.opfsEntry!);
+                        }
+                      : undefined
+                  }
+                  onDelete={() => {
+                    if (doc.source === 'opfs' && doc.opfsEntry) {
+                      void handleDeleteSaved(doc.opfsEntry);
+                    } else {
+                      void handleHideFromApp(doc);
+                    }
+                  }}
                 />
               ))}
             </div>
           )}
         </section>
-
-        {/* TASK-210 — 4. Saved Documents (web OPFS catalog) */}
-        {isWebCatalog && (
-          <section
-            aria-label={t('Saved Documents')}
-            data-testid="welcome-saved-docs"
-            className="space-y-2.5"
-          >
-            <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5">
-              <h2 className="text-[10.5px] font-medium uppercase tracking-[0.08em] text-ui-muted">
-                {t('Saved Documents')}
-              </h2>
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-                  {savedDocs.length === 1
-                    ? t('{n} file', { n: savedDocs.length })
-                    : t('{n} files', { n: savedDocs.length })}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleImportBackupClick}
-                  className="h-[var(--ui-control-height)] px-2.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-primary transition-colors cursor-pointer"
-                >
-                  {t('Import Backup')}
-                </button>
-              </div>
-            </div>
-
-            {quotaInfo?.warn && (
-              <div
-                role="alert"
-                data-testid="welcome-quota-warning"
-                className="rounded-ui-sm border border-ui-subtle bg-ui-panel/90 px-3 py-2 text-[11px] text-ui-primary"
-              >
-                {t('Storage is {pct}% full — consider exporting a backup.', {
-                  pct: Math.round((quotaInfo.usage / (quotaInfo.quota || 1)) * 100),
-                })}
-              </div>
-            )}
-
-            {savedDocs.length === 0 ? (
-              <p className="text-[11px] text-ui-muted px-1">
-                {t('No saved documents yet — create or open one and it will be kept here.')}
-              </p>
-            ) : (
-              <ul className="space-y-1.5">
-                {savedDocs.map((doc) => (
-                  <li
-                    key={doc.docId}
-                    className="flex items-center gap-1.5 rounded-ui-sm border border-ui-subtle bg-ui-panel/90 px-2.5 py-1.5"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleOpenSaved(doc)}
-                      className="flex-1 min-w-0 text-left cursor-pointer"
-                    >
-                      <span className="block truncate text-[12px] font-medium text-ui-primary">
-                        {doc.title}
-                      </span>
-                      <span className="block text-[10px] font-ui-mono text-ui-muted">
-                        {new Date(doc.updatedAt).toLocaleDateString()}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRenameSaved(doc)}
-                      aria-label={t('Rename')}
-                      className="h-7 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary transition-colors cursor-pointer"
-                    >
-                      {t('Rename')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleExportBackup(doc)}
-                      aria-label={t('Export Backup')}
-                      className="h-7 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary transition-colors cursor-pointer"
-                    >
-                      {t('Backup')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteSaved(doc)}
-                      aria-label={t('Delete')}
-                      className="h-7 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary transition-colors cursor-pointer"
-                    >
-                      {t('Delete')}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-        )}
 
         {/* Quiet Atelier Community Footer */}
         <footer
@@ -986,23 +1155,34 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 };
 
 interface DocCardProps {
-  doc: RecentDocument;
+  doc: UnifiedProjectItem;
   cardPad: string;
   surfaceClass: string;
+  isMenuOpen: boolean;
+  onToggleMenu: (e: React.MouseEvent) => void;
+  onCloseMenu: () => void;
   onSelect: () => void;
   onToggleStar: (e: React.MouseEvent) => void;
-  onDelete: (e: React.MouseEvent) => void;
+  onRename?: () => void;
+  onExportBackup?: () => void;
+  onDelete: () => void;
 }
 
 const DocCard: React.FC<DocCardProps> = ({
   doc,
   cardPad,
   surfaceClass,
+  isMenuOpen,
+  onToggleMenu,
+  onCloseMenu,
   onSelect,
   onToggleStar,
+  onRename,
+  onExportBackup,
   onDelete,
 }) => {
   const { t, formatRelativeTime } = useI18n();
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const extTag = formatExtensionTag(doc);
   const dateLabel = formatRelativeTime(doc.lastOpened);
   const hasDimensions =
@@ -1010,11 +1190,33 @@ const DocCard: React.FC<DocCardProps> = ({
     doc.width > 0 &&
     typeof doc.height === 'number' &&
     doc.height > 0;
+  const isOpfsBacked = doc.source === 'opfs';
+
+  useEffect(() => {
+    if (!isMenuOpen) return;
+    const handleOutside = (ev: MouseEvent) => {
+      if (menuRef.current?.contains(ev.target as Node)) return;
+      onCloseMenu();
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (isImeComposing(ev)) return;
+      if (ev.key === 'Escape') onCloseMenu();
+    };
+    window.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [isMenuOpen, onCloseMenu]);
 
   return (
     <div
       role="button"
       tabIndex={0}
+      data-testid={`project-card-${doc.id}`}
+      data-project-source={doc.source}
+      data-project-kind={doc.kind}
       onClick={onSelect}
       onKeyDown={(e) => {
         if (isImeComposing(e)) return;
@@ -1052,11 +1254,15 @@ const DocCard: React.FC<DocCardProps> = ({
 
         {/* Format Chip bottom-left */}
         <span className="pointer-events-none absolute bottom-1.5 left-1.5 px-1 py-px rounded-ui-xs bg-ui-floating border border-ui-subtle text-[8.5px] font-ui-mono tracking-wider text-ui-secondary">
-          {extTag}
+          {doc.kind === 'notebook' ? 'NB' : extTag}
         </span>
 
-        {/* Pin & Remove Controls top-right */}
-        <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
+        {/* Pin & More Actions top-right */}
+        <div
+          ref={menuRef}
+          className="absolute top-1.5 right-1.5 flex items-center gap-1"
+          onClick={(e) => e.stopPropagation()}
+        >
           <button
             type="button"
             onClick={onToggleStar}
@@ -1079,15 +1285,81 @@ const DocCard: React.FC<DocCardProps> = ({
           >
             <Star className={`w-3 h-3 ${doc.isStarred ? 'fill-current' : ''}`} />
           </button>
-          <button
-            type="button"
-            onClick={onDelete}
-            title={t('Remove {title}', { title: doc.title })}
-            aria-label={t('Remove {title}', { title: doc.title })}
-            className="w-5 h-5 rounded-ui-xs bg-ui-floating border border-ui-subtle text-ui-muted hover:text-ui-danger flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 cursor-pointer transition-opacity"
-          >
-            <X className="w-3 h-3" />
-          </button>
+          <div className="relative">
+            <button
+              type="button"
+              data-testid={`project-menu-btn-${doc.id}`}
+              onClick={onToggleMenu}
+              title={t('More actions')}
+              aria-label={t('More actions for {title}', { title: doc.title })}
+              aria-haspopup="menu"
+              aria-expanded={isMenuOpen}
+              className={`w-5 h-5 rounded-ui-xs bg-ui-floating border border-ui-subtle text-ui-muted hover:text-ui-primary flex items-center justify-center cursor-pointer transition-opacity ${
+                isMenuOpen
+                  ? 'opacity-100 text-ui-primary'
+                  : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
+              }`}
+            >
+              <MoreHorizontal className="w-3 h-3" />
+            </button>
+            {isMenuOpen && (
+              <div
+                role="menu"
+                data-testid={`project-menu-${doc.id}`}
+                className="absolute right-0 top-6 z-30 min-w-[148px] rounded-ui-sm border border-ui-default bg-ui-floating shadow-ui-floating py-1 text-[11px] text-ui-primary"
+              >
+                {onRename && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid={`project-menu-rename-${doc.id}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRename();
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-ui-control-hover cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3 text-ui-muted shrink-0" />
+                    <span>{t('Rename')}</span>
+                  </button>
+                )}
+                {onExportBackup && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid={`project-menu-backup-${doc.id}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onExportBackup();
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-ui-control-hover cursor-pointer"
+                  >
+                    <Download className="w-3 h-3 text-ui-muted shrink-0" />
+                    <span>{t('Backup (Export)')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid={`project-menu-delete-${doc.id}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDelete();
+                  }}
+                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-ui-control-hover cursor-pointer ${
+                    isOpfsBacked ? 'text-ui-danger' : 'text-ui-primary'
+                  }`}
+                >
+                  {isOpfsBacked ? (
+                    <Trash2 className="w-3 h-3 shrink-0" />
+                  ) : (
+                    <X className="w-3 h-3 text-ui-muted shrink-0" />
+                  )}
+                  <span>{isOpfsBacked ? t('Delete') : t('Remove from Recent')}</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
