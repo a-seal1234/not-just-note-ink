@@ -158,7 +158,26 @@ describe('uploadPdfTileToEngine', () => {
 });
 
 describe('resampleTileToRgba', () => {
-  it('returns null without a DOM (node-only vitest environment)', () => {
-    expect(resampleTileToRgba(makeTile(), 100, 100)).toBeNull();
+  it('takes the 1:1 fast path and returns tile.rgba directly without creating a <canvas>', () => {
+    const tile = makeTile({ width: 100, height: 100 });
+    const createElement = vi.fn();
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = { createElement };
+    try {
+      const out = resampleTileToRgba(tile, 100, 100);
+      expect(out).toBe(tile.rgba);
+      expect(createElement).not.toHaveBeenCalled();
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+
+  it('returns tile.rgba on 1:1 even without a DOM (node-only vitest environment)', () => {
+    const tile = makeTile({ width: 100, height: 100 });
+    expect(resampleTileToRgba(tile, 100, 100)).toBe(tile.rgba);
+  });
+
+  it('returns null when resampling is needed without a DOM', () => {
+    expect(resampleTileToRgba(makeTile({ width: 100, height: 100 }), 200, 200)).toBeNull();
   });
 });

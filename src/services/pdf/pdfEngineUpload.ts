@@ -147,6 +147,13 @@ export function resampleTileToRgba(
 ): Uint8Array | null {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
+
+  // 1:1 (tier-1 render on a page-sized canvas): zero-copy pass-through before
+  // touching the DOM or allocating an offscreen <canvas>.
+  if (tile.width === w && tile.height === h) {
+    return tile.rgba;
+  }
+
   if (typeof document === 'undefined' || typeof ImageData === 'undefined') return null;
 
   const srcCanvas = document.createElement('canvas');
@@ -155,11 +162,6 @@ export function resampleTileToRgba(
   const srcCtx = srcCanvas.getContext('2d');
   if (!srcCtx) return null;
   srcCtx.putImageData(new ImageData(new Uint8ClampedArray(tile.rgba), tile.width, tile.height), 0, 0);
-
-  // 1:1 (tier-1 render on a page-sized canvas): zero-copy pass-through.
-  if (tile.width === w && tile.height === h) {
-    return tile.rgba;
-  }
 
   const dstCanvas = document.createElement('canvas');
   dstCanvas.width = w;

@@ -1,6 +1,7 @@
 export {
   PdfRendererClient,
   getPdfRendererClient,
+  toTransferableArrayBuffer,
   type PdfRendererClientOptions,
   type PdfSourceByteLoader,
 } from './pdfRendererClient';

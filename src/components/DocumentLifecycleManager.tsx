@@ -17,6 +17,7 @@ import {
   createPdfLinkedLayer,
 } from '../utils/notebookModel';
 import { ingestPdfFile, type PdfIngestSourceMeta } from '../services/pdfIngest';
+import { getPdfRendererClient } from '../services/pdf';
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
 import { openFile } from '../utils/imageLoader';
 import {
@@ -592,12 +593,39 @@ export function useDocumentLifecycle({
       // dimensions can drive the engine canvas size.
       let pdfIngestResult: PdfIngestSourceMeta | null = null;
       if (options?.mode === 'notebook' && options?.pdfSource?.file) {
+        const pdfFile = options.pdfSource.file;
+        // PR 3: warm up pdfWorker + pdfium.wasm in parallel with OPFS ingest.
+        // Strictly lazy — only runs after the user explicitly selects/drops a PDF.
+        const pdfClient = getPdfRendererClient();
+        void pdfClient.warmup().catch(() => {
+          // Real init failures surface cleanly when page 1 renders.
+        });
+        // Prime in-memory bytes for page-1 render (avoid immediate OPFS read-back)
+        // when the PDF is within a safe RAM cap (64 MiB).
+        const PDF_INLINE_PRIME_MAX_BYTES = 64 * 1024 * 1024;
+        const inlineBytesPromise =
+          pdfFile.size > 0 &&
+          pdfFile.size <= PDF_INLINE_PRIME_MAX_BYTES &&
+          typeof pdfFile.arrayBuffer === 'function'
+            ? pdfFile.arrayBuffer().then(
+                (buf) => new Uint8Array(buf),
+                () => null
+              )
+            : Promise.resolve(null);
         try {
-          pdfIngestResult = await ingestPdfFile({
-            docId: newDocId,
-            file: options.pdfSource.file,
-            title: options.pdfSource.name,
-          });
+          const [ingested, inlineBytes] = await Promise.all([
+            ingestPdfFile({
+              docId: newDocId,
+              file: pdfFile,
+              title: options.pdfSource.name,
+            }),
+            inlineBytesPromise,
+          ]);
+          pdfIngestResult = ingested;
+          if (inlineBytes && inlineBytes.byteLength > 0) {
+            // One-shot handoff: ensureSourceLoaded consumes & drops this ref immediately.
+            pdfClient.primeSourceBytes(newDocId, ingested.id, inlineBytes);
+          }
         } catch (err) {
           showToast(
             t('PDF ingest failed: {reason}', {

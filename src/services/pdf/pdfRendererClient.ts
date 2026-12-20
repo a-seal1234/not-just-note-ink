@@ -54,6 +54,22 @@ interface PendingRpc {
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
 type PdfWorkerPayload = DistributiveOmit<PdfWorkerRequest, 'id'>;
 
+/**
+ * Return a transferable `ArrayBuffer` for `postMessage(..., [buffer])`.
+ * Zero-copy when `bytes` owns its full `ArrayBuffer`; falls back to a copy
+ * for subviews or `SharedArrayBuffer`-backed views.
+ */
+export function toTransferableArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+  ) {
+    return bytes.buffer;
+  }
+  return bytes.slice().buffer as ArrayBuffer;
+}
+
 export class PdfRendererClient {
   private readonly cache: PdfTileCache;
   private readonly sourceLoader: PdfSourceByteLoader;
@@ -65,10 +81,13 @@ export class PdfRendererClient {
   private readonly pending = new Map<number, PendingRpc>();
   private readonly loadedSources = new Set<string>();
   private readonly loadingSources = new Map<string, Promise<void>>();
+  /** One-shot in-memory PDF bytes primed right after import to avoid OPFS read-back. */
+  private readonly primedSourceBytes = new Map<string, Uint8Array>();
   private readonly inFlightTiles = new Map<string, Promise<PdfRenderedTile>>();
   private readonly tileMeta = new Map<string, TileMeta>();
   private readonly textSpanCache = new Map<string, PdfTextSpan[]>();
   private readonly inFlightText = new Map<string, Promise<PdfTextSpan[]>>();
+  private warmupPromise: Promise<void> | null = null;
   private initStarted = false;
   private disposed = false;
 
@@ -137,6 +156,50 @@ export class PdfRendererClient {
     });
   }
 
+  /**
+   * Lazily spawn `pdfWorker` and initialize `pdfium.wasm` ahead of page-1 render.
+   * Call ONLY after the user explicitly selects/imports a PDF (Invariant 1).
+   * Deduplicated across concurrent callers.
+   */
+  warmup(): Promise<void> {
+    if (this.disposed) {
+      return Promise.reject(new Error('PdfRendererClient has been disposed'));
+    }
+    if (this.warmupPromise) return this.warmupPromise;
+
+    const task = (async () => {
+      if (this.injectedBackend) {
+        if (!this.initStarted) {
+          this.initStarted = true;
+          await this.injectedBackend.init(this.wasmUrl);
+        }
+        return;
+      }
+      await this.sendRpc({ type: 'init', wasmUrl: this.wasmUrl });
+    })().catch((err) => {
+      this.warmupPromise = null;
+      throw err;
+    });
+
+    this.warmupPromise = task;
+    return task;
+  }
+
+  /**
+   * Cache freshly-picked PDF bytes for a single handoff into `ensureSourceLoaded`
+   * so initial page-1 render skips reading the whole file back out of OPFS.
+   * Consumed (and released) immediately when `ensureSourceLoaded` runs.
+   */
+  primeSourceBytes(docId: string, sourceId: string, bytes: Uint8Array): void {
+    if (this.disposed || bytes.byteLength === 0) return;
+    this.primedSourceBytes.set(this.sourceKey(docId, sourceId), bytes);
+  }
+
+  /** Drop any unconsumed primed bytes for `(docId, sourceId)`. */
+  clearPrimedSourceBytes(docId: string, sourceId: string): void {
+    this.primedSourceBytes.delete(this.sourceKey(docId, sourceId));
+  }
+
   private async ensureBackendInit(): Promise<void> {
     if (this.injectedBackend) {
       if (!this.initStarted) {
@@ -165,7 +228,12 @@ export class PdfRendererClient {
     if (existing) return existing;
 
     const promise = (async () => {
-      const bytes = await this.sourceLoader.readPdfSourceBytes(docId, sourceId);
+      // Consume one-shot primed bytes first so initial render avoids an OPFS read-back.
+      const primed = this.primedSourceBytes.get(sk);
+      if (primed) {
+        this.primedSourceBytes.delete(sk);
+      }
+      const bytes = primed ?? (await this.sourceLoader.readPdfSourceBytes(docId, sourceId));
       if (!bytes || bytes.byteLength === 0) {
         throw new Error(`PDF source "${sourceId}" not found in document "${docId}"`);
       }
@@ -173,8 +241,8 @@ export class PdfRendererClient {
       if (this.injectedBackend) {
         await this.injectedBackend.loadDocument(sourceId, bytes);
       } else {
-        const copy = bytes.slice().buffer as ArrayBuffer;
-        await this.sendRpc({ type: 'loadDocument', sourceId, bytes: copy }, [copy]);
+        const buffer = toTransferableArrayBuffer(bytes);
+        await this.sendRpc({ type: 'loadDocument', sourceId, bytes: buffer }, [buffer]);
       }
       this.loadedSources.add(sk);
     })().finally(() => {
@@ -308,6 +376,7 @@ export class PdfRendererClient {
   unloadSource(docId: string, sourceId: string): void {
     const sk = this.sourceKey(docId, sourceId);
     this.loadedSources.delete(sk);
+    this.primedSourceBytes.delete(sk);
 
     const textPrefix = `${docId}\u0000${sourceId}\u0000`;
     for (const k of Array.from(this.textSpanCache.keys())) {
@@ -331,8 +400,10 @@ export class PdfRendererClient {
     this.textSpanCache.clear();
     this.loadedSources.clear();
     this.loadingSources.clear();
+    this.primedSourceBytes.clear();
     this.inFlightTiles.clear();
     this.inFlightText.clear();
+    this.warmupPromise = null;
 
     if (this.injectedBackend) {
       this.injectedBackend.dispose();

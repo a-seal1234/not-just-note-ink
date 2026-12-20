@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createPdfTileCache } from '../pdfTileCache';
 import {
   PdfRendererClient,
+  toTransferableArrayBuffer,
   type PdfRenderBackend,
   type PdfRenderedTile,
   type PdfRenderRequest,
@@ -283,5 +284,54 @@ describe('PdfRendererClient ↔ PdfTileCache', () => {
         renderBg: 'opaque',
       })
     ).rejects.toThrow(/disposed/i);
+  });
+
+  it('zero-copy transfers full-owned Uint8Arrays and copies subviews', () => {
+    const owned = new Uint8Array([10, 20, 30, 40]);
+    expect(toTransferableArrayBuffer(owned)).toBe(owned.buffer);
+
+    const backing = new Uint8Array([0, 1, 2, 3, 4, 5]);
+    const view = backing.subarray(1, 5);
+    const copied = toTransferableArrayBuffer(view);
+    expect(copied).not.toBe(backing.buffer);
+    expect(Array.from(new Uint8Array(copied))).toEqual([1, 2, 3, 4]);
+  });
+
+  it('warmup() stays lazy until called and deduplicates concurrent init calls', async () => {
+    const fake = makeFakeBackend();
+    const loader = makeFakeSourceLoader({});
+    const client = new PdfRendererClient({
+      backend: fake.backend,
+      sourceLoader: loader,
+    });
+
+    expect(client.isInitialized()).toBe(false);
+    expect(fake.initCalls).toBe(0);
+
+    await Promise.all([client.warmup(), client.warmup()]);
+    expect(client.isInitialized()).toBe(true);
+    expect(fake.initCalls).toBe(1);
+    expect(loader.readPdfSourceBytes).not.toHaveBeenCalled();
+  });
+
+  it('consumes primed in-memory bytes once before falling back to sourceLoader', async () => {
+    const fake = makeFakeBackend();
+    const diskBytes = new Uint8Array([7, 8, 9]);
+    const loader = makeFakeSourceLoader({ 'src-1': diskBytes });
+    const client = new PdfRendererClient({
+      backend: fake.backend,
+      sourceLoader: loader,
+    });
+
+    client.primeSourceBytes('doc-a', 'src-1', new Uint8Array([1, 2, 3]));
+    await client.ensureSourceLoaded('doc-a', 'src-1');
+    expect(loader.readPdfSourceBytes).not.toHaveBeenCalled();
+    expect(fake.loadCalls).toEqual(['src-1']);
+
+    // Primed entry is released after handoff; reloading must read from sourceLoader.
+    client.unloadSource('doc-a', 'src-1');
+    await client.ensureSourceLoaded('doc-a', 'src-1');
+    expect(loader.readPdfSourceBytes).toHaveBeenCalledTimes(1);
+    expect(fake.loadCalls).toEqual(['src-1', 'src-1']);
   });
 });
