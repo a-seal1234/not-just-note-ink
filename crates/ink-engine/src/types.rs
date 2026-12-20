@@ -180,6 +180,22 @@ impl Default for CameraState {
     }
 }
 
+/// World-Space layout of a multi-page notebook for Continuous-Scroll camera clamping.
+///
+/// All rects are in ACTIVE-document pixel space: `bounds` is the union of every laid-out
+/// page's World rect (see `computeNotebookWorldLayout` in `src/utils/notebookLayout.ts`),
+/// `active_rect` is the active page's own World rect. Mirrors `WorldBounds` +
+/// `PageWorldRect` pixel-for-pixel so the engine clamp and the TS
+/// `clampPanToWorldBounds` (`src/utils/notebookWorldCamera.ts`) agree exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldLayoutBounds {
+    /// Union of all page World rects `[x, y, width, height]`.
+    pub bounds: [f32; 4],
+    /// Active page World rect `[x, y, width, height]`.
+    pub active_rect: [f32; 4],
+}
+
 /// Active tool classification used to determine whether native GPU brush capture fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -651,6 +667,9 @@ pub enum EngineCommand {
     SetMatteColor([f32; 4]),
     /// Updates the camera transform from programmatic UI actions (Navigator, buttons, resize, reset).
     SetCamera(CameraState),
+    /// Continuous Scroll: replaces the World-Space layout the camera clamp uses so panning
+    /// can travel across the full multi-page notebook (`None` = legacy single-artboard clamp).
+    SetWorldLayout(Option<crate::types::WorldLayoutBounds>),
     /// Updates the native GPU brush cursor configuration.
     SetCursorConfig(CursorConfig),
     /// Uploads (or clears with `None`) the brush-tip silhouette drawn by the GPU cursor.

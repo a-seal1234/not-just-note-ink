@@ -6,7 +6,8 @@ use crate::brush::{
     CspAngleDynamicsMode, GpuBrushDab, NativeBrushConfig, RibbonRepeatMode, StrokeDabEmitter,
 };
 use crate::camera::{
-    doc_to_viewport_css, sanitize_camera_state, viewport_css_to_doc, NativeCameraNavigator,
+    doc_to_viewport_css, sanitize_camera_state, sanitize_camera_state_world,
+    viewport_css_to_doc, NativeCameraNavigator,
 };
 use crate::clock;
 use crate::compositor::{
@@ -35,6 +36,7 @@ use crate::types::{
     BrushParams, CameraState, CursorConfig, CursorRotationSource, CursorShape, EngineCommand,
     EngineDiagnostics, EngineEvent, GpuInitPreferences, InteractionPolicy, ModifierAction,
     NativeInputSample, NativeNavEvent, SurfaceTarget, ThumbnailUpdate, ViewportRect, WheelNavMode,
+    WorldLayoutBounds,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::types::WasmCanvas;
@@ -1581,6 +1583,9 @@ pub struct EngineCore {
     matte_color: [f32; 4],
     display_config: CompositorDisplayConfig,
     camera: CameraState,
+    /// Continuous Scroll: World-Space layout of the laid-out notebook pages used by
+    /// [`EngineCore::sanitize_and_clamp_camera`]. `None` = legacy single-artboard clamp.
+    world_layout: Option<WorldLayoutBounds>,
     cursor_cfg: CursorConfig,
     cursor_pro_options: CursorProOptions,
     brush_params: BrushParams,
@@ -1783,6 +1788,7 @@ impl EngineCore {
                 ..Default::default()
             },
             camera: CameraState::default(),
+            world_layout: None,
             cursor_cfg: CursorConfig::default(),
             cursor_pro_options: CursorProOptions::default(),
             brush_params: default_params,
@@ -2146,6 +2152,17 @@ impl EngineCore {
     }
 
     fn sanitize_and_clamp_camera(&self, cam: CameraState) -> CameraState {
+        // Continuous Scroll: clamp against the full multi-page World-Space bounds so
+        // panning can travel across neighbor pages (zero change when `world_layout`
+        // is `None`, i.e. single-page / non-notebook documents).
+        if let Some(world) = self.world_layout {
+            return sanitize_camera_state_world(
+                cam,
+                world,
+                self.viewport.css_width(),
+                self.viewport.css_height(),
+            );
+        }
         let (doc_w, doc_h) = self.backend_doc_size();
         sanitize_camera_state(
             cam,
@@ -4978,6 +4995,7 @@ impl EngineCore {
                     | EngineCommand::Shutdown
                     | EngineCommand::SetViewport(_)
                     | EngineCommand::SetCamera(_)
+                    | EngineCommand::SetWorldLayout(_)
                     | EngineCommand::SetVisible(_)
                     | EngineCommand::SetOccludedRects(_)
                     | EngineCommand::SetDocumentSize { .. }
@@ -5098,6 +5116,19 @@ impl EngineCore {
                         self.sync_viewport_frustum();
                         self.camera_settle_warmup_deadline_ms =
                             Some(clock::now_ms() + CAMERA_SETTLE_WARMUP_DELAY_MS);
+                        self.dirty = true;
+                    }
+                }
+                EngineCommand::SetWorldLayout(world) => {
+                    // Continuous Scroll bookkeeping: no renderer state changes, but the
+                    // new bounds may tighten/loosen the current pan, so re-clamp.
+                    if self.world_layout != world {
+                        self.world_layout = world;
+                        let clamped = self.sanitize_and_clamp_camera(self.camera);
+                        if clamped != self.camera {
+                            self.camera = clamped;
+                            self.sync_viewport_frustum();
+                        }
                         self.dirty = true;
                     }
                 }

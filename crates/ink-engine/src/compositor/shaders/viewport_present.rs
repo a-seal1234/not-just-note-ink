@@ -27,6 +27,10 @@ struct ViewportPresentUniforms {
     canvas_tex_params: vec4<f32>,
     // scene_info = [scene_w, scene_h, scene_scale (comp_dpr / output_dpr), 0.0]
     scene_info: vec4<f32>,
+    // ghost_flags = [ghosts_active, _pad, _pad, _pad]; Continuous-Scroll neighbor ghost pages
+    // are projected OUTSIDE the active artboard rect, so the pasteboard matte must not
+    // cover them when ghost slots are active.
+    ghost_flags: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> u: ViewportPresentUniforms;
@@ -358,6 +362,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (u.flags1.z != 0u) {
             return vec4<f32>(u.matte_color.rgb, 1.0);
         }
+        // Continuous Scroll: neighbor ghost pages project outside the active artboard rect.
+        // When ghost slots are active, composite their premultiplied scene pixels over the
+        // pasteboard matte (under the border/shadow chrome) so the notebook reads as one
+        // continuous page stack. With `ghosts_active == 0` this is a no-op (base = matte).
+        var base_rgb = u.matte_color.rgb;
+        if (u.ghost_flags.x != 0u && scene_premul.a > 0.0005) {
+            let g_a = clamp(scene_premul.a, 0.0, 1.0);
+            base_rgb = clamp(
+                scene_premul.rgb + u.matte_color.rgb * (1.0 - g_a),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+        }
         let outside_css_px = outside_doc * safe_zoom;
         let border_dist = max(outside_css_px.x, outside_css_px.y);
         if (border_dist <= 1.0) {
@@ -368,7 +385,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let shadow_outside = max(vec2<f32>(0.0), max(-shadow_doc, shadow_doc - u.doc_size));
         let shadow_dist = length(shadow_outside * safe_zoom);
         let shadow_a = 0.55 * exp(-(shadow_dist * shadow_dist) / 520.0) * smoothstep(48.0, 0.0, shadow_dist);
-        let shaded = u.matte_color.rgb * (1.0 - shadow_a);
+        let shaded = base_rgb * (1.0 - shadow_a);
         return vec4<f32>(apply_bayer_dither_rgb(shaded, px_coord), 1.0);
     }
 

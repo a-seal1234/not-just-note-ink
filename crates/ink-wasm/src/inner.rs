@@ -282,6 +282,101 @@ pub fn clear_layer_quad(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Continuous Scroll — World-Space layout + neighbor ghost slots (Phase 1)
+// ---------------------------------------------------------------------------
+
+/// Continuous Scroll — pushes the notebook's World-Space layout bounds (active-page-relative)
+/// to the engine so camera panning flows smoothly across all pages.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn set_world_layout(
+    bounds_x: f32,
+    bounds_y: f32,
+    bounds_w: f32,
+    bounds_h: f32,
+    active_x: f32,
+    active_y: f32,
+    active_w: f32,
+    active_h: f32,
+) -> Result<JsValue, JsValue> {
+    match try_with_app(|app| {
+        commands::set_world_layout(
+            app,
+            [bounds_x, bounds_y, bounds_w, bounds_h],
+            [active_x, active_y, active_w, active_h],
+        )
+    }) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
+/// Continuous Scroll — clears the World-Space layout (back to single-page camera clamping).
+#[wasm_bindgen]
+pub fn clear_world_layout() -> Result<JsValue, JsValue> {
+    match try_with_app(commands::clear_world_layout) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
+/// Continuous Scroll — replaces the neighbor ghost slot list (display-only; never serialized).
+/// `slots` is a JS array of `{ pageId, worldRect: [x, y, w, h], backdrop: [r, g, b, a], opacity }`.
+#[wasm_bindgen]
+pub fn set_neighbor_page_slots(doc_id: &str, slots: JsValue) -> Result<JsValue, JsValue> {
+    match try_with_app(|app| {
+        let slots: Vec<commands::NeighborSlotArg> = serde_wasm_bindgen::from_value(slots)
+            .map_err(|e| format!("invalid neighbor slots: {e}"))?;
+        commands::set_neighbor_page_slots(app, doc_id, &slots)
+    }) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
+/// Continuous Scroll — zero-copy ghost preview texture upload for one neighbor page
+/// (borrows `Uint8Array` as `&[u8]`; empty bytes removes the texture).
+#[wasm_bindgen]
+pub fn set_neighbor_slot_texture(
+    doc_id: &str,
+    page_id: &str,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<JsValue, JsValue> {
+    match try_with_app(|app| {
+        commands::set_neighbor_slot_texture(app, doc_id, page_id, width, height, bytes)
+    }) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
+/// Continuous Scroll — clears all ghost slots + pixel data for the document.
+#[wasm_bindgen]
+pub fn clear_neighbor_page_slots(doc_id: &str) -> Result<JsValue, JsValue> {
+    match try_with_app(|app| commands::clear_neighbor_page_slots(app, doc_id)) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
 /// Push packed finger-touch samples as a `Float32Array` (same 9-float layout;
 /// `pressure`/`tilt*` may be zero — the parser defaults apply). backend 4 = winink.
 #[wasm_bindgen]

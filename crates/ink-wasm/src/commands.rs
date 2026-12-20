@@ -222,6 +222,115 @@ pub fn clear_layer_quad(
     Ok(json!({ "cleared": true }))
 }
 
+// ---------------------------------------------------------------------------
+// Continuous Scroll — World-Space layout + neighbor ghost slots (Phase 1)
+// ---------------------------------------------------------------------------
+
+/// One neighbor ghost slot as passed from JS (serde-wasm-bindgen).
+#[derive(serde::Deserialize)]
+pub struct NeighborSlotArg {
+    #[serde(rename = "pageId")]
+    pub page_id: String,
+    /// `[x, y, w, h]` in active-page-relative World-Space pixels.
+    #[serde(rename = "worldRect")]
+    pub world_rect: [f32; 4],
+    /// Straight RGBA paper backdrop `[r, g, b, a]` (0..1).
+    #[serde(rename = "backdrop")]
+    pub backdrop: [f32; 4],
+    pub opacity: f32,
+}
+
+/// Continuous Scroll — pushes the notebook's World-Space layout bounds (active-page-relative)
+/// to the engine. Engine-level bookkeeping: the camera pan is re-clamped so scrolling flows
+/// smoothly across all pages instead of the single-artboard bounds.
+pub fn set_world_layout(
+    app: &mut WasmApp,
+    bounds: [f32; 4],
+    active_rect: [f32; 4],
+) -> Result<Value, String> {
+    if bounds.iter().chain(active_rect.iter()).any(|v| !v.is_finite()) {
+        return Err("World layout bounds must be finite".to_string());
+    }
+    app.handle
+        .send_command(EngineCommand::SetWorldLayout(Some(ink_engine::WorldLayoutBounds {
+            bounds,
+            active_rect,
+        })));
+    Ok(json!({ "applied": true }))
+}
+
+/// Continuous Scroll — clears the World-Space layout (back to single-page camera clamping).
+pub fn clear_world_layout(app: &mut WasmApp) -> Result<Value, String> {
+    app.handle.send_command(EngineCommand::SetWorldLayout(None));
+    Ok(json!({ "cleared": true }))
+}
+
+/// Continuous Scroll — replaces the document's neighbor ghost slot list (display-only;
+/// never serialized). Mirrors `set_layer_quad`'s zero-copy contract: geometry only —
+/// pixel data arrives separately via [`set_neighbor_slot_texture`].
+pub fn set_neighbor_page_slots(
+    app: &mut WasmApp,
+    doc_id: &str,
+    slots: &[NeighborSlotArg],
+) -> Result<Value, String> {
+    let count = slots.len();
+    let slots: Vec<ink_engine::NeighborPageSlot> = slots
+        .iter()
+        .map(|s| ink_engine::NeighborPageSlot {
+            page_id: s.page_id.clone(),
+            world_rect: s.world_rect,
+            backdrop_rgba: s.backdrop,
+            opacity: s.opacity,
+        })
+        .collect();
+    {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.set_neighbor_page_slots(slots)?;
+    }
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "slots": count }))
+}
+
+/// Continuous Scroll — uploads (or, with empty `bytes`, removes) the ghost preview texture
+/// for one neighbor page. Mirrors `set_layer_quad`'s zero-copy `&[u8]` borrow + versioning.
+pub fn set_neighbor_slot_texture(
+    app: &mut WasmApp,
+    doc_id: &str,
+    page_id: &str,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let version = {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.set_neighbor_slot_texture(page_id, width, height, bytes.to_vec())?
+    };
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "version": version, "pageId": page_id }))
+}
+
+/// Continuous Scroll — clears all ghost slots + pixel data for the document.
+pub fn clear_neighbor_page_slots(app: &mut WasmApp, doc_id: &str) -> Result<Value, String> {
+    {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.clear_neighbor_page_slots();
+    }
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "cleared": true }))
+}
+
 pub fn parse_f32_samples(buf: &[f32], backend: u8) -> Result<Vec<NativeInputSample>, String> {
     if buf.len() % F32_SAMPLE_FLOATS != 0 {
         return Err(format!(

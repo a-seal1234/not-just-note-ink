@@ -52,6 +52,49 @@ export interface InkWasmModule {
     slot: string | null,
   ): unknown;
   /**
+   * Continuous Scroll — pushes the notebook's World-Space layout bounds
+   * (active-page-relative px) so camera panning flows across all pages.
+   */
+  set_world_layout(
+    boundsX: number,
+    boundsY: number,
+    boundsW: number,
+    boundsH: number,
+    activeX: number,
+    activeY: number,
+    activeW: number,
+    activeH: number,
+  ): unknown;
+  /** Continuous Scroll — clears the World-Space layout (single-page clamping). */
+  clear_world_layout(): unknown;
+  /**
+   * Continuous Scroll — replaces the neighbor ghost slot list (display-only;
+   * never serialized). Geometry only — pixel data goes through
+   * `set_neighbor_slot_texture`.
+   */
+  set_neighbor_page_slots(
+    docId: string,
+    slots: Array<{
+      pageId: string;
+      worldRect: [number, number, number, number];
+      backdrop: [number, number, number, number];
+      opacity: number;
+    }>,
+  ): unknown;
+  /**
+   * Continuous Scroll — zero-copy ghost preview texture upload for one neighbor
+   * page (borrows `Uint8Array` as `&[u8]`; empty bytes removes the texture).
+   */
+  set_neighbor_slot_texture(
+    docId: string,
+    pageId: string,
+    width: number,
+    height: number,
+    bytes: Uint8Array,
+  ): unknown;
+  /** Continuous Scroll — clears all ghost slots + pixel data for the document. */
+  clear_neighbor_page_slots(docId: string): unknown;
+  /**
    * TASK-210 — serialize an open document to `.ink` v2 ZIP bytes. Synchronous
    * wasm-bindgen call returning a fresh Uint8Array (Vec<u8> conversion).
    */
@@ -292,6 +335,111 @@ export async function webClearLayerQuad(params: {
     throw new Error('ink-wasm engine not initialized (clear_layer_quad)');
   }
   return mod.clear_layer_quad(params.docId, params.layerId, params.slot ?? null);
+}
+
+// ---------------------------------------------------------------------------
+// Continuous Scroll — World-Space layout + neighbor ghost slots (Phase 1)
+// ---------------------------------------------------------------------------
+
+/** One neighbor ghost slot: World-Space rect (active-page-relative px) + paper backdrop. */
+export interface NeighborGhostSlot {
+  pageId: string;
+  worldRect: [number, number, number, number];
+  /** Straight RGBA paper backdrop (0..1). */
+  backdrop: [number, number, number, number];
+  opacity: number;
+}
+
+/**
+ * Continuous Scroll — pushes the notebook's World-Space layout bounds to the engine
+ * so camera panning flows smoothly across all pages (engine re-clamps the pan).
+ */
+export async function webSetWorldLayout(params: {
+  bounds: [number, number, number, number];
+  activeRect: [number, number, number, number];
+}): Promise<unknown> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (set_world_layout)');
+  }
+  const [bx, by, bw, bh] = params.bounds;
+  const [ax, ay, aw, ah] = params.activeRect;
+  return mod.set_world_layout(bx, by, bw, bh, ax, ay, aw, ah);
+}
+
+/** Continuous Scroll — clears the World-Space layout (back to single-page clamping). */
+export async function webClearWorldLayout(): Promise<unknown> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (clear_world_layout)');
+  }
+  return mod.clear_world_layout();
+}
+
+/**
+ * Continuous Scroll — replaces the neighbor ghost slot list (display-only).
+ * Geometry only; upload preview pixels per page via `webSetNeighborSlotTexture`.
+ */
+export async function webSetNeighborPageSlots(params: {
+  docId: string;
+  slots: NeighborGhostSlot[];
+}): Promise<unknown> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (set_neighbor_page_slots)');
+  }
+  return mod.set_neighbor_page_slots(
+    params.docId,
+    params.slots.map((s) => ({
+      pageId: s.pageId,
+      worldRect: s.worldRect,
+      backdrop: s.backdrop,
+      opacity: s.opacity,
+    })),
+  );
+}
+
+/**
+ * Continuous Scroll — zero-copy ghost preview texture upload for one neighbor page
+ * (mirrors `webSetLayerQuad`: borrows `Uint8Array`; empty bytes removes the texture).
+ */
+export async function webSetNeighborSlotTexture(params: {
+  docId: string;
+  pageId: string;
+  width: number;
+  height: number;
+  bytes: Uint8Array;
+}): Promise<unknown> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (set_neighbor_slot_texture)');
+  }
+  return mod.set_neighbor_slot_texture(
+    params.docId,
+    params.pageId,
+    Math.max(1, Math.round(params.width)),
+    Math.max(1, Math.round(params.height)),
+    params.bytes,
+  );
+}
+
+/** Continuous Scroll — clears all ghost slots + pixel data for the document. */
+export async function webClearNeighborPageSlots(docId: string): Promise<unknown> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (clear_neighbor_page_slots)');
+  }
+  return mod.clear_neighbor_page_slots(docId);
 }
 
 /** Packed finger-touch samples (same layout, backend 4). */

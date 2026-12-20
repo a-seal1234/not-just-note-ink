@@ -24,8 +24,9 @@ use super::shaders::{
     build_layer_quad_shader_wgsl, build_layer_tile_normal_shader_wgsl,
     build_layer_tile_shader_wgsl, build_live_stroke_merge_wgsl, FRAME_POLY_SHADER_WGSL,
     IMPASTO_HEIGHT_PROJECT_WGSL, IMPASTO_LIGHTING_WGSL, LAYER_STYLES_COMPOSITE_WGSL,
-    LIVE_DAB_VIEWPORT_WGSL, SEPARABLE_ALPHA_BLUR_WGSL, SPARSE_MASK_PROJECT_WGSL,
-    sparse_stroke_project_wgsl, STROKE_SDF_HORIZ_WGSL, STROKE_SDF_VERT_WGSL, VIEWPORT_PRESENT_WGSL,
+    LIVE_DAB_VIEWPORT_WGSL, NEIGHBOR_GHOST_WGSL, SEPARABLE_ALPHA_BLUR_WGSL,
+    SPARSE_MASK_PROJECT_WGSL, sparse_stroke_project_wgsl, STROKE_SDF_HORIZ_WGSL,
+    STROKE_SDF_VERT_WGSL, VIEWPORT_PRESENT_WGSL,
 };
 use super::stack_cache::{
     calculate_doc_bounds_of_css_rect, calculate_visible_doc_bounds, doc_bounds_to_scissor,
@@ -47,7 +48,7 @@ use crate::brush::{
 use crate::document::{
     BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, Document, ExpressionColor,
     ImpastoLayerLight, LayerNode, LayerNodeMeta, LayerQuadBuffer, LayerQuadSlot, LayerType,
-    ToneDensityType,
+    NeighborPageSlot, NeighborSlotTexture, ToneDensityType,
 };
 use crate::memory::{
     binarize_solid_rgba16f, ensure_grid_lod_tile_recursive_with_mono, layer_mono_mipmap_threshold,
@@ -135,6 +136,24 @@ struct LayerQuadUniforms {
     lod_rect: [f32; 4],
     flags: [u32; 4],
     flags2: [u32; 4],
+}
+
+/// Continuous-Scroll neighbor ghost page uniforms. Field order mirrors
+/// `NeighborGhostUniforms` in `shaders/neighbor_ghost.rs` byte-for-byte (96 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct NeighborGhostUniforms {
+    viewport_size_phys: [f32; 2],
+    doc_size: [f32; 2],
+    pan_css: [f32; 2],
+    zoom: f32,
+    rotation_rad: f32,
+    flip: [f32; 2],
+    dpr: f32,
+    opacity: f32,
+    world_rect: [f32; 4],
+    backdrop_rgba: [f32; 4],
+    flags: [u32; 4],
 }
 
 struct GpuLayerQuadTexture {
@@ -325,6 +344,165 @@ impl LayerQuadGpuCache {
     }
 }
 
+/// Transient per-page RGBA8 GPU texture cache for Continuous-Scroll neighbor ghost pages.
+/// Mirrors [`LayerQuadGpuCache`] (version-skip upload + `Rgba8Unorm` recreation on dimension
+/// change) but keyed by `(doc_id, page_id)` instead of layer slots. Completely independent
+/// from `SparseLayerGrid` and the `Rgba16Float` `GpuTilePool`.
+struct NeighborGhostGpuCache {
+    textures: HashMap<(String, String), GpuLayerQuadTexture>,
+    fallback_view: wgpu::TextureView,
+    total_bytes: u64,
+}
+
+impl NeighborGhostGpuCache {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-comp-neighbor-ghost-fallback"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8, 0, 0, 0],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let fallback_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            textures: HashMap::new(),
+            fallback_view,
+            total_bytes: 0,
+        }
+    }
+
+    fn sync_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc_id: &str,
+        page_id: &str,
+        buf: Option<&NeighborSlotTexture>,
+    ) {
+        let key = (doc_id.to_string(), page_id.to_string());
+        let Some(buf) = buf else {
+            if let Some(removed) = self.textures.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+            return;
+        };
+
+        let needs_upload = match self.textures.get(&key) {
+            Some(existing) if existing.version == buf.version => false,
+            _ => true,
+        };
+        if !needs_upload {
+            return;
+        }
+
+        let same_dims = self
+            .textures
+            .get(&key)
+            .is_some_and(|e| e.width == buf.width && e.height == buf.height);
+
+        if !same_dims {
+            if let Some(removed) = self.textures.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ink-comp-neighbor-ghost-tex"),
+                size: wgpu::Extent3d {
+                    width: buf.width.max(1),
+                    height: buf.height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bytes = (buf.width as u64) * (buf.height as u64) * 4;
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            self.textures.insert(
+                key.clone(),
+                GpuLayerQuadTexture {
+                    texture,
+                    view,
+                    width: buf.width,
+                    height: buf.height,
+                    version: 0,
+                    bytes,
+                },
+            );
+        }
+
+        if let Some(entry) = self.textures.get_mut(&key) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &entry.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &buf.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(buf.width * 4),
+                    rows_per_image: Some(buf.height),
+                },
+                wgpu::Extent3d {
+                    width: buf.width,
+                    height: buf.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            entry.version = buf.version;
+        }
+    }
+
+    fn view_for(&self, doc_id: &str, page_id: &str) -> &wgpu::TextureView {
+        self.textures
+            .get(&(doc_id.to_string(), page_id.to_string()))
+            .map(|e| &e.view)
+            .unwrap_or(&self.fallback_view)
+    }
+
+    fn invalidate_document(&mut self, doc_id: &str) {
+        self.textures.retain(|(d, _), entry| {
+            if d == doc_id {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct BlitUniforms {
@@ -420,6 +598,8 @@ struct ViewportPresentUniforms {
     flags1: [u32; 4],
     canvas_tex_params: [f32; 4],
     scene_info: [f32; 4],
+    /// `[ghosts_active, _pad, _pad, _pad]` — Continuous-Scroll neighbor ghost exemption.
+    ghost_flags: [u32; 4],
 }
 
 #[repr(C)]
@@ -1154,6 +1334,10 @@ pub(crate) struct CompositorPipelines {
     layer_quad_blend: OnceLock<wgpu::RenderPipeline>,
     layer_quad_atop: OnceLock<wgpu::RenderPipeline>,
 
+    /// Continuous-Scroll neighbor ghost pages (pipeline created lazily on first ghost slot).
+    neighbor_ghost_bgl: wgpu::BindGroupLayout,
+    neighbor_ghost: OnceLock<wgpu::RenderPipeline>,
+
     adjustment_bgl: wgpu::BindGroupLayout,
     adjustment: OnceLock<wgpu::RenderPipeline>,
 
@@ -1529,6 +1713,21 @@ impl CompositorPipelines {
             ],
         });
 
+        // 3c. Continuous-Scroll neighbor ghost Bind Group Layout (pipeline created lazily
+        // on the first ghost slot; zero cost when no notebook neighbors are projected).
+        let neighbor_ghost_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-comp-neighbor-ghost-bgl"),
+            entries: &[
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<NeighborGhostUniforms>(),
+                ),
+                tex_2d_entry(1, true),
+                sampler_entry(2),
+            ],
+        });
+
         // 10. Viewport Presentation Pipeline (swapchain surface)
         let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-present-bgl"),
@@ -1579,6 +1778,8 @@ impl CompositorPipelines {
             layer_quad_normal: OnceLock::new(),
             layer_quad_blend: OnceLock::new(),
             layer_quad_atop: OnceLock::new(),
+            neighbor_ghost_bgl,
+            neighbor_ghost: OnceLock::new(),
             adjustment_bgl,
             adjustment: OnceLock::new(),
             blur_bgl,
@@ -1872,6 +2073,29 @@ impl CompositorPipelines {
                 "ink-comp-layer-quad-atop",
                 build_layer_quad_shader_wgsl(),
                 SOURCE_ATOP_BLEND,
+            )
+        })
+    }
+
+    /// Continuous-Scroll neighbor ghost pipeline (lazy: only built when ghost slots exist).
+    fn get_neighbor_ghost(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.neighbor_ghost.get_or_init(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-neighbor-ghost-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(NEIGHBOR_GHOST_WGSL)),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-neighbor-ghost-pl"),
+                bind_group_layouts: &[Some(&self.neighbor_ghost_bgl)],
+                immediate_size: 0,
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-neighbor-ghost",
+                &pl,
+                &shader,
+                self.target_format,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             )
         })
     }
@@ -3449,6 +3673,8 @@ pub struct WgpuCompositor {
     canvas_tex_cache: CanvasTextureGpuCache,
     tone_map_cache: ToneMapGpuCache,
     quad_cache: LayerQuadGpuCache,
+    /// Continuous-Scroll neighbor ghost page GPU textures (keyed by `(doc_id, page_id)`).
+    ghost_cache: NeighborGhostGpuCache,
     stack_tracker: LayerStackCacheTracker,
 
     live_stroke: LiveStrokeSession,
@@ -3471,6 +3697,9 @@ pub struct WgpuCompositor {
     last_remote_drafts_rev: u64,
     last_remote_draft_layers: Vec<String>,
     last_composite_scissor: Option<ScissorRect>,
+    /// Signature of the last frame's Continuous-Scroll ghost state (slots + texture versions).
+    /// A change forces the single-pass path so ghosts are redrawn into `FinalScene`.
+    last_ghosts_sig: Option<u64>,
 }
 
 impl WgpuCompositor {
@@ -3576,6 +3805,7 @@ impl WgpuCompositor {
             canvas_tex_cache: CanvasTextureGpuCache::new(device, queue),
             tone_map_cache: ToneMapGpuCache::new(device, queue),
             quad_cache: LayerQuadGpuCache::new(device, queue),
+            ghost_cache: NeighborGhostGpuCache::new(device, queue),
             stack_tracker: LayerStackCacheTracker::new(),
             live_stroke: LiveStrokeSession::default(),
             live_fused_override: None,
@@ -3591,6 +3821,9 @@ impl WgpuCompositor {
             last_remote_drafts_rev: 0,
             last_remote_draft_layers: Vec::new(),
             last_composite_scissor: None,
+            // Empty-slot sig (not None): the first frame of a slot-less document must NOT
+            // be forced onto the single-pass path by a spurious "ghosts changed".
+            last_ghosts_sig: Some(empty_ghosts_sig()),
         }
     }
 
@@ -3631,6 +3864,8 @@ impl WgpuCompositor {
             self.live_stroke.has_live_dabs = false;
             self.live_stroke.last_predicted_scissor = None;
             self.last_final_scene_sig = None;
+            // FinalScene was reallocated (cleared) => ghost pixels are gone too.
+            self.last_ghosts_sig = None;
         }
     }
 
@@ -3654,6 +3889,7 @@ impl WgpuCompositor {
             if trimmed_size {
                 self.stack_tracker.invalidate_all();
                 self.last_final_scene_sig = None;
+                self.last_ghosts_sig = None;
             }
         } else {
             for view_id in evicted_styled {
@@ -3703,6 +3939,7 @@ impl WgpuCompositor {
         self.live_stroke.has_live_dabs = false;
         self.live_stroke.last_predicted_scissor = None;
         self.last_final_scene_sig = None;
+        self.last_ghosts_sig = None;
         self.last_rendered_doc_id = None;
     }
 
@@ -3715,6 +3952,7 @@ impl WgpuCompositor {
         self.export_doc_mask_cache.invalidate_document(doc_id);
         let evicted_styled = self.styled_cache.invalidate_document_tracked(doc_id);
         self.quad_cache.invalidate_document(doc_id);
+        self.ghost_cache.invalidate_document(doc_id);
         for view_id in evicted_masks {
             self.bg_cache.invalidate_doc_mask_view_id(view_id);
         }
@@ -3733,6 +3971,7 @@ impl WgpuCompositor {
             self.last_rendered_doc_id = None;
             self.stack_tracker.invalidate_all();
             self.last_final_scene_sig = None;
+            self.last_ghosts_sig = None;
             self.clear_live_stroke();
             self.lut_cache.clear();
             self.arenas.lod_summary_cache.clear();
@@ -4140,6 +4379,14 @@ impl WgpuCompositor {
             && !is_live_stroke;
         self.last_camera_sig = Some(view.camera_sig);
 
+        // Continuous Scroll: hash the neighbor ghost state; a change forces the single-pass
+        // path so ghosts are redrawn into FinalScene (the stack path only touches the
+        // active-doc region and would leave stale/missing ghost pixels).
+        let ghosts_sig = compute_neighbor_ghosts_sig(doc);
+        let ghosts_changed = self.last_ghosts_sig != Some(ghosts_sig);
+        self.last_ghosts_sig = Some(ghosts_sig);
+        let ghosts_active = !doc.neighbor_slots.is_empty();
+
         // Transform & Tool Previews take the single-pass in-stack path (like Liquify) so
         // BelowCache/AboveCache never ghost stale replaced layers; Remote Drafts also render
         // in-stack inside BOTH the cached 3-slice path (supporting concurrent local live strokes!)
@@ -4147,7 +4394,8 @@ impl WgpuCompositor {
         let use_stack_cache = display.layer_stack_caching
             && !is_camera_moving
             && !liquify_active
-            && !transform_or_tool_active;
+            && !transform_or_tool_active
+            && !ghosts_changed;
 
         if use_stack_cache {
             // Evaluate 3-slice stack cache FIRST so untouched below/above cache layers are never
@@ -4192,6 +4440,7 @@ impl WgpuCompositor {
                         false,
                         false,
                         false,
+                        ghosts_active,
                         ct_id,
                         ct_view,
                         ct_params,
@@ -4371,6 +4620,7 @@ impl WgpuCompositor {
                     false,
                     false,
                     false,
+                    ghosts_active,
                     ct_id,
                     ct_view,
                     ct_params,
@@ -5335,6 +5585,18 @@ impl WgpuCompositor {
                 SurfaceId::FinalScene,
                 full_scissor,
             );
+            // Continuous Scroll: draw neighbor page ghosts below all active units.
+            render_neighbor_ghosts(
+                device,
+                queue,
+                encoder,
+                &self.pipelines,
+                &mut self.arenas,
+                &self.targets,
+                &view,
+                doc,
+                &mut self.ghost_cache,
+            );
             let units = self
                 .stack_tracker
                 .get_or_build_units(doc, &display.cel_visibility_overrides);
@@ -5493,6 +5755,7 @@ impl WgpuCompositor {
             false,
             false,
             false,
+            ghosts_active,
             ct_id,
             ct_view,
             ct_params,
@@ -5806,6 +6069,7 @@ impl WgpuCompositor {
                     true,
                     transparent_bg,
                     true,
+                    false,
                     ct_id,
                     ct_view,
                     ct_params,
@@ -6027,6 +6291,7 @@ impl WgpuCompositor {
             true,
             true,
             true,
+            false,
             ct_id,
             ct_view,
             ct_params,
@@ -6128,6 +6393,50 @@ fn compute_final_scene_sig(
     }
     hash_doc_layer_quads(&mut h, doc);
     h.finish()
+}
+
+/// Hashes the Continuous-Scroll ghost state (slot geometry + backdrop + opacity + texture
+/// versions) so adding, removing, moving, or re-texturing a neighbor page forces a
+/// single-pass recomposite. Empty slots hash to a stable constant => zero overhead in
+/// single-page mode (the sig is compared, never used for anything else).
+fn compute_neighbor_ghosts_sig(doc: &Document) -> u64 {
+    compute_ghosts_sig(&doc.neighbor_slots, |pid| doc.neighbor_slot_texture(pid))
+}
+
+fn compute_ghosts_sig<'a>(
+    slots: &[NeighborPageSlot],
+    texture_of: impl Fn(&str) -> Option<&'a NeighborSlotTexture>,
+) -> u64 {
+    let mut h = Fnv1a64::new();
+    0x66A0_7D3Bu32.hash(&mut h);
+    slots.len().hash(&mut h);
+    for slot in slots {
+        slot.page_id.hash(&mut h);
+        for v in slot.world_rect {
+            h.write_f32(v);
+        }
+        for v in slot.backdrop_rgba {
+            h.write_f32(v);
+        }
+        h.write_f32(slot.opacity);
+        match texture_of(&slot.page_id) {
+            Some(t) => {
+                h.write_bool(true);
+                t.version.hash(&mut h);
+                t.width.hash(&mut h);
+                t.height.hash(&mut h);
+            }
+            None => h.write_bool(false),
+        }
+    }
+    h.finish()
+}
+
+/// Signature of an empty slot list. `last_ghosts_sig` initializes to this so the FIRST
+/// frame of a slot-less document does not spuriously report "ghosts changed" (which would
+/// force the single-pass path and break stack-cache rebuild/hit accounting).
+fn empty_ghosts_sig() -> u64 {
+    compute_ghosts_sig(&[], |_| None)
 }
 
 /// Uploads visible sparse `R8Unorm` mask tiles into `tile_pool.mask_atlas` and projects them
@@ -8875,6 +9184,145 @@ fn render_layer_quad(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &bg, &[u_off]);
     pass.draw(0..6, 0..1);
+}
+
+/// Draws all Continuous-Scroll neighbor ghost slots into `FinalScene` BELOW the active
+/// compositing units. Each slot is one 6-vertex quad projected with the exact `layer_quad`
+/// camera math, so ghosts lock 1:1 to live tiles at any World-Space offset (including rects
+/// fully outside the active document). Slots whose projected AABB misses the viewport are
+/// culled; with zero slots this is a single `is_empty()` guard => zero overhead.
+#[allow(clippy::too_many_arguments)]
+fn render_neighbor_ghosts(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    pipelines: &CompositorPipelines,
+    arenas: &mut FrameArenas,
+    targets: &CompositorTargets,
+    view: &FrameRenderView,
+    doc: &Document,
+    ghost_cache: &mut NeighborGhostGpuCache,
+) {
+    if doc.neighbor_slots.is_empty() {
+        return;
+    }
+
+    // Sync GPU textures for every slot first (version-skip; uploads only on change).
+    for slot in &doc.neighbor_slots {
+        ghost_cache.sync_slot(
+            device,
+            queue,
+            &doc.id,
+            &slot.page_id,
+            doc.neighbor_slot_texture(&slot.page_id),
+        );
+    }
+
+    let vp_w_phys = view.viewport_w as f32;
+    let vp_h_phys = view.viewport_h as f32;
+    let doc_cx = view.dimensions.width as f32 * 0.5;
+    let doc_cy = view.dimensions.height as f32 * 0.5;
+    let cos_r = view.rot_rad.cos();
+    let sin_r = view.rot_rad.sin();
+
+    // Phase 1: cull + push all uniforms BEFORE opening the pass — `push_uniform` may
+    // reallocate the staging buffer, and bind groups must reference the final buffer.
+    let mut draws: Vec<(u32, String)> = Vec::new();
+    for slot in &doc.neighbor_slots {
+        if slot.opacity <= 0.001 {
+            continue;
+        }
+        // Project the 4 World-rect corners with the exact layer_quad camera math.
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for &(cx, cy) in &[(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let doc_x = slot.world_rect[0] + cx * slot.world_rect[2];
+            let doc_y = slot.world_rect[1] + cy * slot.world_rect[3];
+            let centered_x = (doc_x - doc_cx) * view.flip[0];
+            let centered_y = (doc_y - doc_cy) * view.flip[1];
+            let rot_x = centered_x * cos_r - centered_y * sin_r;
+            let rot_y = centered_x * sin_r + centered_y * cos_r;
+            let sx = (view.camera.pan_x + rot_x * view.camera.zoom) * view.dpr;
+            let sy = (view.camera.pan_y + rot_y * view.camera.zoom) * view.dpr;
+            min_x = min_x.min(sx);
+            min_y = min_y.min(sy);
+            max_x = max_x.max(sx);
+            max_y = max_y.max(sy);
+        }
+        if max_x < 0.0 || min_x > vp_w_phys || max_y < 0.0 || min_y > vp_h_phys {
+            continue;
+        }
+        let has_texture = doc.neighbor_slot_texture(&slot.page_id).is_some();
+        let uniforms = NeighborGhostUniforms {
+            viewport_size_phys: [vp_w_phys, vp_h_phys],
+            doc_size: [view.dimensions.width as f32, view.dimensions.height as f32],
+            pan_css: [view.camera.pan_x, view.camera.pan_y],
+            zoom: view.camera.zoom,
+            rotation_rad: view.rot_rad,
+            flip: view.flip,
+            dpr: view.dpr,
+            opacity: slot.opacity.clamp(0.0, 1.0),
+            world_rect: slot.world_rect,
+            backdrop_rgba: slot.backdrop_rgba,
+            flags: [u32::from(has_texture), 0, 0, 0],
+        };
+        let u_off = arenas.push_uniform(device, queue, encoder, &uniforms);
+        draws.push((u_off, slot.page_id.clone()));
+    }
+    if draws.is_empty() {
+        return;
+    }
+
+    // Phase 2: one batched pass; bind groups reference the (now stable) uniform buffer.
+    let dst_view = &get_surface(targets, SurfaceId::FinalScene).view;
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("ink-comp-neighbor-ghost-pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: dst_view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_viewport(0.0, 0.0, vp_w_phys, vp_h_phys, 0.0, 1.0);
+    pass.set_pipeline(pipelines.get_neighbor_ghost(device));
+    for (u_off, page_id) in &draws {
+        let tex_view = ghost_cache.view_for(&doc.id, page_id);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ink-comp-neighbor-ghost-bg"),
+            layout: &pipelines.neighbor_ghost_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &arenas.uniform_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(std::mem::size_of::<NeighborGhostUniforms>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
+                },
+            ],
+        });
+        pass.set_bind_group(0, &bg, &[*u_off]);
+        pass.draw(0..6, 0..1);
+    }
+    drop(pass);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11876,6 +12324,9 @@ fn present_scene_to_view(
     hide_artboard_chrome: bool,
     transparent_bg: bool,
     target_is_export_rgba8: bool,
+    // Continuous-Scroll: neighbor ghost pages are active (exempts their rects from the
+    // pasteboard matte in the present shader's outside-doc branch).
+    ghosts_active: bool,
     canvas_tex_id: u64,
     canvas_tex_view: &wgpu::TextureView,
     canvas_tex_params: [f32; 4],
@@ -11912,6 +12363,7 @@ fn present_scene_to_view(
             scene_scale,
             0.0,
         ],
+        ghost_flags: [u32::from(ghosts_active), 0, 0, 0],
     };
     let u_off = arenas.push_uniform(device, queue, encoder, &uniforms);
 

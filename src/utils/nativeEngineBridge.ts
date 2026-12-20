@@ -20,9 +20,14 @@ import type {
 import { resolveDualBrushConfig } from './dualBrushConfig';
 import {
   webClearLayerQuad,
+  webClearNeighborPageSlots,
+  webClearWorldLayout,
   webIngestDirtyRect,
   webOpenInkBytes,
   webSetLayerQuad,
+  webSetNeighborPageSlots,
+  webSetNeighborSlotTexture,
+  webSetWorldLayout,
 } from './wasmEngineClient';
 import {
   isEngineBackendActive,
@@ -3146,6 +3151,81 @@ export async function clearNativeLayerQuad(params: {
   if (!cachedNativeActive || !isEngineBackendActive()) return null;
   if (isWebEngineMode()) {
     return webClearLayerQuad(params);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Continuous Scroll — World-Space layout + neighbor ghost slots (Phase 1)
+// ---------------------------------------------------------------------------
+
+/**
+ * Continuous Scroll — pushes the notebook's World-Space layout bounds (active-page-relative)
+ * to the engine so camera panning flows smoothly across all pages.
+ */
+export async function setNativeWorldLayout(params: {
+  bounds: [number, number, number, number];
+  activeRect: [number, number, number, number];
+}): Promise<unknown> {
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (isWebEngineMode()) {
+    return webSetWorldLayout(params);
+  }
+  return null;
+}
+
+/** Continuous Scroll — clears the World-Space layout (back to single-page clamping). */
+export async function clearNativeWorldLayout(): Promise<unknown> {
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (isWebEngineMode()) {
+    return webClearWorldLayout();
+  }
+  return null;
+}
+
+/**
+ * Continuous Scroll — replaces the neighbor ghost slot list (display-only; never serialized).
+ * Geometry only; upload preview pixels per page via `setNativeNeighborSlotTexture`.
+ */
+export async function setNativeNeighborPageSlots(params: {
+  docId: string;
+  slots: Array<{
+    pageId: string;
+    worldRect: [number, number, number, number];
+    backdrop: [number, number, number, number];
+    opacity: number;
+  }>;
+}): Promise<unknown> {
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (isWebEngineMode()) {
+    return webSetNeighborPageSlots(params);
+  }
+  return null;
+}
+
+/**
+ * Continuous Scroll — zero-copy ghost preview texture upload for one neighbor page
+ * (mirrors `setNativeLayerQuad`: borrows `Uint8Array`; empty bytes removes the texture).
+ */
+export async function setNativeNeighborSlotTexture(params: {
+  docId: string;
+  pageId: string;
+  width: number;
+  height: number;
+  bytes: Uint8Array;
+}): Promise<unknown> {
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (isWebEngineMode()) {
+    return webSetNeighborSlotTexture(params);
+  }
+  return null;
+}
+
+/** Continuous Scroll — clears all ghost slots + pixel data for the document. */
+export async function clearNativeNeighborPageSlots(docId: string): Promise<unknown> {
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (isWebEngineMode()) {
+    return webClearNeighborPageSlots(docId);
   }
   return null;
 }

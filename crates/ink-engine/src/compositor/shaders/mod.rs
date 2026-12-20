@@ -9,6 +9,7 @@ pub mod layer_quad;
 pub mod layer_styles;
 pub mod layer_tile;
 pub mod live_dab;
+pub mod neighbor_ghost;
 pub mod screentone;
 pub mod viewport_present;
 
@@ -29,5 +30,6 @@ pub use live_dab::{
     build_live_stroke_merge_wgsl, sparse_stroke_project_wgsl, LIVE_DAB_VIEWPORT_WGSL,
     SPARSE_MASK_PROJECT_WGSL, SPARSE_STROKE_PROJECT_WGSL,
 };
+pub use neighbor_ghost::NEIGHBOR_GHOST_WGSL;
 pub use screentone::SCREENTONE_WGSL;
 pub use viewport_present::VIEWPORT_PRESENT_WGSL;

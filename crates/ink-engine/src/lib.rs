@@ -76,8 +76,8 @@ mod collab_local_tools_sync_tests;
 mod linux_frame_tests;
 
 pub use camera::{
-    clamp_zoom, compute_smooth_rotation_delta, doc_to_viewport_css, viewport_css_to_doc,
-    NativeCameraNavigator, MAX_ZOOM, MIN_ZOOM,
+    clamp_pan_to_world_bounds, clamp_zoom, compute_smooth_rotation_delta, doc_to_viewport_css,
+    viewport_css_to_doc, NativeCameraNavigator, MAX_ZOOM, MIN_ZOOM,
 };
 pub use compositor::{
     CmykStandard, CompositorDisplayConfig, DocBounds, FlattenOptions, OnionSkinFrame, ScissorRect,
@@ -87,7 +87,7 @@ pub use document::{
     BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, ComicFrame, Document,
     DocumentId, DocumentManager, DocumentMetaSnapshot, ExpressionColor, LayerColorLabel, LayerId,
     LayerNode, LayerNodeMeta, LayerPropsPatch, LayerQuadBuffer, LayerQuadSlot, LayerQuads,
-    LayerType, ToneDensityType, ToneDotShape,
+    LayerType, NeighborPageSlot, NeighborSlotTexture, ToneDensityType, ToneDotShape,
 };
 pub use engine::{EngineConfig, EngineCore, EngineHandle, EnginePerfSnapshot, EnginePerfStages};
 pub use history::{
@@ -128,7 +128,7 @@ pub use types::{
     EngineCommand, EngineDiagnostics, EngineEvent, GpuInitPreferences, GpuPowerPreference,
     InteractionPolicy, ModifierAction, ModifierKeyBindings, NativeInputSample, NativeNavEvent,
     NativeNavGesture, NativeToolKind, ScratchpadStrokeInput, ScratchpadStrokePoint, SurfaceTarget,
-    ThumbnailUpdate, UiRect, ViewportRect, WheelNavMode,
+    ThumbnailUpdate, UiRect, ViewportRect, WheelNavMode, WorldLayoutBounds,
 };
 #[cfg(target_arch = "wasm32")]
 pub use types::WasmCanvas;

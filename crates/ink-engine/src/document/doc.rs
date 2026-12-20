@@ -73,6 +73,39 @@ pub struct LayerQuads {
     pub lod: Option<LayerQuadBuffer>,
 }
 
+/// Transient RGBA8 preview texture for one Continuous-Scroll neighbor ghost page, keyed by
+/// [`NeighborPageSlot::page_id`] in [`Document::neighbor_textures`]. Mirrors [`LayerQuadBuffer`]
+/// (straight RGBA8 + monotonic version for GPU sync) but never attached to a layer.
+/// Never serialized into `.ink`/`.noteink`, WAL, or collab packets.
+#[derive(Debug, Clone)]
+pub struct NeighborSlotTexture {
+    /// Pixel width of `rgba`.
+    pub width: u32,
+    /// Pixel height of `rgba`.
+    pub height: u32,
+    /// Tightly packed straight RGBA8 bytes (`width * height * 4`).
+    pub rgba: Arc<[u8]>,
+    /// Monotonic version counter bumped on every upload (for GPU sync & ghost-signature hashing).
+    pub version: u64,
+}
+
+/// World-Space placement of one neighbor notebook page rendered as a lightweight "ghost"
+/// around the active page (Continuous Scroll Phase 1). Coordinates live in ACTIVE-document
+/// pixel space and may sit outside `[0..doc_width] x [0..doc_height]` — the ghost pass
+/// projects them with the same camera as the active page, so they lock 1:1 to live tiles.
+/// Display-only: never serialized into `.ink`/`.noteink`, WAL, or collab packets.
+#[derive(Debug, Clone)]
+pub struct NeighborPageSlot {
+    /// Stable notebook page id; links to [`Document::neighbor_textures`] for pixel data.
+    pub page_id: String,
+    /// World-Space rect `[x, y, width, height]` in active-document pixels.
+    pub world_rect: [f32; 4],
+    /// Straight RGBA paper backdrop (0..1); premultiplied by `opacity` in the ghost shader.
+    pub backdrop_rgba: [f32; 4],
+    /// Ghost opacity (0..1).
+    pub opacity: f32,
+}
+
 impl LayerQuads {
     pub fn is_empty(&self) -> bool {
         self.base.is_none() && self.lod.is_none()
@@ -211,6 +244,12 @@ pub struct Document {
     /// `SparseLayerGrid` or the `Rgba16Float` tile pool. Never serialized into `.ink`/`.noteink`,
     /// WAL, or collab packets.
     pub layer_quads: HashMap<LayerId, LayerQuads>,
+    /// Transient World-Space ghost slots for neighbor notebook pages (Continuous Scroll).
+    /// Empty (the default) in single-page mode => zero render overhead. Never serialized
+    /// into `.ink`/`.noteink`, WAL, or collab packets.
+    pub neighbor_slots: Vec<NeighborPageSlot>,
+    /// Pixel data for ghost slots keyed by [`NeighborPageSlot::page_id`]. Never serialized.
+    pub neighbor_textures: HashMap<String, NeighborSlotTexture>,
     pub dirty_for_render: bool,
     pub last_accessed_ms: u64,
 }
@@ -312,6 +351,8 @@ impl Document {
             preview_data_url: None,
             selection: None,
             layer_quads: HashMap::new(),
+            neighbor_slots: Vec::new(),
+            neighbor_textures: HashMap::new(),
             dirty_for_render: true,
             last_accessed_ms: now,
         };
@@ -366,6 +407,8 @@ impl Document {
             preview_data_url: None,
             selection: None,
             layer_quads: HashMap::new(),
+            neighbor_slots: Vec::new(),
+            neighbor_textures: HashMap::new(),
             dirty_for_render: true,
             last_accessed_ms: now,
         }
@@ -1976,6 +2019,101 @@ impl Document {
         self.layer_quads.get(layer_id)
     }
 
+    /// Replaces the Continuous-Scroll neighbor ghost slot list (display-only; never
+    /// serialized). Slots reference pixel data by `page_id` in [`Self::neighbor_textures`],
+    /// so geometry updates never re-send bytes. Validates every slot before committing.
+    pub fn set_neighbor_page_slots(&mut self, slots: Vec<NeighborPageSlot>) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        for slot in &slots {
+            if slot.page_id.is_empty() {
+                return Err("Neighbor slot page_id must not be empty".to_string());
+            }
+            if !seen.insert(slot.page_id.as_str()) {
+                return Err(format!("Duplicate neighbor slot page_id '{}'", slot.page_id));
+            }
+            if slot.world_rect.iter().any(|v| !v.is_finite())
+                || slot.world_rect[2] <= 0.0
+                || slot.world_rect[3] <= 0.0
+            {
+                return Err(format!(
+                    "Invalid neighbor world_rect [{}, {}, {}, {}]",
+                    slot.world_rect[0], slot.world_rect[1], slot.world_rect[2], slot.world_rect[3]
+                ));
+            }
+            if slot.backdrop_rgba.iter().any(|v| !v.is_finite()) {
+                return Err(format!(
+                    "Invalid neighbor backdrop [{}, {}, {}, {}]",
+                    slot.backdrop_rgba[0], slot.backdrop_rgba[1], slot.backdrop_rgba[2],
+                    slot.backdrop_rgba[3]
+                ));
+            }
+            if !slot.opacity.is_finite() {
+                return Err(format!("Invalid neighbor opacity {}", slot.opacity));
+            }
+        }
+        self.neighbor_slots = slots;
+        self.dirty_for_render = true;
+        Ok(())
+    }
+
+    /// Uploads (or, with empty `rgba`, removes) the ghost preview texture for `page_id`.
+    /// Mirrors [`Self::set_layer_quad`]'s validation + versioning contract.
+    pub fn set_neighbor_slot_texture(
+        &mut self,
+        page_id: &str,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Result<u64, String> {
+        if page_id.is_empty() {
+            return Err("Neighbor slot page_id must not be empty".to_string());
+        }
+        if rgba.is_empty() {
+            self.neighbor_textures.remove(page_id);
+            self.dirty_for_render = true;
+            return Ok(0);
+        }
+        if width == 0 || height == 0 {
+            return Err("Neighbor texture dimensions must be positive".to_string());
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "Neighbor buffer size overflow".to_string())?;
+        if rgba.len() != expected {
+            return Err(format!(
+                "Neighbor RGBA length mismatch: expected {expected}, got {}",
+                rgba.len()
+            ));
+        }
+        let version = NEXT_QUAD_VERSION.fetch_add(1, Ordering::Relaxed);
+        self.neighbor_textures.insert(
+            page_id.to_string(),
+            NeighborSlotTexture {
+                width,
+                height,
+                rgba: Arc::from(rgba),
+                version,
+            },
+        );
+        self.dirty_for_render = true;
+        Ok(version)
+    }
+
+    /// Clears all Continuous-Scroll ghost slots and their pixel data (display-only).
+    pub fn clear_neighbor_page_slots(&mut self) {
+        if !self.neighbor_slots.is_empty() || !self.neighbor_textures.is_empty() {
+            self.neighbor_slots.clear();
+            self.neighbor_textures.clear();
+            self.dirty_for_render = true;
+        }
+    }
+
+    /// Returns the ghost preview texture attached to `page_id`, if any.
+    pub fn neighbor_slot_texture(&self, page_id: &str) -> Option<&NeighborSlotTexture> {
+        self.neighbor_textures.get(page_id)
+    }
+
     /// Ingests raw RGBA8 (or 8-bit mask) dirty rectangle bytes directly into a layer's sparse tiles
     /// (for UI-edited layers such as text, speech balloons, 3D bakes, or vector re-renders).
     #[allow(clippy::too_many_arguments)]
@@ -2718,6 +2856,8 @@ impl Document {
             preview_data_url: None,
             selection: None,
             layer_quads: self.layer_quads.clone(),
+            neighbor_slots: self.neighbor_slots.clone(),
+            neighbor_textures: self.neighbor_textures.clone(),
             dirty_for_render: false,
             last_accessed_ms: self.last_accessed_ms,
         }
