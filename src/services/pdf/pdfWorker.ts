@@ -66,6 +66,29 @@ async function handleRequest(msg: PdfWorkerRequest): Promise<{
         transfer: [buffer],
       };
     }
+    case 'renderViewportRect': {
+      const rect = await backend.renderViewportRect(msg.request);
+      const buffer = rect.rgba.buffer as ArrayBuffer;
+      return {
+        response: {
+          id: msg.id,
+          ok: true,
+          type: 'renderViewportRect',
+          rect: {
+            sourceId: rect.sourceId,
+            pageIndex: rect.pageIndex,
+            rectPt: rect.rectPt,
+            renderBg: rect.renderBg,
+            width: rect.width,
+            height: rect.height,
+            pageWidthPt: rect.pageWidthPt,
+            pageHeightPt: rect.pageHeightPt,
+            rgba: buffer,
+          },
+        },
+        transfer: [buffer],
+      };
+    }
     case 'extractTextSpans': {
       const spans = await backend.extractTextSpans(msg.sourceId, msg.pageIndex);
       return {

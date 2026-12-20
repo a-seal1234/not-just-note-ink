@@ -13,6 +13,29 @@ export const PDF_ZOOM_TIERS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4] as const;
 /** Maximum pixel dimension for any single rendered PDF tile side. */
 export const PDF_MAX_TILE_DIMENSION = 4096;
 
+/** Maximum pixel dimension for a viewport-adaptive LOD quad sub-rect render. */
+export const PDF_MAX_LOD_DIMENSION = 2048;
+
+/**
+ * Clamp a target LOD bitmap size proportionally so neither side exceeds
+ * `maxDim` (defaults to `PDF_MAX_LOD_DIMENSION = 2048`) and both sides >= 1.
+ */
+export function clampLodBitmapSize(
+  pixelWidth: number,
+  pixelHeight: number,
+  maxDim: number = PDF_MAX_LOD_DIMENSION
+): { width: number; height: number } {
+  const safeMax = Math.max(1, Math.round(maxDim));
+  let width = Math.max(1, Math.round(Number.isFinite(pixelWidth) ? pixelWidth : 1));
+  let height = Math.max(1, Math.round(Number.isFinite(pixelHeight) ? pixelHeight : 1));
+  if (width > safeMax || height > safeMax) {
+    const scale = safeMax / Math.max(width, height);
+    width = Math.max(1, Math.round(width * scale));
+    height = Math.max(1, Math.round(height * scale));
+  }
+  return { width, height };
+}
+
 /**
  * Quantize a continuous viewport zoom factor to the nearest upper-or-equal
  * discrete zoom tier so cached tiles stay sharp and reuse cleanly.

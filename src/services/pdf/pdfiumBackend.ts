@@ -11,8 +11,21 @@ import type { WrappedPdfiumModule } from '@embedpdf/pdfium';
 // backend fetches the SAME hashed copy Vite emits for the worker's
 // `import.meta.url` reference — `dist/` ships exactly ONE `pdfium*.wasm`.
 import pdfiumWasmAssetUrl from '@embedpdf/pdfium/pdfium.wasm?url';
-import { PDF_MAX_TILE_DIMENSION, resolveEffectiveCropRect } from './pdfCoordinates';
-import type { PdfRenderBackend, PdfRenderedTile, PdfRenderRequest, PdfTextSpan } from './types';
+import {
+  PDF_MAX_LOD_DIMENSION,
+  PDF_MAX_TILE_DIMENSION,
+  clampLodBitmapSize,
+  resolveEffectiveCropRect,
+} from './pdfCoordinates';
+import type {
+  PdfRect,
+  PdfRenderBackend,
+  PdfRenderedTile,
+  PdfRenderedViewportRect,
+  PdfRenderRequest,
+  PdfTextSpan,
+  PdfViewportRectRequest,
+} from './types';
 
 // PDFium bitmap format constant: 4 bytes per pixel (BGRA, 8-bit each).
 const FPDFBitmap_BGRA = 4;
@@ -378,6 +391,146 @@ export class PdfiumRenderBackend implements PdfRenderBackend {
         rgba,
       };
     } finally {
+      if (bitmapPtr) mod.FPDFBitmap_Destroy(bitmapPtr);
+      mod.FPDF_ClosePage(pagePtr);
+    }
+  }
+
+  /**
+   * Render an arbitrary displayed PDF-point sub-rect at target physical pixel
+   * density (clamped to `PDF_MAX_LOD_DIMENSION`) using `FPDF_RenderPageBitmapWithMatrix`.
+   *
+   * Empirically verified on `@embedpdf/pdfium` 2.15.1 (including `/Rotate 90`
+   * pages): `FS_MATRIX = [scaleX, 0, 0, scaleY, -rx * scaleX, -ry * scaleY]`
+   * and `FS_RECTF = [0, 0, width, height]` operate in displayed top-left page
+   * coordinates, and `FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER` (`0x01 | 0x10`)
+   * produces tightly packed RGBA bytes.
+   */
+  async renderViewportRect(request: PdfViewportRectRequest): Promise<PdfRenderedViewportRect> {
+    await this.init();
+    const mod = this.requireModule();
+    const doc = this.docs.get(request.sourceId);
+    if (!doc) {
+      throw new Error(`PDF source "${request.sourceId}" is not loaded`);
+    }
+
+    const pagePtr = mod.FPDF_LoadPage(doc.docPtr, request.pageIndex);
+    if (!pagePtr) {
+      throw new Error(`PDFium failed to load page ${request.pageIndex} of "${request.sourceId}"`);
+    }
+
+    let bitmapPtr = 0;
+    let matrixPtr = 0;
+    let clipPtr = 0;
+    try {
+      const pageWidthPt = mod.FPDF_GetPageWidthF(pagePtr);
+      const pageHeightPt = mod.FPDF_GetPageHeightF(pagePtr);
+
+      const [rawX, rawY, rawW, rawH] = request.rectPt;
+      if (
+        !Number.isFinite(rawX) ||
+        !Number.isFinite(rawY) ||
+        !Number.isFinite(rawW) ||
+        !Number.isFinite(rawH) ||
+        rawW <= 0 ||
+        rawH <= 0
+      ) {
+        throw new Error(`Invalid viewport rect [${request.rectPt.join(', ')}]`);
+      }
+
+      const x0 = Math.max(0, Math.min(pageWidthPt, rawX));
+      const y0 = Math.max(0, Math.min(pageHeightPt, rawY));
+      const x1 = Math.max(0, Math.min(pageWidthPt, rawX + rawW));
+      const y1 = Math.max(0, Math.min(pageHeightPt, rawY + rawH));
+      const rw = x1 - x0;
+      const rh = y1 - y0;
+      if (rw <= 1e-4 || rh <= 1e-4) {
+        throw new Error(`Viewport rect lies outside page bounds (${pageWidthPt}x${pageHeightPt}pt)`);
+      }
+
+      // Scale target pixels by the clamped-vs-requested fraction so clipping to
+      // page edges preserves exact aspect ratio and physical density.
+      const densityW = (request.pixelWidth * rw) / rawW;
+      const densityH = (request.pixelHeight * rh) / rawH;
+      const { width, height } = clampLodBitmapSize(densityW, densityH, PDF_MAX_LOD_DIMENSION);
+
+      const scaleX = width / rw;
+      const scaleY = height / rh;
+
+      bitmapPtr = mod.FPDFBitmap_Create(width, height, 1);
+      if (!bitmapPtr) {
+        throw new Error(`PDFium failed to allocate ${width}x${height} LOD bitmap`);
+      }
+
+      const fillColor = request.renderBg === 'transparent' ? 0x00000000 : 0xffffffff;
+      mod.FPDFBitmap_FillRect(bitmapPtr, 0, 0, width, height, fillColor);
+
+      // Allocate FS_MATRIX (6 f32) and FS_RECTF (4 f32); construct typed views
+      // AFTER both mallocs so WASM linear memory growth can never detach them.
+      matrixPtr = mod.pdfium.wasmExports.malloc(6 * 4);
+      clipPtr = mod.pdfium.wasmExports.malloc(4 * 4);
+      if (!matrixPtr || !clipPtr) {
+        throw new Error('PDFium malloc failed for FS_MATRIX / FS_RECTF');
+      }
+      const heapBuf = getHeapU8(mod).buffer;
+      new Float32Array(heapBuf, matrixPtr, 6).set([
+        scaleX,
+        0,
+        0,
+        scaleY,
+        -x0 * scaleX,
+        -y0 * scaleY,
+      ]);
+      new Float32Array(heapBuf, clipPtr, 4).set([0, 0, width, height]);
+
+      const flags = FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER;
+      mod.FPDF_RenderPageBitmapWithMatrix(bitmapPtr, pagePtr, matrixPtr, clipPtr, flags);
+
+      const bufferPtr = mod.FPDFBitmap_GetBuffer(bitmapPtr);
+      const stride = mod.FPDFBitmap_GetStride(bitmapPtr);
+      const format = mod.FPDFBitmap_GetFormat(bitmapPtr);
+      const rgba = new Uint8Array(width * height * 4);
+      const heap = getHeapU8(mod);
+
+      if (stride === width * 4 && format === FPDFBitmap_BGRA && (flags & FPDF_REVERSE_BYTE_ORDER) !== 0) {
+        rgba.set(heap.subarray(bufferPtr, bufferPtr + width * height * 4));
+      } else {
+        for (let row = 0; row < height; row++) {
+          const srcRow = bufferPtr + row * stride;
+          const dstRow = row * width * 4;
+          for (let col = 0; col < width; col++) {
+            const s = srcRow + col * 4;
+            const d = dstRow + col * 4;
+            if ((flags & FPDF_REVERSE_BYTE_ORDER) !== 0) {
+              rgba[d] = heap[s];
+              rgba[d + 1] = heap[s + 1];
+              rgba[d + 2] = heap[s + 2];
+              rgba[d + 3] = heap[s + 3];
+            } else {
+              rgba[d] = heap[s + 2];
+              rgba[d + 1] = heap[s + 1];
+              rgba[d + 2] = heap[s];
+              rgba[d + 3] = heap[s + 3];
+            }
+          }
+        }
+      }
+
+      const clampedRect: PdfRect = [x0, y0, rw, rh];
+      return {
+        sourceId: request.sourceId,
+        pageIndex: request.pageIndex,
+        rectPt: clampedRect,
+        renderBg: request.renderBg,
+        width,
+        height,
+        pageWidthPt,
+        pageHeightPt,
+        rgba,
+      };
+    } finally {
+      if (clipPtr) mod.pdfium.wasmExports.free(clipPtr);
+      if (matrixPtr) mod.pdfium.wasmExports.free(matrixPtr);
       if (bitmapPtr) mod.FPDFBitmap_Destroy(bitmapPtr);
       mod.FPDF_ClosePage(pagePtr);
     }

@@ -5,8 +5,10 @@ import {
   toTransferableArrayBuffer,
   type PdfRenderBackend,
   type PdfRenderedTile,
+  type PdfRenderedViewportRect,
   type PdfRenderRequest,
   type PdfTextSpan,
+  type PdfViewportRectRequest,
 } from '../pdf';
 
 function makeFakeBackend(bytesPerTile = 1024): {
@@ -50,6 +52,21 @@ function makeFakeBackend(bytesPerTile = 1024): {
         ...request,
         width: 16,
         height: 16,
+        pageWidthPt: 600,
+        pageHeightPt: 800,
+        rgba,
+      };
+    },
+    async renderViewportRect(request: PdfViewportRectRequest): Promise<PdfRenderedViewportRect> {
+      const rgba = new Uint8Array(request.pixelWidth * request.pixelHeight * 4);
+      rgba.fill(128);
+      return {
+        sourceId: request.sourceId,
+        pageIndex: request.pageIndex,
+        rectPt: [...request.rectPt],
+        renderBg: request.renderBg,
+        width: request.pixelWidth,
+        height: request.pixelHeight,
         pageWidthPt: 600,
         pageHeightPt: 800,
         rgba,
@@ -333,5 +350,92 @@ describe('PdfRendererClient ↔ PdfTileCache', () => {
     await client.ensureSourceLoaded('doc-a', 'src-1');
     expect(loader.readPdfSourceBytes).toHaveBeenCalledTimes(1);
     expect(fake.loadCalls).toEqual(['src-1', 'src-1']);
+  });
+
+  it('drops superseded renderViewportRect responses when generation advances (in-flight and queued)', async () => {
+    const fake = makeFakeBackend();
+    const resolvers: Array<(r: PdfRenderedViewportRect) => void> = [];
+    fake.backend.renderViewportRect = (req) =>
+      new Promise<PdfRenderedViewportRect>((resolve) => {
+        resolvers.push(resolve);
+        void req;
+      });
+    const loader = makeFakeSourceLoader({ 'src-1': new Uint8Array([1, 2, 3]) });
+    const client = new PdfRendererClient({ backend: fake.backend, sourceLoader: loader });
+    await client.ensureSourceLoaded('doc-1', 'src-1');
+
+    // Case 1: In-flight request superseded by a newer request before resolving.
+    const p1 = client.renderViewportRect(
+      'doc-1',
+      { sourceId: 'src-1', pageIndex: 0, rectPt: [0, 0, 100, 100], pixelWidth: 64, pixelHeight: 64, renderBg: 'opaque' },
+      { requestKey: 'layer-a' }
+    );
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+
+    const p2 = client.renderViewportRect(
+      'doc-1',
+      { sourceId: 'src-1', pageIndex: 0, rectPt: [50, 50, 100, 100], pixelWidth: 64, pixelHeight: 64, renderBg: 'opaque' },
+      { requestKey: 'layer-a' }
+    );
+    await vi.waitFor(() => expect(resolvers).toHaveLength(2));
+
+    // Resolve stale request first, then latest request.
+    resolvers[0]({
+      sourceId: 'src-1', pageIndex: 0, rectPt: [0, 0, 100, 100], renderBg: 'opaque',
+      width: 64, height: 64, pageWidthPt: 600, pageHeightPt: 800, rgba: new Uint8Array(64 * 64 * 4).fill(1),
+    });
+    resolvers[1]({
+      sourceId: 'src-1', pageIndex: 0, rectPt: [50, 50, 100, 100], renderBg: 'opaque',
+      width: 64, height: 64, pageWidthPt: 600, pageHeightPt: 800, rgba: new Uint8Array(64 * 64 * 4).fill(2),
+    });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toBeNull();
+    expect(r2).not.toBeNull();
+    expect(r2?.rectPt).toEqual([50, 50, 100, 100]);
+
+    // Case 2: Queued request superseded synchronously skips backend entirely.
+    const callsBefore = resolvers.length;
+    const p3 = client.renderViewportRect(
+      'doc-1',
+      { sourceId: 'src-1', pageIndex: 0, rectPt: [10, 10, 50, 50], pixelWidth: 32, pixelHeight: 32, renderBg: 'opaque' },
+      { requestKey: 'layer-b' }
+    );
+    const p4 = client.renderViewportRect(
+      'doc-1',
+      { sourceId: 'src-1', pageIndex: 0, rectPt: [20, 20, 50, 50], pixelWidth: 32, pixelHeight: 32, renderBg: 'opaque' },
+      { requestKey: 'layer-b' }
+    );
+    await vi.waitFor(() => expect(resolvers).toHaveLength(callsBefore + 1));
+    resolvers[callsBefore]({
+      sourceId: 'src-1', pageIndex: 0, rectPt: [20, 20, 50, 50], renderBg: 'opaque',
+      width: 32, height: 32, pageWidthPt: 600, pageHeightPt: 800, rgba: new Uint8Array(32 * 32 * 4).fill(3),
+    });
+    expect(await p3).toBeNull();
+    expect((await p4)?.rectPt).toEqual([20, 20, 50, 50]);
+  });
+
+  it('cancelViewportRect drops an in-flight LOD render cleanly', async () => {
+    const fake = makeFakeBackend();
+    let resolveReq: ((r: PdfRenderedViewportRect) => void) | null = null;
+    fake.backend.renderViewportRect = () =>
+      new Promise<PdfRenderedViewportRect>((resolve) => {
+        resolveReq = resolve;
+      });
+    const loader = makeFakeSourceLoader({ 'src-1': new Uint8Array([1, 2, 3]) });
+    const client = new PdfRendererClient({ backend: fake.backend, sourceLoader: loader });
+
+    const p = client.renderViewportRect(
+      'doc-1',
+      { sourceId: 'src-1', pageIndex: 0, rectPt: [0, 0, 100, 100], pixelWidth: 64, pixelHeight: 64, renderBg: 'opaque' },
+      { requestKey: 'layer-cancel' }
+    );
+    await vi.waitFor(() => expect(resolveReq).not.toBeNull());
+    client.cancelViewportRect('layer-cancel');
+    resolveReq!({
+      sourceId: 'src-1', pageIndex: 0, rectPt: [0, 0, 100, 100], renderBg: 'opaque',
+      width: 64, height: 64, pageWidthPt: 600, pageHeightPt: 800, rgba: new Uint8Array(64 * 64 * 4),
+    });
+    expect(await p).toBeNull();
   });
 });

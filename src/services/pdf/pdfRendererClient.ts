@@ -15,8 +15,10 @@ import { makePdfTileCacheKey } from './pdfCoordinates';
 import type {
   PdfRenderBackend,
   PdfRenderedTile,
+  PdfRenderedViewportRect,
   PdfRenderRequest,
   PdfTextSpan,
+  PdfViewportRectRequest,
   PdfWorkerRequest,
   PdfWorkerResponse,
 } from './types';
@@ -85,6 +87,7 @@ export class PdfRendererClient {
   private readonly primedSourceBytes = new Map<string, Uint8Array>();
   private readonly inFlightTiles = new Map<string, Promise<PdfRenderedTile>>();
   private readonly tileMeta = new Map<string, TileMeta>();
+  private readonly lodGenerations = new Map<string, number>();
   private readonly textSpanCache = new Map<string, PdfTextSpan[]>();
   private readonly inFlightText = new Map<string, Promise<PdfTextSpan[]>>();
   private warmupPromise: Promise<void> | null = null;
@@ -322,6 +325,59 @@ export class PdfRendererClient {
   }
 
   /**
+   * Cancel any in-flight `renderViewportRect` request associated with `requestKey`
+   * by advancing its generation counter. Superseded responses resolve to `null`.
+   */
+  cancelViewportRect(requestKey: string): void {
+    const next = (this.lodGenerations.get(requestKey) ?? 0) + 1;
+    this.lodGenerations.set(requestKey, next);
+  }
+
+  /**
+   * Render a high-resolution viewport sub-rect bypassing `PdfTileCache`.
+   * When `requestKey` is supplied, any superseded call returns `null` so rapid
+   * zoom/pan renders never overwrite fresher results.
+   */
+  async renderViewportRect(
+    docId: string,
+    request: PdfViewportRectRequest,
+    options?: { requestKey?: string }
+  ): Promise<PdfRenderedViewportRect | null> {
+    if (this.disposed) {
+      throw new Error('PdfRendererClient has been disposed');
+    }
+
+    const requestKey = options?.requestKey;
+    let gen = 0;
+    if (requestKey !== undefined) {
+      gen = (this.lodGenerations.get(requestKey) ?? 0) + 1;
+      this.lodGenerations.set(requestKey, gen);
+    }
+    const isStale = () =>
+      this.disposed || (requestKey !== undefined && this.lodGenerations.get(requestKey) !== gen);
+
+    await this.ensureSourceLoaded(docId, request.sourceId);
+    if (isStale()) return null;
+
+    let rect: PdfRenderedViewportRect;
+    if (this.injectedBackend) {
+      rect = await this.injectedBackend.renderViewportRect(request);
+    } else {
+      const res = await this.sendRpc({ type: 'renderViewportRect', request });
+      if (!res.ok || res.type !== 'renderViewportRect') {
+        throw new Error('Unexpected response from PDF worker for renderViewportRect');
+      }
+      rect = {
+        ...res.rect,
+        rgba: new Uint8Array(res.rect.rgba),
+      };
+    }
+
+    if (isStale()) return null;
+    return rect;
+  }
+
+  /**
    * Extract selectable text spans with PDF-point bounding boxes for a page.
    * Cached per `(docId, sourceId, pageIndex)` until unloaded or disposed.
    */
@@ -402,6 +458,7 @@ export class PdfRendererClient {
     this.loadingSources.clear();
     this.primedSourceBytes.clear();
     this.inFlightTiles.clear();
+    this.lodGenerations.clear();
     this.inFlightText.clear();
     this.warmupPromise = null;
 

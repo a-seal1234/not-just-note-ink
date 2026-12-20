@@ -49,6 +49,34 @@ export interface PdfRenderedTile {
   rgba: Uint8Array;
 }
 
+/** Parameters for rendering an arbitrary PDF-point sub-rect at physical pixel resolution. */
+export interface PdfViewportRectRequest {
+  sourceId: string;
+  pageIndex: number;
+  /** Sub-rect `[x, y, w, h]` in displayed PDF points (top-left origin). */
+  rectPt: PdfRect;
+  /** Target physical pixel width (clamped to `<= PDF_MAX_LOD_DIMENSION`). */
+  pixelWidth: number;
+  /** Target physical pixel height (clamped to `<= PDF_MAX_LOD_DIMENSION`). */
+  pixelHeight: number;
+  renderBg: PdfLinkedRenderBg;
+}
+
+/** Rendered RGBA bitmap covering a specific displayed PDF-point sub-rect. */
+export interface PdfRenderedViewportRect {
+  sourceId: string;
+  pageIndex: number;
+  /** Clamped displayed PDF-point sub-rect actually rendered (top-left origin). */
+  rectPt: PdfRect;
+  renderBg: PdfLinkedRenderBg;
+  width: number;
+  height: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  /** Tightly packed RGBA bytes (`width * height * 4`). */
+  rgba: Uint8Array;
+}
+
 /**
  * Pluggable PDF rendering backend interface.
  * Isolates PDFium WASM from worker RPC and client caching so tests can
@@ -60,6 +88,7 @@ export interface PdfRenderBackend {
   hasDocument(sourceId: string): boolean;
   getPageSize(sourceId: string, pageIndex: number): Promise<{ widthPt: number; heightPt: number }>;
   renderPage(request: PdfRenderRequest): Promise<PdfRenderedTile>;
+  renderViewportRect(request: PdfViewportRectRequest): Promise<PdfRenderedViewportRect>;
   extractTextSpans(sourceId: string, pageIndex: number): Promise<PdfTextSpan[]>;
   unloadDocument(sourceId: string): void;
   dispose(): void;
@@ -71,6 +100,7 @@ export type PdfWorkerRequest =
   | { id: number; type: 'loadDocument'; sourceId: string; bytes: ArrayBuffer }
   | { id: number; type: 'getPageSize'; sourceId: string; pageIndex: number }
   | { id: number; type: 'renderPage'; request: PdfRenderRequest }
+  | { id: number; type: 'renderViewportRect'; request: PdfViewportRectRequest }
   | { id: number; type: 'extractTextSpans'; sourceId: string; pageIndex: number }
   | { id: number; type: 'unloadDocument'; sourceId: string }
   | { id: number; type: 'dispose' };
@@ -85,6 +115,12 @@ export type PdfWorkerResponse =
       ok: true;
       type: 'renderPage';
       tile: Omit<PdfRenderedTile, 'rgba'> & { rgba: ArrayBuffer };
+    }
+  | {
+      id: number;
+      ok: true;
+      type: 'renderViewportRect';
+      rect: Omit<PdfRenderedViewportRect, 'rgba'> & { rgba: ArrayBuffer };
     }
   | { id: number; ok: true; type: 'extractTextSpans'; spans: PdfTextSpan[] }
   | { id: number; ok: true; type: 'unloadDocument' }
