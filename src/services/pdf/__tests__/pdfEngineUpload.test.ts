@@ -20,6 +20,7 @@ import { isEngineBackendActive } from '../../../utils/engineTransport';
 import type { PdfRenderedTile } from '../types';
 
 vi.mock('../../../utils/nativeEngineBridge', () => ({
+  isNativeCanvasActive: vi.fn(() => true),
   setNativeLayerQuad: vi.fn(async () => null),
   clearNativeLayerQuad: vi.fn(async () => null),
 }));

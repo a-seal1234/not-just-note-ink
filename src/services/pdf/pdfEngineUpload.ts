@@ -12,7 +12,11 @@
  *   PDF worker.
  */
 
-import { clearNativeLayerQuad, setNativeLayerQuad } from '../../utils/nativeEngineBridge';
+import {
+  clearNativeLayerQuad,
+  isNativeCanvasActive,
+  setNativeLayerQuad,
+} from '../../utils/nativeEngineBridge';
 import { isEngineBackendActive } from '../../utils/engineTransport';
 import type { PdfRenderedTile, PdfRenderedViewportRect } from './types';
 
@@ -75,12 +79,17 @@ function enqueueLayerQuadOp<T>(layerId: string, fn: () => Promise<T>): Promise<T
 async function waitForEngineReady(isCancelled?: () => boolean): Promise<'ready' | 'inactive' | 'cancelled'> {
   if (isCancelled?.()) return 'cancelled';
   let waited = 0;
-  while (!isEngineBackendActive() && waited < ENGINE_WAIT_MAX_MS) {
+  while ((!isEngineBackendActive() || !isNativeCanvasActive()) && waited < ENGINE_WAIT_MAX_MS) {
     await new Promise((r) => setTimeout(r, ENGINE_WAIT_STEP_MS));
     waited += ENGINE_WAIT_STEP_MS;
     if (isCancelled?.()) return 'cancelled';
   }
-  return isEngineBackendActive() ? 'ready' : 'inactive';
+  return isEngineBackendActive() && isNativeCanvasActive() ? 'ready' : 'inactive';
+}
+
+function isTransientMissingTargetError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('Document not found') || msg.includes('Layer not found');
 }
 
 /** Upload a low-resolution full-page render into the layer's `base` quad slot. */
@@ -92,30 +101,47 @@ export function uploadPdfBaseQuadToEngine(
     if (ready === 'cancelled') return { status: 'cancelled' };
     if (ready === 'inactive') return { status: 'engine-inactive' };
 
-    if (params.clearStaleLod) {
-      await clearNativeLayerQuad({
-        docId: params.docId,
-        layerId: params.layerId,
-        slot: 'lod',
-      });
-      if (params.isCancelled?.()) return { status: 'cancelled' };
-    }
-
     const docRect: [number, number, number, number] = [
       params.target.x,
       params.target.y,
       Math.max(1, params.target.width),
       Math.max(1, params.target.height),
     ];
-    await setNativeLayerQuad({
-      docId: params.docId,
-      layerId: params.layerId,
-      slot: 'base',
-      docRect,
-      width: params.tile.width,
-      height: params.tile.height,
-      bytes: params.tile.rgba,
-    });
+
+    // Bounded retry for cold-open races where `doc` or the seeded `PdfLinked`
+    // layer is still finishing registration in Rust right after worker render.
+    let waited = 0;
+    for (;;) {
+      try {
+        if (params.clearStaleLod) {
+          await clearNativeLayerQuad({
+            docId: params.docId,
+            layerId: params.layerId,
+            slot: 'lod',
+          });
+          if (params.isCancelled?.()) return { status: 'cancelled' };
+        }
+
+        await setNativeLayerQuad({
+          docId: params.docId,
+          layerId: params.layerId,
+          slot: 'base',
+          docRect,
+          width: params.tile.width,
+          height: params.tile.height,
+          bytes: params.tile.rgba,
+        });
+        break;
+      } catch (err) {
+        if (isTransientMissingTargetError(err) && waited < ENGINE_WAIT_MAX_MS) {
+          await new Promise((r) => setTimeout(r, ENGINE_WAIT_STEP_MS));
+          waited += ENGINE_WAIT_STEP_MS;
+          if (params.isCancelled?.()) return { status: 'cancelled' };
+          continue;
+        }
+        throw err;
+      }
+    }
 
     return {
       status: 'uploaded',

@@ -1396,3 +1396,147 @@ fn test_pdf_linked_layer_quad_slots_transient_and_not_serialized() {
         .set_layer_quad("missing", LayerQuadSlot::Base, [0.0, 0.0, 10.0, 10.0], 1, 1, vec![0; 4])
         .is_err());
 }
+
+#[test]
+fn test_pdf_linked_gpu_quad_exact_alignment_over_background() {
+    use crate::compositor::{CompositorDisplayConfig, FlattenOptions, WgpuCompositor};
+    use crate::document::LayerQuadSlot;
+    use crate::memory::GpuTilePool;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    })) {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        .expect("request_device failed");
+
+    let mut doc = Document::new_blank(
+        "doc-gpu-quad",
+        "GPU Quad Align",
+        CanvasDimensions {
+            width: 893,
+            height: 1263,
+            dpi: 108,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        10,
+    );
+    let mut pdf_meta = LayerNodeMeta::new_raster("pdf-q", "PDF");
+    pdf_meta.layer_type = LayerType::PdfLinked;
+    doc.add_layer(pdf_meta, Some(1), false, false);
+
+    // Solid orange base quad matching 893x1263 exact dimensions.
+    let mut base = vec![0u8; 893 * 1263 * 4];
+    for px in base.chunks_exact_mut(4) {
+        px.copy_from_slice(&[250, 140, 20, 255]);
+    }
+    doc.set_layer_quad("pdf-q", LayerQuadSlot::Base, [0.0, 0.0, 893.0, 1263.0], 893, 1263, base)
+        .unwrap();
+
+    let mut comp = WgpuCompositor::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm, 893, 1263);
+    let mut pool = GpuTilePool::new(&device, 64 * 1024 * 1024);
+    let opts = FlattenOptions::default();
+    let (fw, fh, rgba) = comp
+        .render_document_flattened(&device, &queue, &mut pool, &doc, None, &opts)
+        .expect("flatten failed");
+    assert_eq!((fw, fh), (893, 1263));
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 893 + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    let left_orange = (0..893).find(|&x| px(x, 600)[0] > 200 && px(x, 600)[2] < 80);
+    let right_orange = (0..893).rev().find(|&x| px(x, 600)[0] > 200 && px(x, 600)[2] < 80);
+    assert_eq!(left_orange, Some(0), "left edge must start at x=0, got {left_orange:?} px0={:?}", px(0, 600));
+    assert_eq!(right_orange, Some(892), "right edge must end at x=892, got {right_orange:?} px892={:?}", px(892, 600));
+
+    // Also test viewport frame at zoom=0.453, pan=(374,285) inside 748x570 (exact headless browser dims)!
+    let vp_w = 748u32;
+    let vp_h = 570u32;
+    let vp_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vp-out"),
+        size: wgpu::Extent3d { width: vp_w, height: vp_h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let vp_view = vp_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let cam = crate::types::CameraState {
+        pan_x: 374.0,
+        pan_y: 285.0,
+        zoom: 0.453,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let display = CompositorDisplayConfig::default();
+    comp.encode_viewport_frame_with_overlays(
+        &device,
+        &queue,
+        &mut enc,
+        &mut pool,
+        &doc,
+        None,
+        &display,
+        &cam,
+        vp_w,
+        vp_h,
+        1.0,
+        &[],
+        false,
+        false,
+        None,
+        None,
+        crate::compositor::InStackOverlays::default(),
+        &vp_view,
+    );
+    let bpr = ((vp_w * 4) + 255) & !255;
+    let rb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("vp-rb"),
+        size: (bpr * vp_h) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &vp_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(vp_h) },
+        },
+        wgpu::Extent3d { width: vp_w, height: vp_h, depth_or_array_layers: 1 },
+    );
+    queue.submit(Some(enc.finish()));
+    let slice = rb.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let data = slice.get_mapped_range().unwrap();
+    let vpx = |x: usize, y: usize| -> [u8; 4] {
+        let i = y * bpr as usize + x * 4;
+        [data[i + 2], data[i + 1], data[i], data[i + 3]] // BGRA -> RGBA
+    };
+    let white_l = (0..vp_w as usize).find(|&x| vpx(x, 285)[0] > 200 && vpx(x, 285)[1] > 200 && vpx(x, 285)[2] > 200);
+    let orange_l = (0..vp_w as usize).find(|&x| vpx(x, 285)[0] > 200 && vpx(x, 285)[2] < 80);
+    let orange_r = (0..vp_w as usize).rev().find(|&x| vpx(x, 285)[0] > 200 && vpx(x, 285)[2] < 80);
+    assert_eq!(
+        white_l, None,
+        "no white background strip may show beneath full-bleed PDF quad! white_l={white_l:?} orange_l={orange_l:?} orange_r={orange_r:?}"
+    );
+    assert_eq!(orange_l, Some(172));
+    assert_eq!(orange_r, Some(575));
+}

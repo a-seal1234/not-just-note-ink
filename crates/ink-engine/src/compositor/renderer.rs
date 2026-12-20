@@ -8868,6 +8868,9 @@ fn render_layer_quad(
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    // Match logical viewport dimensions on slack-allocated compositor targets so NDC
+    // locks 1:1 to `layer_tile.rs` and ink strokes after any resize.
+    pass.set_viewport(0.0, 0.0, ctx.view.viewport_w as f32, ctx.view.viewport_h as f32, 0.0, 1.0);
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &bg, &[u_off]);
