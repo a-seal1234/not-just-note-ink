@@ -7,6 +7,7 @@ import {
   LiquifySettings,
   RetouchSettings,
   ToolType,
+  hasPdfLinkedLayers,
 } from '../../types/editor';
 import {
   ModifierAction,
@@ -1540,11 +1541,50 @@ export function useCanvasPointerHandlers({
     );
   };
 
+  const isTouchPanOnlyEnabledForActiveDoc = (): boolean => {
+    const appSettings = useUiStore.getState().appSettings;
+    const docState = useDocumentStore.getState();
+    const activeDoc = docState.activeDocumentId
+      ? docState.documents.find((d) => d.id === docState.activeDocumentId)
+      : undefined;
+    const isNotebookOrPdf =
+      activeDoc?.notebook != null || hasPdfLinkedLayers(activeDoc?.layers);
+    return resolveEffectiveTouchPanOnly(appSettings?.touchPanOnly, isNotebookOrPdf);
+  };
+
   // Viewport background pointer down (fallback if an unstopped event bubbles past interaction surface)
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.defaultPrevented || isWorkspaceInteractionActive()) return;
     releaseExternalFocus();
     if (quickPalettePos) setQuickPalettePos(null);
+
+    if (e.pointerType === 'touch' && e.button === 0 && isTouchPanOnlyEnabledForActiveDoc()) {
+      if (e.isPrimary && !activeTouchIdsRef.current.has(e.pointerId)) {
+        activeTouchIdsRef.current.clear();
+      }
+      activeTouchIdsRef.current.add(e.pointerId);
+      const touchNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const multiTouchActive = activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive();
+      const touchGestures = useUiStore.getState().appSettings.touchGestures;
+      if (
+        !shouldRejectTouchNavigation({
+          pointerType: e.pointerType,
+          mode: touchGestures.palmRejection,
+          nowMs: touchNowMs,
+          isPenInContact: isPenInContactRef.current,
+          lastPenContactEndMs: lastPenContactEndMsRef.current,
+          contactWidth: e.width,
+          contactHeight: e.height,
+          isMultiTouchActive: multiTouchActive,
+        })
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        armTouchLongPress(e);
+        onStartPan(e);
+        return;
+      }
+    }
 
     const modSettings = useUiStore.getState().appSettings.modifierKeys;
     const resolved = resolvePointerModifierAction(
@@ -1686,15 +1726,7 @@ export function useCanvasPointerHandlers({
     const touchGestures = useUiStore.getState().appSettings.touchGestures;
 
     if (e.pointerType === 'touch') {
-      const appSettings = useUiStore.getState().appSettings;
-      const docState = useDocumentStore.getState();
-      const activeDoc = docState.activeDocumentId
-        ? docState.documents.find((d) => d.id === docState.activeDocumentId)
-        : undefined;
-      const touchPanOnly = resolveEffectiveTouchPanOnly(
-        appSettings?.touchPanOnly,
-        activeDoc?.notebook != null
-      );
+      const touchPanOnly = isTouchPanOnlyEnabledForActiveDoc();
       const singleAction = touchPanOnly
         ? 'move-canvas'
         : resolveEffectiveSingleSwipeAction(touchGestures);

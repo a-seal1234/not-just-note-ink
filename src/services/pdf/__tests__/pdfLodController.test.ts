@@ -135,9 +135,62 @@ describe('LOD geometry helpers', () => {
       expect(hi.pixelHeight).toBeLessThanOrEqual(PDF_MAX_LOD_DIMENSION);
     }
   });
+
+  it('triggers HiDPI LOD at zoom = 0.85, dpr = 2.5 even when base matches doc dimensions', () => {
+    const base = makeBase({
+      docWidth: 893,
+      docHeight: 1263,
+      baseWidth: 893,
+      baseHeight: 1263,
+    }); // baseDensity = 1.0, threshold = 1.15
+
+    // At 1x DPR, 85% zoom stays on base quad (0.85 <= 1.15).
+    expect(computeLodPlan(base, makeView({ zoom: 0.85, dpr: 1.0 })).kind).toBe('clear');
+
+    // On a 2.5x HiDPI tablet, effective density is 0.85 * 2.5 = 2.125 > 1.15 -> triggers LOD.
+    const hidpi = computeLodPlan(base, makeView({ zoom: 0.85, dpr: 2.5 }));
+    expect(hidpi.kind).toBe('render');
+  });
 });
 
 describe('PdfLodController', () => {
+  it('upgrades to crisp LOD after 140 ms debounce on HiDPI tablet (zoom = 0.85, dpr = 2.5)', async () => {
+    const { client, renderCalls } = makeFakeClient();
+    const uploadLod = vi.fn(async () => ({ status: 'uploaded' as const }));
+    const clearLod = vi.fn(async () => undefined);
+    const ctrl = new PdfLodController({ client, uploadLod, clearLod });
+
+    ctrl.setBase(
+      makeBase({
+        docWidth: 893,
+        docHeight: 1263,
+        baseWidth: 893,
+        baseHeight: 1263,
+      })
+    );
+    ctrl.updateView(makeView({ zoom: 0.85, dpr: 2.5 }));
+
+    await vi.advanceTimersByTimeAsync(PDF_LOD_DEBOUNCE_MS - 10);
+    expect(renderCalls).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(20);
+    expect(renderCalls).toHaveLength(1);
+    const call = renderCalls[0];
+    call.resolve({
+      sourceId: 'src-1',
+      pageIndex: 0,
+      rectPt: call.req.rectPt,
+      renderBg: 'opaque',
+      width: 1024,
+      height: 1280,
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+      rgba: new Uint8Array(4),
+    });
+
+    await vi.waitFor(() => expect(uploadLod).toHaveBeenCalledTimes(1));
+    expect(clearLod).not.toHaveBeenCalled();
+  });
   it('debounces zoom-in LOD render and uploads exact docRect mapped from PDF points', async () => {
     const { client, renderCalls } = makeFakeClient();
     const uploadLod = vi.fn(async () => ({ status: 'uploaded' as const }));

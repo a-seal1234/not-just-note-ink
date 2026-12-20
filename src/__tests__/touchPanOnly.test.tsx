@@ -29,7 +29,10 @@ const mockEngineTransport = vi.hoisted(() => ({
 vi.mock('../utils/engineTransport', () => mockEngineTransport);
 
 import { useCanvasPointerHandlers } from '../components/canvasArea/useCanvasPointerHandlers';
-import { MultiTouchGestureRecognizer } from '../hooks/useCanvasNavigation';
+import {
+  MultiTouchGestureRecognizer,
+  useCanvasNavigation,
+} from '../hooks/useCanvasNavigation';
 
 // Minimal DOM shim for react-dom/client in Vitest node environment
 class FakeEventTarget {
@@ -482,5 +485,191 @@ describe('useCanvasPointerHandlers — 1-finger touch pan & pen priority', () =>
 
     expect(h.onStartPan).not.toHaveBeenCalled();
     expect(h.onPointerDown).toHaveBeenCalledTimes(1);
+  });
+
+  it('(f) 1-finger touch drag on a PDF-linked document updates camera pan delta with setPointerCapture and no stroke', () => {
+    // PdfLinked document with touchPanOnly unset and notebook: null
+    useUiStore.setState({
+      appSettings: {
+        ...useUiStore.getState().appSettings,
+        touchPanOnly: undefined,
+      },
+    });
+    const pdfDoc: DocumentTab = {
+      id: 'doc-pdf-only',
+      name: 'Direct Import',
+      isDirty: false,
+      dimensions: { width: 893, height: 1263, dpi: 108 },
+      colorMode: 'color',
+      layers: [
+        {
+          id: 'layer-pdf-1',
+          name: 'PDF Page 1',
+          type: 'pdf-linked',
+          visible: true,
+          opacity: 1,
+          blendMode: 'normal',
+          locked: false,
+          parentId: null,
+          thumbnailUrl: '',
+          pdfMeta: {
+            sourceId: 'src-1',
+            pageIndex: 0,
+            cropRect: null,
+            renderBg: 'opaque',
+            transform: null,
+          },
+        } as any,
+      ],
+      activeLayerId: 'layer-pdf-1',
+      perspectiveRuler: null,
+      straightRuler: null,
+      notebook: null,
+    };
+    useDocumentStore.setState({
+      documents: [pdfDoc],
+      activeDocumentId: pdfDoc.id,
+      dimensions: pdfDoc.dimensions,
+    });
+
+    const capturedIds: number[] = [];
+    const releasedIds: number[] = [];
+    let latestNav!: ReturnType<typeof useCanvasNavigation>;
+    let latestHandlers!: ReturnType<typeof useCanvasPointerHandlers>;
+    const onPointerDown = vi.fn();
+
+    function NavAndPointerHarness() {
+      const vpRef = useRef<HTMLDivElement | null>(
+        Object.assign(fakeDoc.createElement('div'), {
+          clientWidth: 1000,
+          clientHeight: 800,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800, right: 1000, bottom: 800 }),
+          setPointerCapture: (id: number) => capturedIds.push(id),
+          hasPointerCapture: (id: number) => capturedIds.includes(id),
+          releasePointerCapture: (id: number) => releasedIds.push(id),
+        }) as unknown as HTMLDivElement
+      );
+      const resizeOriginRef = useRef({ clientX: 0, clientY: 0 });
+      const resizeStartSettingsRef = useRef({ size: 10, hardness: 1 });
+      const nav = useCanvasNavigation({
+        dimensions: pdfDoc.dimensions,
+        activeDocumentId: pdfDoc.id,
+        appView: 'workspace',
+      });
+      latestNav = nav;
+      latestHandlers = useCanvasPointerHandlers({
+        viewportRef: vpRef,
+        dimensions: pdfDoc.dimensions,
+        brushSettings: useToolStore.getState().brushSettings,
+        tool: 'brush',
+        pan: nav.pan,
+        zoom: nav.zoom,
+        rotation: nav.rotation,
+        flipX: nav.flipX,
+        flipY: nav.flipY,
+        isSpaceDown: false,
+        setIsResizingBrush: vi.fn(),
+        resizeOriginRef,
+        resizeStartSettingsRef,
+        onSampleColor: vi.fn(),
+        onStartPan: nav.startPan,
+        onStartRotate: nav.startRotate,
+        onStartZoomDrag: nav.startZoomDrag,
+        onPointerDown,
+        onPointerMove: vi.fn(),
+        onPointerUp: vi.fn(),
+        quickPalettePos: null,
+        setQuickPalettePos: vi.fn(),
+        nativeCanvasActive: true,
+        nativeStrokeOwned: true,
+        navigation: nav.navigation,
+      });
+      return null;
+    }
+
+    act(() => {
+      root = createRoot(container as unknown as Element);
+      root.render(<NavAndPointerHarness />);
+    });
+
+    const startPan = { ...latestNav.pan };
+    const surfaceTarget = {
+      setPointerCapture: (id: number) => capturedIds.push(id),
+      hasPointerCapture: (id: number) => capturedIds.includes(id),
+      releasePointerCapture: (id: number) => releasedIds.push(id),
+    };
+
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancelRaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame;
+
+    try {
+      act(() => {
+        latestHandlers.handleCanvasPointerDown(
+          makePointerEvent({
+            pointerType: 'touch',
+            pointerId: 77,
+            clientX: 200,
+            clientY: 200,
+            isPrimary: true,
+            currentTarget: surfaceTarget,
+          })
+        );
+      });
+      expect(capturedIds).toContain(77);
+      expect(onPointerDown).not.toHaveBeenCalled();
+      expect(mockBridge.pushNativeTouchSamples).not.toHaveBeenCalled();
+
+      act(() => {
+        (globalThis.window as any).dispatchEvent({
+          type: 'pointermove',
+          pointerType: 'touch',
+          pointerId: 77,
+          clientX: 260,
+          clientY: 245,
+          buttons: 1,
+          cancelable: true,
+          preventDefault: () => {},
+        });
+        (globalThis.window as any).dispatchEvent({
+          type: 'pointerup',
+          pointerType: 'touch',
+          pointerId: 77,
+          clientX: 260,
+          clientY: 245,
+          buttons: 0,
+        });
+      });
+
+      expect(latestNav.pan.x - startPan.x).toBeCloseTo(60, 0);
+      expect(latestNav.pan.y - startPan.y).toBeCloseTo(45, 0);
+      expect(releasedIds).toContain(77);
+      expect(mockBridge.pushNativeTouchSamples).not.toHaveBeenCalled();
+      expect(mockBridge.pushNativePenSamples).not.toHaveBeenCalled();
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancelRaf;
+    }
+  });
+
+  it('(g) touch pointerdown bubbling to viewportRef directly also pans under touchPanOnly', () => {
+    const h = mountHarness({ nativeCanvasActive: true, nativeStrokeOwned: true });
+    const touchDown = makePointerEvent({
+      pointerType: 'touch',
+      pointerId: 88,
+      clientX: 140,
+      clientY: 160,
+      isPrimary: true,
+    });
+    h.getHandlers().handleViewportPointerDown(touchDown);
+
+    expect(h.onStartPan).toHaveBeenCalledTimes(1);
+    expect(h.onStartPan).toHaveBeenCalledWith(touchDown);
+    expect(h.onPointerDown).not.toHaveBeenCalled();
+    expect(mockBridge.pushNativeTouchSamples).not.toHaveBeenCalled();
   });
 });
