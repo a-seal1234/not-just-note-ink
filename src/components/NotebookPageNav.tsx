@@ -24,6 +24,14 @@ export interface NotebookPageNavProps {
   onSelectPage?: (index: number) => void;
   onAddPage?: () => void;
   /**
+   * Continuous Scroll — index of the page the viewport is currently anchored
+   * to (resolved with hysteresis while panning). When provided and valid, the
+   * nav indicator/counter follow the ANCHOR page (not `activePageIndex`), so
+   * panning across pages updates the indicator without resetting the camera.
+   * Clicks still call `onSelectPage(index)` (seamless active-page handoff).
+   */
+  anchorPageIndex?: number | null;
+  /**
    * TASK-214 — Hybrid PDF export action. Provided only when the document is
    * a notebook or has PdfLinked layers (caller-computed); absent = hidden.
    */
@@ -62,6 +70,7 @@ export const NotebookPageNav: React.FC<NotebookPageNavProps> = ({
   visible,
   onSelectPage,
   onAddPage,
+  anchorPageIndex,
   onExportPdf,
   badge,
   className = '',
@@ -77,12 +86,21 @@ export const NotebookPageNav: React.FC<NotebookPageNavProps> = ({
     0,
     Math.min(pages.length - 1, notebook.activePageIndex ?? 0)
   );
+  // Continuous Scroll: the indicator follows the pan-resolved anchor page when
+  // the caller provides one; otherwise it tracks the active page (legacy).
+  const indicatorIndex =
+    typeof anchorPageIndex === 'number' &&
+    Number.isFinite(anchorPageIndex) &&
+    anchorPageIndex >= 0 &&
+    anchorPageIndex < pages.length
+      ? Math.floor(anchorPageIndex)
+      : activeIndex;
 
   return (
     <div
       data-testid="notebook-page-nav"
       data-page-count={pages.length}
-      data-active-page={activeIndex}
+      data-active-page={indicatorIndex}
       className={`relative z-20 flex items-center gap-1.5 px-2 py-1.5 bg-ui-header border-t border-ui-subtle shrink-0 ${className}`}
       role="navigation"
       aria-label={t('Notebook pages')}
@@ -104,7 +122,7 @@ export const NotebookPageNav: React.FC<NotebookPageNavProps> = ({
         data-testid="notebook-page-thumbnails"
       >
         {pages.map((page, index) => {
-          const isActive = index === activeIndex;
+          const isActive = index === indicatorIndex;
           const ratio =
             page.dimensions && page.dimensions.height > 0
               ? page.dimensions.width / page.dimensions.height
@@ -145,7 +163,7 @@ export const NotebookPageNav: React.FC<NotebookPageNavProps> = ({
       </div>
 
       <span className="text-[9.5px] font-ui-mono tabular-nums text-ui-muted shrink-0 px-1">
-        {t('{current} / {total}', { current: activeIndex + 1, total: pages.length })}
+        {t('{current} / {total}', { current: indicatorIndex + 1, total: pages.length })}
       </span>
 
       {badge}

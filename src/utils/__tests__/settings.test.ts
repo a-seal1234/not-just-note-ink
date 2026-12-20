@@ -10,6 +10,7 @@ import {
   hexToRgb,
   MODERN_ACCENTS,
   NICKNAME_STORAGE_KEY,
+  resolveEffectiveContinuousScroll,
 } from '../../types/settings';
 import {
   DEFAULT_APPEARANCE_CONFIG,
@@ -331,5 +332,23 @@ describe('settings theme & accent system', () => {
       })
     );
     expect(loadAppSettings().appearance.scrollbarSize).toBe('standard');
+  });
+});
+
+describe('resolveEffectiveContinuousScroll', () => {
+  it('defaults ON for notebooks when the setting is undefined', () => {
+    expect(resolveEffectiveContinuousScroll(undefined, true)).toBe(true);
+  });
+
+  it('defaults OFF for single-page documents when the setting is undefined', () => {
+    expect(resolveEffectiveContinuousScroll(undefined, false)).toBe(false);
+  });
+
+  it('an explicit true wins in single-page mode', () => {
+    expect(resolveEffectiveContinuousScroll(true, false)).toBe(true);
+  });
+
+  it('an explicit false wins in notebook mode', () => {
+    expect(resolveEffectiveContinuousScroll(false, true)).toBe(false);
   });
 });

@@ -1215,6 +1215,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onChange={(nextTouch) => handleChange('touchGestures', nextTouch)}
                 touchPanOnly={localSettings.touchPanOnly}
                 onTouchPanOnlyChange={(next) => handleChange('touchPanOnly', next)}
+                continuousScroll={localSettings.continuousScroll}
+                onContinuousScrollChange={(next) => handleChange('continuousScroll', next)}
                 onOpenModifierKeys={() => setActiveTab('modifiers')}
                 onShowToast={onShowToast}
               />

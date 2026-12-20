@@ -37,6 +37,14 @@ export interface DocumentStoreState {
   perspectiveRuler: PerspectiveRuler | null;
   straightRuler: StraightRuler | null;
   activeLockedAxis: ConstraintAxis | null;
+  /**
+   * Continuous Scroll — monotonically increasing counter bumped after every
+   * successful engine-side notebook page switch (the engine Document is
+   * REPLACED by the switch, wiping display-only neighbor ghost slots).
+   * Consumers (useNotebookContinuousScroll) re-push world layout state when
+   * it changes; it is never read for rendering decisions.
+   */
+  notebookSwitchEpoch: number;
 }
 
 const createInitialDocumentState = (): DocumentStoreState => ({
@@ -55,6 +63,7 @@ const createInitialDocumentState = (): DocumentStoreState => ({
   perspectiveRuler: null,
   straightRuler: null,
   activeLockedAxis: null,
+  notebookSwitchEpoch: 0,
 });
 
 export type DocumentHistoryRecorder = (
@@ -197,6 +206,17 @@ export const documentStoreActions = {
       return;
     }
     useDocumentStore.setState({ dimensions: normalized });
+  },
+
+  /**
+   * Continuous Scroll — signal that the engine-side notebook page switch
+   * completed (the engine Document was replaced; ghost slots/textures were
+   * wiped and must be re-pushed by useNotebookContinuousScroll).
+   */
+  bumpNotebookSwitchEpoch(): void {
+    useDocumentStore.setState((prev) => ({
+      notebookSwitchEpoch: prev.notebookSwitchEpoch + 1,
+    }));
   },
 
   setColorMode(colorMode: CanvasColorMode, syncDocId?: string | null): void {

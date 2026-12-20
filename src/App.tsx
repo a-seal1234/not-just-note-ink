@@ -55,6 +55,7 @@ import {
   useShapeAndFillTools,
 } from './hooks/drawing';
 import { useCanvasNavigation } from './hooks/useCanvasNavigation';
+import type { NotebookWorldClamp } from './utils/notebookWorldCamera';
 import {
   createLayerTreeSnapshotDelta,
   isBackgroundLayerId,
@@ -630,10 +631,14 @@ export function App() {
   }, [applyAnimationTimelineState, celSyncLayersRef, celSyncSetLayers, celSyncSetActiveLayerId]);
 
   // Canvas Navigation
+  // Continuous Scroll — shared World-space clamp state: written by AppShell's
+  // useNotebookContinuousScroll, read by useCanvasNavigation's clampPan.
+  const notebookWorldClampRef = useRef<NotebookWorldClamp | null>(null);
   const nav = useCanvasNavigation({
     dimensions,
     activeDocumentId,
     appView,
+    worldClampRef: notebookWorldClampRef,
   });
 
   const stableResetHistory = useCallback((targetDocumentId?: string) => {
@@ -2659,6 +2664,7 @@ export function App() {
       handleCreateNewCanvas={docLifecycle.handleCreateNewCanvas}
       showToast={showToast}
       canvasProps={canvasProps}
+      notebookWorldClampRef={notebookWorldClampRef}
       historyList={drawing.historyList}
       historyIndex={drawing.historyIndex}
       jumpToHistoryIndex={drawing.jumpToHistoryIndex}

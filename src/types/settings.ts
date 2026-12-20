@@ -339,6 +339,12 @@ export interface AppSettings {
    *  pinch/zoom continues working). When undefined, defaults to `true` in
    *  notebook mode and `false` in canvas mode. */
   touchPanOnly?: boolean;
+  /** Continuous Scroll view mode (Phase 1): notebook pages are laid out in
+   *  one World Space frame — panning is unclamped across the full multi-page
+   *  bounds and neighbor pages render around the active page. When undefined,
+   *  defaults to `true` for notebook documents and `false` for single-page
+   *  canvases (legacy Single-Page mode). */
+  continuousScroll?: boolean;
   useNativeRustAcceleration: boolean;
   preview3DMaxResolution: Preview3DMaxResolution;
   preview3DAntialias: boolean;
@@ -718,6 +724,8 @@ export function loadAppSettings(): AppSettings {
           : DEFAULT_APP_SETTINGS.stylusOnlyDrawing;
       const validTouchPanOnly: boolean | undefined =
         typeof parsed.touchPanOnly === 'boolean' ? parsed.touchPanOnly : undefined;
+      const validContinuousScroll: boolean | undefined =
+        typeof parsed.continuousScroll === 'boolean' ? parsed.continuousScroll : undefined;
       // 'webgl2' is a legacy WebGL-renderer value; the DX12 engine treats it exactly like 'auto'.
       const validRenderBackend: RenderBackend = ['auto', 'canvas2d'].includes(
         parsed.renderBackend
@@ -896,6 +904,7 @@ export function loadAppSettings(): AppSettings {
         cpuWorkerThreads: validCpuWorkerThreads,
         stylusOnlyDrawing: validStylusOnlyDrawing,
         ...(validTouchPanOnly !== undefined ? { touchPanOnly: validTouchPanOnly } : {}),
+        ...(validContinuousScroll !== undefined ? { continuousScroll: validContinuousScroll } : {}),
         useNativeRustAcceleration: validUseNativeRustAcceleration,
         preview3DMaxResolution: validPreview3DMaxResolution,
         preview3DAntialias: validPreview3DAntialias,
@@ -1028,6 +1037,14 @@ export function resolveEffectiveTouchPanOnly(
   isNotebookMode: boolean
 ): boolean {
   return typeof touchPanOnly === 'boolean' ? touchPanOnly : isNotebookMode;
+}
+
+/** Continuous Scroll defaults to ON for notebook documents (Phase 1). */
+export function resolveEffectiveContinuousScroll(
+  continuousScroll: boolean | undefined,
+  isNotebookMode: boolean
+): boolean {
+  return typeof continuousScroll === 'boolean' ? continuousScroll : isNotebookMode;
 }
 
 export function saveAppSettings(settings: AppSettings): void {

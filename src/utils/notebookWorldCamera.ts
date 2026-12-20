@@ -1,0 +1,373 @@
+/**
+ * Continuous Scroll — Phase 1 (Commit C): World-Space camera mapping.
+ *
+ * Bridges the pure World Space layout ({@link ../notebookLayout}) and the
+ * engine camera model (`pan` = artboard center in viewport CSS px, `zoom` =
+ * doc→CSS scale, rotation around the artboard center — see
+ * `crates/ink-engine/src/camera.rs` / `canvasToScreen` in `canvasUtils.ts`).
+ *
+ * The ACTIVE page's World Space rect maps onto the artboard's doc space:
+ * a world point `w` is the active page's doc point `w - (pageX, pageY)`.
+ * Neighbor pages therefore sit at fixed World Space offsets from the camera
+ * anchor, and a seamless active-page handoff only has to re-express `pan`
+ * relative to the NEW page's World rect — the World Space view never moves.
+ *
+ * Pure module: no DOM, no React, no engine. Unit-tested in
+ * `src/utils/__tests__/notebookWorldCamera.test.ts`.
+ */
+
+import type { CanvasDimensions } from '../types/editor';
+import { canvasToScreen } from './canvasUtils';
+import type { PageWorldRect, WorldBounds, WorldPoint, WorldRect } from './notebookLayout';
+
+/**
+ * World-space clamp state consumed by `useCanvasNavigation`'s `clampPan`: when
+ * set (Continuous Scroll enabled + a notebook is active), pan is clamped
+ * against the multi-page World bounds instead of the single artboard. The
+ * bounds are absolute World Space; `activeRect` is the CURRENT active page's
+ * World rect (updated by the continuous-scroll hook BEFORE any handoff pan is
+ * applied, so the clamp always uses the page the camera is re-expressed around).
+ */
+export interface NotebookWorldClamp {
+  bounds: WorldBounds;
+  activeRect: PageWorldRect;
+}
+
+/** Structural subset of `CameraTransformState` (useCanvasNavigation). */
+export interface WorldCameraState {
+  pan: { x: number; y: number };
+  zoom: number;
+  /** Degrees, around the artboard (active page) center. */
+  rotation: number;
+  flipX?: boolean;
+  flipY?: boolean;
+}
+
+/** Default minimum visible strip (viewport CSS px) kept reachable — mirrors
+ *  `MIN_VISIBLE_CANVAS_MARGIN_PX` (useCanvasNavigation) / Rust
+ *  `MIN_VISIBLE_CANVAS_MARGIN_CSS`. */
+export const WORLD_MIN_VISIBLE_MARGIN_PX = 64;
+
+function activePageDims(rect: PageWorldRect): CanvasDimensions {
+  return { width: rect.width, height: rect.height };
+}
+
+/** World Space center of a page rect. */
+export function pageWorldCenter(rect: PageWorldRect): WorldPoint {
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+}
+
+/**
+ * Viewport CSS px position of a World Space point under `camera`, given the
+ * ACTIVE page's World rect (the artboard shows exactly that page).
+ */
+export function worldPointToScreen(
+  point: WorldPoint,
+  camera: WorldCameraState,
+  activePageRect: PageWorldRect
+): WorldPoint {
+  return canvasToScreen(
+    point.x - activePageRect.x,
+    point.y - activePageRect.y,
+    camera.pan,
+    camera.zoom,
+    camera.rotation,
+    activePageDims(activePageRect),
+    camera.flipX ?? false,
+    camera.flipY ?? false
+  );
+}
+
+/**
+ * World Space point under viewport CSS px `(screen.x, screen.y)` — the
+ * inverse of {@link worldPointToScreen}. Viewport-local math mirroring
+ * `viewport_css_to_doc` in `crates/ink-engine/src/camera.rs` (the DOM/client
+ * `screenToCanvas` additionally folds in interface scale, which lives above
+ * this layer).
+ */
+export function screenToWorldPoint(
+  screen: WorldPoint,
+  camera: WorldCameraState,
+  activePageRect: PageWorldRect
+): WorldPoint {
+  const rx = screen.x - camera.pan.x;
+  const ry = screen.y - camera.pan.y;
+  const rad = ((Number.isFinite(camera.rotation) ? camera.rotation : 0) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const unrotX = rx * cos + ry * sin;
+  const unrotY = -rx * sin + ry * cos;
+  const fx = camera.flipX ? -1 : 1;
+  const fy = camera.flipY ? -1 : 1;
+  const zoom = Number.isFinite(camera.zoom) && camera.zoom > 0 ? camera.zoom : 1;
+  return {
+    x: activePageRect.x + activePageRect.width / 2 + (fx * unrotX) / zoom,
+    y: activePageRect.y + activePageRect.height / 2 + (fy * unrotY) / zoom,
+  };
+}
+
+/**
+ * The World Space point at the viewport center — the input for
+ * `resolveAnchorPage` hysteresis during pans.
+ */
+export function viewportCenterToWorld(
+  camera: WorldCameraState,
+  activePageRect: PageWorldRect,
+  viewportW: number,
+  viewportH: number
+): WorldPoint {
+  return screenToWorldPoint({ x: viewportW / 2, y: viewportH / 2 }, camera, activePageRect);
+}
+
+/**
+ * The viewport rectangle expressed as a World Space AABB (the four viewport
+ * corners mapped through the camera, min/max folded) — the input for
+ * `getVisiblePages` when building neighbor ghost slots. Correct under any
+ * rotation/flip/zoom (the AABB of the rotated viewport footprint).
+ */
+export function computeViewportWorldRect(
+  camera: WorldCameraState,
+  activePageRect: PageWorldRect,
+  viewportW: number,
+  viewportH: number
+): WorldRect {
+  const corners = [
+    screenToWorldPoint({ x: 0, y: 0 }, camera, activePageRect),
+    screenToWorldPoint({ x: viewportW, y: 0 }, camera, activePageRect),
+    screenToWorldPoint({ x: 0, y: viewportH }, camera, activePageRect),
+    screenToWorldPoint({ x: viewportW, y: viewportH }, camera, activePageRect),
+  ];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const c of corners) {
+    if (!Number.isFinite(c.x) || !Number.isFinite(c.y)) continue;
+    minX = Math.min(minX, c.x);
+    minY = Math.min(minY, c.y);
+    maxX = Math.max(maxX, c.x);
+    maxY = Math.max(maxY, c.y);
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    // Degenerate camera (NaN/Inf pan): fall back to the viewport centered on
+    // the active page — the same recovery state clampPanToWorldBounds produces.
+    const center = pageWorldCenter(activePageRect);
+    return { x: center.x, y: center.y, width: 0, height: 0 };
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+/**
+ * The `pan` that centers the World Space point `target` in the viewport
+ * (used by NotebookPageNav page-number clicks to scroll the camera onto a
+ * page's World rect without touching zoom/rotation).
+ */
+export function panToCenterWorldPoint(
+  target: WorldPoint,
+  camera: WorldCameraState,
+  activePageRect: PageWorldRect,
+  viewportW: number,
+  viewportH: number
+): { x: number; y: number } {
+  const screen = worldPointToScreen(target, { ...camera, pan: { x: 0, y: 0 } }, activePageRect);
+  return { x: viewportW / 2 - screen.x, y: viewportH / 2 - screen.y };
+}
+
+/**
+ * Seamless active-page handoff — the exact `pan` for the NEW active page so the
+ * World Space view stays 0-px visually frozen.
+ *
+ * `pan` positions the ACTIVE page's World center on screen. Switching the active
+ * page from `oldRect` to `newRect` re-expresses every projection around the new
+ * page's center, so the pan must compensate by the screen-space offset between
+ * the two pages' World centers under the current rotation/zoom/flip:
+ *
+ *   pan_new = pan_old + zoom · R(rotation) · flip · (newCenter − oldCenter)
+ *
+ * Pure: `worldPointToScreen(newCenter, pan=0, oldRect)` IS that offset, so the
+ * identity `worldPointToScreen(p, camera_old, oldRect) === worldPointToScreen(p,
+ * camera_new, newRect)` holds for every World point `p` (0-px visual jump).
+ */
+export function handoffPanCompensation(
+  oldRect: PageWorldRect,
+  newRect: PageWorldRect,
+  camera: WorldCameraState
+): { x: number; y: number } {
+  const newCenter = pageWorldCenter(newRect);
+  const offset = worldPointToScreen(newCenter, { ...camera, pan: { x: 0, y: 0 } }, oldRect);
+  return { x: camera.pan.x + offset.x, y: camera.pan.y + offset.y };
+}
+
+/** World bounds re-expressed relative to the active page's World rect. */
+export function toActiveRelativeBounds(
+  bounds: WorldBounds,
+  activeRect: PageWorldRect
+): { x: number; y: number; width: number; height: number } {
+  return {
+    x: bounds.x - activeRect.x,
+    y: bounds.y - activeRect.y,
+    width: bounds.width,
+    height: bounds.height,
+  };
+}
+
+/** One page rect re-expressed relative to the active page's World rect
+ *  (`[x, y, w, h]` — the shape the engine bridge expects). */
+export function toActiveRelativeTuple(rect: PageWorldRect, activeRect: PageWorldRect): [number, number, number, number] {
+  return [rect.x - activeRect.x, rect.y - activeRect.y, rect.width, rect.height];
+}
+
+/** The engine `setWorldLayout` payload: World bounds + active rect, both
+ *  active-page-relative (the active page sits at `[0, 0, w, h]` — the engine's
+ *  doc space). */
+export function buildEngineWorldLayout(
+  bounds: WorldBounds,
+  activeRect: PageWorldRect
+): { bounds: [number, number, number, number]; activeRect: [number, number, number, number] } {
+  const rel = toActiveRelativeBounds(bounds, activeRect);
+  return {
+    bounds: [rel.x, rel.y, rel.width, rel.height],
+    activeRect: [0, 0, activeRect.width, activeRect.height],
+  };
+}
+
+/** One engine neighbor ghost slot (matches `NeighborGhostSlot` in
+ *  `wasmEngineClient.ts`; `worldRect` is active-page-relative). */
+export interface EngineNeighborSlot {
+  pageId: string;
+  worldRect: [number, number, number, number];
+  /** Straight RGBA paper backdrop (0..1). */
+  backdrop: [number, number, number, number];
+  opacity: number;
+}
+
+/**
+ * Builds the engine neighbor ghost slot list for the visible neighbor pages
+ * (the active page itself is never a slot), at exact active-page-relative
+ * World Space offsets.
+ */
+export function buildEngineNeighborSlots(
+  visiblePages: ReadonlyArray<PageWorldRect>,
+  activeRect: PageWorldRect,
+  backdropOf: (pageId: string) => [number, number, number, number],
+  opacity = 1
+): EngineNeighborSlot[] {
+  const safeOpacity = Number.isFinite(opacity) && opacity >= 0 ? Math.min(1, opacity) : 1;
+  // RGBA components live in 0..1: clamp finite values, default non-finite ones to white.
+  const component = (v: number): number =>
+    Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 1;
+  const slots: EngineNeighborSlot[] = [];
+  for (const rect of visiblePages) {
+    if (rect.pageId === activeRect.pageId) continue;
+    const backdrop = backdropOf(rect.pageId);
+    slots.push({
+      pageId: rect.pageId,
+      worldRect: toActiveRelativeTuple(rect, activeRect),
+      backdrop: [
+        component(backdrop[0]),
+        component(backdrop[1]),
+        component(backdrop[2]),
+        component(backdrop[3]),
+      ],
+      opacity: safeOpacity,
+    });
+  }
+  return slots;
+}
+
+/**
+ * Continuous-Scroll pan clamp: keeps at least `minVisibleMarginPx` of the
+ * laid-out multi-page World Space bounds reachable inside the viewport —
+ * the world-bounds generalization of `clampPanToViewport` (single artboard).
+ *
+ * `pan` positions the ACTIVE page's center; the World bounds' center sits at
+ * an extra screen-space offset `R(rot)·(zoom·(worldCenter - activeCenter))`,
+ * which is folded into the clamp range. Non-finite pan recovers by centering
+ * the World bounds; invalid bounds/viewport sanitize only (same contract as
+ * `clampPanToViewport`).
+ */
+export function clampPanToWorldBounds(
+  pan: { x: number; y: number },
+  zoom: number,
+  rotationDeg: number,
+  worldBounds: WorldBounds,
+  activePageRect: PageWorldRect,
+  viewportW: number,
+  viewportH: number,
+  minVisibleMarginPx: number = WORLD_MIN_VISIBLE_MARGIN_PX
+): { x: number; y: number } {
+  const hasViewport =
+    Number.isFinite(viewportW) &&
+    Number.isFinite(viewportH) &&
+    viewportW > 0 &&
+    viewportH > 0;
+
+  const boundsOk =
+    Number.isFinite(worldBounds?.width) &&
+    Number.isFinite(worldBounds?.height) &&
+    worldBounds.width > 0 &&
+    worldBounds.height > 0;
+  if (!hasViewport || !boundsOk) {
+    // Same contract as `clampPanToViewport`: sanitize non-finite values
+    // without constraining coordinates.
+    const fallbackX = hasViewport ? viewportW * 0.5 : 0;
+    const fallbackY = hasViewport ? viewportH * 0.5 : 0;
+    return {
+      x: Number.isFinite(pan?.x) ? pan.x : fallbackX,
+      y: Number.isFinite(pan?.y) ? pan.y : fallbackY,
+    };
+  }
+
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1.0;
+  const safeRot = Number.isFinite(rotationDeg) ? rotationDeg : 0;
+  const rad = (safeRot * Math.PI) / 180;
+  const absCos = Math.abs(Math.cos(rad));
+  const absSin = Math.abs(Math.sin(rad));
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  // Screen-space offset of the World bounds' center relative to `pan`.
+  const aCenter = pageWorldCenter(activePageRect);
+  const wCenter = {
+    x: worldBounds.x + worldBounds.width / 2,
+    y: worldBounds.y + worldBounds.height / 2,
+  };
+  const ox = (wCenter.x - aCenter.x) * safeZoom;
+  const oy = (wCenter.y - aCenter.y) * safeZoom;
+  const offX = ox * cos - oy * sin;
+  const offY = ox * sin + oy * cos;
+
+  // Rotated AABB half-extents of the World bounds.
+  const halfW = (worldBounds.width * absCos + worldBounds.height * absSin) * 0.5 * safeZoom;
+  const halfH = (worldBounds.width * absSin + worldBounds.height * absCos) * 0.5 * safeZoom;
+
+  const margin =
+    Number.isFinite(minVisibleMarginPx) && minVisibleMarginPx > 0
+      ? minVisibleMarginPx
+      : WORLD_MIN_VISIBLE_MARGIN_PX;
+  const minVisX = Math.min(margin, halfW * 2, viewportW * 0.5);
+  const minVisY = Math.min(margin, halfH * 2, viewportH * 0.5);
+
+  // World bounds' screen center = pan + off; clamp it so ≥ minVis stays inside.
+  const minPanX = minVisX - halfW - offX;
+  const maxPanX = viewportW - minVisX + halfW - offX;
+  const minPanY = minVisY - halfH - offY;
+  const maxPanY = viewportH - minVisY + halfH - offY;
+
+  // Non-finite pan recovers by centering the World bounds in the viewport
+  // (the world-bounds analogue of the single-page viewport-center fallback).
+  const recoverX = viewportW * 0.5 - offX;
+  const recoverY = viewportH * 0.5 - offY;
+  const safeX = Number.isFinite(pan?.x) ? pan.x : recoverX;
+  const safeY = Number.isFinite(pan?.y) ? pan.y : recoverY;
+
+  const loX = Math.min(minPanX, maxPanX);
+  const hiX = Math.max(minPanX, maxPanX);
+  const loY = Math.min(minPanY, maxPanY);
+  const hiY = Math.max(minPanY, maxPanY);
+
+  return {
+    x: Math.min(hiX, Math.max(loX, safeX)),
+    y: Math.min(hiY, Math.max(loY, safeY)),
+  };
+}

@@ -7,6 +7,7 @@ import {
   resolveHeldKeyModifierAction,
 } from '../utils/shortcutManager';
 import { dispatchActionToast } from '../utils/nativeEngineBridge';
+import { clampPanToWorldBounds, type NotebookWorldClamp } from '../utils/notebookWorldCamera';
 import { t } from '../i18n';
 import { isWorkspaceInteractionActive } from '../utils/workspacePointerGuard';
 import { recoveryService } from '../services/recoveryService';
@@ -59,6 +60,8 @@ export interface CanvasNavigationHandle {
   rotateBy?: (deltaDeg: number) => void;
   commitCameraState?: () => void;
   cancelActiveNavDrag?: () => void;
+  /** Current canvas viewport size in CSS px (0x0 before first measurement). */
+  getViewportSize?: () => { width: number; height: number };
 }
 
 export const ZOOM_PRESETS = [
@@ -1106,6 +1109,14 @@ interface UseCanvasNavigationProps {
   appView?: 'home' | 'workspace';
   onUndo?: () => void;
   onRedo?: () => void;
+  /**
+   * Continuous Scroll — shared World-space clamp state. When `.current` is
+   * set (notebook + Continuous Scroll enabled), clampPan validates against
+   * the multi-page World bounds instead of the single artboard. AppShell's
+   * useNotebookContinuousScroll writes it; single-page mode leaves it null
+   * (zero overhead, identical clamping behavior).
+   */
+  worldClampRef?: React.MutableRefObject<NotebookWorldClamp | null>;
 }
 
 export function useCanvasNavigation({
@@ -1114,6 +1125,7 @@ export function useCanvasNavigation({
   appView = 'workspace',
   onUndo,
   onRedo,
+  worldClampRef,
 }: UseCanvasNavigationProps = {}) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const onUndoRef = useRef(onUndo);
@@ -1368,6 +1380,20 @@ export function useCanvasNavigation({
       const vp = viewportRef.current;
       const vw = vp?.clientWidth ?? 0;
       const vh = vp?.clientHeight ?? 0;
+      // Continuous Scroll — World-bounds clamping when a notebook layout is
+      // active; otherwise the original single-artboard clamp (unchanged).
+      const worldClamp = worldClampRef?.current;
+      if (worldClamp) {
+        return clampPanToWorldBounds(
+          nextPan,
+          targetZoom,
+          targetRotation,
+          worldClamp.bounds,
+          worldClamp.activeRect,
+          vw,
+          vh
+        );
+      }
       return clampPanToViewport(
         nextPan,
         targetZoom,
@@ -1377,7 +1403,7 @@ export function useCanvasNavigation({
         vh
       );
     },
-    []
+    [worldClampRef]
   );
 
   const setZoom = useCallback(
@@ -3027,6 +3053,11 @@ export function useCanvasNavigation({
     return () => window.removeEventListener('auxclick', handleAuxClick);
   }, []);
 
+  const getViewportSize = useCallback((): { width: number; height: number } => {
+    const vp = viewportRef.current;
+    return { width: vp?.clientWidth ?? 0, height: vp?.clientHeight ?? 0 };
+  }, []);
+
   const navigation = useMemo<CanvasNavigationHandle>(
     () => ({
       zoomRef,
@@ -3042,6 +3073,7 @@ export function useCanvasNavigation({
       rotateBy,
       commitCameraState: commitNavStateImmediate,
       cancelActiveNavDrag,
+      getViewportSize,
     }),
     [
       getCameraState,
@@ -3052,6 +3084,7 @@ export function useCanvasNavigation({
       rotateBy,
       commitNavStateImmediate,
       cancelActiveNavDrag,
+      getViewportSize,
     ]
   );
 

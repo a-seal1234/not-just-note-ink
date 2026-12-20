@@ -91,6 +91,9 @@ export function useNotebookPageSwitch(ctx: LayerManagerContext): void {
         }
 
         lastProcessedRef.current = { docId, index: target };
+        // Continuous Scroll — the engine Document was just REPLACED (display-only
+        // neighbor ghost slots/textures wiped); signal re-push consumers.
+        documentStoreActions.bumpNotebookSwitchEpoch();
         // Apply to layer-tree + store state.
         if (result.layers.length > 0) {
           layersRef.current = result.layers;

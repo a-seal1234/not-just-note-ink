@@ -33,6 +33,9 @@ interface TouchSettingsTabProps {
   onChange: (next: TouchGestureSettings) => void;
   touchPanOnly?: boolean;
   onTouchPanOnlyChange?: (next: boolean) => void;
+  /** Continuous Scroll — tri-state (undefined = default ON for notebooks). */
+  continuousScroll?: boolean;
+  onContinuousScrollChange?: (next: boolean) => void;
   onOpenModifierKeys: () => void;
   onShowToast: (message: string) => void;
 }
@@ -166,6 +169,8 @@ export const TouchSettingsTab: React.FC<TouchSettingsTabProps> = ({
   onChange,
   touchPanOnly,
   onTouchPanOnlyChange,
+  continuousScroll,
+  onContinuousScrollChange,
   onOpenModifierKeys,
   onShowToast,
 }) => {
@@ -257,6 +262,24 @@ export const TouchSettingsTab: React.FC<TouchSettingsTabProps> = ({
               </div>
               <div className="text-[10px] text-ui-muted">
                 {t('Single-finger touch pans/scrolls the canvas instead of drawing. Pen and mouse continue drawing normally.')}
+              </div>
+            </div>
+          </label>
+        )}
+
+        {/* Continuous Scroll (notebook multi-page world space) */}
+        {onContinuousScrollChange && (
+          <label className="flex items-center gap-2.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              data-testid="continuous-scroll-toggle"
+              checked={Boolean(continuousScroll)}
+              onChange={(e) => onContinuousScrollChange(e.target.checked)}
+            />
+            <div>
+              <div className="text-xs text-ui-primary font-medium">{t('Continuous Scroll')}</div>
+              <div className="text-[10px] text-ui-muted">
+                {t('Scroll seamlessly across notebook pages in one world space. Defaults to on for notebooks; single-page canvases are unaffected.')}
               </div>
             </div>
           </label>

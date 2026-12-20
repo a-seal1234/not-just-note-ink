@@ -46,6 +46,11 @@ export interface CanvasAreaProps {
   flipX?: boolean;
   flipY?: boolean;
   navigation?: CanvasNavigationHandle;
+  /**
+   * Continuous Scroll — pointerdown interception for seamless neighbor-page
+   * activation (pen/mouse). Returns true when consumed (handoff started).
+   */
+  onNeighborPointerDown?: (clientX: number, clientY: number) => boolean;
   isSpaceDown: boolean;
   isShiftDown: boolean;
   heldModifierAction?: ModifierAction;

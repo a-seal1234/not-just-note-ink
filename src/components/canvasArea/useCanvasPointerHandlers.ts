@@ -212,6 +212,12 @@ export interface UseCanvasPointerHandlersParams {
   retouchSettings?: RetouchSettings;
   tool: ToolType;
   navigation?: CanvasNavigationHandle;
+  /**
+   * Continuous Scroll — pen/mouse pointerdown interception for seamless
+   * neighbor-page activation. Return true to consume the event (a handoff
+   * started; the caller preventDefault/stopPropagation and skips drawing).
+   */
+  onNeighborPointerDown?: (clientX: number, clientY: number) => boolean;
   pan: { x: number; y: number };
   zoom: number;
   rotation: number;
@@ -251,6 +257,7 @@ export function useCanvasPointerHandlers({
   retouchSettings,
   tool,
   navigation,
+  onNeighborPointerDown,
   pan,
   zoom,
   rotation,
@@ -1676,6 +1683,21 @@ export function useCanvasPointerHandlers({
 
     if (useUiStore.getState().isResizeCanvasModalOpen) {
       if (e.pointerType === 'pen') ignoredPenPointerIdsRef.current.add(e.pointerId);
+      return;
+    }
+
+    // Continuous Scroll — pen/mouse pointerdown landing inside a visible
+    // neighbor page seamlessly activates that page (0-px frozen viewport)
+    // BEFORE any drawing state is set; the event is consumed so the tap
+    // never starts a stroke on the outgoing page.
+    if (
+      onNeighborPointerDown &&
+      (e.pointerType === 'pen' || e.pointerType === 'mouse') &&
+      e.button === 0 &&
+      onNeighborPointerDown(e.clientX, e.clientY)
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
       return;
     }
 

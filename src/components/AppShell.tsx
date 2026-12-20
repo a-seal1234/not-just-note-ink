@@ -39,10 +39,13 @@ import { RecentDocument } from '../utils/recentDocumentsManager';
 import {
   ModifierAction,
   ResizeCanvasOptions,
+  resolveEffectiveContinuousScroll,
   resolveEffectiveTouchPanOnly,
 } from '../types/settings';
 import { applyAppearanceTokens } from '../utils/themeEngine';
 import { CanvasNavigationHandle } from '../hooks/useCanvasNavigation';
+import { useNotebookContinuousScroll } from '../hooks/useNotebookContinuousScroll';
+import type { NotebookWorldClamp } from '../utils/notebookWorldCamera';
 import {
   TextPlacementSession,
   TextDragPreview,
@@ -160,6 +163,12 @@ AppearanceRootSync.displayName = 'AppearanceRootSync';
 interface CanvasAreaContainerProps {
   viewportRef: React.RefObject<HTMLDivElement | null>;
   onViewportReady: (viewport: HTMLDivElement) => void;
+  /**
+   * Continuous Scroll — pointerdown interception for seamless neighbor-page
+   * activation. Returns true when the event was consumed (a handoff started);
+   * the caller should then preventDefault/stopPropagation.
+   */
+  onNeighborPointerDown?: (clientX: number, clientY: number) => boolean;
   zoom: number;
   pan: { x: number; y: number };
   rotation: number;
@@ -340,6 +349,7 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
     <CanvasArea
       viewportRef={props.viewportRef}
       onViewportReady={props.onViewportReady}
+      onNeighborPointerDown={props.onNeighborPointerDown}
       dimensions={dimensions}
       brushSettings={brushSettings}
       onUpdateBrushSettings={toolStoreActions.updateBrushSettings}
@@ -564,6 +574,13 @@ export interface AppShellProps {
   showToast: (msg: string) => void;
   // Canvas & Drawing props
   canvasProps: CanvasAreaContainerProps;
+  /**
+   * Continuous Scroll — shared World-space clamp ref (created in App.tsx,
+   * read by useCanvasNavigation's clampPan, written by AppShell's
+   * useNotebookContinuousScroll). Optional: without it the hook falls back
+   * to an internal ref (World clamping then only affects this subtree).
+   */
+  notebookWorldClampRef?: React.MutableRefObject<NotebookWorldClamp | null>;
   // RightSidebar props
   historyList: HistoryItemMeta[];
   historyIndex: number;
@@ -682,6 +699,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     handleCreateNewCanvas,
     showToast,
     canvasProps,
+    notebookWorldClampRef,
     historyList,
     historyIndex,
     jumpToHistoryIndex,
@@ -785,6 +803,8 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     const hideHeaderNow = isFocusModeActive && hideHeaderInFocus;
     const stylusOnlyDrawing = useUiStore((s) => s.appSettings.stylusOnlyDrawing);
     const touchPanOnlySetting = useUiStore((s) => s.appSettings.touchPanOnly);
+    // Continuous Scroll — tri-state setting (undefined ⇒ default ON for notebooks).
+    const continuousScrollSetting = useUiStore((s) => s.appSettings.continuousScroll);
 
     useEffect(() => {
       void applyInterfaceScale(interfaceScale);
@@ -1038,6 +1058,22 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
       },
       [activeDocument]
     );
+
+    // Continuous Scroll — World-Space notebook orchestration: layout, anchor
+    // tracking, engine ghost-slot pushes, seamless handoff, nav jump. The
+    // clamp ref is shared with useCanvasNavigation (App.tsx) so panning flows
+    // across all pages; single-page mode leaves it null (zero overhead).
+    const internalWorldClampRef = useRef<NotebookWorldClamp | null>(null);
+    const worldClampRef = notebookWorldClampRef ?? internalWorldClampRef;
+    const continuousScroll = useNotebookContinuousScroll({
+      notebook: activeNotebook,
+      navigation: canvasProps.navigation,
+      docId: activeDocument?.id ?? null,
+      viewportRef: canvasProps.viewportRef,
+      enabled: resolveEffectiveContinuousScroll(continuousScrollSetting, activeNotebook != null),
+      worldClampRef,
+      onSelectPage: handleSelectNotebookPage,
+    });
 
     const handleNoteinkUpgradeAccept = useCallback(() => {
       const doc = activeDocument;
@@ -1646,7 +1682,17 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
                         activeNotebook != null ||
                         (activeDocument?.notebook?.pages.length ?? 0) > 1
                       }
-                      onSelectPage={handleSelectNotebookPage}
+                      // Continuous Scroll — the indicator follows the ANCHOR page
+                      // (hysteresis-resolved during pans); clicks pan the camera
+                      // to the target page's World rect instead of resetting it.
+                      anchorPageIndex={
+                        continuousScroll.enabled ? continuousScroll.anchorPageIndex : null
+                      }
+                      onSelectPage={
+                        continuousScroll.enabled
+                          ? continuousScroll.jumpToPage
+                          : handleSelectNotebookPage
+                      }
                       onAddPage={handleAddNotebookPage}
                       onExportPdf={canExportHybridPdf ? handleExportHybridPdf : undefined}
                       badge={<NotebookSourceBadge notebook={activeNotebook} />}
@@ -1683,6 +1729,13 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
               >
                 <CanvasAreaContainer
                   {...canvasProps}
+                  // Continuous Scroll — pen/mouse pointerdown on a visible
+                  // neighbor page seamlessly activates it (0-px frozen view).
+                  onNeighborPointerDown={
+                    continuousScroll.enabled
+                      ? continuousScroll.handleNeighborPointerDown
+                      : undefined
+                  }
                   pdfTextSelectMode={pdfTextSelectMode}
                   commandHandlers={commandHandlers}
                   onResetZoom={resetZoomAndCenter}

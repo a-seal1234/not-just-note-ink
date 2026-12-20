@@ -112,6 +112,8 @@ import {
 import { getRememberedSaveDir, rememberSaveDir } from '../utils/fileSaveDialog';
 import {
   addNativeLayer,
+  clearNativeNeighborPageSlots,
+  clearNativeWorldLayout,
   closeNativeDocument,
   flushNativeGpuPool,
   fromNativeLayerNodeMeta,
@@ -1739,6 +1741,14 @@ export function useDocumentLifecycle({
   const closeDocumentImmediate = useCallback(
     (id: string) => {
       const storeState = useDocumentStore.getState();
+      // Continuous Scroll — EngineCore's world layout is engine-global: when
+      // closing a notebook document, clear the world clamp and ghost slots
+      // immediately so stale bounds never constrain the next document.
+      const closingDoc = storeState.documents.find((d) => d.id === id);
+      if (closingDoc?.notebook) {
+        void clearNativeWorldLayout().catch(() => {});
+        void clearNativeNeighborPageSlots(id).catch(() => {});
+      }
       const curActiveId = storeState.activeDocumentId;
       if (id === curActiveId && useUiStore.getState().isResizeCanvasModalOpen) {
         uiStoreActions.setResizeCanvasModalOpen(false);
