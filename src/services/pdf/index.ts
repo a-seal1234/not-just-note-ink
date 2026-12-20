@@ -18,6 +18,19 @@ export {
   resolveEffectiveCropRect,
   type OverlayTextSpanRect,
 } from './pdfCoordinates';
+export {
+  PDF_LOD_DEBOUNCE_MS,
+  PDF_LOD_MARGIN_FRACTION,
+  PDF_LOD_THRESHOLD_RATIO,
+  PdfLodController,
+  computeLodPlan,
+  computeVisibleDocRect,
+  viewportCssToDoc,
+  type PdfLodBaseInfo,
+  type PdfLodCameraView,
+  type PdfLodControllerOptions,
+  type PdfLodPlan,
+} from './pdfLodController';
 export type {
   PdfRect,
   PdfRenderBackend,

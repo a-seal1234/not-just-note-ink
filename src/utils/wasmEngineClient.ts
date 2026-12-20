@@ -33,6 +33,24 @@ export interface InkWasmModule {
     strokeId: string | null,
     bytes: Uint8Array,
   ): unknown;
+  /** Zero-copy decoupled `PdfLinked` quad upload (PR 6). */
+  set_layer_quad(
+    docId: string,
+    layerId: string,
+    slot: string,
+    rectX: number,
+    rectY: number,
+    rectW: number,
+    rectH: number,
+    width: number,
+    height: number,
+    bytes: Uint8Array,
+  ): unknown;
+  clear_layer_quad(
+    docId: string,
+    layerId: string,
+    slot: string | null,
+  ): unknown;
   /**
    * TASK-210 — serialize an open document to `.ink` v2 ZIP bytes. Synchronous
    * wasm-bindgen call returning a fresh Uint8Array (Vec<u8> conversion).
@@ -225,6 +243,55 @@ export async function webIngestDirtyRect(params: {
     params.strokeId ?? null,
     params.bytes,
   );
+}
+
+/**
+ * Decoupled `PdfLinked` GPU quad upload (PR 6): borrows `Uint8Array` as `&[u8]`
+ * and stores it in the layer's transient `base` or `lod` slot (never `SparseLayerGrid`).
+ */
+export async function webSetLayerQuad(params: {
+  docId: string;
+  layerId: string;
+  slot: 'base' | 'lod';
+  docRect: [number, number, number, number];
+  width: number;
+  height: number;
+  bytes: Uint8Array;
+}): Promise<unknown> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (set_layer_quad)');
+  }
+  const [rx, ry, rw, rh] = params.docRect;
+  return mod.set_layer_quad(
+    params.docId,
+    params.layerId,
+    params.slot,
+    rx,
+    ry,
+    rw,
+    rh,
+    Math.max(1, Math.round(params.width)),
+    Math.max(1, Math.round(params.height)),
+    params.bytes,
+  );
+}
+
+/** Clear one slot (`'base' | 'lod'`) or both slots (`null`/`undefined`) of a layer's quad. */
+export async function webClearLayerQuad(params: {
+  docId: string;
+  layerId: string;
+  slot?: 'base' | 'lod' | null;
+}): Promise<unknown> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (clear_layer_quad)');
+  }
+  return mod.clear_layer_quad(params.docId, params.layerId, params.slot ?? null);
 }
 
 /** Packed finger-touch samples (same layout, backend 4). */

@@ -18,7 +18,12 @@ import type {
   PressureCurveSettings,
 } from '../types/settings';
 import { resolveDualBrushConfig } from './dualBrushConfig';
-import { webIngestDirtyRect, webOpenInkBytes } from './wasmEngineClient';
+import {
+  webClearLayerQuad,
+  webIngestDirtyRect,
+  webOpenInkBytes,
+  webSetLayerQuad,
+} from './wasmEngineClient';
 import {
   isEngineBackendActive,
   isWebEngineEnabled,
@@ -3090,6 +3095,42 @@ export async function ingestNativeDirtyRect(params: {
   return invoke<NativeDocumentMetaSnapshot>('native_engine_ingest_dirty_rect', payload, {
     headers,
   });
+}
+
+/**
+ * PR 6 — Upload a transient RGBA8 quad buffer (`base` or `lod`) for a decoupled
+ * `PdfLinked` layer. Bypasses `SparseLayerGrid` and the `Rgba16Float` tile pool.
+ */
+export async function setNativeLayerQuad(params: {
+  docId: string;
+  layerId: string;
+  slot: 'base' | 'lod';
+  docRect: [number, number, number, number];
+  width: number;
+  height: number;
+  bytes: Uint8Array;
+}): Promise<unknown> {
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (isWebEngineMode()) {
+    return webSetLayerQuad(params);
+  }
+  return null;
+}
+
+/**
+ * PR 6 — Clear one slot (`'base' | 'lod'`) or both slots (`null`/`undefined`) of a
+ * layer's transient `PdfLinked` quad storage.
+ */
+export async function clearNativeLayerQuad(params: {
+  docId: string;
+  layerId: string;
+  slot?: 'base' | 'lod' | null;
+}): Promise<unknown> {
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (isWebEngineMode()) {
+    return webClearLayerQuad(params);
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------

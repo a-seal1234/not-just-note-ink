@@ -15,6 +15,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { BlendMode, CanvasDimensions, LayerItem, PdfLinkedMeta } from '../types/editor';
 import { getPdfLinkedMeta, isPdfLinkedLayer } from '../types/editor';
 import {
+  PdfLodController,
   computePdfPageFitBox,
   formatPdfLayerCssTransform,
   getPdfRendererClient,
@@ -22,7 +23,7 @@ import {
   type PdfRendererClient,
   type PdfRenderedTile,
 } from '../services/pdf';
-import { uploadPdfTileToEngine, type PdfUploadRect } from '../services/pdf/pdfEngineUpload';
+import { uploadPdfBaseQuadToEngine } from '../services/pdf/pdfEngineUpload';
 import { formatArtboardTransform } from './canvasArea/types';
 
 export interface PdfLinkedOverlayProps {
@@ -43,6 +44,8 @@ export interface PdfLinkedOverlayProps {
    * ink paint behind the ink canvas while layers above ink paint in front.
    */
   placement?: 'all' | 'underlay' | 'overlay';
+  /** Optional viewport element ref for accurate physical-pixel LOD sizing. */
+  viewportRef?: React.RefObject<HTMLElement | null>;
   /** Called whenever a tile finishes rendering so sibling overlays learn page dimensions. */
   onPageSizeResolved?: (sourceId: string, pageIndex: number, size: { widthPt: number; heightPt: number }) => void;
 }
@@ -118,10 +121,16 @@ interface PdfLinkedTileCanvasProps {
   layer: LayerItem;
   meta: PdfLinkedMeta;
   dimensions: CanvasDimensions;
+  pan: { x: number; y: number };
+  zoom: number;
+  rotation: number;
+  flipX: boolean;
+  flipY: boolean;
   zoomTier: number;
   effectiveOpacity: number;
   client: PdfRendererClient;
   zIndex: number;
+  viewportRef?: React.RefObject<HTMLElement | null>;
   onPageSizeResolved?: (sourceId: string, pageIndex: number, size: { widthPt: number; heightPt: number }) => void;
 }
 
@@ -130,13 +139,20 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
   layer,
   meta,
   dimensions,
+  pan,
+  zoom,
+  rotation,
+  flipX,
+  flipY,
   zoomTier,
   effectiveOpacity,
   client,
   zIndex,
+  viewportRef,
   onPageSizeResolved,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lodControllerRef = useRef<PdfLodController | null>(null);
   const [tileMeta, setTileMeta] = useState<{
     pageWidthPt: number;
     pageHeightPt: number;
@@ -148,9 +164,6 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
   // non-intrusive error badge instead (pointer-events stay off — drawing is
   // never blocked by the badge).
   const [renderError, setRenderError] = useState<string | null>(null);
-  // TASK-214 follow-up (task 2): last engine-uploaded rect, so a dimension
-  // change (page switch) clears stale tiles before re-uploading.
-  const lastUploadRectRef = useRef<PdfUploadRect | null>(null);
 
   const renderBg = meta.renderBg === 'transparent' ? 'transparent' : 'opaque';
   const cropKey = meta.cropRect ? meta.cropRect.join(',') : 'full';
@@ -159,6 +172,56 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
   // the ink layers (no opaque DOM canvas over the WebGPU canvas). Cropped or
   // transformed snippet layers keep the legacy DOM canvas path.
   const engineEligible = !meta.cropRect && !meta.transform;
+  // PR 6: engine-eligible layers keep their `base` quad at ~108 DPI (zoomTier 1)
+  // while the debounced `PdfLodController` handles razor-sharp zoomed sub-rects.
+  const baseZoomTier = engineEligible ? 1 : zoomTier;
+
+  // Manage per-layer debounced LOD controller lifecycle.
+  useEffect(() => {
+    if (!engineEligible) return;
+    const ctrl = new PdfLodController({ client });
+    lodControllerRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (lodControllerRef.current === ctrl) {
+        lodControllerRef.current = null;
+      }
+    };
+  }, [client, engineEligible, docId, layer.id]);
+
+  // Feed camera changes into the debounced LOD controller.
+  useEffect(() => {
+    if (!engineEligible) return;
+    const ctrl = lodControllerRef.current;
+    if (!ctrl) return;
+    const vpEl = viewportRef?.current;
+    const vpW = vpEl?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : dimensions.width);
+    const vpH = vpEl?.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : dimensions.height);
+    const dpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
+      ? Math.max(1, window.devicePixelRatio)
+      : 1;
+    ctrl.updateView({
+      viewportWidth: vpW,
+      viewportHeight: vpH,
+      pan,
+      zoom,
+      rotation,
+      flipX,
+      flipY,
+      dpr,
+    });
+  }, [
+    engineEligible,
+    viewportRef,
+    dimensions.width,
+    dimensions.height,
+    pan.x,
+    pan.y,
+    zoom,
+    rotation,
+    flipX,
+    flipY,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -166,9 +229,14 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
       sourceId: meta.sourceId,
       pageIndex: meta.pageIndex,
       cropRect: meta.cropRect ? ([...meta.cropRect] as [number, number, number, number]) : null,
-      zoomTier,
+      zoomTier: baseZoomTier,
       renderBg,
     } as const;
+
+    // Clear stale LOD immediately when page/source changes on engine layers.
+    if (engineEligible) {
+      lodControllerRef.current?.clearNow();
+    }
 
     void client
       .renderTile(docId, req)
@@ -176,12 +244,10 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
         if (cancelled) return;
         setRenderError(null);
         if (engineEligible) {
-          // Engine upload path (TASK-214 task 2): resample the tile to the
-          // page rect and ingest it into the engine's PdfLinked layer. The
-          // DOM container stays transparent — the engine draws the PDF under
-          // the ink, so strokes are never occluded.
+          // PR 6: upload the low-res ~108 DPI render directly into the decoupled
+          // `base` GPU quad slot (no full-canvas resampling copy, stale `lod` cleared).
           try {
-            const result = await uploadPdfTileToEngine({
+            const result = await uploadPdfBaseQuadToEngine({
               docId,
               layerId: layer.id,
               tile,
@@ -191,23 +257,32 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
                 width: dimensions.width,
                 height: dimensions.height,
               },
-              previous: lastUploadRectRef.current,
+              clearStaleLod: true,
               isCancelled: () => cancelled,
             });
             if (cancelled) return;
             if (result.status === 'uploaded') {
-              lastUploadRectRef.current = result.rect;
+              lodControllerRef.current?.setBase({
+                docId,
+                layerId: layer.id,
+                sourceId: meta.sourceId,
+                pageIndex: meta.pageIndex,
+                renderBg,
+                docWidth: dimensions.width,
+                docHeight: dimensions.height,
+                pageWidthPt: tile.pageWidthPt,
+                pageHeightPt: tile.pageHeightPt,
+                baseWidth: tile.width,
+                baseHeight: tile.height,
+              });
             } else if (result.status === 'engine-inactive') {
-              // Bounded engine-ready wait expired — surface it; a later
-              // zoom-tier change (or remount) retries the upload.
               setRenderError('engine backend not ready — PDF upload deferred');
             }
-            // 'skipped-no-canvas' (jsdom tests): tile rendered, nothing to upload.
           } catch (err) {
             if (cancelled) return;
             const message = formatPdfTileErrorMessage(err);
             console.error(
-              `[PdfLinkedOverlay] engine upload failed (doc=${docId} layer=${layer.id} page=${meta.pageIndex} zoomTier=${zoomTier}):`,
+              `[PdfLinkedOverlay] engine base quad upload failed (doc=${docId} layer=${layer.id} page=${meta.pageIndex}):`,
               err
             );
             setRenderError(message);
@@ -239,11 +314,9 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
       })
       .catch((err) => {
         if (cancelled) return;
-        // TASK-214 follow-up: surface the failure loudly (structured console
-        // error) AND on-screen, instead of failing silently to a blank canvas.
         const message = formatPdfTileErrorMessage(err);
         console.error(
-          `[PdfLinkedOverlay] tile render failed (doc=${docId} source=${meta.sourceId} page=${meta.pageIndex} zoomTier=${zoomTier}):`,
+          `[PdfLinkedOverlay] tile render failed (doc=${docId} source=${meta.sourceId} page=${meta.pageIndex} zoomTier=${baseZoomTier}):`,
           err
         );
         setRenderError(message);
@@ -258,7 +331,7 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
     meta.sourceId,
     meta.pageIndex,
     cropKey,
-    zoomTier,
+    baseZoomTier,
     renderBg,
     engineEligible,
     layer.id,
@@ -334,6 +407,7 @@ export const PdfLinkedOverlay: React.FC<PdfLinkedOverlayProps> = ({
   getEffectiveOpacity = (l) => l.opacity,
   client,
   placement = 'all',
+  viewportRef,
   onPageSizeResolved,
 }) => {
   const visiblePdfLayers = useMemo(() => {
@@ -377,10 +451,16 @@ export const PdfLinkedOverlay: React.FC<PdfLinkedOverlayProps> = ({
             layer={layer}
             meta={meta}
             dimensions={dimensions}
+            pan={pan}
+            zoom={zoom}
+            rotation={rotation}
+            flipX={flipX}
+            flipY={flipY}
             zoomTier={zoomTier}
             effectiveOpacity={getEffectiveOpacity(layer)}
             client={resolvedClient}
             zIndex={index + 1}
+            viewportRef={viewportRef}
             onPageSizeResolved={onPageSizeResolved}
           />
         );

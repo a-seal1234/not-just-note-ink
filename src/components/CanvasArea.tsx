@@ -382,6 +382,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
           isLayerEffectivelyVisible={props.isLayerEffectivelyVisible}
           getEffectiveOpacity={props.getEffectiveOpacity}
           placement="underlay"
+          viewportRef={viewportRef}
           onPageSizeResolved={handlePdfPageSizeResolved}
         />
       )}
@@ -398,6 +399,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
           isLayerEffectivelyVisible={props.isLayerEffectivelyVisible}
           getEffectiveOpacity={props.getEffectiveOpacity}
           placement="overlay"
+          viewportRef={viewportRef}
           onPageSizeResolved={handlePdfPageSizeResolved}
         />
       )}

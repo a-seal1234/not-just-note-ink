@@ -1,24 +1,22 @@
 /**
- * TASK-214 follow-up (task 2) — engine PDF upload.
+ * PR 6 — Decoupled `PdfLinked` GPU quad upload helpers.
  *
- * Resamples a rendered PDF tile (RGBA from the lazy pdfium worker) to the
- * page's document-space rect and ingests it into the engine's `PdfLinked`
- * layer as transient render tiles. The engine compositor then draws the PDF
- * 1:1 full-bleed UNDER the ink layers — replacing the old opaque DOM
- * `<canvas>` overlay that floated above the WebGPU canvas and occluded
- * strokes (the solid-white box bug).
+ * Uploads rendered PDF RGBA8 buffers directly into the engine's transient
+ * per-layer quad slots (`base` full-page + `lod` viewport sub-rect), bypassing
+ * `SparseLayerGrid` and the `Rgba16Float` tile pool completely.
  *
- * Kept out of the React component so the geometry/serialization contract is
- * unit-testable with injected seams. Invariant 1 is untouched: this module
- * never touches `pdfium.wasm` or the PDF worker — it only consumes tiles the
- * worker already produced.
+ * - Base uploads never resample to full canvas dimensions (zero extra CPU copy,
+ *   bounded VRAM, fast page-1 load).
+ * - Page switches clear any stale `lod` slot before replacing `base`.
+ * - Invariant 1 is untouched: this module never imports `pdfium.wasm` or the
+ *   PDF worker.
  */
 
-import { clearNativeLayer, ingestNativeDirtyRect } from '../../utils/nativeEngineBridge';
+import { clearNativeLayerQuad, setNativeLayerQuad } from '../../utils/nativeEngineBridge';
 import { isEngineBackendActive } from '../../utils/engineTransport';
-import type { PdfRenderedTile } from './types';
+import type { PdfRenderedTile, PdfRenderedViewportRect } from './types';
 
-/** Document-space destination rect for an uploaded tile. */
+/** Document-space destination rect for an uploaded quad. */
 export interface PdfUploadRect {
   x: number;
   y: number;
@@ -26,55 +24,46 @@ export interface PdfUploadRect {
   height: number;
 }
 
-export interface UploadPdfTileParams {
-  docId: string;
-  layerId: string;
-  tile: PdfRenderedTile;
-  /** Document-space destination (full-page layers: [0, 0, pageWpx, pageHpx]). */
-  target: PdfUploadRect;
-  /** Last successfully uploaded rect for this layer (stale-clear decision). */
-  previous: PdfUploadRect | null;
-  /** Called after each await; when true the upload aborts (effect cleaned up). */
-  isCancelled?: () => boolean;
-  /**
-   * Test seam (repo convention: injected `client` in PdfLinkedOverlay):
-   * override the RGBA resampler. Defaults to the canvas-2D path.
-   */
-  resample?: (
-    tile: Pick<PdfRenderedTile, 'width' | 'height' | 'rgba'>,
-    width: number,
-    height: number
-  ) => Uint8Array | null;
+export interface UploadPdfQuadResult {
+  status: 'uploaded' | 'engine-inactive' | 'cancelled';
+  rect?: PdfUploadRect;
 }
 
-export type UploadPdfTileResult =
-  | { status: 'uploaded'; rect: PdfUploadRect }
-  /** No canvas/2D-context support (jsdom unit tests) — tile rendered, nothing to upload. */
-  | { status: 'skipped-no-canvas' }
-  /** Engine backend never came up within the bounded wait. */
-  | { status: 'engine-inactive' }
-  /** Effect was cleaned up mid-upload (zoom tier change / unmount). */
-  | { status: 'cancelled' };
+export interface UploadPdfBaseQuadParams {
+  docId: string;
+  layerId: string;
+  tile: Pick<PdfRenderedTile, 'width' | 'height' | 'rgba' | 'pageIndex'>;
+  /** Document-space destination (full-page layers: `[0, 0, docW, docH]`). */
+  target: PdfUploadRect;
+  /** Clear any stale `lod` slot before/with uploading the new base page. */
+  clearStaleLod?: boolean;
+  isCancelled?: () => boolean;
+}
+
+export interface UploadPdfLodQuadParams {
+  docId: string;
+  layerId: string;
+  rect: Pick<PdfRenderedViewportRect, 'width' | 'height' | 'rgba'>;
+  /** Exact document-space sub-rect covered by `rect` (`[x, y, w, h]`). */
+  docRect: [number, number, number, number];
+  isCancelled?: () => boolean;
+}
 
 /** Bounded engine-ready wait: 20 × 250 ms = 5 s (engine spawn is usually < 2 s). */
 const ENGINE_WAIT_MAX_MS = 5_000;
 const ENGINE_WAIT_STEP_MS = 250;
 
 /**
- * Serialize per-layer uploads so a zoom-tier re-upload can never interleave
- * with an older tile's ingest — the last writer wins deterministically.
+ * Serialize per-layer quad mutations so a page switch, LOD upload, and LOD
+ * clear can never interleave out of order.
  */
-const layerUploadChains = new Map<string, Promise<unknown>>();
+const layerQuadChains = new Map<string, Promise<unknown>>();
 
-export function uploadPdfTileToEngine(params: UploadPdfTileParams): Promise<UploadPdfTileResult> {
-  const prev = layerUploadChains.get(params.layerId) ?? Promise.resolve();
-  const next = prev.then(
-    () => runUpload(params),
-    () => runUpload(params)
-  );
-  // Keep the chain alive even on failure; the entry is replaced by each call.
-  layerUploadChains.set(
-    params.layerId,
+function enqueueLayerQuadOp<T>(layerId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = layerQuadChains.get(layerId) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  layerQuadChains.set(
+    layerId,
     next.then(
       () => undefined,
       () => undefined
@@ -83,62 +72,108 @@ export function uploadPdfTileToEngine(params: UploadPdfTileParams): Promise<Uplo
   return next;
 }
 
-async function runUpload(params: UploadPdfTileParams): Promise<UploadPdfTileResult> {
-  const { docId, layerId, tile, target, previous, isCancelled } = params;
-  const tx = Math.round(target.x);
-  const ty = Math.round(target.y);
-  const tw = Math.max(1, Math.round(target.width));
-  const th = Math.max(1, Math.round(target.height));
-
-  if (isCancelled?.()) return { status: 'cancelled' };
-
-  const bytes = (params.resample ?? resampleTileToRgba)(tile, tw, th);
-  if (!bytes) return { status: 'skipped-no-canvas' };
-
-  // Stale-clear: a previous upload at a different rect (canvas dimensions
-  // change / page switch) would leave orphan tiles behind — clear the layer
-  // first. Same-rect re-uploads (zoom tier change) simply overwrite.
-  if (
-    previous &&
-    (previous.x !== tx || previous.y !== ty || previous.width !== tw || previous.height !== th)
-  ) {
-    await clearNativeLayer(docId, layerId, false);
-    if (isCancelled?.()) return { status: 'cancelled' };
-  }
-
-  // Bounded wait for the engine backend — a tile can resolve before the wasm
-  // engine finishes spawning. Never blocks drawing: this runs off the pointer
-  // path and the retry loop is bounded.
+async function waitForEngineReady(isCancelled?: () => boolean): Promise<'ready' | 'inactive' | 'cancelled'> {
+  if (isCancelled?.()) return 'cancelled';
   let waited = 0;
   while (!isEngineBackendActive() && waited < ENGINE_WAIT_MAX_MS) {
     await new Promise((r) => setTimeout(r, ENGINE_WAIT_STEP_MS));
     waited += ENGINE_WAIT_STEP_MS;
-    if (isCancelled?.()) return { status: 'cancelled' };
+    if (isCancelled?.()) return 'cancelled';
   }
-  if (!isEngineBackendActive()) return { status: 'engine-inactive' };
+  return isEngineBackendActive() ? 'ready' : 'inactive';
+}
 
-  await ingestNativeDirtyRect({
-    docId,
-    layerId,
-    x: tx,
-    y: ty,
-    width: tw,
-    height: th,
-    bytes,
-    // PDF tiles are a transient render cache, not user history — undo must
-    // never step through PDF re-uploads.
-    recordHistory: false,
-    actionType: 'raster',
-    label: `PDF Page ${tile.pageIndex + 1}`,
+/** Upload a low-resolution full-page render into the layer's `base` quad slot. */
+export function uploadPdfBaseQuadToEngine(
+  params: UploadPdfBaseQuadParams
+): Promise<UploadPdfQuadResult> {
+  return enqueueLayerQuadOp(params.layerId, async () => {
+    const ready = await waitForEngineReady(params.isCancelled);
+    if (ready === 'cancelled') return { status: 'cancelled' };
+    if (ready === 'inactive') return { status: 'engine-inactive' };
+
+    if (params.clearStaleLod) {
+      await clearNativeLayerQuad({
+        docId: params.docId,
+        layerId: params.layerId,
+        slot: 'lod',
+      });
+      if (params.isCancelled?.()) return { status: 'cancelled' };
+    }
+
+    const docRect: [number, number, number, number] = [
+      params.target.x,
+      params.target.y,
+      Math.max(1, params.target.width),
+      Math.max(1, params.target.height),
+    ];
+    await setNativeLayerQuad({
+      docId: params.docId,
+      layerId: params.layerId,
+      slot: 'base',
+      docRect,
+      width: params.tile.width,
+      height: params.tile.height,
+      bytes: params.tile.rgba,
+    });
+
+    return {
+      status: 'uploaded',
+      rect: {
+        x: docRect[0],
+        y: docRect[1],
+        width: docRect[2],
+        height: docRect[3],
+      },
+    };
   });
+}
 
-  return { status: 'uploaded', rect: { x: tx, y: ty, width: tw, height: th } };
+/** Upload a high-resolution viewport sub-rect render into the layer's `lod` quad slot. */
+export function uploadPdfLodQuadToEngine(
+  params: UploadPdfLodQuadParams
+): Promise<UploadPdfQuadResult> {
+  return enqueueLayerQuadOp(params.layerId, async () => {
+    if (params.isCancelled?.()) return { status: 'cancelled' };
+    if (!isEngineBackendActive()) return { status: 'engine-inactive' };
+
+    await setNativeLayerQuad({
+      docId: params.docId,
+      layerId: params.layerId,
+      slot: 'lod',
+      docRect: params.docRect,
+      width: params.rect.width,
+      height: params.rect.height,
+      bytes: params.rect.rgba,
+    });
+
+    return {
+      status: 'uploaded',
+      rect: {
+        x: params.docRect[0],
+        y: params.docRect[1],
+        width: params.docRect[2],
+        height: params.docRect[3],
+      },
+    };
+  });
+}
+
+/** Clear one slot (`'base' | 'lod'`) or both slots (`null`/`undefined`) for a layer. */
+export function clearPdfQuadSlot(
+  docId: string,
+  layerId: string,
+  slot: 'base' | 'lod' | null = 'lod'
+): Promise<void> {
+  return enqueueLayerQuadOp(layerId, async () => {
+    if (!isEngineBackendActive()) return;
+    await clearNativeLayerQuad({ docId, layerId, slot });
+  });
 }
 
 /**
- * Resample a tile's tightly-packed RGBA bytes to (width, height) via canvas
- * 2D smooth scaling. Returns null when no canvas/2D context is available
- * (jsdom unit tests) — callers treat that as "nothing to upload".
+ * Resample a tile's tightly-packed RGBA bytes to `(width, height)` via canvas
+ * 2D smooth scaling (kept exported for legacy helpers & unit tests).
  */
 export function resampleTileToRgba(
   tile: Pick<PdfRenderedTile, 'width' | 'height' | 'rgba'>,
@@ -148,8 +183,6 @@ export function resampleTileToRgba(
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
 
-  // 1:1 (tier-1 render on a page-sized canvas): zero-copy pass-through before
-  // touching the DOM or allocating an offscreen <canvas>.
   if (tile.width === w && tile.height === h) {
     return tile.rgba;
   }
