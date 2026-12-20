@@ -289,6 +289,8 @@ export interface DockWorkspaceProps {
   // Auto Actions palette props
   autoActionProps?: AutoActionPanelProps;
   // Optional StatusBar pinned strictly below the Bottom Dock Zone
+  /** Optional chrome rendered immediately beneath the canvas stage (above Bottom Dock / Status Bar). */
+  bottomChrome?: React.ReactNode;
   statusBar?: React.ReactNode;
   // Center canvas area (DocumentTabBar + CanvasArea)
   children: React.ReactNode;
@@ -2659,6 +2661,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
   navigatorProps,
   studio3DProps,
   autoActionProps,
+  bottomChrome,
   statusBar,
   children,
 }) => {
@@ -3367,6 +3370,10 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
             onToggleTransparentColor={onToggleTransparentColor}
           />
         </div>
+
+        {/* Notebook / PDF bottom chrome sits beneath canvas-stage-region so overlays
+            (QuickBrushPanel, Focus button, HUD) and the native cutout box-shadow never overlap or clip it. */}
+        {bottomChrome}
 
         {/* Bottom Dock Zone (directly beneath canvas viewport, above StatusBar, hidden in Focus Mode) */}
         {!palettesHidden && layout.bottomDock && layout.bottomDock.cells.length > 0 && (

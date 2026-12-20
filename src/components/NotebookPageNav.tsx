@@ -83,7 +83,7 @@ export const NotebookPageNav: React.FC<NotebookPageNavProps> = ({
       data-testid="notebook-page-nav"
       data-page-count={pages.length}
       data-active-page={activeIndex}
-      className={`flex items-center gap-1.5 px-2 py-1.5 bg-ui-header border-t border-ui-subtle shrink-0 ${className}`}
+      className={`relative z-20 flex items-center gap-1.5 px-2 py-1.5 bg-ui-header border-t border-ui-subtle shrink-0 ${className}`}
       role="navigation"
       aria-label={t('Notebook pages')}
     >
