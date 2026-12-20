@@ -1,10 +1,11 @@
 /**
- * Continuous Scroll — Phase 1 fix: Canvas Navigator `[n-1, n, n+1]` strip mode.
+ * Continuous Scroll — Phase 1 fix + Phase 2A: Canvas Navigator strip mode.
  *
  * Static-markup smoke tests (repo convention: no jsdom): the Navigator panel
  * renders in both single-page mode (worldNav absent → behavior unchanged) and
- * World-Space strip mode (worldNav present → strip stage attribute set). The
- * strip composite itself is canvas-drawn; its geometry is covered by
+ * World-Space strip mode (worldNav present → strip stage attribute set), for
+ * every Phase 2A arrangement mode (linear / spread / grid / cross). The strip
+ * composite itself is canvas-drawn; its geometry is covered by
  * `src/utils/__tests__/notebookNavigator.test.ts`.
  */
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -118,5 +119,45 @@ describe('NavigatorPanel Continuous Scroll strip mode', () => {
       }),
     });
     expect(html).toContain('data-world-nav="true"');
+  });
+});
+
+describe('NavigatorPanel Continuous Scroll — Phase 2A arrangement modes', () => {
+  const PAGES = Array.from({ length: 12 }, (_, i) => ({ id: `p${i + 1}`, dimensions: A4 }));
+
+  function renderWithArrangement(
+    arrangement: 'linear' | 'spread' | 'grid' | 'cross',
+    anchorPageIndex: number
+  ): string {
+    const layout = computeNotebookWorldLayout(PAGES, { arrangement, centerSize: 3 });
+    const anchorRect = layout.rects[anchorPageIndex];
+    return render({
+      worldNav: {
+        layout,
+        activeRect: anchorRect,
+        anchorPageIndex,
+        activePageIndex: anchorPageIndex,
+        loadPagePreview: () => Promise.resolve(null),
+      },
+    });
+  }
+
+  it('renders the world-nav stage for every arrangement mode', () => {
+    for (const arrangement of ['linear', 'spread', 'grid', 'cross'] as const) {
+      const html = renderWithArrangement(arrangement, 4);
+      expect(html).toContain('data-world-nav="true"');
+      expect(html).toContain('data-testid="navigator-preview-stage"');
+    }
+  });
+
+  it('renders edge anchors in cross mode (first and last page)', () => {
+    expect(renderWithArrangement('cross', 0)).toContain('data-world-nav="true"');
+    expect(renderWithArrangement('cross', 11)).toContain('data-world-nav="true"');
+  });
+
+  it('renders grid mode at every anchor without crashing', () => {
+    for (let anchor = 0; anchor < 12; anchor++) {
+      expect(renderWithArrangement('grid', anchor)).toContain('data-world-nav="true"');
+    }
   });
 });

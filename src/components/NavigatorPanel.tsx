@@ -24,12 +24,13 @@ import {
 } from '../utils/nativeEngineBridge';
 import { recoveryService } from '../services/recoveryService';
 import { formatRotationDegrees } from '../utils/canvasUtils';
-import type { NotebookWorldLayout, PageWorldRect, WorldPoint } from '../utils/notebookLayout';
+import type { PageWorldRect, WorldPoint } from '../utils/notebookLayout';
+import type { NotebookSlotLayout } from '../utils/notebookContracts';
 import {
-  computeNavigatorStripWindow,
+  computeFocusWindowBounds,
+  computeFocusWindowSlots,
   computeStripMetrics,
   computeStripViewportQuad,
-  computeStripWorldBounds,
   stripPointToWorld,
   type StripMetrics,
 } from '../utils/notebookNavigator';
@@ -250,16 +251,20 @@ export function computeNavigatorSplitRatioFromClientX(
 }
 
 /**
- * Continuous Scroll — World-Space state for the Navigator's `[n-1, n, n+1]`
- * strip. When present (notebook + Continuous Scroll enabled), the Navigator
- * renders the 3-page local window centered on the ANCHOR page instead of the
- * single active artboard; the red viewport indicator slides across page
- * boundaries while panning. When absent, single-page behavior is unchanged.
+ * Continuous Scroll — World-Space state for the Navigator's anchor-centered
+ * focus window. When present (notebook + Continuous Scroll enabled), the
+ * Navigator renders the slots around the ANCHOR page (Phase 2A: any
+ * arrangement mode — `linear` + centerSize 3 is exactly the Phase 1
+ * `[n-1, n, n+1]` strip) instead of the single active artboard; the red
+ * viewport indicator slides across page boundaries while panning. When
+ * absent, single-page behavior is unchanged.
  */
 export interface NavigatorWorldNavState {
-  layout: NotebookWorldLayout;
+  /** Phase 2A slot-driven layout (superset of the Phase 1 world layout —
+   *  `rects`/`bounds` are present for every arrangement mode). */
+  layout: NotebookSlotLayout;
   activeRect: PageWorldRect;
-  /** Anchor page index (hysteresis-resolved during pans) the strip centers on. */
+  /** Anchor page index (hysteresis-resolved during pans) the window centers on. */
   anchorPageIndex: number;
   /** Active page index (subtle indicator distinguishing it from neighbors). */
   activePageIndex: number;
@@ -399,12 +404,12 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       computePreviewBoxMetrics(200, 120, dimensions)
     );
     if (worldNav && worldNav.layout.rects.length > 0) {
-      // Continuous Scroll — fit the [n-1, n, n+1] World-Space strip into the stage.
-      const stripWin = computeNavigatorStripWindow(
-        worldNav.anchorPageIndex,
-        worldNav.layout.rects.length
+      // Continuous Scroll — fit the anchor's focus window (slots around the
+      // anchor page, any arrangement mode) into the stage.
+      const stripBounds = computeFocusWindowBounds(
+        worldNav.layout,
+        worldNav.anchorPageIndex
       );
-      const stripBounds = computeStripWorldBounds(worldNav.layout, stripWin);
       metricsRef.current = computeStripMetrics(stageSize.width, stageSize.height, stripBounds);
     } else {
       metricsRef.current = computePreviewBoxMetrics(stageSize.width, stageSize.height, dimensions);
@@ -691,18 +696,18 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     // Set once `scheduleThrottledPreview` exists (it is declared after `renderPreviewNow`).
     const schedulePreviewRetryRef = useRef<((delayMs: number) => void) | null>(null);
 
-    // Continuous Scroll — [n-1, n, n+1] strip composite: draws the window's pages
-    // (thumbnails when loaded, paper backdrop otherwise) at their World-Space
-    // positions into the color buffer, then presents through the usual
-    // Color/Split/B/W path. Active page gets a subtle accent ring.
+    // Continuous Scroll — focus-window composite: draws the slots around the
+    // anchor page (thumbnails when loaded, paper backdrop otherwise) at their
+    // World-Space positions into the color buffer, then presents through the
+    // usual Color/Split/B/W path. Active page gets a subtle accent ring.
     const renderStripPreviewNow = useCallback(() => {
       const worldNav = worldNavRef.current;
       const displayCanvas = previewCanvasRef.current;
       if (!worldNav || !displayCanvas || typeof document === 'undefined') return;
       const pageCount = worldNav.layout.rects.length;
       if (pageCount === 0) return;
-      const win = computeNavigatorStripWindow(worldNav.anchorPageIndex, pageCount);
-      const stripBounds = computeStripWorldBounds(worldNav.layout, win);
+      const focusSlots = computeFocusWindowSlots(worldNav.layout, worldNav.anchorPageIndex);
+      const stripBounds = computeFocusWindowBounds(worldNav.layout, worldNav.anchorPageIndex);
       const scale = Math.min(
         1,
         MAX_PREVIEW_LONG_EDGE / Math.max(stripBounds.width, stripBounds.height)
@@ -722,14 +727,13 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, targetW, targetH);
       const thumbs = stripThumbCacheRef.current;
-      for (let i = win.start; i <= win.end; i++) {
-        const rect = worldNav.layout.rects[i];
-        if (!rect) continue;
+      for (const slot of focusSlots) {
+        const rect = slot.rect;
         const dx = (rect.x - stripBounds.x) * scale;
         const dy = (rect.y - stripBounds.y) * scale;
         const dw = rect.width * scale;
         const dh = rect.height * scale;
-        const thumb = thumbs.get(rect.pageId);
+        const thumb = thumbs.get(slot.pageId);
         if (thumb) {
           // Scale the preview into the page rect (putImageData cannot scale).
           let tmp = stripTmpCanvasRef.current;
@@ -747,11 +751,11 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
             ctx.drawImage(tmp, dx, dy, dw, dh);
           }
         } else {
-          ctx.fillStyle = worldNav.pageBackdrop?.(rect.pageId) ?? '#ffffff';
+          ctx.fillStyle = worldNav.pageBackdrop?.(slot.pageId) ?? '#ffffff';
           ctx.fillRect(dx, dy, dw, dh);
         }
         // Subtle page border; the ACTIVE page gets a slightly stronger accent ring.
-        const isActive = i === worldNav.activePageIndex;
+        const isActive = slot.pageIndex === worldNav.activePageIndex;
         ctx.strokeStyle = isActive
           ? 'rgba(96, 165, 250, 0.85)'
           : 'rgba(255, 255, 255, 0.25)';
@@ -1347,30 +1351,31 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       [navigation]
     );
 
-    // Continuous Scroll — load strip thumbnails for the current window and
-    // re-render the strip composite as each preview resolves.
+    // Continuous Scroll — load focus-window thumbnails and re-render the strip
+    // composite as each preview resolves. The key includes the arrangement +
+    // centerSize so switching layout modes re-loads the new window's pages.
     const stripWindowKey = worldNav
-      ? `${worldNav.layout.rects.map((r) => r.pageId).join(',')}|${worldNav.anchorPageIndex}`
+      ? `${worldNav.layout.arrangement}:${worldNav.layout.centerSize}|${worldNav.layout.rects
+          .map((r) => r.pageId)
+          .join(',')}|${worldNav.anchorPageIndex}`
       : '';
     useEffect(() => {
       const worldNav = worldNavRef.current;
       if (!worldNav || !stripWindowKey) return;
-      const win = computeNavigatorStripWindow(
-        worldNav.anchorPageIndex,
-        worldNav.layout.rects.length
+      const focusSlots = computeFocusWindowSlots(
+        worldNav.layout,
+        worldNav.anchorPageIndex
       );
       const gen = ++stripGenRef.current;
       let cancelled = false;
       void (async () => {
-        for (let i = win.start; i <= win.end; i++) {
-          const rect = worldNav.layout.rects[i];
-          if (!rect) continue;
-          if (stripThumbCacheRef.current.has(rect.pageId)) continue;
+        for (const slot of focusSlots) {
+          if (stripThumbCacheRef.current.has(slot.pageId)) continue;
           try {
-            const tex = await worldNav.loadPagePreview(rect.pageId);
+            const tex = await worldNav.loadPagePreview(slot.pageId);
             if (cancelled || gen !== stripGenRef.current) return;
             if (tex) {
-              stripThumbCacheRef.current.set(rect.pageId, tex);
+              stripThumbCacheRef.current.set(slot.pageId, tex);
               renderStripPreviewNow();
             }
           } catch {

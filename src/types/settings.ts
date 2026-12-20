@@ -9,6 +9,11 @@ import {
   sanitizeAppearanceConfig,
 } from './appearance';
 import { safeLocalStorageSetItem } from '../utils/safeStorage';
+import type { NotebookGridSize, NotebookLayoutMode } from '../utils/notebookContracts';
+import {
+  DEFAULT_NOTEBOOK_GRID_SIZE,
+  DEFAULT_NOTEBOOK_LAYOUT_MODE,
+} from '../utils/notebookContracts';
 import {
   DEFAULT_INTERFACE_SCALE,
   clampInterfaceScale,
@@ -345,6 +350,15 @@ export interface AppSettings {
    *  defaults to `true` for notebook documents and `false` for single-page
    *  canvases (legacy Single-Page mode). */
   continuousScroll?: boolean;
+  /** Continuous Scroll layout arrangement (Phase 2A): how notebook pages are
+   *  arranged in World Space (`linear` | `spread` | `grid` | `cross`). When
+   *  undefined, defaults to `'linear'`. Notebook-mode only — single-page
+   *  canvases always resolve to `'linear'` (see resolveEffectiveLayoutMode). */
+  layoutMode?: NotebookLayoutMode;
+  /** Center block / grid size K for `grid`/`cross` arrangements (1 | 3 | 5).
+   *  When undefined, defaults to 3 — preserves the Phase 1 `[n-1, n, n+1]`
+   *  navigator strip (r = 1). Notebook-mode only. */
+  centerSize?: NotebookGridSize;
   useNativeRustAcceleration: boolean;
   preview3DMaxResolution: Preview3DMaxResolution;
   preview3DAntialias: boolean;
@@ -726,6 +740,17 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.touchPanOnly === 'boolean' ? parsed.touchPanOnly : undefined;
       const validContinuousScroll: boolean | undefined =
         typeof parsed.continuousScroll === 'boolean' ? parsed.continuousScroll : undefined;
+      const validLayoutMode: NotebookLayoutMode | undefined =
+        parsed.layoutMode === 'linear' ||
+        parsed.layoutMode === 'spread' ||
+        parsed.layoutMode === 'grid' ||
+        parsed.layoutMode === 'cross'
+          ? parsed.layoutMode
+          : undefined;
+      const validCenterSize: NotebookGridSize | undefined =
+        parsed.centerSize === 1 || parsed.centerSize === 3 || parsed.centerSize === 5
+          ? parsed.centerSize
+          : undefined;
       // 'webgl2' is a legacy WebGL-renderer value; the DX12 engine treats it exactly like 'auto'.
       const validRenderBackend: RenderBackend = ['auto', 'canvas2d'].includes(
         parsed.renderBackend
@@ -905,6 +930,8 @@ export function loadAppSettings(): AppSettings {
         stylusOnlyDrawing: validStylusOnlyDrawing,
         ...(validTouchPanOnly !== undefined ? { touchPanOnly: validTouchPanOnly } : {}),
         ...(validContinuousScroll !== undefined ? { continuousScroll: validContinuousScroll } : {}),
+        ...(validLayoutMode !== undefined ? { layoutMode: validLayoutMode } : {}),
+        ...(validCenterSize !== undefined ? { centerSize: validCenterSize } : {}),
         useNativeRustAcceleration: validUseNativeRustAcceleration,
         preview3DMaxResolution: validPreview3DMaxResolution,
         preview3DAntialias: validPreview3DAntialias,
@@ -1045,6 +1072,35 @@ export function resolveEffectiveContinuousScroll(
   isNotebookMode: boolean
 ): boolean {
   return typeof continuousScroll === 'boolean' ? continuousScroll : isNotebookMode;
+}
+
+/**
+ * Continuous Scroll layout arrangement (Phase 2A). Defaults to `'linear'`.
+ * Single-page canvases always resolve to `'linear'` — the layout controls are
+ * no-ops outside notebook mode. Runtime-guarded against invalid stored
+ * values (the `...parsed` spread can leak them).
+ */
+export function resolveEffectiveLayoutMode(
+  layoutMode: NotebookLayoutMode | undefined,
+  isNotebookMode: boolean
+): NotebookLayoutMode {
+  if (!isNotebookMode) return DEFAULT_NOTEBOOK_LAYOUT_MODE;
+  return layoutMode === 'linear' || layoutMode === 'spread' || layoutMode === 'grid' || layoutMode === 'cross'
+    ? layoutMode
+    : DEFAULT_NOTEBOOK_LAYOUT_MODE;
+}
+
+/**
+ * Center block / grid size K (Phase 2A). Defaults to 3 — preserves the Phase 1
+ * `[n-1, n, n+1]` navigator strip (r = 1). Runtime-guarded against invalid
+ * stored values.
+ */
+export function resolveEffectiveCenterSize(
+  centerSize: NotebookGridSize | undefined
+): NotebookGridSize {
+  return centerSize === 1 || centerSize === 3 || centerSize === 5
+    ? centerSize
+    : DEFAULT_NOTEBOOK_GRID_SIZE;
 }
 
 export function saveAppSettings(settings: AppSettings): void {

@@ -40,6 +40,8 @@ import {
   ModifierAction,
   ResizeCanvasOptions,
   resolveEffectiveContinuousScroll,
+  resolveEffectiveCenterSize,
+  resolveEffectiveLayoutMode,
   resolveEffectiveTouchPanOnly,
 } from '../types/settings';
 import { applyAppearanceTokens } from '../utils/themeEngine';
@@ -805,6 +807,10 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     const touchPanOnlySetting = useUiStore((s) => s.appSettings.touchPanOnly);
     // Continuous Scroll — tri-state setting (undefined ⇒ default ON for notebooks).
     const continuousScrollSetting = useUiStore((s) => s.appSettings.continuousScroll);
+    // Phase 2A — layout arrangement + center block size (tri-state; defaults
+    // 'linear'/3 — single-page canvases always resolve to 'linear').
+    const layoutModeSetting = useUiStore((s) => s.appSettings.layoutMode);
+    const centerSizeSetting = useUiStore((s) => s.appSettings.centerSize);
 
     useEffect(() => {
       void applyInterfaceScale(interfaceScale);
@@ -1071,6 +1077,8 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
       docId: activeDocument?.id ?? null,
       viewportRef: canvasProps.viewportRef,
       enabled: resolveEffectiveContinuousScroll(continuousScrollSetting, activeNotebook != null),
+      layoutMode: resolveEffectiveLayoutMode(layoutModeSetting, activeNotebook != null),
+      centerSize: resolveEffectiveCenterSize(centerSizeSetting),
       worldClampRef,
       onSelectPage: handleSelectNotebookPage,
     });

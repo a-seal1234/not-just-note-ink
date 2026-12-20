@@ -35,7 +35,7 @@ import {
   setNativeWorldLayout,
 } from '../utils/nativeEngineBridge';
 import {
-  computeNotebookWorldLayout,
+  computeNotebookSlotLayout,
   getVisiblePages,
   hitTestPageAtWorldPoint,
   resolveAnchorPage,
@@ -45,6 +45,7 @@ import {
 import {
   buildEngineNeighborSlots,
   buildEngineWorldLayout,
+  computeDynamicMinZoom,
   computeViewportWorldRect,
   handoffPanCompensation,
   pageWorldCenter,
@@ -55,6 +56,8 @@ import {
   type NotebookWorldClamp,
   type WorldCameraState,
 } from '../utils/notebookWorldCamera';
+import { computeFocusWindowBounds } from '../utils/notebookNavigator';
+import type { NotebookGridSize, NotebookLayoutMode } from '../utils/notebookContracts';
 import { getPdfRendererClient } from '../services/pdf/pdfRendererClient';
 import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
 import { decodePngToRgba, extractInkPreviewPng } from '../utils/webThumbnail';
@@ -81,6 +84,10 @@ export interface UseNotebookContinuousScrollParams {
   viewportRef: React.RefObject<HTMLDivElement | null>;
   /** Resolved Continuous Scroll setting (resolveEffectiveContinuousScroll). */
   enabled: boolean;
+  /** Resolved layout arrangement (resolveEffectiveLayoutMode; default 'linear'). */
+  layoutMode?: NotebookLayoutMode;
+  /** Resolved center block / grid size K (resolveEffectiveCenterSize; default 3). */
+  centerSize?: NotebookGridSize;
   /** Shared with useCanvasNavigation's clampPan (World-aware clamp when set). */
   worldClampRef: React.MutableRefObject<NotebookWorldClamp | null>;
   /** Page selection callback (AppShell's handleSelectNotebookPage). */
@@ -170,7 +177,7 @@ async function loadGhostTexture(
 export function useNotebookContinuousScroll(
   params: UseNotebookContinuousScrollParams
 ): NotebookContinuousScrollApi {
-  const { notebook, navigation, docId, viewportRef, enabled, worldClampRef, onSelectPage } =
+  const { notebook, navigation, docId, viewportRef, enabled, layoutMode, centerSize, worldClampRef, onSelectPage } =
     params;
 
   // Engine-side page-switch completion signal (the engine Document is
@@ -178,10 +185,12 @@ export function useNotebookContinuousScroll(
   const switchEpoch = useDocumentStore((s) => s.notebookSwitchEpoch);
 
   // ---------------------------------------------------------------- layout
+  // Phase 2A: arrangement strategy + center size come from the resolved
+  // settings (defaults 'linear'/3 → Phase 1 geometry byte-for-byte).
   const worldLayout = useMemo<NotebookWorldLayout | null>(() => {
     if (!enabled || !notebook || notebook.pages.length === 0) return null;
-    return computeNotebookWorldLayout(notebook.pages);
-  }, [enabled, notebook]);
+    return computeNotebookSlotLayout(notebook.pages, { arrangement: layoutMode, centerSize });
+  }, [enabled, notebook, layoutMode, centerSize]);
 
   const activeRect = useMemo<PageWorldRect | null>(() => {
     if (!worldLayout || !notebook) return null;
@@ -271,16 +280,45 @@ export function useNotebookContinuousScroll(
     return rect ? rect.index : null;
   }, [worldLayout, anchorPageId]);
 
+  /**
+   * Builds the World clamp object shared with useCanvasNavigation: bounds +
+   * active rect (Phase 1) plus the Phase 2A additions — the dynamic minZoom
+   * floor (focus-window AABB vs viewport, so notebook mode never zooms out to
+   * 1%), the arrangement strategy, and the slot list (arm-aware clamp for
+   * `cross`). Single-page mode never sets the clamp (zero overhead).
+   */
+  const buildWorldClamp = useCallback(
+    (
+      layout: NotebookWorldLayout,
+      active: PageWorldRect,
+      anchorIndex: number | null
+    ): NotebookWorldClamp => {
+      const focus = computeFocusWindowBounds(layout, anchorIndex ?? active.index);
+      const vp = getViewportSize();
+      return {
+        bounds: layout.bounds,
+        activeRect: active,
+        minZoom:
+          vp.width > 0 && vp.height > 0
+            ? computeDynamicMinZoom(focus.width, focus.height, vp.width, vp.height)
+            : undefined,
+        arrangement: layout.arrangement,
+        slots: layout.slots,
+      };
+    },
+    [getViewportSize]
+  );
+
   // ------------------------------------------------------ world clamp sync
   useEffect(() => {
     worldClampRef.current =
       enabled && worldLayout && activeRect
-        ? { bounds: worldLayout.bounds, activeRect }
+        ? buildWorldClamp(worldLayout, activeRect, anchorPageIndex)
         : null;
     return () => {
       worldClampRef.current = null;
     };
-  }, [enabled, worldLayout, activeRect, worldClampRef]);
+  }, [enabled, worldLayout, activeRect, anchorPageIndex, buildWorldClamp, worldClampRef]);
 
   // ------------------------------------------------- engine: world layout
   // EngineCore-level state (survives engine Document replacement) — pushed
@@ -379,13 +417,14 @@ export function useNotebookContinuousScroll(
       const camera = navigation.getCameraState();
       // Update the clamp to the TARGET page's rect BEFORE applying the
       // compensated pan, so clampPan validates against the new origin.
-      worldClampRef.current = { bounds: layout.bounds, activeRect: target };
+      const anchorIdx = layout.rects.find((r) => r.pageId === anchorPageIdRef.current)?.index ?? null;
+      worldClampRef.current = buildWorldClamp(layout, target, anchorIdx);
       // 0-px frozen viewport: pan += zoom·R·flip·(newCenter − oldCenter).
       applyPan(handoffPanCompensation(active, target, camera));
       onSelectPageRef.current?.(targetIndex);
       return true;
     },
-    [navigation, worldClampRef, applyPan]
+    [navigation, worldClampRef, applyPan, buildWorldClamp]
   );
 
   const jumpToPage = useCallback(
@@ -395,14 +434,14 @@ export function useNotebookContinuousScroll(
       if (!Number.isInteger(index) || index < 0 || index >= layout.rects.length) return;
       const target = layout.rects[index];
       const camera = navigation.getCameraState();
-      worldClampRef.current = { bounds: layout.bounds, activeRect: target };
+      worldClampRef.current = buildWorldClamp(layout, target, null);
       const vp = getViewportSize();
       if (vp.width > 0 && vp.height > 0) {
         applyPan(panToCenterWorldPoint(pageWorldCenter(target), camera, target, vp.width, vp.height));
       }
       onSelectPageRef.current?.(index);
     },
-    [navigation, worldClampRef, getViewportSize, applyPan]
+    [navigation, worldClampRef, getViewportSize, applyPan, buildWorldClamp]
   );
 
   const handleNeighborPointerDown = useCallback(

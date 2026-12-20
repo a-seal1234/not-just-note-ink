@@ -1,19 +1,25 @@
 /**
- * Continuous Scroll — Canvas Navigator `[n-1, n, n+1]` strip geometry (pure).
+ * Continuous Scroll — Canvas Navigator strip geometry (pure).
  *
- * When Continuous Scroll is active for a notebook, the Navigator panel renders a
- * 3-page local window centered on the ANCHOR page (hysteresis-resolved during
- * pans) instead of the single active artboard:
+ * When Continuous Scroll is active for a notebook, the Navigator panel renders
+ * a local window of slots centered on the ANCHOR page (hysteresis-resolved
+ * during pans) instead of the single active artboard:
  *
- *  - {@link computeNavigatorStripWindow} slices `[anchor-1, anchor, anchor+1]`,
- *    clamped at the notebook's first/last page.
+ *  - {@link computeNavigatorStripWindow} slices `[anchor-1, anchor, anchor+1]`
+ *    (the Phase 1 linear window), clamped at the notebook's first/last page.
+ *  - Phase 2A generalizes the window to ANY arrangement mode via
+ *    {@link computeFocusWindowSlots} / {@link computeFocusWindowBounds}: the
+ *    slots shown around the anchor for `linear` / `spread` / `grid` / `cross`
+ *    (for `linear` + centerSize 3 the focus window IS `[n-1, n, n+1]`, so
+ *    Phase 1 behavior is preserved exactly).
  *  - {@link computeStripWorldBounds} unions the window's World rects (the strip
  *    keeps the layout's real `pageGap`, so vertical/horizontal direction and
  *    per-page sizes are respected).
  *  - {@link computeStripMetrics} fits the strip bounds into the Navigator stage
  *    (same fit/centering math as `computePreviewBoxMetrics`).
  *  - {@link worldPointToStrip} / {@link stripPointToWorld} map between World
- *    Space and stage-local px (drag-to-pan sync).
+ *    Space and stage-local px (drag-to-pan sync) — arrangement-agnostic (they
+ *    only depend on the fitted bounds).
  *  - {@link computeStripViewportQuad} projects the main viewport's World rect
  *    (from `computeViewportWorldRect`) into the strip so the red indicator
  *    slides smoothly across page boundaries while panning.
@@ -22,6 +28,7 @@
  * Navigator keeps its original single-artboard behavior byte-for-byte.
  */
 
+import type { LayoutSlot, NotebookSlotLayout } from './notebookContracts';
 import type {
   NotebookWorldLayout,
   PageWorldRect,
@@ -79,6 +86,135 @@ export function computeNavigatorStripWindow(
     start: Math.max(0, n - 1),
     end: Math.min(safeCount - 1, n + 1),
     anchorIndex: n,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A — layout-driven focus window (any arrangement mode)
+// ---------------------------------------------------------------------------
+
+/** Clamp an anchor page index into `[0, pageCount-1]` (invalid → 0). */
+function clampAnchorIndex(anchorPageIndex: number, pageCount: number): number {
+  if (!Number.isFinite(pageCount) || pageCount <= 0) return 0;
+  const safeCount = Math.floor(pageCount);
+  if (!Number.isFinite(anchorPageIndex)) return 0;
+  return Math.min(Math.max(Math.round(anchorPageIndex), 0), safeCount - 1);
+}
+
+/**
+ * The Navigator's FOCUS WINDOW: the slots shown around the anchor page for
+ * ANY arrangement mode (Phase 2A generalization of the Phase 1
+ * `[n-1, n, n+1]` strip).
+ *
+ * Window rules (r = (centerSize − 1) / 2, anchor clamped into the notebook):
+ * - `linear`: pages [n−r … n+r] — for the default K=3 this is exactly the
+ *   Phase 1 `[n−1, n, n+1]` window.
+ * - `spread`: spreads [s−r … s+r] (s = floor(n/2)) — every slot of those
+ *   spreads (the anchor's facing pair plus the neighboring spreads).
+ * - `grid` / `cross`: every slot whose gridCoord lies within Chebyshev
+ *   distance r of the anchor page's PRIMARY cell (its first slot occurrence) —
+ *   the K×K neighborhood around the anchor's cell. Empty diagonal quadrants
+ *   in `cross` simply contribute no slots.
+ */
+export interface NavigatorFocusWindow {
+  /** The window's slots, in layout slot order. */
+  slots: LayoutSlot[];
+  /** Anchor page index the window is centered on (clamped into the notebook). */
+  anchorIndex: number;
+}
+
+/** The focus window's slots for `anchorPageIndex` (empty for an empty layout). */
+export function computeFocusWindowSlots(
+  layout: NotebookSlotLayout,
+  anchorPageIndex: number
+): LayoutSlot[] {
+  const slotList = Array.isArray(layout?.slots) ? layout.slots : [];
+  const rectCount = Array.isArray(layout?.rects) ? layout.rects.length : 0;
+  if (slotList.length === 0 || rectCount === 0) return [];
+  const n = clampAnchorIndex(anchorPageIndex, rectCount);
+  const arrangement = layout.arrangement ?? 'linear';
+  const k = layout.centerSize === 1 || layout.centerSize === 5 ? layout.centerSize : 3;
+  const r = (k - 1) / 2;
+
+  if (arrangement === 'linear') {
+    const start = n - r;
+    const end = n + r;
+    // Linear slots are page-ordered (`slot:<pageIndex>`), one per page.
+    return slotList.filter((slot) => slot.pageIndex >= start && slot.pageIndex <= end);
+  }
+
+  if (arrangement === 'spread') {
+    const spreadOf = (pageIndex: number) => Math.floor(pageIndex / 2);
+    const s = spreadOf(n);
+    const startSpread = s - r;
+    const endSpread = s + r;
+    return slotList.filter((slot) => {
+      const sp = spreadOf(slot.pageIndex);
+      return sp >= startSpread && sp <= endSpread;
+    });
+  }
+
+  // grid / cross: Chebyshev neighborhood around the anchor's primary cell.
+  const primary = slotList.find((slot) => slot.pageIndex === n && slot.gridCoord);
+  if (!primary?.gridCoord) {
+    // No grid-coordinated slot for the anchor (cannot happen for grid/cross):
+    // degrade to the anchor page's own slots.
+    return slotList.filter((slot) => slot.pageIndex === n);
+  }
+  const { gx, gy } = primary.gridCoord;
+  return slotList.filter((slot) => {
+    const coord = slot.gridCoord;
+    if (!coord) return false;
+    return Math.abs(coord.gx - gx) <= r && Math.abs(coord.gy - gy) <= r;
+  });
+}
+
+/** The full focus window (slots + clamped anchor index). */
+export function computeFocusWindow(
+  layout: NotebookSlotLayout,
+  anchorPageIndex: number
+): NavigatorFocusWindow {
+  const rectCount = Array.isArray(layout?.rects) ? layout.rects.length : 0;
+  return {
+    slots: computeFocusWindowSlots(layout, anchorPageIndex),
+    anchorIndex: clampAnchorIndex(anchorPageIndex, rectCount),
+  };
+}
+
+/**
+ * AABB of the focus window's slot rects (+ optional symmetric padding) — the
+ * strip bounds the Navigator fits into its stage. For `linear` + centerSize 3
+ * this equals the Phase 1 `[n−1, n, n+1]` window bounds exactly; empty window
+ * degrades to a unit bounds at the origin (same contract as
+ * {@link computeStripWorldBounds}).
+ */
+export function computeFocusWindowBounds(
+  layout: NotebookSlotLayout,
+  anchorPageIndex: number,
+  paddingPx = 0
+): WorldBounds {
+  const slots = computeFocusWindowSlots(layout, anchorPageIndex);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const slot of slots) {
+    const rect = slot?.rect;
+    if (!rect) continue;
+    minX = Math.min(minX, rect.x);
+    minY = Math.min(minY, rect.y);
+    maxX = Math.max(maxX, rect.x + rect.width);
+    maxY = Math.max(maxY, rect.y + rect.height);
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return { x: 0, y: 0, width: 1, height: 1 };
+  }
+  const pad = Number.isFinite(paddingPx) && paddingPx > 0 ? paddingPx : 0;
+  return {
+    x: minX - pad,
+    y: minY - pad,
+    width: maxX - minX + pad * 2,
+    height: maxY - minY + pad * 2,
   };
 }
 
@@ -210,6 +346,34 @@ export function stripPointToPageIndex(
     if (!r) continue;
     if (world.x >= r.x && world.x < r.x + r.width && world.y >= r.y && world.y < r.y + r.height) {
       return i;
+    }
+  }
+  return null;
+}
+
+/**
+ * Phase 2A — slot-based drag hit-test for ANY arrangement mode: the first
+ * focus-window slot whose World rect contains the strip-local point, or null
+ * when the point lands outside every window slot (gap/matte). Unlike
+ * {@link stripPointToPageIndex} this is unambiguous for `cross` layouts
+ * (arms may repeat pageIds — the SLOT is the unique key).
+ */
+export function focusWindowSlotAtPoint(
+  pt: WorldPoint,
+  metrics: StripMetrics,
+  slots: ReadonlyArray<LayoutSlot>
+): LayoutSlot | null {
+  const world = stripPointToWorld(pt, metrics);
+  for (const slot of slots) {
+    const rect = slot?.rect;
+    if (!rect) continue;
+    if (
+      world.x >= rect.x &&
+      world.x < rect.x + rect.width &&
+      world.y >= rect.y &&
+      world.y < rect.y + rect.height
+    ) {
+      return slot;
     }
   }
   return null;

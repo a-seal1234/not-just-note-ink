@@ -1,9 +1,11 @@
 /**
- * Continuous Scroll — Phase 1 (Commit C): World-Space camera mapping tests.
+ * Continuous Scroll — Phase 1 (Commit C) + Phase 2A: World-Space camera
+ * mapping tests.
  *
  * Verifies world↔screen round-trips (rotation/flip/zoom), viewport-center
  * resolution for anchor hysteresis, center-on-page pans (NotebookPageNav
- * jumps) and the continuous-scroll world-bounds pan clamp.
+ * jumps), the continuous-scroll world-bounds pan clamp, the Phase 2A dynamic
+ * minZoom formula and the arm-aware cross clamp.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -12,6 +14,8 @@ import {
   buildEngineNeighborSlots,
   buildEngineWorldLayout,
   clampPanToWorldBounds,
+  clampPanToWorldClamp,
+  computeDynamicMinZoom,
   computeViewportWorldRect,
   computeWorldMinVisibleMargin,
   handoffPanCompensation,
@@ -25,6 +29,7 @@ import {
   type WorldCameraState,
 } from '../notebookWorldCamera';
 import { computeNotebookWorldLayout, resolveAnchorPage } from '../notebookLayout';
+import { DYNAMIC_MIN_ZOOM_FLOOR } from '../notebookContracts';
 
 const A4 = { width: 2480, height: 3508 };
 
@@ -332,7 +337,7 @@ describe('clampPanToWorldBounds', () => {
     // Horizontal layout, active = leftmost page → world bounds extend right.
     const hLayout = computeNotebookWorldLayout(
       [{ id: 'p1', dimensions: A4 }, { id: 'p2', dimensions: A4 }],
-      { mode: 'horizontal' }
+      { direction: 'horizontal' }
     );
     const [h1] = hLayout.rects;
     const zoom = 0.3;
@@ -527,5 +532,157 @@ describe('NotebookPageNav jump (panToCenterWorldPoint on a laid-out page)', () =
     const screen = worldPointToScreen(target, { ...camera, pan: nextPan }, r1);
     expect(screen.x).toBeCloseTo(500, 6);
     expect(screen.y).toBeCloseTo(325, 6);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2A — dynamic minZoom + arm-aware cross clamp
+// ---------------------------------------------------------------------------
+
+describe('computeDynamicMinZoom', () => {
+  it('applies the formula max(floor, min(vpW/boxW, vpH/boxH) × 0.85)', () => {
+    // min(1000/1000, 650/1000) = 0.65 → 0.65 × 0.85 = 0.5525 > floor.
+    expect(computeDynamicMinZoom(1000, 1000, 1000, 650)).toBeCloseTo(0.5525, 10);
+    // The binding axis is the smaller ratio (here the height axis).
+    expect(computeDynamicMinZoom(500, 2000, 1000, 650)).toBeCloseTo((650 / 2000) * 0.85, 10);
+  });
+
+  it('never zooms out below the 0.15 floor (notebook mode must not hit 1%)', () => {
+    // Huge layout: raw fit ratio is far below the floor.
+    expect(computeDynamicMinZoom(100_000, 100_000, 1000, 650)).toBe(DYNAMIC_MIN_ZOOM_FLOOR);
+    expect(DYNAMIC_MIN_ZOOM_FLOOR).toBe(0.15);
+    // Boundary: ratio × 0.85 == floor exactly → stays at the floor.
+    const boundaryVp = (1000 * DYNAMIC_MIN_ZOOM_FLOOR) / 0.85;
+    expect(computeDynamicMinZoom(1000, 1000, boundaryVp, 1000)).toBeCloseTo(DYNAMIC_MIN_ZOOM_FLOOR, 10);
+  });
+
+  it('degrades to the floor on non-finite or non-positive inputs', () => {
+    expect(computeDynamicMinZoom(0, 1000, 1000, 650)).toBe(DYNAMIC_MIN_ZOOM_FLOOR);
+    expect(computeDynamicMinZoom(1000, -5, 1000, 650)).toBe(DYNAMIC_MIN_ZOOM_FLOOR);
+    expect(computeDynamicMinZoom(1000, 1000, 0, 650)).toBe(DYNAMIC_MIN_ZOOM_FLOOR);
+    expect(computeDynamicMinZoom(1000, 1000, 1000, Number.NaN)).toBe(DYNAMIC_MIN_ZOOM_FLOOR);
+    expect(computeDynamicMinZoom(Number.POSITIVE_INFINITY, 1000, 1000, 650)).toBe(DYNAMIC_MIN_ZOOM_FLOOR);
+    expect(computeDynamicMinZoom(1000, 1000, -1, 650)).toBe(DYNAMIC_MIN_ZOOM_FLOOR);
+  });
+});
+
+describe('clampPanToWorldClamp (arm-aware cross clamp)', () => {
+  const crossLayout = computeNotebookWorldLayout(
+    Array.from({ length: 12 }, (_, i) => ({ id: `c${i + 1}`, dimensions: A4 })),
+    { arrangement: 'cross', centerSize: 3 }
+  );
+  const activeRect = crossLayout.rects[4]; // center cell (0,0)
+  const crossClamp = {
+    bounds: crossLayout.bounds,
+    activeRect,
+    arrangement: 'cross' as const,
+    slots: crossLayout.slots,
+  };
+  const viewport = { w: 1000, h: 650 };
+
+  /** True when the viewport World rect overlaps at least one slot rect. */
+  function viewportTouchesSlot(pan: { x: number; y: number }, zoom: number): boolean {
+    const view = computeViewportWorldRect(
+      { pan, zoom, rotation: 0 },
+      activeRect,
+      viewport.w,
+      viewport.h
+    );
+    return crossLayout.slots.some((slot) => {
+      const r = slot.rect;
+      return (
+        view.x < r.x + r.width &&
+        view.x + view.width > r.x &&
+        view.y < r.y + r.height &&
+        view.y + view.height > r.y
+      );
+    });
+  }
+
+  it('passes through pans whose viewport overlaps content', () => {
+    // Center the camera on the active page → viewport sits on the center block.
+    const pan = panToCenterWorldPoint(
+      pageWorldCenter(activeRect),
+      cam({ zoom: 1, rotation: 0 }),
+      activeRect,
+      viewport.w,
+      viewport.h
+    );
+    expect(clampPanToWorldClamp(pan, 1, 0, crossClamp, viewport.w, viewport.h)).toEqual(pan);
+  });
+
+  it('snaps a viewport drifting deep into the empty diagonal matte', () => {
+    // Zoom 1 → the 1000×650 viewport is smaller than the arm spacing, so it
+    // can sit entirely in the upper-right diagonal quadrant (pure matte).
+    const zoom = 1;
+    const mattePoint = { x: 13_000, y: 5000 }; // inside the AABB, outside every slot
+    const driftingPan = panToCenterWorldPoint(
+      mattePoint,
+      cam({ zoom, rotation: 0 }),
+      activeRect,
+      viewport.w,
+      viewport.h
+    );
+    expect(viewportTouchesSlot(driftingPan, zoom)).toBe(false);
+    const clamped = clampPanToWorldClamp(driftingPan, zoom, 0, crossClamp, viewport.w, viewport.h);
+    // The clamp engaged and pulled the viewport back onto content.
+    expect(clamped.x).not.toBe(driftingPan.x);
+    expect(clamped.y).not.toBe(driftingPan.y);
+    expect(viewportTouchesSlot(clamped, zoom)).toBe(true);
+  });
+
+  it('keeps the Phase 1 AABB clamp byte-for-byte for non-cross arrangements', () => {
+    const linearLayout = computeNotebookWorldLayout(
+      Array.from({ length: 3 }, (_, i) => ({ id: `p${i + 1}`, dimensions: A4 }))
+    );
+    const linearClamp = {
+      bounds: linearLayout.bounds,
+      activeRect: linearLayout.rects[0],
+      arrangement: 'linear' as const,
+      slots: linearLayout.slots,
+    };
+    for (const pan of [
+      { x: 0, y: -100_000 },
+      { x: 400, y: 325 },
+      { x: -100_000, y: 100_000 },
+    ]) {
+      expect(
+        clampPanToWorldClamp(pan, 0.312, 0, linearClamp, viewport.w, viewport.h)
+      ).toEqual(
+        clampPanToWorldBounds(pan, 0.312, 0, linearClamp.bounds, linearClamp.activeRect, viewport.w, viewport.h)
+      );
+    }
+    // Cross arrangement WITHOUT slots also falls back to the AABB clamp.
+    const noSlots = { bounds: crossLayout.bounds, activeRect, arrangement: 'cross' as const };
+    expect(
+      clampPanToWorldClamp({ x: 0, y: -100_000 }, 0.312, 0, noSlots, viewport.w, viewport.h)
+    ).toEqual(
+      clampPanToWorldBounds({ x: 0, y: -100_000 }, 0.312, 0, crossLayout.bounds, activeRect, viewport.w, viewport.h)
+    );
+  });
+
+  it('recovers non-finite pans by centering the world bounds (Phase 1 contract)', () => {
+    const clamped = clampPanToWorldClamp(
+      { x: Number.NaN, y: Number.POSITIVE_INFINITY },
+      0.3,
+      0,
+      crossClamp,
+      viewport.w,
+      viewport.h
+    );
+    expect(Number.isFinite(clamped.x)).toBe(true);
+    expect(Number.isFinite(clamped.y)).toBe(true);
+    // Centering the bounds lands on the center block → content visible.
+    expect(viewportTouchesSlot(clamped, 0.3)).toBe(true);
+  });
+
+  it('sanitizes only when bounds or viewport are invalid', () => {
+    const zeroBounds = { x: 0, y: 0, width: 0, height: 0 };
+    expect(
+      clampPanToWorldClamp({ x: 12, y: 34 }, 1, 0, { ...crossClamp, bounds: zeroBounds }, viewport.w, viewport.h)
+    ).toEqual({ x: 12, y: 34 });
+    expect(
+      clampPanToWorldClamp({ x: Number.NaN, y: 5 }, 1, 0, crossClamp, 0, viewport.h)
+    ).toEqual({ x: 0, y: 5 });
   });
 });

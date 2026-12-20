@@ -1,5 +1,6 @@
 /**
- * Continuous Scroll — Phase 1 (Commit A): pure World-Space multi-page layout.
+ * Continuous Scroll — Phase 1 (Commit A) + Phase 2A: pure World-Space
+ * multi-page layout.
  *
  * A notebook's pages are laid out into ONE deterministic World Space frame
  * (y grows downward, screen convention; the layout bounding box starts at
@@ -8,30 +9,53 @@
  * page sits for display, so inserting/deleting/reordering pages or mixing
  * per-page DPI/sizes never breaks storage.
  *
- * Layout modes:
- * - `vertical` (default): page N-1 above page N, page N+1 below (index order
- *   top → bottom). Mixed page widths are centered horizontally on the widest
- *   page's column.
- * - `horizontal`: page N-1 left of page N, page N+1 right (index order
- *   left → right). Mixed page heights are centered vertically on the tallest
- *   page's row.
+ * Phase 1 laid pages out in ONE column/row (`direction`: 'vertical' |
+ * 'horizontal'). Phase 2A adds the arrangement strategies from
+ * `notebookContracts.ts` on top of that axis:
+ *
+ * - `linear` (default): Phase 1 behavior — one column/row, pages in order.
+ * - `spread`: consecutive pages grouped as facing 2-page book spreads.
+ * - `grid`: K-column grid (K = centerSize) filled row-major across all pages.
+ * - `cross`: center K×K block with 4 arms (↑ ↓ ← →) and empty diagonal
+ *   quadrants.
  *
  * Everything here is pure and unit-testable (no DOM, no engine, no storage):
  * the camera/anchor/hit-test helpers in this module drive the Continuous
- * Scroll compositor wiring (Commits B/C) and `NotebookPageNav`.
+ * Scroll compositor wiring and `NotebookPageNav`.
  */
 
 import type { NoteinkPageMeta } from '../types/editor';
+import type {
+  LayoutSlot,
+  NotebookGridSize,
+  NotebookLayoutDirection,
+  NotebookLayoutMode,
+  NotebookSlotLayout,
+} from './notebookContracts';
+import {
+  DEFAULT_NOTEBOOK_GRID_SIZE,
+  DEFAULT_NOTEBOOK_LAYOUT_MODE,
+} from './notebookContracts';
 
-/** Axis along which consecutive pages are stacked. */
-export type NotebookLayoutMode = 'vertical' | 'horizontal';
+/**
+ * Axis along which consecutive pages are stacked. RENAMED in Phase 2A from the
+ * old `NotebookLayoutMode` ('vertical' | 'horizontal'); the contract's
+ * `NotebookLayoutMode` is now the arrangement strategy ('linear' | 'spread' |
+ * 'grid' | 'cross'). Re-exported here so Phase 1 consumers keep a single
+ * import point.
+ */
+export type { NotebookLayoutDirection };
 
 /** Minimal page shape the layout needs (structural subset of NoteinkPageMeta). */
 export type NotebookLayoutPage = Pick<NoteinkPageMeta, 'id' | 'dimensions'>;
 
 export interface NotebookLayoutOptions {
-  /** Stacking axis. Defaults to `'vertical'`. */
-  mode?: NotebookLayoutMode;
+  /** Stacking axis. Defaults to `'vertical'`. (Renamed from `mode` in Phase 2A.) */
+  direction?: NotebookLayoutDirection;
+  /** Arrangement strategy. Defaults to `'linear'` (Phase 1 behavior). */
+  arrangement?: NotebookLayoutMode;
+  /** Center block / grid size K for `grid`/`cross` arrangements. Defaults to 3. */
+  centerSize?: NotebookGridSize;
   /** Gap between consecutive pages in doc px. Defaults to {@link DEFAULT_PAGE_GAP}. */
   pageGap?: number;
 }
@@ -58,13 +82,15 @@ export interface WorldBounds {
   height: number;
 }
 
-export interface NotebookWorldLayout {
-  mode: NotebookLayoutMode;
-  pageGap: number;
-  /** One rect per page, in `pages[]` order. */
-  rects: PageWorldRect[];
-  bounds: WorldBounds;
-}
+/**
+ * Phase 1 layout result shape. Phase 2A makes it an ALIAS of the contract's
+ * `NotebookSlotLayout` (a superset: adds `arrangement`/`centerSize`/`slots`
+ * and renames `mode` → `direction`), so existing consumers (the continuous
+ * scroll hook, Navigator, engine payloads) keep compiling while `rects` /
+ * `bounds` semantics stay Phase-1-identical for the default `linear`
+ * arrangement.
+ */
+export type NotebookWorldLayout = NotebookSlotLayout;
 
 /** A point in World Space (used for viewport centers / pointer positions). */
 export interface WorldPoint {
@@ -82,18 +108,370 @@ function sanitizeExtent(value: number): number {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+function normalizeArrangement(arrangement: NotebookLayoutMode | undefined): NotebookLayoutMode {
+  return arrangement === 'spread' || arrangement === 'grid' || arrangement === 'cross'
+    ? arrangement
+    : DEFAULT_NOTEBOOK_LAYOUT_MODE;
+}
+
+function normalizeCenterSize(centerSize: NotebookGridSize | undefined): NotebookGridSize {
+  return centerSize === 1 || centerSize === 5 ? centerSize : DEFAULT_NOTEBOOK_GRID_SIZE;
+}
+
+function normalizePageGap(rawGap: number | undefined): number {
+  return typeof rawGap === 'number' && Number.isFinite(rawGap) && rawGap > 0
+    ? rawGap
+    : DEFAULT_PAGE_GAP;
+}
+
+/** Union AABB of every slot rect (zero-sized for an empty slot list). */
+function unionSlotBounds(slots: ReadonlyArray<LayoutSlot>): WorldBounds {
+  if (slots.length === 0) return { x: 0, y: 0, width: 0, height: 0 };
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const slot of slots) {
+    minX = Math.min(minX, slot.rect.x);
+    minY = Math.min(minY, slot.rect.y);
+    maxX = Math.max(maxX, slot.rect.x + slot.rect.width);
+    maxY = Math.max(maxY, slot.rect.y + slot.rect.height);
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+// ---------------------------------------------------------------------------
+// Arrangement builders. Each builder POSITIONS the shared `rects` entries in
+// place (linear/spread/grid) or builds independent cell rects (cross) and
+// returns the slot list in deterministic order.
+// ---------------------------------------------------------------------------
+
 /**
- * Computes the deterministic World Space layout for every page of a
- * notebook. Pure: same input always produces the same rects/bounds.
+ * `linear` — Phase 1 geometry, byte-for-byte:
+ * - `vertical`: page N-1 above page N, page N+1 below (index order top →
+ *   bottom). Mixed page widths are centered horizontally on the widest
+ *   page's column.
+ * - `horizontal`: page N-1 left of page N, page N+1 right (index order left →
+ *   right). Mixed page heights are centered vertically on the tallest
+ *   page's row.
+ * One slot per page (`slot:<pageIndex>`), no gridCoord.
  */
-export function computeNotebookWorldLayout(
+function buildLinearSlots(
+  rects: PageWorldRect[],
+  pageGap: number,
+  direction: NotebookLayoutDirection
+): LayoutSlot[] {
+  if (direction === 'vertical') {
+    // Column width = widest page; every page is centered on the column.
+    const columnWidth = rects.reduce((max, r) => Math.max(max, r.width), 0);
+    let cursorY = 0;
+    for (const rect of rects) {
+      rect.x = (columnWidth - rect.width) / 2;
+      rect.y = cursorY;
+      cursorY += rect.height + pageGap;
+    }
+  } else {
+    // Row height = tallest page; every page is centered on the row.
+    const rowHeight = rects.reduce((max, r) => Math.max(max, r.height), 0);
+    let cursorX = 0;
+    for (const rect of rects) {
+      rect.x = cursorX;
+      rect.y = (rowHeight - rect.height) / 2;
+      cursorX += rect.width + pageGap;
+    }
+  }
+  return rects.map((rect) => ({
+    slotId: `slot:${rect.index}`,
+    pageIndex: rect.index,
+    pageId: rect.pageId,
+    rect,
+  }));
+}
+
+/**
+ * `spread` — consecutive pages grouped as facing 2-page book spreads.
+ *
+ * GAP INTERPRETATION (documented per the Phase 2A spec): the gap between the
+ * two facing pages of a spread equals `pageGap` — the same knob as the gap
+ * between consecutive spreads. A dedicated inner gutter can be introduced
+ * later without changing the slot contract.
+ *
+ * - `direction: 'vertical'` (default): spreads stack top → bottom; within a
+ *   spread the even-index page sits LEFT and the odd page RIGHT.
+ * - `direction: 'horizontal'`: spreads flow left → right; within a spread the
+ *   even-index page sits TOP and the odd page BOTTOM.
+ * - An odd trailing page occupies the FIRST (left/top) position of its spread.
+ * - Spreads are centered on the widest spread column / tallest spread row
+ *   (mirroring the linear arrangement's column/row centering); pages are
+ *   centered inside their spread's row/column extent.
+ * One slot per page (`slot:<pageIndex>`), no gridCoord; slot order is
+ * spread-major (left/top page first).
+ */
+function buildSpreadSlots(
+  rects: PageWorldRect[],
+  pageGap: number,
+  direction: NotebookLayoutDirection
+): LayoutSlot[] {
+  interface SpreadExtent {
+    left: PageWorldRect | null;
+    right: PageWorldRect | null;
+  }
+  const spreads: SpreadExtent[] = [];
+  for (let s = 0; s * 2 < rects.length; s++) {
+    spreads.push({ left: rects[2 * s] ?? null, right: rects[2 * s + 1] ?? null });
+  }
+
+  const slots: LayoutSlot[] = [];
+  const push = (page: PageWorldRect) =>
+    slots.push({
+      slotId: `slot:${page.index}`,
+      pageIndex: page.index,
+      pageId: page.pageId,
+      rect: page,
+    });
+
+  if (direction === 'vertical') {
+    // Facing pages sit side by side: spread width = left + gap + right,
+    // spread height = tallest page.
+    const widths = spreads.map((s) =>
+      s.left ? s.left.width + (s.right ? pageGap + s.right.width : 0) : s.right?.width ?? 0
+    );
+    const heights = spreads.map((s) =>
+      Math.max(s.left?.height ?? 0, s.right?.height ?? 0)
+    );
+    const maxSpreadWidth = widths.reduce((max, w) => Math.max(max, w), 0);
+    let cursorY = 0;
+    for (let i = 0; i < spreads.length; i++) {
+      const spread = spreads[i];
+      const spreadX = (maxSpreadWidth - widths[i]) / 2;
+      if (spread.left) {
+        spread.left.x = spreadX;
+        spread.left.y = cursorY + (heights[i] - spread.left.height) / 2;
+        push(spread.left);
+      }
+      if (spread.right) {
+        spread.right.x = spreadX + (spread.left ? spread.left.width + pageGap : 0);
+        spread.right.y = cursorY + (heights[i] - spread.right.height) / 2;
+        push(spread.right);
+      }
+      cursorY += heights[i] + pageGap;
+    }
+    return slots;
+  }
+
+  // horizontal: spreads flow left → right, pages face top/bottom inside them.
+  // Spread width = widest page; spread height = top + gap + bottom.
+  const widths = spreads.map((s) => Math.max(s.left?.width ?? 0, s.right?.width ?? 0));
+  const heights = spreads.map((s) =>
+    s.left ? s.left.height + (s.right ? pageGap + s.right.height : 0) : s.right?.height ?? 0
+  );
+  const maxSpreadHeight = heights.reduce((max, h) => Math.max(max, h), 0);
+  let cursorX = 0;
+  for (let i = 0; i < spreads.length; i++) {
+    const spread = spreads[i];
+    const spreadY = (maxSpreadHeight - heights[i]) / 2;
+    if (spread.left) {
+      // Top page.
+      spread.left.x = cursorX + (widths[i] - spread.left.width) / 2;
+      spread.left.y = spreadY;
+      push(spread.left);
+    }
+    if (spread.right) {
+      // Bottom page.
+      spread.right.x = cursorX + (widths[i] - spread.right.width) / 2;
+      spread.right.y = spreadY + (spread.left ? spread.left.height + pageGap : 0);
+      push(spread.right);
+    }
+    cursorX += widths[i] + pageGap;
+  }
+  return slots;
+}
+
+/**
+ * `grid` — a K-column grid (K = centerSize) filled ROW-MAJOR across ALL pages;
+ * each page appears exactly once. Page i sits at column `i % K`, row
+ * `floor(i / K)`, so the anchor's neighbors are ±1 horizontally (same row) and
+ * ±K vertically (next/previous row, same column).
+ *
+ * Geometry: per-column width = widest page in that column, per-row height =
+ * tallest page in that row; pages are centered inside their cell. Columns and
+ * rows are separated by `pageGap`. `gridCoord` is 0-based ({gx: column,
+ * gy: row}); one slot per page (`slot:<pageIndex>`), slot order row-major.
+ */
+function buildGridSlots(
+  rects: PageWorldRect[],
+  pageGap: number,
+  centerSize: NotebookGridSize
+): LayoutSlot[] {
+  const k = centerSize;
+  const rowCount = Math.ceil(rects.length / k);
+  const colWidths: number[] = new Array(k).fill(0);
+  const rowHeights: number[] = new Array(rowCount).fill(0);
+  for (const rect of rects) {
+    const col = rect.index % k;
+    const row = Math.floor(rect.index / k);
+    colWidths[col] = Math.max(colWidths[col], rect.width);
+    rowHeights[row] = Math.max(rowHeights[row], rect.height);
+  }
+  const colX: number[] = [];
+  let cursorX = 0;
+  for (let c = 0; c < k; c++) {
+    colX.push(cursorX);
+    cursorX += colWidths[c] + pageGap;
+  }
+  const rowY: number[] = [];
+  let cursorY = 0;
+  for (let r = 0; r < rowCount; r++) {
+    rowY.push(cursorY);
+    cursorY += rowHeights[r] + pageGap;
+  }
+  const slots: LayoutSlot[] = [];
+  for (const rect of rects) {
+    const col = rect.index % k;
+    const row = Math.floor(rect.index / k);
+    rect.x = colX[col] + (colWidths[col] - rect.width) / 2;
+    rect.y = rowY[row] + (rowHeights[row] - rect.height) / 2;
+    slots.push({
+      slotId: `slot:${rect.index}`,
+      pageIndex: rect.index,
+      pageId: rect.pageId,
+      rect,
+      gridCoord: { gx: col, gy: row },
+    });
+  }
+  return slots;
+}
+
+/**
+ * `cross` — a center K×K block (r = (K-1)/2) with 4 arms (↑ ↓ ← →) and EMPTY
+ * diagonal quadrants: no slot ever sits where |gx| > r && |gy| > r.
+ *
+ * INTERPRETATION (documented per the Phase 2A spec — deterministic from the
+ * page list alone, no anchor needed):
+ *
+ * - The center K×K block holds the FIRST min(K², n) pages, row-major: page i
+ *   sits at gridCoord (i % K − r, floor(i / K) − r), so page 0 is the block's
+ *   top-left cell (−r, −r).
+ * - The overflow pages (indices ≥ K²) continue through the POSITIVE arms: the
+ *   down arm (center column, below the block) takes the next ceil(m/2) pages,
+ *   the right arm (center row, right of the block) takes the rest, where m is
+ *   the overflow count. Arm tips clamp-repeat the last page when a chunk runs
+ *   short.
+ * - The NEGATIVE arms extend toward page 0: with the center block starting at
+ *   page 0 there are no preceding pages, so the up/left arm slots
+ *   clamp-repeat page 0 (the document start). This is why `slotId` — never
+ *   `pageId` — is the unique key: arms legitimately repeat pageIds.
+ * - Arm length L = max(r, 1, ceil(m/2)) so every page gets at least one slot
+ *   (Phase 1 `rects` compatibility) while keeping the plus shape symmetric.
+ * - Cells are uniform: cell size = widest/tallest page of the notebook; the
+ *   laid-out page is centered in its cell; adjacent cells are separated by
+ *   `pageGap`. The whole cross is translated so the union of slot rects starts
+ *   at (0, 0) (Phase 1 bounds convention).
+ * - `slotId` = `slot:<gx>:<gy>` (unique per cell, distinct from pageIds);
+ *   `gridCoord` is centered ({gx, gy} with 0 at the center block's middle).
+ * - Slot order: center block row-major, then arms in ↑ ← ↓ → order.
+ */
+function buildCrossSlots(
+  rects: PageWorldRect[],
+  pageGap: number,
+  centerSize: NotebookGridSize
+): LayoutSlot[] {
+  const k = centerSize;
+  const r = (k - 1) / 2;
+  const n = rects.length;
+  const capacity = k * k;
+  const overflow = Math.max(0, n - capacity);
+  const downCount = Math.ceil(overflow / 2);
+  const armLength = Math.max(r, 1, downCount);
+
+  const cellW = rects.reduce((max, rect) => Math.max(max, rect.width), 0);
+  const cellH = rects.reduce((max, rect) => Math.max(max, rect.height), 0);
+  const stepX = cellW + pageGap;
+  const stepY = cellH + pageGap;
+
+  // Uniform cell: the displayed page centered inside it.
+  const cellFor = (gx: number, gy: number, page: PageWorldRect): WorldRect => ({
+    x: (gx + r) * stepX + (cellW - page.width) / 2,
+    y: (gy + r) * stepY + (cellH - page.height) / 2,
+    width: page.width,
+    height: page.height,
+  });
+  const armSlot = (gx: number, gy: number, page: PageWorldRect): LayoutSlot => ({
+    slotId: `slot:${gx}:${gy}`,
+    pageIndex: page.index,
+    pageId: page.pageId,
+    rect: cellFor(gx, gy, page),
+    gridCoord: { gx, gy },
+  });
+
+  const slots: LayoutSlot[] = [];
+  // Center block: first min(capacity, n) pages, row-major.
+  const blockCount = Math.min(capacity, n);
+  for (let i = 0; i < blockCount; i++) {
+    slots.push(armSlot((i % k) - r, Math.floor(i / k) - r, rects[i]));
+  }
+  const firstPage = rects[0];
+  const lastPage = rects[n - 1];
+  // ↑ arm (negative y, toward page 0): clamp-repeats page 0.
+  for (let j = 0; j < armLength; j++) {
+    slots.push(armSlot(0, -r - 1 - j, firstPage));
+  }
+  // ← arm (negative x, toward page 0): clamp-repeats page 0.
+  for (let j = 0; j < armLength; j++) {
+    slots.push(armSlot(-r - 1 - j, 0, firstPage));
+  }
+  // ↓ arm (positive y, toward the last page): overflow chunk 1.
+  for (let j = 0; j < armLength; j++) {
+    const pageIdx = capacity + j;
+    slots.push(armSlot(0, r + 1 + j, pageIdx < n ? rects[pageIdx] : lastPage));
+  }
+  // → arm (positive x, toward the last page): overflow chunk 2.
+  for (let j = 0; j < armLength; j++) {
+    const pageIdx = capacity + downCount + j;
+    slots.push(armSlot(r + 1 + j, 0, pageIdx < n ? rects[pageIdx] : lastPage));
+  }
+
+  // Translate so the union of slot rects starts at (0, 0) (Phase 1 convention).
+  let minX = Infinity;
+  let minY = Infinity;
+  for (const slot of slots) {
+    minX = Math.min(minX, slot.rect.x);
+    minY = Math.min(minY, slot.rect.y);
+  }
+  const offX = Number.isFinite(minX) ? -minX : 0;
+  const offY = Number.isFinite(minY) ? -minY : 0;
+  if (offX !== 0 || offY !== 0) {
+    for (const slot of slots) {
+      slot.rect.x += offX;
+      slot.rect.y += offY;
+    }
+  }
+  return slots;
+}
+
+/**
+ * Computes the deterministic slot-driven World Space layout for every page of
+ * a notebook (Phase 2A core). Pure: same input always produces the same
+ * slots/rects/bounds.
+ *
+ * Result contract (see `notebookContracts.ts`):
+ * - `slots`: all display slots in deterministic order (each arrangement's
+ *   documented slot order).
+ * - `rects`: primary rect per page (FIRST slot occurrence), in `pages[]`
+ *   order — Phase 1 compatibility. For linear/spread/grid each page appears
+ *   exactly once, so `rects[i]` IS the page's slot rect; for `cross` (arms may
+ *   repeat pageIds) the primary rect is the first occurrence's geometry.
+ * - `bounds`: union of ALL slot rects.
+ */
+export function computeNotebookSlotLayout(
   pages: ReadonlyArray<NotebookLayoutPage> | null | undefined,
   options: NotebookLayoutOptions = {}
-): NotebookWorldLayout {
-  const mode: NotebookLayoutMode = options.mode === 'horizontal' ? 'horizontal' : 'vertical';
-  const rawGap = options.pageGap;
-  const pageGap =
-    typeof rawGap === 'number' && Number.isFinite(rawGap) && rawGap > 0 ? rawGap : DEFAULT_PAGE_GAP;
+): NotebookSlotLayout {
+  const arrangement = normalizeArrangement(options.arrangement);
+  const direction: NotebookLayoutDirection =
+    options.direction === 'horizontal' ? 'horizontal' : 'vertical';
+  const centerSize = normalizeCenterSize(options.centerSize);
+  const pageGap = normalizePageGap(options.pageGap);
 
   const list = Array.isArray(pages) ? pages : [];
   const rects: PageWorldRect[] = list.map((page, index) => ({
@@ -106,43 +484,72 @@ export function computeNotebookWorldLayout(
   }));
 
   if (rects.length === 0) {
-    return { mode, pageGap, rects, bounds: { x: 0, y: 0, width: 0, height: 0 } };
-  }
-
-  if (mode === 'vertical') {
-    // Column width = widest page; every page is centered on the column.
-    const columnWidth = rects.reduce((max, r) => Math.max(max, r.width), 0);
-    let cursorY = 0;
-    for (const rect of rects) {
-      rect.x = (columnWidth - rect.width) / 2;
-      rect.y = cursorY;
-      cursorY += rect.height + pageGap;
-    }
-    // The trailing gap after the last page is not part of the content.
-    const contentHeight = Math.max(0, cursorY - pageGap);
     return {
-      mode,
+      arrangement,
+      direction,
+      centerSize,
       pageGap,
+      slots: [],
       rects,
-      bounds: { x: 0, y: 0, width: columnWidth, height: contentHeight },
+      bounds: { x: 0, y: 0, width: 0, height: 0 },
     };
   }
 
-  // horizontal: row height = tallest page; every page is centered on the row.
-  const rowHeight = rects.reduce((max, r) => Math.max(max, r.height), 0);
-  let cursorX = 0;
-  for (const rect of rects) {
-    rect.x = cursorX;
-    rect.y = (rowHeight - rect.height) / 2;
-    cursorX += rect.width + pageGap;
+  const slots =
+    arrangement === 'spread'
+      ? buildSpreadSlots(rects, pageGap, direction)
+      : arrangement === 'grid'
+        ? buildGridSlots(rects, pageGap, centerSize)
+        : arrangement === 'cross'
+          ? buildCrossSlots(rects, pageGap, centerSize)
+          : buildLinearSlots(rects, pageGap, direction);
+
+  // Primary rect per page (first slot occurrence) — Phase 1 compatibility.
+  // linear/spread/grid position the shared rects[] entries in place (slot.rect
+  // IS rects[i]); cross builds independent cell rects, so derive the primary
+  // rects from each page's first slot occurrence.
+  let primaryRects: PageWorldRect[] = rects;
+  if (arrangement === 'cross') {
+    const firstByPage = new Map<number, WorldRect>();
+    for (const slot of slots) {
+      if (!firstByPage.has(slot.pageIndex)) firstByPage.set(slot.pageIndex, slot.rect);
+    }
+    primaryRects = rects.map((rect) => {
+      const first = firstByPage.get(rect.index);
+      return {
+        pageId: rect.pageId,
+        index: rect.index,
+        x: first?.x ?? 0,
+        y: first?.y ?? 0,
+        width: first?.width ?? rect.width,
+        height: first?.height ?? rect.height,
+      };
+    });
   }
-  const contentWidth = Math.max(0, cursorX - pageGap);
+
   return {
-    mode,
+    arrangement,
+    direction,
+    centerSize,
     pageGap,
-    rects,
-    bounds: { x: 0, y: 0, width: contentWidth, height: rowHeight },
+    slots,
+    rects: primaryRects,
+    bounds: unionSlotBounds(slots),
   };
+}
+
+/**
+ * Computes the deterministic World Space layout for every page of a
+ * notebook. Phase 2A: delegates to {@link computeNotebookSlotLayout} — the
+ * result is a full `NotebookSlotLayout` (superset of the Phase 1 shape), and
+ * `rects`/`bounds` keep Phase 1 semantics for the default `linear`
+ * arrangement, so existing consumers keep working unchanged.
+ */
+export function computeNotebookWorldLayout(
+  pages: ReadonlyArray<NotebookLayoutPage> | null | undefined,
+  options: NotebookLayoutOptions = {}
+): NotebookSlotLayout {
+  return computeNotebookSlotLayout(pages, options);
 }
 
 /** Looks up a laid-out page rect by page id (null when absent). */
@@ -197,9 +604,13 @@ export function getVisiblePages(
 }
 
 /** Signed distance from `coord` to the page's interval along the layout axis (0 inside). */
-function axisIntervalDistance(rect: PageWorldRect, mode: NotebookLayoutMode, coord: number): number {
-  const min = mode === 'vertical' ? rect.y : rect.x;
-  const extent = mode === 'vertical' ? rect.height : rect.width;
+function axisIntervalDistance(
+  rect: PageWorldRect,
+  direction: NotebookLayoutDirection,
+  coord: number
+): number {
+  const min = direction === 'vertical' ? rect.y : rect.x;
+  const extent = direction === 'vertical' ? rect.height : rect.width;
   const max = min + extent;
   if (coord < min) return min - coord;
   if (coord > max) return coord - max;
@@ -209,13 +620,13 @@ function axisIntervalDistance(rect: PageWorldRect, mode: NotebookLayoutMode, coo
 /** The page rect nearest to `coord` along the layout axis (ties → earlier index). */
 function nearestPageOnAxis(
   layout: NotebookWorldLayout,
-  mode: NotebookLayoutMode,
+  direction: NotebookLayoutDirection,
   coord: number
 ): PageWorldRect | null {
   let best: PageWorldRect | null = null;
   let bestDist = Infinity;
   for (const rect of layout.rects) {
-    const dist = axisIntervalDistance(rect, mode, coord);
+    const dist = axisIntervalDistance(rect, direction, coord);
     if (dist < bestDist) {
       bestDist = dist;
       best = rect;
@@ -246,30 +657,30 @@ export function resolveAnchorPage(
   hysteresisRatio = 0.12
 ): string | null {
   if (layout.rects.length === 0) return null;
-  const mode = layout.mode;
-  const coord = mode === 'vertical' ? viewportCenterWorld.y : viewportCenterWorld.x;
+  const direction = layout.direction;
+  const coord = direction === 'vertical' ? viewportCenterWorld.y : viewportCenterWorld.x;
   if (!Number.isFinite(coord)) return currentAnchorId ?? layout.rects[0].pageId;
 
   const current = findPageWorldRect(layout, currentAnchorId);
   if (!current) {
     // Fresh resolve: containing page, else nearest on the axis.
     const hit = hitTestPageAtWorldPoint(viewportCenterWorld.x, viewportCenterWorld.y, layout);
-    return (hit ?? nearestPageOnAxis(layout, mode, coord))?.pageId ?? layout.rects[0].pageId;
+    return (hit ?? nearestPageOnAxis(layout, direction, coord))?.pageId ?? layout.rects[0].pageId;
   }
 
   const hit = hitTestPageAtWorldPoint(viewportCenterWorld.x, viewportCenterWorld.y, layout);
   if (hit && hit.index === current.index) return current.pageId;
 
-  const candidate = hit ?? nearestPageOnAxis(layout, mode, coord);
+  const candidate = hit ?? nearestPageOnAxis(layout, direction, coord);
   if (!candidate || candidate.index === current.index) return current.pageId;
 
   // Boundary deadzone: require the center to leave the current page's axis
   // interval by hysteresisRatio × its extent before the anchor may switch.
   // A ratio of 0 is valid and means "no deadzone" (switch on any crossing).
   const ratio = Number.isFinite(hysteresisRatio) && hysteresisRatio >= 0 ? hysteresisRatio : 0.12;
-  const currentExtent = mode === 'vertical' ? current.height : current.width;
+  const currentExtent = direction === 'vertical' ? current.height : current.width;
   const deadzone = ratio * currentExtent;
-  const overshoot = axisIntervalDistance(current, mode, coord);
+  const overshoot = axisIntervalDistance(current, direction, coord);
   return overshoot >= deadzone ? candidate.pageId : current.pageId;
 }
 
@@ -278,5 +689,5 @@ export function computeNotebookWorldBounds(
   pages: ReadonlyArray<NotebookLayoutPage> | null | undefined,
   options: NotebookLayoutOptions = {}
 ): WorldBounds {
-  return computeNotebookWorldLayout(pages, options).bounds;
+  return computeNotebookSlotLayout(pages, options).bounds;
 }

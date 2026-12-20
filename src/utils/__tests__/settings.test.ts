@@ -11,6 +11,8 @@ import {
   MODERN_ACCENTS,
   NICKNAME_STORAGE_KEY,
   resolveEffectiveContinuousScroll,
+  resolveEffectiveLayoutMode,
+  resolveEffectiveCenterSize,
 } from '../../types/settings';
 import {
   DEFAULT_APPEARANCE_CONFIG,
@@ -350,5 +352,72 @@ describe('resolveEffectiveContinuousScroll', () => {
 
   it('an explicit false wins in notebook mode', () => {
     expect(resolveEffectiveContinuousScroll(false, true)).toBe(false);
+  });
+});
+
+describe('Continuous Scroll layout settings (Phase 2A)', () => {
+  beforeEach(() => {
+    const storage: Record<string, string> = {};
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => storage[k] || null,
+      setItem: (k: string, v: string) => {
+        storage[k] = String(v);
+      },
+      removeItem: (k: string) => {
+        delete storage[k];
+      },
+      clear: () => {
+        Object.keys(storage).forEach((k) => delete storage[k]);
+      },
+    };
+  });
+
+  it('defaults to the tri-state undefined (resolved defaults: linear / 3)', () => {
+    const defaults = loadAppSettings();
+    expect(defaults.layoutMode).toBeUndefined();
+    expect(defaults.centerSize).toBeUndefined();
+    expect(resolveEffectiveLayoutMode(defaults.layoutMode, true)).toBe('linear');
+    expect(resolveEffectiveCenterSize(defaults.centerSize)).toBe(3);
+  });
+
+  it('round-trips valid layoutMode and centerSize through save/load', () => {
+    saveAppSettings({
+      ...DEFAULT_APP_SETTINGS,
+      layoutMode: 'cross',
+      centerSize: 5,
+    });
+    const loaded = loadAppSettings();
+    expect(loaded.layoutMode).toBe('cross');
+    expect(loaded.centerSize).toBe(5);
+
+    saveAppSettings({ ...DEFAULT_APP_SETTINGS, layoutMode: 'grid', centerSize: 1 });
+    const loaded2 = loadAppSettings();
+    expect(loaded2.layoutMode).toBe('grid');
+    expect(loaded2.centerSize).toBe(1);
+  });
+
+  it('resolveEffectiveLayoutMode defaults to linear and is a no-op for single-page mode', () => {
+    expect(resolveEffectiveLayoutMode(undefined, true)).toBe('linear');
+    // Single-page canvases always resolve to 'linear' — controls are no-ops.
+    expect(resolveEffectiveLayoutMode(undefined, false)).toBe('linear');
+    expect(resolveEffectiveLayoutMode('cross', false)).toBe('linear');
+    expect(resolveEffectiveLayoutMode('grid', false)).toBe('linear');
+    // Notebook mode honours every valid arrangement.
+    expect(resolveEffectiveLayoutMode('linear', true)).toBe('linear');
+    expect(resolveEffectiveLayoutMode('spread', true)).toBe('spread');
+    expect(resolveEffectiveLayoutMode('grid', true)).toBe('grid');
+    expect(resolveEffectiveLayoutMode('cross', true)).toBe('cross');
+    // Invalid stored values (the ...parsed spread can leak them) → default.
+    expect(resolveEffectiveLayoutMode('diagonal' as never, true)).toBe('linear');
+  });
+
+  it('resolveEffectiveCenterSize defaults to 3 and rejects invalid sizes', () => {
+    expect(resolveEffectiveCenterSize(undefined)).toBe(3);
+    expect(resolveEffectiveCenterSize(1)).toBe(1);
+    expect(resolveEffectiveCenterSize(3)).toBe(3);
+    expect(resolveEffectiveCenterSize(5)).toBe(5);
+    expect(resolveEffectiveCenterSize(2 as never)).toBe(3);
+    expect(resolveEffectiveCenterSize('3' as never)).toBe(3);
+    expect(resolveEffectiveCenterSize(Number.NaN as never)).toBe(3);
   });
 });

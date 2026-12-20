@@ -4767,3 +4767,34 @@ fn test_neighbor_ghosts_visible_on_single_pass_stack_cache_and_fast_paths() {
         "empty neighbor_slots must not paint ghosts, got {empty_px:?}"
     );
 }
+
+/// Phase 2A `cross` arms repeat pages: multiple slots MAY share one `page_id`
+/// (the texture map dedups pixel data per page_id, so shared references cost
+/// one GPU texture). The slot list must accept duplicate references; only an
+/// empty `page_id` stays rejected.
+#[test]
+fn test_neighbor_slots_accept_duplicate_page_ids() {
+    let mut doc = make_empty_doc("doc-dup-slots", 64, 64);
+    let mk = |world_rect: [f32; 4]| NeighborPageSlot {
+        page_id: "page-a".into(),
+        world_rect,
+        backdrop_rgba: [1.0, 1.0, 1.0, 1.0],
+        opacity: 1.0,
+    };
+    doc.set_neighbor_page_slots(vec![
+        mk([0.0, -92.0, 64.0, 64.0]),
+        mk([-92.0, 0.0, 64.0, 64.0]),
+    ])
+    .expect("duplicate page_ids must be accepted (shared ghost texture)");
+    assert_eq!(doc.neighbor_slots.len(), 2);
+
+    // Empty page_id is still rejected.
+    assert!(doc
+        .set_neighbor_page_slots(vec![NeighborPageSlot {
+            page_id: String::new(),
+            world_rect: [0.0, 0.0, 64.0, 64.0],
+            backdrop_rgba: [1.0, 1.0, 1.0, 1.0],
+            opacity: 1.0,
+        }])
+        .is_err());
+}

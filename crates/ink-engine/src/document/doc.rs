@@ -2021,15 +2021,14 @@ impl Document {
 
     /// Replaces the Continuous-Scroll neighbor ghost slot list (display-only; never
     /// serialized). Slots reference pixel data by `page_id` in [`Self::neighbor_textures`],
-    /// so geometry updates never re-send bytes. Validates every slot before committing.
+    /// so geometry updates never re-send bytes. Multiple slots MAY share one
+    /// `page_id` (Phase 2A `cross` arms repeat pages) — the texture map dedups
+    /// pixel data per `page_id`, so shared references cost one GPU texture.
+    /// Validates every slot before committing.
     pub fn set_neighbor_page_slots(&mut self, slots: Vec<NeighborPageSlot>) -> Result<(), String> {
-        let mut seen = HashSet::new();
         for slot in &slots {
             if slot.page_id.is_empty() {
                 return Err("Neighbor slot page_id must not be empty".to_string());
-            }
-            if !seen.insert(slot.page_id.as_str()) {
-                return Err(format!("Duplicate neighbor slot page_id '{}'", slot.page_id));
             }
             if slot.world_rect.iter().any(|v| !v.is_finite())
                 || slot.world_rect[2] <= 0.0

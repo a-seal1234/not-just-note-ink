@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeFocusWindow,
+  computeFocusWindowBounds,
+  computeFocusWindowSlots,
   computeNavigatorStripWindow,
   computeStripMetrics,
   computeStripViewportQuad,
   computeStripWorldBounds,
+  focusWindowSlotAtPoint,
   stripPointToPageIndex,
   stripPointToWorld,
   stripWindowRects,
@@ -16,6 +20,7 @@ import {
   type WorldCameraState,
 } from '../notebookWorldCamera';
 import { computeNotebookWorldLayout } from '../notebookLayout';
+import type { NotebookGridSize } from '../notebookContracts';
 
 const A4 = { width: 2480, height: 3508 };
 const PAGE_GAP = 28;
@@ -23,6 +28,17 @@ const PAGE_GAP = 28;
 function layoutOf(pageCount: number) {
   return computeNotebookWorldLayout(
     Array.from({ length: pageCount }, (_, i) => ({ id: `p${i + 1}`, dimensions: A4 }))
+  );
+}
+
+function layoutOfPages(
+  pageCount: number,
+  arrangement: 'linear' | 'spread' | 'grid' | 'cross',
+  centerSize: NotebookGridSize = 3
+) {
+  return computeNotebookWorldLayout(
+    Array.from({ length: pageCount }, (_, i) => ({ id: `p${i + 1}`, dimensions: A4 })),
+    { arrangement, centerSize }
   );
 }
 
@@ -92,7 +108,18 @@ describe('computeStripWorldBounds', () => {
     const layout = layoutOf(2);
     const bounds = computeStripWorldBounds(layout, { start: 0, end: 9, anchorIndex: 0 });
     expect(bounds.height).toBe(layout.bounds.height);
-    const empty = computeStripWorldBounds({ mode: layout.mode, pageGap: PAGE_GAP, rects: [], bounds: layout.bounds }, { start: 0, end: 0, anchorIndex: 0 });
+    const empty = computeStripWorldBounds(
+      {
+        arrangement: 'linear',
+        direction: 'vertical',
+        centerSize: 3,
+        pageGap: PAGE_GAP,
+        slots: [],
+        rects: [],
+        bounds: layout.bounds,
+      },
+      { start: 0, end: 0, anchorIndex: 0 }
+    );
     expect(empty).toEqual({ x: 0, y: 0, width: 1, height: 1 });
   });
 });
@@ -227,5 +254,129 @@ describe('stripPointToPageIndex / stripWindowRects', () => {
     const layout = layoutOf(3);
     const rects = stripWindowRects(layout, computeNavigatorStripWindow(2, 3));
     expect(rects.map((r) => r.index)).toEqual([1, 2]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2A — layout-driven focus window (any arrangement mode)
+// ---------------------------------------------------------------------------
+
+describe('computeFocusWindowSlots / computeFocusWindowBounds — linear', () => {
+  it('matches the Phase 1 [n-1, n, n+1] window for centerSize 3', () => {
+    const layout = layoutOf(5);
+    const focus = computeFocusWindowSlots(layout, 2);
+    expect(focus.map((s) => s.pageIndex)).toEqual([1, 2, 3]);
+    // Focus-window bounds === Phase 1 strip-window bounds, exactly.
+    const win = computeNavigatorStripWindow(2, 5);
+    expect(computeFocusWindowBounds(layout, 2)).toEqual(computeStripWorldBounds(layout, win));
+  });
+
+  it('clamps at the notebook edges and widens with centerSize', () => {
+    const layout = layoutOf(5);
+    expect(computeFocusWindowSlots(layout, 0).map((s) => s.pageIndex)).toEqual([0, 1]);
+    expect(computeFocusWindowSlots(layout, 4).map((s) => s.pageIndex)).toEqual([3, 4]);
+    const k5 = layoutOfPages(9, 'linear', 5);
+    expect(computeFocusWindowSlots(k5, 4).map((s) => s.pageIndex)).toEqual([2, 3, 4, 5, 6]);
+  });
+
+  it('degrades safely on invalid anchors and empty layouts', () => {
+    const layout = layoutOf(3);
+    expect(computeFocusWindow(layout, Number.NaN).anchorIndex).toBe(0);
+    expect(computeFocusWindow(layout, 99).anchorIndex).toBe(2);
+    const empty = layoutOfPages(0, 'linear');
+    expect(computeFocusWindowSlots(empty, 0)).toEqual([]);
+    expect(computeFocusWindowBounds(empty, 0)).toEqual({ x: 0, y: 0, width: 1, height: 1 });
+  });
+
+  it('grows symmetrically with padding', () => {
+    const layout = layoutOf(3);
+    const plain = computeFocusWindowBounds(layout, 1);
+    const padded = computeFocusWindowBounds(layout, 1, 10);
+    expect(padded.x).toBe(plain.x - 10);
+    expect(padded.y).toBe(plain.y - 10);
+    expect(padded.width).toBe(plain.width + 20);
+    expect(padded.height).toBe(plain.height + 20);
+  });
+});
+
+describe('computeFocusWindowSlots — spread', () => {
+  it('shows the anchor spread plus its neighbors (r spreads each side)', () => {
+    // 6 pages = 3 spreads; anchor page 2 lives in spread 1 → window = all 3 spreads.
+    const layout = layoutOfPages(6, 'spread');
+    expect(computeFocusWindowSlots(layout, 2).map((s) => s.pageIndex)).toEqual([0, 1, 2, 3, 4, 5]);
+    // Anchor page 0 (spread 0) → spreads [0, 1] (no spread -1).
+    expect(computeFocusWindowSlots(layout, 0).map((s) => s.pageIndex)).toEqual([0, 1, 2, 3]);
+    // Bounds cover the window's rects.
+    const bounds = computeFocusWindowBounds(layout, 0);
+    expect(bounds.height).toBeLessThan(layout.bounds.height);
+  });
+});
+
+describe('computeFocusWindowSlots — grid', () => {
+  it('shows the K×K Chebyshev neighborhood around the anchor cell', () => {
+    const layout = layoutOfPages(9, 'grid');
+    // Anchor page 4 = center cell (1,1) → all 9 slots.
+    expect(computeFocusWindowSlots(layout, 4).map((s) => s.pageIndex)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    // Anchor page 0 = cell (0,0) → cells (0,0),(1,0),(0,1),(1,1) = pages 0,1,3,4.
+    expect(computeFocusWindowSlots(layout, 0).map((s) => s.pageIndex)).toEqual([0, 1, 3, 4]);
+  });
+
+  it('keeps the world↔strip projection valid for grid windows', () => {
+    const layout = layoutOfPages(9, 'grid');
+    const bounds = computeFocusWindowBounds(layout, 4);
+    const metrics = computeStripMetrics(200, 120, bounds);
+    const p4 = layout.rects[4];
+    const world = { x: p4.x + p4.width / 2, y: p4.y + p4.height / 2 };
+    const back = stripPointToWorld(worldPointToStrip(world, metrics), metrics);
+    expect(back.x).toBeCloseTo(world.x, 6);
+    expect(back.y).toBeCloseTo(world.y, 6);
+  });
+});
+
+describe('computeFocusWindowSlots — cross', () => {
+  it('shows the anchor cell neighborhood without diagonal quadrants', () => {
+    // 12 pages, K=3: page 4 = center cell (0,0) → the 9 center-block slots
+    // (arm cells sit at Chebyshev distance 2 and are excluded).
+    const layout = layoutOfPages(12, 'cross');
+    const window = computeFocusWindowSlots(layout, 4);
+    expect(window).toHaveLength(9);
+    for (const slot of window) {
+      const { gx, gy } = slot.gridCoord!;
+      expect(Math.abs(gx) > 1 && Math.abs(gy) > 1).toBe(false);
+    }
+  });
+
+  it('shows arm slots around an arm anchor (no diagonal drift)', () => {
+    const layout = layoutOfPages(12, 'cross');
+    // Anchor page 9 (c10) lives in the down arm at (0,2) → window = the cells
+    // within Chebyshev distance 1: the center-block row (−1,1),(0,1),(1,1)
+    // plus the arm cells (0,2),(0,3). The diagonal neighbors (±1,2)/(±1,3)
+    // never receive slots in cross, so nothing drifts into the matte.
+    const window = computeFocusWindowSlots(layout, 9);
+    expect(window.map((s) => s.gridCoord)).toEqual([
+      { gx: -1, gy: 1 },
+      { gx: 0, gy: 1 },
+      { gx: 1, gy: 1 },
+      { gx: 0, gy: 2 },
+      { gx: 0, gy: 3 },
+    ]);
+    expect(window.map((s) => s.pageId)).toEqual(['p7', 'p8', 'p9', 'p10', 'p11']);
+  });
+
+  it('hit-tests window slots via focusWindowSlotAtPoint (unique slot keys)', () => {
+    const layout = layoutOfPages(12, 'cross');
+    const window = computeFocusWindowSlots(layout, 4);
+    const bounds = computeFocusWindowBounds(layout, 4);
+    const metrics = computeStripMetrics(200, 120, bounds);
+    // A point inside the center-block slot for page 4 (cell (0,0)).
+    const centerSlot = window.find((s) => s.pageIndex === 4)!;
+    const inside = worldPointToStrip(
+      { x: centerSlot.rect.x + centerSlot.rect.width / 2, y: centerSlot.rect.y + centerSlot.rect.height / 2 },
+      metrics
+    );
+    expect(focusWindowSlotAtPoint(inside, metrics, window)?.slotId).toBe(centerSlot.slotId);
+    // A point outside every window slot hits nothing.
+    const outside = worldPointToStrip({ x: bounds.x - 50, y: bounds.y - 50 }, metrics);
+    expect(focusWindowSlotAtPoint(outside, metrics, window)).toBeNull();
   });
 });

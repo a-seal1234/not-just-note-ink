@@ -7,7 +7,7 @@ import {
   resolveHeldKeyModifierAction,
 } from '../utils/shortcutManager';
 import { dispatchActionToast } from '../utils/nativeEngineBridge';
-import { clampPanToWorldBounds, type NotebookWorldClamp } from '../utils/notebookWorldCamera';
+import { clampPanToWorldClamp, type NotebookWorldClamp } from '../utils/notebookWorldCamera';
 import { t } from '../i18n';
 import { isWorkspaceInteractionActive } from '../utils/workspacePointerGuard';
 import { recoveryService } from '../services/recoveryService';
@@ -1384,15 +1384,7 @@ export function useCanvasNavigation({
       // active; otherwise the original single-artboard clamp (unchanged).
       const worldClamp = worldClampRef?.current;
       if (worldClamp) {
-        return clampPanToWorldBounds(
-          nextPan,
-          targetZoom,
-          targetRotation,
-          worldClamp.bounds,
-          worldClamp.activeRect,
-          vw,
-          vh
-        );
+        return clampPanToWorldClamp(nextPan, targetZoom, targetRotation, worldClamp, vw, vh);
       }
       return clampPanToViewport(
         nextPan,
@@ -1406,12 +1398,20 @@ export function useCanvasNavigation({
     [worldClampRef]
   );
 
+  /**
+   * Dynamic zoom floor (Phase 2A): the notebook World clamp's `minZoom` while
+   * a Continuous-Scroll layout is active (the focus window never zooms out to
+   * 1%), else the global MIN_ZOOM. Reads only the stable clamp ref, so it is
+   * safe inside long-lived event handlers without dependency churn.
+   */
+  const zoomFloor = (): number => worldClampRef?.current?.minZoom ?? MIN_ZOOM;
+
   const setZoom = useCallback(
     (newZoomOrFn: number | ((prev: number) => number)) => {
       cancelSmoothWheelZoom();
       const next = typeof newZoomOrFn === 'function' ? newZoomOrFn(zoomRef.current) : newZoomOrFn;
       const safe = Number.isFinite(next) ? next : 1.0;
-      const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, safe));
+      const clamped = Math.min(MAX_ZOOM, Math.max(zoomFloor(), safe));
       zoomRef.current = clamped;
       setZoomState(clamped);
       broadcastCameraImmediate();
@@ -1458,7 +1458,7 @@ export function useCanvasNavigation({
     ) => {
       cancelSmoothWheelZoom();
       if (typeof next.zoom === 'number' && Number.isFinite(next.zoom)) {
-        zoomRef.current = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next.zoom));
+        zoomRef.current = Math.min(MAX_ZOOM, Math.max(zoomFloor(), next.zoom));
       }
       if (typeof next.rotation === 'number' && Number.isFinite(next.rotation)) {
         rotationRef.current = next.rotation;
@@ -1563,7 +1563,7 @@ export function useCanvasNavigation({
       };
 
       const safeZoom = Number.isFinite(targetZoom) ? targetZoom : 1.0;
-      const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, safeZoom));
+      const clampedZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), safeZoom));
       panRef.current = newCenter;
       zoomRef.current = clampedZoom;
       setPanState(newCenter);
@@ -1728,7 +1728,7 @@ export function useCanvasNavigation({
       if (!viewport) return;
 
       const currentZoom = zoomRef.current;
-      const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, targetZoom));
+      const clampedZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), targetZoom));
       if (Math.abs(clampedZoom - currentZoom) < 0.0001) return;
 
       const vw = viewport.clientWidth;
@@ -1762,7 +1762,7 @@ export function useCanvasNavigation({
       cancelSmoothWheelZoom();
       if (!Number.isFinite(targetZoom)) return;
       const currentZoom = zoomRef.current;
-      const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, targetZoom));
+      const clampedZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), targetZoom));
       const viewport = viewportRef.current;
       if (viewport && viewport.clientWidth > 0 && viewport.clientHeight > 0 && Math.abs(clampedZoom - currentZoom) >= 0.00001) {
         const centerX = viewport.clientWidth / 2;
@@ -2241,7 +2241,7 @@ export function useCanvasNavigation({
         }
         const dx = ev.clientX - zoomDragStartRef.current.clientX;
         const { anchorX, anchorY, startZoom, startPan } = zoomDragStartRef.current;
-        const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, startZoom * Math.exp(dx * 0.007)));
+        const nextZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), startZoom * Math.exp(dx * 0.007)));
         const ratio = nextZoom / startZoom;
         zoomRef.current = nextZoom;
         panRef.current = clampPan(
@@ -2423,7 +2423,7 @@ export function useCanvasNavigation({
       }
 
       const alpha = 1 - Math.exp(-dt * 24);
-      const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.exp(Math.log(cur) + logDiff * alpha)));
+      const nextZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), Math.exp(Math.log(cur) + logDiff * alpha)));
       const ratio = nextZoom / cur;
       panRef.current = clampPan(
         {
@@ -2543,7 +2543,7 @@ export function useCanvasNavigation({
         const currentZoom = zoomRef.current;
         const rawNext = Math.min(
           MAX_ZOOM,
-          Math.max(MIN_ZOOM, currentZoom * Math.exp(-deltaY * gesture.gain))
+          Math.max(zoomFloor(), currentZoom * Math.exp(-deltaY * gesture.gain))
         );
         if (Math.abs(rawNext - currentZoom) > 0.00001) {
           const ratio = rawNext / currentZoom;
@@ -2775,7 +2775,7 @@ export function useCanvasNavigation({
 
       // 2. Pinch zoom around two-finger midpoint
       const curZoom = zoomRef.current;
-      const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, curZoom * out.scaleFactor));
+      const nextZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), curZoom * out.scaleFactor));
       if (Math.abs(nextZoom - curZoom) > 0.00001) {
         const ratio = nextZoom / curZoom;
         panX = anchorX - (anchorX - panX) * ratio;

@@ -18,6 +18,8 @@
 
 import type { CanvasDimensions } from '../types/editor';
 import { canvasToScreen } from './canvasUtils';
+import type { LayoutSlot, NotebookLayoutMode } from './notebookContracts';
+import { DYNAMIC_MIN_ZOOM_FLOOR } from './notebookContracts';
 import type { PageWorldRect, WorldBounds, WorldPoint, WorldRect } from './notebookLayout';
 
 /**
@@ -27,10 +29,23 @@ import type { PageWorldRect, WorldBounds, WorldPoint, WorldRect } from './notebo
  * bounds are absolute World Space; `activeRect` is the CURRENT active page's
  * World rect (updated by the continuous-scroll hook BEFORE any handoff pan is
  * applied, so the clamp always uses the page the camera is re-expressed around).
+ *
+ * Phase 2A adds OPTIONAL fields (additive — Phase 1 callers keep working):
+ * `minZoom` carries the dynamic zoom floor for the hook's zoom clamp, and
+ * `arrangement` + `slots` switch {@link clampPanToWorldClamp} to the
+ * arm-aware cross clamp.
  */
 export interface NotebookWorldClamp {
   bounds: WorldBounds;
   activeRect: PageWorldRect;
+  /** Dynamic zoom floor for notebook mode (Phase 2A; hook-set — consumed by
+   *  the hook's zoom clamp, not by the pan clamp). */
+  minZoom?: number;
+  /** Arrangement strategy of the laid-out world. `'cross'` + `slots` switches
+   *  {@link clampPanToWorldClamp} to arm-aware clamping. */
+  arrangement?: NotebookLayoutMode;
+  /** Slot rects for the arm-aware clamp (cross mode). */
+  slots?: LayoutSlot[];
 }
 
 /** Structural subset of `CameraTransformState` (useCanvasNavigation). */
@@ -388,4 +403,167 @@ export function clampPanToWorldBounds(
     x: Math.min(hiX, Math.max(loX, safeX)),
     y: Math.min(hiY, Math.max(loY, safeY)),
   };
+}
+
+/**
+ * Phase 2A — dynamic minimum zoom for notebook mode: the smallest zoom at
+ * which the laid-out world box still meaningfully fills the viewport,
+ *
+ *   max(DYNAMIC_MIN_ZOOM_FLOOR, min(vpW/boxW, vpH/boxH) × 0.85)
+ *
+ * Notebook mode must never zoom out to 1%: the 0.15 floor
+ * ({@link DYNAMIC_MIN_ZOOM_FLOOR}) keeps the world readable even for huge
+ * layouts. The 0.85 factor leaves a small matte margin around the fitted
+ * world. Non-finite / non-positive inputs degrade to the floor (safe
+ * default — never a NaN zoom).
+ */
+export function computeDynamicMinZoom(
+  boxW: number,
+  boxH: number,
+  viewportW: number,
+  viewportH: number
+): number {
+  const safeBoxW = Number.isFinite(boxW) && boxW > 0 ? boxW : 0;
+  const safeBoxH = Number.isFinite(boxH) && boxH > 0 ? boxH : 0;
+  const safeVpW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 0;
+  const safeVpH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 0;
+  if (safeBoxW <= 0 || safeBoxH <= 0 || safeVpW <= 0 || safeVpH <= 0) {
+    return DYNAMIC_MIN_ZOOM_FLOOR;
+  }
+  return Math.max(
+    DYNAMIC_MIN_ZOOM_FLOOR,
+    Math.min(safeVpW / safeBoxW, safeVpH / safeBoxH) * 0.85
+  );
+}
+
+/**
+ * Phase 2A clamp entry point: consumes the full {@link NotebookWorldClamp}.
+ * `clampPanToWorldBounds`' own signature is UNCHANGED (Phase 1 contract).
+ *
+ * - `arrangement !== 'cross'` (or no slots): byte-for-byte the Phase 1 AABB
+ *   clamp ({@link clampPanToWorldBounds}).
+ * - `arrangement === 'cross'` with slots: ARM-AWARE clamp. The cross layout's
+ *   bounding box contains large EMPTY diagonal quadrants; a plain AABB clamp
+ *   would let the viewport drift entirely into that matte (the box edges stay
+ *   "visible" while the screen shows nothing). Instead the viewport's World
+ *   rect must always overlap at least one slot rect; a pan that leaves it
+ *   floating over empty matte snaps the viewport center back to the nearest
+ *   point of the slot hull (union of slot rects). Rotation is honored (same
+ *   rotation-only camera model as `clampPanToWorldBounds`); a non-finite pan
+ *   recovers by centering the World bounds (Phase 1 contract).
+ */
+export function clampPanToWorldClamp(
+  pan: { x: number; y: number },
+  zoom: number,
+  rotationDeg: number,
+  clamp: NotebookWorldClamp,
+  viewportW: number,
+  viewportH: number,
+  minVisibleMarginPx: number = WORLD_MIN_VISIBLE_MARGIN_PX
+): { x: number; y: number } {
+  const armAwareSlots =
+    clamp?.arrangement === 'cross' && Array.isArray(clamp.slots) && clamp.slots.length > 0
+      ? clamp.slots
+      : null;
+  if (!armAwareSlots) {
+    // Phase 1 behavior, byte-for-byte.
+    return clampPanToWorldBounds(
+      pan,
+      zoom,
+      rotationDeg,
+      clamp.bounds,
+      clamp.activeRect,
+      viewportW,
+      viewportH,
+      minVisibleMarginPx
+    );
+  }
+
+  const hasViewport =
+    Number.isFinite(viewportW) &&
+    Number.isFinite(viewportH) &&
+    viewportW > 0 &&
+    viewportH > 0;
+  const boundsOk =
+    Number.isFinite(clamp.bounds?.width) &&
+    Number.isFinite(clamp.bounds?.height) &&
+    clamp.bounds.width > 0 &&
+    clamp.bounds.height > 0;
+  if (!hasViewport || !boundsOk) {
+    // Same sanitize contract as `clampPanToWorldBounds`.
+    const fallbackX = hasViewport ? viewportW * 0.5 : 0;
+    const fallbackY = hasViewport ? viewportH * 0.5 : 0;
+    return {
+      x: Number.isFinite(pan?.x) ? pan.x : fallbackX,
+      y: Number.isFinite(pan?.y) ? pan.y : fallbackY,
+    };
+  }
+
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1.0;
+  const safeRot = Number.isFinite(rotationDeg) ? rotationDeg : 0;
+
+  // Non-finite pan recovers by centering the World bounds (Phase 1 contract);
+  // the AABB clamp then produces a content-overlapping position.
+  if (!Number.isFinite(pan?.x) || !Number.isFinite(pan?.y)) {
+    return clampPanToWorldBounds(
+      pan,
+      safeZoom,
+      safeRot,
+      clamp.bounds,
+      clamp.activeRect,
+      viewportW,
+      viewportH,
+      minVisibleMarginPx
+    );
+  }
+
+  const camera: WorldCameraState = {
+    pan: { x: pan.x, y: pan.y },
+    zoom: safeZoom,
+    rotation: safeRot,
+  };
+  const worldRect = computeViewportWorldRect(camera, clamp.activeRect, viewportW, viewportH);
+
+  // Valid: the viewport overlaps at least one slot → pan passes through.
+  const overlapsSlot = (rect: WorldRect | undefined | null): boolean => {
+    if (!rect || !(rect.width > 0) || !(rect.height > 0)) return false;
+    return (
+      worldRect.x < rect.x + rect.width &&
+      worldRect.x + worldRect.width > rect.x &&
+      worldRect.y < rect.y + rect.height &&
+      worldRect.y + worldRect.height > rect.y
+    );
+  };
+  for (const slot of armAwareSlots) {
+    if (overlapsSlot(slot?.rect)) {
+      return { x: pan.x, y: pan.y };
+    }
+  }
+
+  // Invalid: the viewport floats over empty matte (deep diagonal drift). Snap
+  // the viewport center to the nearest point of the slot hull, then re-express
+  // that World point as a pan.
+  const center = viewportCenterToWorld(camera, clamp.activeRect, viewportW, viewportH);
+  let bestX = center.x;
+  let bestY = center.y;
+  let bestDist = Infinity;
+  for (const slot of armAwareSlots) {
+    const rect = slot?.rect;
+    if (!rect || !(rect.width > 0) || !(rect.height > 0)) continue;
+    const nx = Math.min(Math.max(center.x, rect.x), rect.x + rect.width);
+    const ny = Math.min(Math.max(center.y, rect.y), rect.y + rect.height);
+    const dist = (center.x - nx) * (center.x - nx) + (center.y - ny) * (center.y - ny);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestX = nx;
+      bestY = ny;
+    }
+  }
+  return panToCenterWorldPoint(
+    { x: bestX, y: bestY },
+    camera,
+    clamp.activeRect,
+    viewportW,
+    viewportH
+  );
 }

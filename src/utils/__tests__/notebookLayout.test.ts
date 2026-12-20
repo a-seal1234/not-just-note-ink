@@ -1,13 +1,18 @@
 /**
- * Continuous Scroll — Phase 1 (Commit A): World-Space multi-page layout tests.
+ * Continuous Scroll — Phase 1 (Commit A) + Phase 2A: World-Space multi-page
+ * layout tests.
  *
- * Covers mixed A4/slide page sizes, vertical/horizontal modes, the anchor
- * hysteresis deadzone, world-point hit-testing and the visible-page set.
+ * Covers mixed A4/slide page sizes, vertical/horizontal directions, the anchor
+ * hysteresis deadzone, world-point hit-testing and the visible-page set — plus
+ * the Phase 2A arrangement strategies (linear / spread / grid / cross): slot
+ * counts, coords, duplicate pageIds in cross, empty diagonal quadrants and
+ * deterministic order.
  */
 
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_PAGE_GAP,
+  computeNotebookSlotLayout,
   computeNotebookWorldLayout,
   computeNotebookWorldBounds,
   findPageWorldRect,
@@ -36,7 +41,8 @@ const MIXED_PAGES: NotebookLayoutPage[] = [
 describe('computeNotebookWorldLayout — vertical (default)', () => {
   it('stacks pages top→bottom in index order with the default gap', () => {
     const layout = computeNotebookWorldLayout([page('p1', A4), page('p2', A4), page('p3', A4)]);
-    expect(layout.mode).toBe('vertical');
+    expect(layout.direction).toBe('vertical');
+    expect(layout.arrangement).toBe('linear');
     expect(layout.pageGap).toBe(DEFAULT_PAGE_GAP);
     expect(layout.rects.map((r) => r.y)).toEqual([0, A4.height + DEFAULT_PAGE_GAP, 2 * (A4.height + DEFAULT_PAGE_GAP)]);
     // Same width → no horizontal centering offset.
@@ -102,10 +108,10 @@ describe('computeNotebookWorldLayout — vertical (default)', () => {
 describe('computeNotebookWorldLayout — horizontal', () => {
   it('stacks pages left→right in index order', () => {
     const layout = computeNotebookWorldLayout([page('p1', A4), page('p2', A4)], {
-      mode: 'horizontal',
+      direction: 'horizontal',
       pageGap: 24,
     });
-    expect(layout.mode).toBe('horizontal');
+    expect(layout.direction).toBe('horizontal');
     expect(layout.rects.map((r) => r.x)).toEqual([0, A4.width + 24]);
     expect(layout.rects.every((r) => r.y === 0)).toBe(true);
     expect(layout.bounds).toEqual({
@@ -117,7 +123,7 @@ describe('computeNotebookWorldLayout — horizontal', () => {
   });
 
   it('centers mixed page heights on the tallest page row', () => {
-    const layout = computeNotebookWorldLayout(MIXED_PAGES, { mode: 'horizontal' });
+    const layout = computeNotebookWorldLayout(MIXED_PAGES, { direction: 'horizontal' });
     const [, slide] = layout.rects;
     expect(slide.y).toBe((A4.height - SLIDE.height) / 2);
     expect(layout.bounds.height).toBe(A4.height);
@@ -291,7 +297,7 @@ describe('resolveAnchorPage — hysteresis deadzone', () => {
 
   it('uses the horizontal axis in horizontal mode', () => {
     const hLayout = computeNotebookWorldLayout([page('p1', A4), page('p2', A4)], {
-      mode: 'horizontal',
+      direction: 'horizontal',
     });
     const [h1, h2] = hLayout.rects;
     const midY = h1.y + h1.height / 2;
@@ -313,5 +319,282 @@ describe('computeNotebookWorldBounds', () => {
       computeNotebookWorldLayout(MIXED_PAGES).bounds
     );
     expect(computeNotebookWorldBounds([])).toEqual({ x: 0, y: 0, width: 0, height: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2A — arrangement strategies
+// ---------------------------------------------------------------------------
+
+describe('computeNotebookSlotLayout — linear slots (Phase 1 parity)', () => {
+  it('delegates to computeNotebookWorldLayout and exposes one slot per page', () => {
+    const viaSlot = computeNotebookSlotLayout(MIXED_PAGES, { pageGap: 24 });
+    const viaWorld = computeNotebookWorldLayout(MIXED_PAGES, { pageGap: 24 });
+    expect(viaSlot).toEqual(viaWorld);
+    expect(viaSlot.arrangement).toBe('linear');
+    expect(viaSlot.centerSize).toBe(3);
+    expect(viaSlot.slots).toHaveLength(3);
+    // One slot per page, page-ordered, slotId = `slot:<pageIndex>`, no gridCoord.
+    expect(viaSlot.slots.map((s) => s.pageIndex)).toEqual([0, 1, 2]);
+    expect(viaSlot.slots.map((s) => s.slotId)).toEqual(['slot:0', 'slot:1', 'slot:2']);
+    expect(viaSlot.slots.every((s) => s.gridCoord === undefined)).toBe(true);
+    // For linear, each slot rect IS the page's primary rect (same object).
+    for (let i = 0; i < viaSlot.slots.length; i++) {
+      expect(viaSlot.slots[i].rect).toBe(viaSlot.rects[i]);
+    }
+  });
+
+  it('defaults arrangement to linear and centerSize to 3', () => {
+    const layout = computeNotebookSlotLayout([page('p1', A4)]);
+    expect(layout.arrangement).toBe('linear');
+    expect(layout.direction).toBe('vertical');
+    expect(layout.centerSize).toBe(3);
+    expect(layout.pageGap).toBe(DEFAULT_PAGE_GAP);
+  });
+});
+
+describe('computeNotebookSlotLayout — spread', () => {
+  it('pairs consecutive pages as facing spreads (vertical)', () => {
+    const layout = computeNotebookSlotLayout(
+      [page('p1', A4), page('p2', A4), page('p3', A4), page('p4', A4)],
+      { arrangement: 'spread', pageGap: 28 }
+    );
+    // Spread 0: p1 left + p2 right; spread 1: p3 left + p4 right.
+    const [s0, s1, s2, s3] = layout.rects;
+    expect(s0.x).toBe(0);
+    expect(s0.y).toBe(0);
+    expect(s1.x).toBe(A4.width + 28); // facing gap = pageGap
+    expect(s1.y).toBe(0);
+    expect(s2.x).toBe(0);
+    expect(s2.y).toBe(A4.height + 28); // spread gap = pageGap
+    expect(s3.x).toBe(A4.width + 28);
+    expect(s3.y).toBe(A4.height + 28);
+    expect(layout.bounds).toEqual({
+      x: 0,
+      y: 0,
+      width: 2 * A4.width + 28,
+      height: 2 * A4.height + 28,
+    });
+    // Slot order is spread-major (left/top page first).
+    expect(layout.slots.map((s) => s.pageIndex)).toEqual([0, 1, 2, 3]);
+  });
+
+  it('places an odd trailing page alone on the left of its spread', () => {
+    const layout = computeNotebookSlotLayout(
+      [page('p1', A4), page('p2', A4), page('p3', A4)],
+      { arrangement: 'spread', pageGap: 28 }
+    );
+    const widest = 2 * A4.width + 28;
+    expect(layout.rects[2].x).toBe((widest - A4.width) / 2); // centered lone page
+    expect(layout.rects[2].y).toBe(A4.height + 28);
+    expect(layout.slots).toHaveLength(3);
+  });
+
+  it('flows spreads left→right with top/bottom facing pages (horizontal)', () => {
+    const layout = computeNotebookSlotLayout(
+      [page('p1', A4), page('p2', A4)],
+      { arrangement: 'spread', direction: 'horizontal', pageGap: 28 }
+    );
+    const [top, bottom] = layout.rects;
+    expect(top.x).toBe(0);
+    expect(top.y).toBe(0);
+    expect(bottom.x).toBe(0);
+    expect(bottom.y).toBe(A4.height + 28); // facing gap = pageGap
+    expect(layout.bounds).toEqual({ x: 0, y: 0, width: A4.width, height: 2 * A4.height + 28 });
+  });
+
+  it('handles an empty notebook', () => {
+    const layout = computeNotebookSlotLayout([], { arrangement: 'spread' });
+    expect(layout.slots).toEqual([]);
+    expect(layout.rects).toEqual([]);
+    expect(layout.bounds).toEqual({ x: 0, y: 0, width: 0, height: 0 });
+  });
+});
+
+describe('computeNotebookSlotLayout — grid', () => {
+  const GRID_PAGES: NotebookLayoutPage[] = [
+    page('g1', A4),
+    page('g2', SLIDE),
+    page('g3', A4),
+    page('g4', A4),
+    page('g5', A4),
+    page('g6', A4),
+    page('g7', A4),
+  ];
+
+  it('fills a K-column grid row-major, each page exactly once', () => {
+    const layout = computeNotebookSlotLayout(GRID_PAGES, { arrangement: 'grid', centerSize: 3 });
+    expect(layout.slots).toHaveLength(7);
+    expect(layout.slots.map((s) => s.pageIndex)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    // gridCoord = {gx: i % K, gy: floor(i / K)} (0-based, row-major).
+    expect(layout.slots.map((s) => s.gridCoord)).toEqual(
+      GRID_PAGES.map((_, i) => ({ gx: i % 3, gy: Math.floor(i / 3) }))
+    );
+    // ±1 horizontal neighbor (same row), ±K vertical neighbor (same column).
+    expect(layout.slots[1].gridCoord!.gx - layout.slots[0].gridCoord!.gx).toBe(1);
+    expect(layout.slots[3].gridCoord!.gy - layout.slots[0].gridCoord!.gy).toBe(1);
+  });
+
+  it('centers pages in per-column/per-row cells separated by pageGap', () => {
+    const layout = computeNotebookSlotLayout(GRID_PAGES, { arrangement: 'grid', centerSize: 3 });
+    // All columns are 2480 wide (each contains an A4 page); rows are 3508 tall.
+    const colX = [0, A4.width + 28, 2 * (A4.width + 28)];
+    const rowY = [0, A4.height + 28];
+    expect(layout.rects[0].x).toBe(colX[0]); // A4 fills its column.
+    expect(layout.rects[0].y).toBe(rowY[0]);
+    // Slide (narrower AND shorter) centered in column 1 of row 0.
+    expect(layout.rects[1].x).toBe(colX[1] + (A4.width - SLIDE.width) / 2);
+    expect(layout.rects[1].y).toBe(rowY[0] + (A4.height - SLIDE.height) / 2);
+    // Page 3 (A4) sits in column 0, row 1.
+    expect(layout.rects[3].x).toBe(colX[0]);
+    expect(layout.rects[3].y).toBe(rowY[1]);
+    expect(layout.bounds).toEqual({
+      x: 0,
+      y: 0,
+      width: 2 * (A4.width + 28) + A4.width,
+      // 7 pages / K=3 → 3 rows (the last row holds page 6 alone).
+      height: 3 * A4.height + 2 * 28,
+    });
+  });
+
+  it('supports K=1 (single column ≈ linear vertical) and K=5', () => {
+    const k1 = computeNotebookSlotLayout(GRID_PAGES, { arrangement: 'grid', centerSize: 1 });
+    expect(k1.slots.map((s) => s.gridCoord)).toEqual(
+      GRID_PAGES.map((_, i) => ({ gx: 0, gy: i }))
+    );
+    const k5 = computeNotebookSlotLayout(GRID_PAGES, { arrangement: 'grid', centerSize: 5 });
+    expect(k5.slots.map((s) => s.gridCoord)).toEqual(
+      GRID_PAGES.map((_, i) => ({ gx: i % 5, gy: Math.floor(i / 5) }))
+    );
+  });
+});
+
+describe('computeNotebookSlotLayout — cross', () => {
+  const CROSS_PAGES: NotebookLayoutPage[] = Array.from({ length: 12 }, (_, i) =>
+    page(`c${i + 1}`, A4)
+  );
+
+  it('fills the center K×K block row-major with the first K² pages', () => {
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
+    const r = 1; // (3-1)/2
+    // Center block: page i at (i % K − r, floor(i / K) − r); page 0 at (−r, −r).
+    for (let i = 0; i < 9; i++) {
+      const slot = layout.slots[i];
+      expect(slot.gridCoord).toEqual({ gx: (i % 3) - r, gy: Math.floor(i / 3) - r });
+      expect(slot.pageId).toBe(`c${i + 1}`);
+    }
+    expect(layout.slots[0].gridCoord).toEqual({ gx: -1, gy: -1 });
+  });
+
+  it('extends 4 arms with overflow pages; negative arms clamp-repeat page 0', () => {
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
+    // 12 pages, K=3 → capacity 9, overflow m=3; downCount=2, armLength=max(1,2)=2.
+    expect(layout.slots).toHaveLength(9 + 4 * 2);
+    const byCoord = new Map(layout.slots.map((s) => [`${s.gridCoord!.gx},${s.gridCoord!.gy}`, s]));
+    // ↑ arm (toward page 0) clamp-repeats page 0.
+    expect(byCoord.get('0,-2')!.pageId).toBe('c1');
+    expect(byCoord.get('0,-3')!.pageId).toBe('c1');
+    // ← arm (toward page 0) clamp-repeats page 0.
+    expect(byCoord.get('-2,0')!.pageId).toBe('c1');
+    expect(byCoord.get('-3,0')!.pageId).toBe('c1');
+    // ↓ arm takes overflow chunk 1 (pages 9, 10).
+    expect(byCoord.get('0,2')!.pageId).toBe('c10');
+    expect(byCoord.get('0,3')!.pageId).toBe('c11');
+    // → arm takes overflow chunk 2 (page 11, then clamp-repeats the last page).
+    expect(byCoord.get('2,0')!.pageId).toBe('c12');
+    expect(byCoord.get('3,0')!.pageId).toBe('c12');
+  });
+
+  it('repeats pageIds across arms but keeps slotIds unique', () => {
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
+    const slotIds = layout.slots.map((s) => s.slotId);
+    expect(new Set(slotIds).size).toBe(slotIds.length); // unique
+    const pageIds = layout.slots.map((s) => s.pageId);
+    expect(new Set(pageIds).size).toBeLessThan(pageIds.length); // duplicates expected
+    // slotIds never collide with pageIds.
+    expect(slotIds.some((id) => id.startsWith('c'))).toBe(false);
+    // Slot order: center block row-major, then arms ↑ ← ↓ →.
+    expect(layout.slots.slice(0, 9).map((s) => s.pageIndex)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(layout.slots.slice(9, 11).map((s) => s.gridCoord)).toEqual([
+      { gx: 0, gy: -2 },
+      { gx: 0, gy: -3 },
+    ]);
+    expect(layout.slots.slice(11, 13).map((s) => s.gridCoord)).toEqual([
+      { gx: -2, gy: 0 },
+      { gx: -3, gy: 0 },
+    ]);
+    expect(layout.slots.slice(13, 15).map((s) => s.gridCoord)).toEqual([
+      { gx: 0, gy: 2 },
+      { gx: 0, gy: 3 },
+    ]);
+    expect(layout.slots.slice(15, 17).map((s) => s.gridCoord)).toEqual([
+      { gx: 2, gy: 0 },
+      { gx: 3, gy: 0 },
+    ]);
+  });
+
+  it('leaves the diagonal quadrants empty', () => {
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
+    const r = 1;
+    for (const slot of layout.slots) {
+      const { gx, gy } = slot.gridCoord!;
+      // No slot may sit in a diagonal quadrant (|gx| > r && |gy| > r).
+      expect(Math.abs(gx) > r && Math.abs(gy) > r).toBe(false);
+    }
+  });
+
+  it('produces one primary rect per page (first slot occurrence) starting at (0,0)', () => {
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
+    expect(layout.rects).toHaveLength(12);
+    expect(layout.rects.map((r) => r.pageId)).toEqual(CROSS_PAGES.map((p) => p.id));
+    expect(layout.bounds.x).toBe(0);
+    expect(layout.bounds.y).toBe(0);
+    // Every page's primary rect matches its first slot occurrence.
+    const firstByPage = new Map<number, { x: number; y: number }>();
+    for (const slot of layout.slots) {
+      if (!firstByPage.has(slot.pageIndex)) firstByPage.set(slot.pageIndex, slot.rect);
+    }
+    for (let i = 0; i < 12; i++) {
+      expect(layout.rects[i].x).toBe(firstByPage.get(i)!.x);
+      expect(layout.rects[i].y).toBe(firstByPage.get(i)!.y);
+    }
+  });
+
+  it('handles fewer pages than the center block (arms clamp-repeat)', () => {
+    const layout = computeNotebookSlotLayout(
+      [page('x1', A4), page('x2', A4)],
+      { arrangement: 'cross', centerSize: 3 }
+    );
+    // Center block holds both pages; overflow 0 → arms clamp-repeat x1/x2.
+    expect(layout.slots).toHaveLength(2 + 4);
+    const byCoord = new Map(layout.slots.map((s) => [`${s.gridCoord!.gx},${s.gridCoord!.gy}`, s]));
+    expect(byCoord.get('0,-2')!.pageId).toBe('x1');
+    expect(byCoord.get('-2,0')!.pageId).toBe('x1');
+    expect(byCoord.get('0,2')!.pageId).toBe('x2');
+    expect(byCoord.get('2,0')!.pageId).toBe('x2');
+  });
+
+  it('supports K=1 (single center cell + 4 arms)', () => {
+    const layout = computeNotebookSlotLayout([page('k1', A4), page('k2', A4)], {
+      arrangement: 'cross',
+      centerSize: 1,
+    });
+    // r=0: center cell (0,0)=k1; overflow 1 → downCount 1, armLength 1.
+    expect(layout.slots).toHaveLength(5);
+    const byCoord = new Map(layout.slots.map((s) => [`${s.gridCoord!.gx},${s.gridCoord!.gy}`, s]));
+    expect(byCoord.get('0,0')!.pageId).toBe('k1');
+    expect(byCoord.get('0,-1')!.pageId).toBe('k1');
+    expect(byCoord.get('-1,0')!.pageId).toBe('k1');
+    expect(byCoord.get('0,1')!.pageId).toBe('k2');
+    expect(byCoord.get('1,0')!.pageId).toBe('k2');
+  });
+
+  it('is deterministic and handles an empty notebook', () => {
+    const a = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross' });
+    const b = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross' });
+    expect(a).toEqual(b);
+    const empty = computeNotebookSlotLayout([], { arrangement: 'cross' });
+    expect(empty.slots).toEqual([]);
+    expect(empty.bounds).toEqual({ x: 0, y: 0, width: 0, height: 0 });
   });
 });
