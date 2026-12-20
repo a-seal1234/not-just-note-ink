@@ -36,6 +36,92 @@ export const NOTEBOOK_PAGE_TEMPLATES: ReadonlyArray<{
   { id: 'dot', label: 'Dot' },
 ] as const;
 
+export interface NotebookPreset {
+  id: string;
+  name: string;
+  /** Pixel width at `defaultDpi`. */
+  width: number;
+  /** Pixel height at `defaultDpi`. */
+  height: number;
+  /** Human-readable physical/aspect size label (e.g. '210 × 297 mm'). */
+  sizeLabel: string;
+  ratioLabel: string;
+  defaultDpi: number;
+  defaultUnit: 'mm' | 'in' | 'px';
+  tag: string;
+  description?: string;
+}
+
+/**
+ * Dedicated Notebook presets (physical paper formats at 300 DPI by default,
+ * plus 16:9 notes/slides). Kept separate from `CANVAS_PRESETS`
+ * (Illustration / Manga / Webtoon).
+ */
+export const NOTEBOOK_PRESETS: ReadonlyArray<NotebookPreset> = [
+  {
+    id: 'nb-a4-portrait-300',
+    name: 'A4 Portrait',
+    width: 2480,
+    height: 3508,
+    sizeLabel: '210 × 297 mm',
+    ratioLabel: 'A4',
+    defaultDpi: 300,
+    defaultUnit: 'mm',
+    tag: 'A4',
+    description: 'Standard ISO A4 portrait sheet (210 × 297 mm, 300 DPI)',
+  },
+  {
+    id: 'nb-b5-portrait-300',
+    name: 'B5 Portrait',
+    width: 2079,
+    height: 2953,
+    sizeLabel: '176 × 250 mm',
+    ratioLabel: 'B5',
+    defaultDpi: 300,
+    defaultUnit: 'mm',
+    tag: 'B5',
+    description: 'Classic B5 notebook format (176 × 250 mm, 300 DPI)',
+  },
+  {
+    id: 'nb-letter-portrait-300',
+    name: 'Letter Portrait',
+    width: 2550,
+    height: 3300,
+    sizeLabel: '8.5 × 11 in',
+    ratioLabel: 'Letter',
+    defaultDpi: 300,
+    defaultUnit: 'in',
+    tag: 'Letter',
+    description: 'US Letter portrait sheet (8.5 × 11 in, 300 DPI)',
+  },
+  {
+    id: 'nb-a5-portrait-300',
+    name: 'A5 Portrait',
+    width: 1748,
+    height: 2480,
+    sizeLabel: '148 × 210 mm',
+    ratioLabel: 'A5',
+    defaultDpi: 300,
+    defaultUnit: 'mm',
+    tag: 'A5',
+    description: 'Compact ISO A5 notebook format (148 × 210 mm, 300 DPI)',
+  },
+  {
+    id: 'nb-slides-16-9',
+    name: '16:9 Note / Slides',
+    width: 1920,
+    height: 1080,
+    sizeLabel: '1920 × 1080 px',
+    ratioLabel: '16:9',
+    defaultDpi: 150,
+    defaultUnit: 'px',
+    tag: '16:9',
+    description: 'Widescreen landscape page for slides and presentation notes',
+  },
+] as const;
+
+export const DEFAULT_NOTEBOOK_PRESET: NotebookPreset = NOTEBOOK_PRESETS[0];
+
 export const NOTEINK_FORMAT = 'noteink-v1' as const;
 export const INK_V2_FORMAT = 'ink-v2' as const;
 export const NOTEINK_SCHEMA_VERSION = 1;

@@ -30,6 +30,7 @@ import { GITHUB_ISSUES_URL, openExternalUrl } from '../utils/externalLinks';
 // warning, and INKB backup export/import straight from the live web app.
 import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
 import { isWebEngineMode } from '../utils/engineTransport';
+import { NOTEBOOK_PRESETS } from '../utils/notebookModel';
 import type { WebCatalogEntry, StorageEstimateInfo } from '../utils/webStorage/types';
 
 export interface WelcomeQuickPreset {
@@ -87,6 +88,18 @@ export const WELCOME_QUICK_PRESETS: readonly WelcomeQuickPreset[] = [
     tag: '1:1',
   },
 ] as const;
+
+export const WELCOME_NOTEBOOK_QUICK_PRESETS: readonly WelcomeQuickPreset[] =
+  NOTEBOOK_PRESETS.slice(0, 4).map((p) => ({
+    id: p.id,
+    label: p.name,
+    width: p.width,
+    height: p.height,
+    dpi: p.defaultDpi,
+    ratioLabel: p.ratioLabel,
+    colorMode: 'color' as CanvasColorMode,
+    tag: p.tag,
+  }));
 
 /** Order the language toggle cycles through (English → Spanish → Japanese → …). */
 const LANGUAGE_CYCLE: readonly ResolvedLanguage[] = ['en', 'es', 'ja'];
@@ -634,7 +647,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             data-testid="welcome-quick-start-strip"
             className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 ${layout.gridGap}`}
           >
-            {WELCOME_QUICK_PRESETS.map((preset) => {
+            {(quickMode === 'notebook' ? WELCOME_NOTEBOOK_QUICK_PRESETS : WELCOME_QUICK_PRESETS).map((preset) => {
               const isLandscape = preset.width > preset.height;
               const isSquare = preset.width === preset.height;
               return (

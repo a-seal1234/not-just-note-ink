@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NewCanvasModal } from '../NewCanvasModal';
+import { WELCOME_NOTEBOOK_QUICK_PRESETS, WELCOME_QUICK_PRESETS } from '../WelcomeScreen';
 import type { NewCanvasOptions } from '../../types/editor';
 
 class MiniText {
@@ -401,5 +402,90 @@ describe('NewCanvasModal (PR 1: DPI sync, PDF copy & field lock)', () => {
     });
     expect(host.getByTestId('notebook-page-templates')).not.toBeNull();
     expect(host.getByTestId('canvas-dimensions-section')).not.toBeNull();
+  });
+
+  it('uses dedicated Notebook presets (A4 300 DPI default, mm unit) and hides Canvas-only controls', async () => {
+    const onCreate = vi.fn<(options: NewCanvasOptions) => void>();
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root = createRoot(host as unknown as Element);
+      root.render(<NewCanvasModal isOpen onClose={onClose} onCreate={onCreate} />);
+    });
+
+    // Canvas mode initially shows Canvas tabs and Color Mode / Texture.
+    expect(host.getByTestId('canvas-preset-tabs')).not.toBeNull();
+    expect(host.getByTestId('canvas-color-mode-section')).not.toBeNull();
+    expect(host.getByTestId('canvas-texture-section')).not.toBeNull();
+    expect(host.getByTestId('canvas-background-section')?.findButtonByText('None')).not.toBeNull();
+
+    await act(async () => {
+      host.getByTestId('mode-notebook')?.click();
+    });
+
+    // Notebook mode swaps to paper presets & hides Canvas-only controls.
+    expect(host.getByTestId('canvas-preset-tabs')).toBeNull();
+    expect(host.getByTestId('notebook-preset-list')).not.toBeNull();
+    expect(host.getByTestId('canvas-color-mode-section')).toBeNull();
+    expect(host.getByTestId('canvas-texture-section')).toBeNull();
+    expect(host.getByTestId('canvas-background-section')?.findButtonByText('None')).toBeNull();
+    expect(host.getByTestId('canvas-dimensions-section')?.textContent).toContain('Width (mm)');
+
+    await act(async () => {
+      host.getByTestId('create-button')?.click();
+    });
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    expect(onCreate.mock.calls[0][0]).toMatchObject({
+      mode: 'notebook',
+      width: 2480,
+      height: 3508,
+      dpi: 300,
+      aspectRatioPreset: 'nb-a4-portrait-300',
+      backgroundColor: '#ffffff',
+      pageTemplate: 'blank',
+    });
+
+    // Selecting B5 Portrait emits B5 300 DPI dimensions.
+    onCreate.mockClear();
+    await act(async () => {
+      host.getByTestId('notebook-preset-nb-b5-portrait-300')?.click();
+    });
+    await act(async () => {
+      host.getByTestId('create-button')?.click();
+    });
+    expect(onCreate.mock.calls[0][0]).toMatchObject({
+      mode: 'notebook',
+      width: 2079,
+      height: 2953,
+      dpi: 300,
+      aspectRatioPreset: 'nb-b5-portrait-300',
+    });
+
+    // Switching back to Canvas restores Canvas controls and legacy payload.
+    onCreate.mockClear();
+    await act(async () => {
+      host.getByTestId('mode-canvas')?.click();
+    });
+    expect(host.getByTestId('canvas-preset-tabs')).not.toBeNull();
+    expect(host.getByTestId('canvas-color-mode-section')).not.toBeNull();
+    expect(host.getByTestId('canvas-texture-section')).not.toBeNull();
+    expect(host.getByTestId('canvas-dimensions-section')?.textContent).toContain('Width (px)');
+
+    await act(async () => {
+      host.getByTestId('create-button')?.click();
+    });
+    expect(onCreate.mock.calls[0][0].mode).toBeUndefined();
+    expect(onCreate.mock.calls[0][0].width).toBe(1920);
+    expect(onCreate.mock.calls[0][0].height).toBe(1080);
+
+    // WelcomeScreen notebook quick presets are distinct paper formats @ 300 DPI.
+    expect(WELCOME_NOTEBOOK_QUICK_PRESETS.map((p) => p.id)).toEqual([
+      'nb-a4-portrait-300',
+      'nb-b5-portrait-300',
+      'nb-letter-portrait-300',
+      'nb-a5-portrait-300',
+    ]);
+    expect(WELCOME_NOTEBOOK_QUICK_PRESETS.every((p) => p.dpi === 300)).toBe(true);
+    expect(WELCOME_QUICK_PRESETS.map((p) => p.id)).toContain('illustration-4k');
   });
 });

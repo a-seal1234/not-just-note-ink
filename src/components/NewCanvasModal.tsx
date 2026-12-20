@@ -21,7 +21,13 @@ import {
   NoteinkPageTemplate,
   sanitizeCanvasTextureSettings,
 } from '../types/editor';
-import { NOTEBOOK_PAGE_TEMPLATES, sanitizeNoteinkPageTemplate } from '../utils/notebookModel';
+import {
+  DEFAULT_NOTEBOOK_PRESET,
+  NOTEBOOK_PAGE_TEMPLATES,
+  NOTEBOOK_PRESETS,
+  type NotebookPreset,
+  sanitizeNoteinkPageTemplate,
+} from '../utils/notebookModel';
 import {
   CanvasTexturePicker,
   getCachedCanvasTextureSwatchUrl,
@@ -374,6 +380,24 @@ function findMatchingPreset(w: number, h: number, dpi?: number): PresetCanvas | 
   );
 }
 
+function findMatchingNotebookPreset(w: number, h: number, dpi: number): NotebookPreset | undefined {
+  return NOTEBOOK_PRESETS.find(
+    (p) => p.width === w && p.height === h && p.defaultDpi === dpi
+  );
+}
+
+function matchPresetIdForMode(
+  mode: 'canvas' | 'notebook',
+  w: number,
+  h: number,
+  dpi: number
+): string {
+  if (mode === 'notebook') {
+    return findMatchingNotebookPreset(w, h, dpi)?.id ?? 'custom';
+  }
+  return findMatchingPreset(w, h, dpi)?.id ?? 'custom';
+}
+
 interface NewCanvasModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -548,6 +572,72 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
     [syncDimensionDrafts, unit]
   );
 
+  const applyNotebookPreset = useCallback(
+    (preset: NotebookPreset, overrideUnit?: DimensionUnit) => {
+      const nextUnit = overrideUnit ?? preset.defaultUnit;
+      setSelectedPresetId(preset.id);
+      setWidth(preset.width);
+      setHeight(preset.height);
+      setDpi(preset.defaultDpi);
+      setRatioX(preset.width);
+      setRatioY(preset.height);
+      setColorMode('color');
+      setUnit(nextUnit);
+      setDpiDraft(String(preset.defaultDpi));
+      syncDimensionDrafts(preset.width, preset.height, nextUnit, preset.defaultDpi);
+    },
+    [syncDimensionDrafts]
+  );
+
+  const handleSwitchDocMode = useCallback(
+    (nextMode: 'canvas' | 'notebook') => {
+      if (nextMode === docMode) return;
+      setDocMode(nextMode);
+      if (nextMode === 'notebook') {
+        // Notebook defaults: A4 Portrait @ 300 DPI, mm unit, opaque paper bg.
+        applyNotebookPreset(DEFAULT_NOTEBOOK_PRESET, 'mm');
+        if (backgroundColor === 'transparent') {
+          setBackgroundColor('#ffffff');
+          setCustomHex('#ffffff');
+        }
+        setCanvasTexture(null);
+      } else {
+        // Restore clean Canvas defaults when switching back from Notebook.
+        const safeW = clampPx(initialWidth);
+        const safeH = clampPx(initialHeight);
+        const safeDpi = clampDpi(initialDpi);
+        const matched = findMatchingPreset(safeW, safeH, safeDpi);
+        setWidth(safeW);
+        setHeight(safeH);
+        setDpi(safeDpi);
+        setUnit('px');
+        setWidthDraft(String(safeW));
+        setHeightDraft(String(safeH));
+        setDpiDraft(String(safeDpi));
+        setRatioX(matched ? matched.ratioX : safeW);
+        setRatioY(matched ? matched.ratioY : safeH);
+        setColorMode(initialColorMode);
+        setCanvasTexture(sanitizeCanvasTextureSettings(initialCanvasTexture));
+        setSelectedPresetId(matched ? matched.id : 'custom');
+        if (matched && matched.category !== 'custom') {
+          setActiveTab(matched.category);
+        }
+        setPdfSource(null);
+        setPdfSourceError(null);
+      }
+    },
+    [
+      applyNotebookPreset,
+      backgroundColor,
+      docMode,
+      initialCanvasTexture,
+      initialColorMode,
+      initialDpi,
+      initialHeight,
+      initialWidth,
+    ]
+  );
+
   const handleUnitChange = (nextUnit: DimensionUnit) => {
     setUnit(nextUnit);
     syncDimensionDrafts(width, height, nextUnit, dpi);
@@ -569,8 +659,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
       setRatioY(nextH);
     }
     setWidth(nextW);
-    const matched = findMatchingPreset(nextW, nextH, dpi);
-    setSelectedPresetId(matched ? matched.id : 'custom');
+    setSelectedPresetId(matchPresetIdForMode(docMode, nextW, nextH, dpi));
   };
 
   const handleHeightInputChange = (raw: string) => {
@@ -589,8 +678,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
       setRatioY(nextH);
     }
     setHeight(nextH);
-    const matched = findMatchingPreset(nextW, nextH, dpi);
-    setSelectedPresetId(matched ? matched.id : 'custom');
+    setSelectedPresetId(matchPresetIdForMode(docMode, nextW, nextH, dpi));
   };
 
   const handleDimensionBlur = () => {
@@ -620,8 +708,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
     setRatioX(ratioY);
     setRatioY(ratioX);
     syncDimensionDrafts(nextW, nextH, unit, dpi);
-    const matched = findMatchingPreset(nextW, nextH, dpi);
-    setSelectedPresetId(matched ? matched.id : 'custom');
+    setSelectedPresetId(matchPresetIdForMode(docMode, nextW, nextH, dpi));
   };
 
   const applyDpiChange = useCallback(
@@ -641,12 +728,11 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
         setRatioY(nextH);
         syncDimensionDrafts(nextW, nextH, unit, nextDpi);
       }
-      const matched = findMatchingPreset(nextW, nextH, nextDpi);
-      setSelectedPresetId(matched ? matched.id : 'custom');
+      setSelectedPresetId(matchPresetIdForMode(docMode, nextW, nextH, nextDpi));
       setDpi(nextDpi);
       setDpiDraft(String(nextDpi));
     },
-    [dpi, height, syncDimensionDrafts, unit, width]
+    [docMode, dpi, height, syncDimensionDrafts, unit, width]
   );
 
   const handleDpiInputChange = (raw: string) => {
@@ -800,7 +886,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
               role="tab"
               aria-selected={docMode === 'canvas'}
               data-testid="mode-canvas"
-              onClick={() => setDocMode('canvas')}
+              onClick={() => handleSwitchDocMode('canvas')}
               className={`flex items-center justify-center gap-1.5 py-1.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${
                 docMode === 'canvas'
                   ? 'bg-ui-control-active text-ui-primary font-medium'
@@ -815,7 +901,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
               role="tab"
               aria-selected={docMode === 'notebook'}
               data-testid="mode-notebook"
-              onClick={() => setDocMode('notebook')}
+              onClick={() => handleSwitchDocMode('notebook')}
               className={`flex items-center justify-center gap-1.5 py-1.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${
                 docMode === 'notebook'
                   ? 'bg-ui-control-active text-ui-primary font-medium'
@@ -832,63 +918,129 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
         <div className="flex flex-col md:flex-row flex-1 min-h-0 overflow-hidden">
           {/* Left Pane: Presets & Live Ratio Preview */}
           <div className="md:w-[272px] bg-ui-header md:border-r border-b md:border-b-0 border-ui-subtle flex flex-col shrink-0 min-h-0">
-            {/* Category Tabs */}
-            <div className="p-2 pb-1.5 shrink-0">
-              <div className="grid grid-cols-3 gap-0.5 bg-ui-input p-0.5 rounded-ui-sm border border-ui-subtle">
-                {CATEGORY_TABS.map((tab) => {
-                  const active = activeTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-ui-control-active text-ui-primary font-medium'
-                          : 'text-ui-muted hover:text-ui-primary'
-                      }`}
-                    >
-                      <span className={active ? 'text-ui-accent' : ''}>{tab.icon}</span>
-                      <span className="truncate">{td(tab.label)}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Preset List */}
-            <div className="flex-1 overflow-y-auto px-2 py-1 space-y-1 max-h-[180px] md:max-h-none">
-              {visiblePresets.map((preset) => {
-                const selected = selectedPresetId === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => applyPreset(preset)}
-                    className={`w-full text-left px-2.5 py-2 rounded-ui-sm transition-colors cursor-pointer flex items-center justify-between gap-2 border ${
-                      selected
-                        ? 'bg-ui-control-active text-ui-primary border-ui-accent-border'
-                        : 'bg-ui-panel/70 text-ui-secondary border-transparent hover:bg-ui-control-hover hover:text-ui-primary'
-                    }`}
+            {docMode === 'notebook' ? (
+              isPdfSelected && pdfSource ? (
+                <div
+                  className="flex-1 flex flex-col items-center justify-center p-4 text-center space-y-2"
+                  data-testid="notebook-pdf-left-summary"
+                >
+                  <div className="w-10 h-12 rounded-ui-sm bg-ui-panel border border-ui-accent-border/60 flex items-center justify-center text-ui-accent">
+                    <FileText className="w-5 h-5" />
+                  </div>
+                  <div className="text-xs font-medium text-ui-primary max-w-full truncate">
+                    {pdfSource.name}
+                  </div>
+                  <div className="text-[10px] font-ui-mono text-ui-muted">
+                    {(pdfSource.sizeBytes / 1024 / 1024).toFixed(1)} MB · {t('PDF pages')}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="px-3 pt-2.5 pb-1 shrink-0">
+                    <span className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-ui-muted">
+                      {t('Paper Size')}
+                    </span>
+                  </div>
+                  <div
+                    className="flex-1 overflow-y-auto px-2 py-1 space-y-1 max-h-[180px] md:max-h-none"
+                    data-testid="notebook-preset-list"
                   >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-medium truncate">{td(preset.name)}</span>
-                        {preset.defaultMode === 'monochrome' && (
-                          <span className="text-[9px] font-ui-mono px-1 py-0.25 rounded-ui-xs bg-ui-input border border-ui-subtle text-ui-muted shrink-0">
-                            {t('MONO')}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[10px] font-ui-mono tabular-nums text-ui-muted mt-0.5">
-                        {preset.width} × {preset.height} · {preset.defaultDpi} DPI
-                      </div>
-                    </div>
-                    {selected && <Check className="w-3.5 h-3.5 text-ui-accent shrink-0" />}
-                  </button>
-                );
-              })}
-            </div>
+                    {NOTEBOOK_PRESETS.map((preset) => {
+                      const selected = selectedPresetId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          data-testid={`notebook-preset-${preset.id}`}
+                          onClick={() => applyNotebookPreset(preset)}
+                          className={`w-full text-left px-2.5 py-2 rounded-ui-sm transition-colors cursor-pointer flex items-center justify-between gap-2 border ${
+                            selected
+                              ? 'bg-ui-control-active text-ui-primary border-ui-accent-border'
+                              : 'bg-ui-panel/70 text-ui-secondary border-transparent hover:bg-ui-control-hover hover:text-ui-primary'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-medium truncate">{td(preset.name)}</span>
+                              <span className="text-[9px] font-ui-mono px-1 py-0.25 rounded-ui-xs bg-ui-input border border-ui-subtle text-ui-muted shrink-0">
+                                {preset.tag}
+                              </span>
+                            </div>
+                            <div className="text-[10px] font-ui-mono tabular-nums text-ui-muted mt-0.5">
+                              {preset.sizeLabel} · {preset.defaultDpi} DPI
+                            </div>
+                          </div>
+                          {selected && <Check className="w-3.5 h-3.5 text-ui-accent shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )
+            ) : (
+              <>
+                {/* Category Tabs (Canvas mode only) */}
+                <div className="p-2 pb-1.5 shrink-0" data-testid="canvas-preset-tabs">
+                  <div className="grid grid-cols-3 gap-0.5 bg-ui-input p-0.5 rounded-ui-sm border border-ui-subtle">
+                    {CATEGORY_TABS.map((tab) => {
+                      const active = activeTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setActiveTab(tab.id)}
+                          className={`flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-ui-control-active text-ui-primary font-medium'
+                              : 'text-ui-muted hover:text-ui-primary'
+                          }`}
+                        >
+                          <span className={active ? 'text-ui-accent' : ''}>{tab.icon}</span>
+                          <span className="truncate">{td(tab.label)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Preset List */}
+                <div
+                  className="flex-1 overflow-y-auto px-2 py-1 space-y-1 max-h-[180px] md:max-h-none"
+                  data-testid="canvas-preset-list"
+                >
+                  {visiblePresets.map((preset) => {
+                    const selected = selectedPresetId === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => applyPreset(preset)}
+                        className={`w-full text-left px-2.5 py-2 rounded-ui-sm transition-colors cursor-pointer flex items-center justify-between gap-2 border ${
+                          selected
+                            ? 'bg-ui-control-active text-ui-primary border-ui-accent-border'
+                            : 'bg-ui-panel/70 text-ui-secondary border-transparent hover:bg-ui-control-hover hover:text-ui-primary'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-medium truncate">{td(preset.name)}</span>
+                            {preset.defaultMode === 'monochrome' && (
+                              <span className="text-[9px] font-ui-mono px-1 py-0.25 rounded-ui-xs bg-ui-input border border-ui-subtle text-ui-muted shrink-0">
+                                {t('MONO')}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] font-ui-mono tabular-nums text-ui-muted mt-0.5">
+                            {preset.width} × {preset.height} · {preset.defaultDpi} DPI
+                          </div>
+                        </div>
+                        {selected && <Check className="w-3.5 h-3.5 text-ui-accent shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
 
             {/* Compact Proportional Preview */}
             <div className="p-3 bg-ui-header border-t border-ui-subtle shrink-0 space-y-2">
@@ -1262,7 +1414,8 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
               </div>
             </section>
 
-            {/* Color Mode */}
+            {/* Color Mode (Canvas mode only) */}
+            {docMode === 'canvas' && (
             <section className="space-y-2" data-testid="canvas-color-mode-section">
               <span className="text-[11px] font-medium text-ui-muted block">{t('Color Mode')}</span>
 
@@ -1364,18 +1517,24 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                 </div>
               )}
             </section>
+            )}
 
             {/* Paper Background */}
             <section className="space-y-1.5" data-testid="canvas-background-section">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-ui-muted">{t('Background')}</span>
+                <span className="text-[11px] font-medium text-ui-muted">
+                  {docMode === 'notebook' ? t('Paper Color') : t('Background')}
+                </span>
                 <span className="text-[10px] font-ui-mono text-ui-muted">
                   {isTransparent ? t('Transparent') : backgroundColor.toUpperCase()}
                 </span>
               </div>
 
               <div className="flex items-center gap-1.5 flex-wrap">
-                {BG_SWATCHES.map((swatch) => {
+                {(docMode === 'notebook'
+                  ? BG_SWATCHES.filter((s) => s.id !== 'transparent')
+                  : BG_SWATCHES
+                ).map((swatch) => {
                   const selected =
                     backgroundColor.toLowerCase() === swatch.value.toLowerCase();
                   return (
@@ -1454,7 +1613,8 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
               </div>
             </section>
 
-            {/* Canvas / Paper Texture Overlay */}
+            {/* Canvas / Paper Texture Overlay (Canvas mode only) */}
+            {docMode === 'canvas' && (
             <section className="space-y-2" data-testid="canvas-texture-section">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-ui-muted">
@@ -1472,6 +1632,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                 onChange={setCanvasTexture}
               />
             </section>
+            )}
             </>
             )}
           </div>
