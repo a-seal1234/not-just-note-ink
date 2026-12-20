@@ -18,6 +18,14 @@
  *  - Seamless active-page handoff: `beginHandoffToPage` compensates the camera
  *    pan by the page-center delta (`handoffPanCompensation`) so the viewport
  *    stays 0-px visually frozen while the active page switches.
+ *  - Phase 3 — slot-aware handoff: `beginHandoffToSlot` + the slot-based
+ *    `handleNeighborPointerDown` hit-test ALL slots by exact rect (cross
+ *    layouts repeat pageIds at different rects — compensating against the
+ *    wrong rect jumps the viewport). The slot-anchored active rect is kept in
+ *    `activeSlotOverride` (self-healing), and the engine-side switch
+ *    completion (`notebookSwitchEpoch`) is exposed to the cross-page stroke
+ *    replay through the module-level stroke-handoff seam
+ *    (utils/notebookHandoff).
  *  - `jumpToPage` (NotebookPageNav click) pans the camera to the target
  *    page's World rect center, then selects it.
  *
@@ -36,11 +44,18 @@ import {
 } from '../utils/nativeEngineBridge';
 import {
   computeNotebookSlotLayout,
-  hitTestPageAtWorldPoint,
   resolveAnchorPage,
   type NotebookWorldLayout,
   type PageWorldRect,
 } from '../utils/notebookLayout';
+import {
+  HANDOFF_COMPLETION_TIMEOUT_MS,
+  hitTestSlotAtWorldPoint,
+  isSameWorldRect,
+  setNotebookStrokeHandoffContext,
+  slotRectToPageWorldRect,
+  type NotebookStrokeHandoffContext,
+} from '../utils/notebookHandoff';
 import {
   buildEngineWorldLayout,
   computeDynamicMinZoom,
@@ -57,7 +72,7 @@ import {
 import { computeFocusWindowBounds } from '../utils/notebookNavigator';
 import { GhostRenderQueue, NotebookRingCache } from '../utils/notebookRingCache';
 import { RING_TIER_CORE, type RingTier } from '../utils/notebookContracts';
-import type { NotebookGridSize, NotebookLayoutMode } from '../utils/notebookContracts';
+import type { LayoutSlot, NotebookGridSize, NotebookLayoutMode } from '../utils/notebookContracts';
 import { getPdfRendererClient } from '../services/pdf/pdfRendererClient';
 import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
 import { decodePngToRgba, extractInkPreviewPng } from '../utils/webThumbnail';
@@ -107,6 +122,14 @@ export interface NotebookContinuousScrollApi {
   anchorPageIndex: number | null;
   /** Seamless handoff: activate `targetIndex` with a 0-px frozen viewport. */
   beginHandoffToPage: (targetIndex: number) => boolean;
+  /**
+   * Phase 3 — slot-anchored seamless handoff: activate the slot's page with
+   * the 0-px frozen viewport compensated against the EXACT hit slot's rect
+   * (never the page's primary rect — cross layouts repeat pageIds at
+   * different rects). Also arms the switch-completion signal that the
+   * cross-page stroke replay waits on.
+   */
+  beginHandoffToSlot: (slot: LayoutSlot | null | undefined) => boolean;
   /** Pan to a page's World rect center, then select it (nav click). */
   jumpToPage: (index: number) => void;
   /**
@@ -127,6 +150,18 @@ interface GhostTexture {
   width: number;
   height: number;
   rgba: Uint8Array;
+}
+
+/**
+ * Phase 3 — slot-anchored handoff override: when the active page was
+ * activated through a NON-primary slot (cross layouts repeat pageIds at
+ * different rects), the camera is re-expressed around the SLOT's rect. The
+ * slot is re-resolved by id in the CURRENT layout (self-healing across
+ * layout changes); a missing slot falls back to the primary rect.
+ */
+interface ActiveSlotOverride {
+  pageIndex: number;
+  slotId: string;
 }
 
 /**
@@ -196,12 +231,23 @@ export function useNotebookContinuousScroll(
     return computeNotebookSlotLayout(notebook.pages, { arrangement: layoutMode, centerSize });
   }, [enabled, notebook, layoutMode, centerSize]);
 
+  // Phase 3 — slot-anchored handoff override (see ActiveSlotOverride).
+  const [activeSlotOverride, setActiveSlotOverride] = useState<ActiveSlotOverride | null>(null);
+
   const activeRect = useMemo<PageWorldRect | null>(() => {
     if (!worldLayout || !notebook) return null;
     const idx = notebook.activePageIndex;
     if (!Number.isInteger(idx) || idx < 0 || idx >= worldLayout.rects.length) return null;
+    // Phase 3 — slot-anchored override: re-resolve the hit slot in the
+    // CURRENT layout (self-healing across layout changes); a missing slot
+    // falls back to the primary rect.
+    const override = activeSlotOverride;
+    if (override && override.pageIndex === idx) {
+      const slot = worldLayout.slots.find((s) => s.slotId === override.slotId);
+      if (slot) return slotRectToPageWorldRect(slot);
+    }
     return worldLayout.rects[idx];
-  }, [worldLayout, notebook]);
+  }, [worldLayout, notebook, activeSlotOverride]);
 
   // Latest-value refs for the camera subscription callback (stable identity).
   const layoutRef = useRef(worldLayout);
@@ -212,6 +258,57 @@ export function useNotebookContinuousScroll(
   enabledRef.current = enabled;
   const onSelectPageRef = useRef(onSelectPage);
   onSelectPageRef.current = onSelectPage;
+
+  // ------------------------------------------- Phase 3: handoff completion
+  // The engine-side switch completion signal: `notebookSwitchEpoch` bumps
+  // after switchNotebookPage replaced the engine Document (the async
+  // openNativeDocumentBytes flow). A pending cross-page stroke replay waits
+  // on the deferred armed by beginHandoffToSlot; a superseded handoff fails
+  // it (the pointer handler then drops the buffered replay).
+  const handoffDeferredRef = useRef<{
+    promise: Promise<'landed' | 'failed'>;
+    resolve: (result: 'landed' | 'failed') => void;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+
+  const settleHandoffDeferred = useCallback((result: 'landed' | 'failed') => {
+    const pending = handoffDeferredRef.current;
+    if (!pending) return;
+    handoffDeferredRef.current = null;
+    if (pending.timer !== null) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    pending.resolve(result);
+  }, []);
+
+  const armHandoffCompletion = useCallback(() => {
+    // A superseded handoff can never land for its own stroke — fail it.
+    settleHandoffDeferred('failed');
+    let resolve: (result: 'landed' | 'failed') => void = () => {};
+    const promise = new Promise<'landed' | 'failed'>((res) => {
+      resolve = res;
+    });
+    const timer = setTimeout(() => settleHandoffDeferred('failed'), HANDOFF_COMPLETION_TIMEOUT_MS);
+    handoffDeferredRef.current = { promise, resolve, timer };
+  }, [settleHandoffDeferred]);
+
+  const awaitHandoffCompletion = useCallback(
+    (): Promise<'landed' | 'failed'> => {
+      const pending = handoffDeferredRef.current;
+      return pending ? pending.promise : Promise.resolve('failed');
+    },
+    []
+  );
+
+  // The switch-completion signal: every epoch bump means the engine Document
+  // was replaced — any pending stroke-handoff replay may now proceed.
+  useEffect(() => {
+    settleHandoffDeferred('landed');
+  }, [switchEpoch, settleHandoffDeferred]);
+
+  // Unmount: fail any pending handoff (drops buffered replays cleanly).
+  useEffect(() => () => settleHandoffDeferred('failed'), [settleHandoffDeferred]);
 
   // ------------------------------------------------- anchor tracking
   const [anchorPageId, setAnchorPageId] = useState<string | null>(null);
@@ -564,9 +661,58 @@ export function useNotebookContinuousScroll(
       // 0-px frozen viewport: pan += zoom·R·flip·(newCenter − oldCenter).
       applyPan(handoffPanCompensation(active, target, camera));
       onSelectPageRef.current?.(targetIndex);
+      // Phase 3 — index-based handoff activates the PRIMARY rect; drop any
+      // slot-anchored override.
+      setActiveSlotOverride(null);
       return true;
     },
     [navigation, worldClampRef, applyPan, buildWorldClamp]
+  );
+
+  /**
+   * Phase 3 — slot-anchored seamless handoff: activate the slot's page with
+   * the 0-px frozen viewport compensated against the EXACT hit slot's rect
+   * (never the page's primary rect — in `cross` layouts the same pageId
+   * appears at multiple rects, and compensating against the wrong one makes
+   * the viewport jump by the cell delta). Also arms the switch-completion
+   * signal that the cross-page stroke replay waits on.
+   */
+  const beginHandoffToSlot = useCallback(
+    (slot: LayoutSlot | null | undefined): boolean => {
+      const layout = layoutRef.current;
+      const active = activeRectRef.current;
+      if (!enabledRef.current || !layout || !active) return false;
+      if (!slot || !slot.rect) return false;
+      if (slot.pageId === active.pageId) return false;
+      const targetIndex = slot.pageIndex;
+      if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= layout.rects.length) {
+        return false;
+      }
+      const primary = layout.rects[targetIndex];
+      // Compensate against the slot rect when it differs from the primary
+      // rect (identical geometry → identical compensation; keep the primary
+      // rect object for clamp/bounds consistency).
+      const slotRect = slotRectToPageWorldRect(slot);
+      const effective = isSameWorldRect(slot.rect, primary) ? primary : slotRect;
+      const camera = navigation.getCameraState();
+      // Update the clamp to the effective rect BEFORE applying the
+      // compensated pan, so clampPan validates against the new origin.
+      const anchorIdx = layout.rects.find((r) => r.pageId === anchorPageIdRef.current)?.index ?? null;
+      worldClampRef.current = buildWorldClamp(layout, effective, anchorIdx);
+      // 0-px frozen viewport: pan += zoom·R·flip·(newCenter − oldCenter).
+      applyPan(handoffPanCompensation(active, effective, camera));
+      // Keep camera subscribers consistent until the re-render lands.
+      activeRectRef.current = effective;
+      setActiveSlotOverride(
+        effective === primary ? null : { pageIndex: targetIndex, slotId: slot.slotId }
+      );
+      // Arm the switch-completion signal (Phase 3 cross-page stroke replay
+      // waits on it; harmless for plain pointerdown handoffs).
+      armHandoffCompletion();
+      onSelectPageRef.current?.(targetIndex);
+      return true;
+    },
+    [navigation, worldClampRef, applyPan, buildWorldClamp, armHandoffCompletion]
   );
 
   const jumpToPage = useCallback(
@@ -582,6 +728,8 @@ export function useNotebookContinuousScroll(
         applyPan(panToCenterWorldPoint(pageWorldCenter(target), camera, target, vp.width, vp.height));
       }
       onSelectPageRef.current?.(index);
+      // Phase 3 — nav clicks activate the PRIMARY rect; drop any override.
+      setActiveSlotOverride(null);
     },
     [navigation, worldClampRef, getViewportSize, applyPan, buildWorldClamp]
   );
@@ -600,11 +748,16 @@ export function useNotebookContinuousScroll(
         camera,
         active
       );
-      const hit = hitTestPageAtWorldPoint(world.x, world.y, layout);
-      if (!hit || hit.pageId === active.pageId) return false;
-      return beginHandoffToPage(hit.index);
+      // Phase 3 — SLOT-based hit-test (ALL slots, exact rect containment):
+      // in `cross` layouts the same pageId appears in multiple slots at
+      // different rects; the EXACT hit slot drives the handoff compensation
+      // (the Phase 1 page-based hit-test could compensate against the wrong
+      // rect → visible jump).
+      const slot = hitTestSlotAtWorldPoint(world.x, world.y, layout.slots);
+      if (!slot || slot.pageId === active.pageId) return false;
+      return beginHandoffToSlot(slot);
     },
-    [navigation, viewportRef, beginHandoffToPage]
+    [navigation, viewportRef, beginHandoffToSlot]
   );
 
   /**
@@ -620,6 +773,36 @@ export function useNotebookContinuousScroll(
     [docId, notebook]
   );
 
+  // --------------------------------------------- Phase 3: pointer seam
+  // Module-level seam consumed by useCanvasPointerHandlers (the pointer
+  // handler cannot receive props through the unowned AppShell/CanvasArea
+  // chain). Registered while Continuous Scroll is enabled; single-page mode
+  // never registers → the pointer hot path short-circuits on a null check.
+  const navigationRef = useRef(navigation);
+  navigationRef.current = navigation;
+  const beginHandoffToSlotRef = useRef(beginHandoffToSlot);
+  beginHandoffToSlotRef.current = beginHandoffToSlot;
+  const awaitHandoffCompletionRef = useRef(awaitHandoffCompletion);
+  awaitHandoffCompletionRef.current = awaitHandoffCompletion;
+  const strokeHandoffContextRef = useRef<NotebookStrokeHandoffContext | null>(null);
+  if (!strokeHandoffContextRef.current) {
+    strokeHandoffContextRef.current = {
+      getLayout: () => layoutRef.current,
+      getActiveRect: () => activeRectRef.current,
+      getCamera: () => navigationRef.current.getCameraState(),
+      beginHandoffToSlot: (slot) => beginHandoffToSlotRef.current(slot),
+      awaitHandoffCompletion: () => awaitHandoffCompletionRef.current(),
+    };
+  }
+  useEffect(() => {
+    if (!enabled) return;
+    const ctx = strokeHandoffContextRef.current;
+    if (ctx) setNotebookStrokeHandoffContext(ctx);
+    return () => {
+      setNotebookStrokeHandoffContext(null);
+    };
+  }, [enabled]);
+
   return {
     enabled,
     worldLayout,
@@ -627,6 +810,7 @@ export function useNotebookContinuousScroll(
     anchorPageId,
     anchorPageIndex,
     beginHandoffToPage,
+    beginHandoffToSlot,
     jumpToPage,
     handleNeighborPointerDown,
     loadPagePreview,

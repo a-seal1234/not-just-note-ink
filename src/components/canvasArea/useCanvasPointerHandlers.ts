@@ -57,6 +57,25 @@ import {
 } from '../../stores';
 import { isWebEngineMode } from '../../utils/engineTransport';
 import { extractCoalescedEvents, extractPredictedEvents } from './types';
+import {
+  CROSS_PAGE_STROKE_BUFFER_CAPACITY,
+  StrokePointBuffer,
+  closestPointOnRect,
+  computeSlotEntryBoundaryPoint,
+  findGapTargetSlot,
+  getNotebookStrokeHandoffContext,
+  hitTestSlotAtWorldPoint,
+  isWorldPointInsideRect,
+  runCrossPageStrokeHandoff,
+  segmentRectExitPoint,
+  screenPointFromWorldPoint,
+  worldPointFromScreenPoint,
+  type HandoffWorldFrame,
+  type PenStateSnapshot,
+  type ReplayPenPoint,
+} from '../../utils/notebookHandoff';
+import type { LayoutSlot } from '../../utils/notebookContracts';
+import type { WorldPoint, WorldRect } from '../../utils/notebookLayout';
 
 export type PalmRejectionMode = 'smart' | 'pen-only' | 'off';
 
@@ -69,6 +88,32 @@ export const TOUCH_MULTITOUCH_DISAMBIG_MS = 40;
 export const TOUCH_MULTITOUCH_DISAMBIG_MOVE_PX = 6;
 export const ACTIVE_STROKE_HW_PROBE_BACKOFF_MS = 180;
 export const IDLE_HOVER_HW_PROBE_BACKOFF_MS = 1000;
+
+/**
+ * Continuous Scroll Phase 3 — runtime state of ONE in-flight cross-page
+ * stroke handoff. Lives in a ref (never React state — the pen hot path must
+ * stay allocation-light). Created when an active stroke crosses out of the
+ * active page; consumed by `routePenSamplesAcrossPages` (buffering window)
+ * and the handoff sequencing completion handler.
+ */
+interface CrossPageStrokeRuntime {
+  /** The pen pointer id this handoff belongs to. */
+  pointerId: number;
+  /** Fixed-capacity buffer receiving pointer points during the handoff window. */
+  buffer: StrokePointBuffer;
+  /** Pen state at the origin stroke's exit boundary (entry interpolation seed). */
+  exitPenState: PenStateSnapshot;
+  /** Client CSS px of the destination entry boundary (camera-invariant). */
+  entryClient: WorldPoint;
+  /** Destination slot rect (World Space) — replay containment filter. */
+  destSlotRect: WorldRect;
+  /** Eraser contact at the crossing (replay samples keep the eraser flag). */
+  isEraser: boolean;
+  /** The pen lifted during the handoff window (replay ends with phase 3). */
+  penUpPending: boolean;
+  /** The stroke was cancelled during the handoff window (replay dropped). */
+  cancelled: boolean;
+}
 
 const PALM_REJECTION_STORAGE_KEY = 'ink_studio_palm_rejection_mode_v1';
 let cachedPalmRejectionMode: PalmRejectionMode | null = null;
@@ -313,6 +358,10 @@ export function useCanvasPointerHandlers({
   const lastPenContactEndMsRef = useRef<number>(-Infinity);
   const activeTouchIdsRef = useRef<Set<number>>(new Set());
   const touchLongPressCleanupRef = useRef<(() => void) | null>(null);
+  // Continuous Scroll Phase 3 — cross-page continuous stroke handoff state
+  // (refs only — the pen hot path never touches React state).
+  const crossPageStrokeRef = useRef<CrossPageStrokeRuntime | null>(null);
+  const lastPenInPageWorldRef = useRef<WorldPoint | null>(null);
 
   const cancelPendingNativePenHover = () => {
     pendingNativePenHoverSampleRef.current = null;
@@ -846,6 +895,9 @@ export function useCanvasPointerHandlers({
     activeNativePenTargetRef.current = target;
     activeNativePenIsNavRef.current = isNavGesture;
     activeNativePenAcceptedRef.current = false;
+    // Phase 3 — fresh stroke: no in-page world point yet (a stale point from
+    // a previous stroke would corrupt the crossing's exit-boundary math).
+    lastPenInPageWorldRef.current = null;
     let captured = false;
     try {
       if (target?.setPointerCapture) {
@@ -894,6 +946,315 @@ export function useCanvasPointerHandlers({
     }
     forwardNativeWebviewPenSamples([buildNativeWebviewPenSample(e, 3)], wasAccepted);
     return true;
+  };
+
+  // ------------------------------------------------- Phase 3: cross-page
+  // Continuous stroke continuation (slot-aware handoff). The in-page hot
+  // path stays byte-identical: `routePenSamplesAcrossPages` returns the
+  // ORIGINAL batch reference when every point stays inside the active page
+  // (or no handoff context is registered — single-page mode short-circuits
+  // on one null check).
+
+  /**
+   * The post-handoff world frame (camera + slot-anchored active rect +
+   * viewport client origin) for replay re-projection. Buffered client
+   * positions are camera-invariant across the 0-px handoff (freeze
+   * identity), so re-projecting them through this frame yields the same
+   * world points they had under the pre-handoff frame.
+   */
+  const getHandoffWorldFrame = (): HandoffWorldFrame | null => {
+    const ctx = getNotebookStrokeHandoffContext();
+    const camera = ctx?.getCamera() ?? null;
+    const active = ctx?.getActiveRect() ?? null;
+    const el = viewportRef.current;
+    if (!camera || !active || !el) return null;
+    const rect = el.getBoundingClientRect();
+    return { camera, activeRect: active, viewportLeft: rect.left, viewportTop: rect.top };
+  };
+
+  /** Resolves when the pen bridge is idle (no in-flight push, empty queue). */
+  const waitForPenBridgeIdle = (timeoutMs: number): Promise<void> =>
+    new Promise((resolve) => {
+      const startedAt = nowPerfMs();
+      const check = () => {
+        if (!penBridgeInFlightRef.current && penBridgeQueueRef.current.length === 0) {
+          resolve();
+          return;
+        }
+        if (nowPerfMs() - startedAt >= timeoutMs) {
+          // Best-effort: proceed despite a busy bridge (bounded wait).
+          resolve();
+          return;
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(check);
+        } else {
+          setTimeout(check, 8);
+        }
+      };
+      check();
+    });
+
+  /** A replay sample from a buffered point (eraser flag from the crossing). */
+  const buildReplayPenSample = (p: ReplayPenPoint, isEraser: boolean): NativeWebviewPenSample =>
+    buildNativeWebviewPenSample(
+      {
+        clientX: p.clientX,
+        clientY: p.clientY,
+        pressure: p.pressure,
+        tiltX: p.tiltX,
+        tiltY: p.tiltY,
+        twist: p.twist,
+        timeStamp: p.timestampMs,
+        button: isEraser ? 5 : 0,
+        buttons: isEraser ? 32 : 1,
+      },
+      p.phase
+    );
+
+  /** Builds a pen sample at a client position with an explicit pen state. */
+  const buildPenSampleAtClient = (
+    clientX: number,
+    clientY: number,
+    phase: 1 | 2 | 3,
+    pen: PenStateSnapshot,
+    timestampMs: number,
+    isEraser: boolean
+  ): NativeWebviewPenSample =>
+    buildNativeWebviewPenSample(
+      {
+        clientX,
+        clientY,
+        pressure: pen.pressure,
+        tiltX: pen.tiltX,
+        tiltY: pen.tiltY,
+        twist: pen.twist,
+        timeStamp: timestampMs,
+        button: isEraser ? 5 : 0,
+        buttons: isEraser ? 32 : 1,
+      },
+      phase
+    );
+
+  /**
+   * Starts the cross-page stroke handoff sequence for a detected page
+   * crossing: computes the origin exit boundary + destination entry boundary,
+   * buffers the crossing sample and the batch tail immediately (no point is
+   * lost while the async handoff runs), then runs the injected sequencing
+   * (clip-commit → handoff → replay) from utils/notebookHandoff.
+   */
+  const startCrossPageStrokeHandoff = (
+    pointerId: number,
+    samples: NativeWebviewPenSample[],
+    prefix: NativeWebviewPenSample[],
+    crossing: {
+      sample: NativeWebviewPenSample;
+      world: WorldPoint;
+      target: LayoutSlot;
+      lastInside: WorldPoint | null;
+    }
+  ): void => {
+    const ctx = getNotebookStrokeHandoffContext();
+    if (!ctx) return;
+    const layout = ctx.getLayout();
+    const active = ctx.getActiveRect();
+    const camera = ctx.getCamera();
+    const el = viewportRef.current;
+    if (!layout || !active || !camera || !el) return;
+    const { sample, world, target, lastInside } = crossing;
+    // Origin exit boundary: the segment last-inside → crossing point, clipped
+    // at the active page's rect edge (the clip-commit anchor).
+    const from = lastInside ?? world;
+    const exitRaw = segmentRectExitPoint(from, world, active) ?? world;
+    const exitWorld = closestPointOnRect(active, exitRaw);
+    const exitClient = screenPointFromWorldPoint(exitWorld, camera, active);
+    // Destination entry boundary: the ray from the exit point along the
+    // stroke direction ∩ the destination slot rect (fallback: nearest
+    // boundary point). The replay starts HERE — never at the raw exit point.
+    const dirWorld = { x: world.x - exitWorld.x, y: world.y - exitWorld.y };
+    const entryWorld = computeSlotEntryBoundaryPoint(exitWorld, dirWorld, target.rect);
+    const entryClient = screenPointFromWorldPoint(entryWorld, camera, active);
+
+    const state: CrossPageStrokeRuntime = {
+      pointerId,
+      buffer: new StrokePointBuffer(CROSS_PAGE_STROKE_BUFFER_CAPACITY),
+      exitPenState: {
+        pressure: sample.pressure,
+        tiltX: sample.tiltX,
+        tiltY: sample.tiltY,
+        twist: sample.twist,
+      },
+      entryClient,
+      destSlotRect: target.rect,
+      isEraser: Boolean(sample.isEraser),
+      penUpPending: false,
+      cancelled: false,
+    };
+    crossPageStrokeRef.current = state;
+    // Buffer the crossing sample + batch tail IMMEDIATELY — every incoming
+    // point during the async handoff is buffered (never dropped, never
+    // forwarded raw: no stray marks inside the pageGap).
+    const dpr = getEffectivePhysicalDpr();
+    const crossingIdx = samples.indexOf(sample);
+    for (let i = crossingIdx; i < samples.length; i++) {
+      const s = samples[i];
+      state.buffer.push(s.physX / dpr, s.physY / dpr, s.pressure, s.tiltX, s.tiltY, s.twist, s.timestampMs);
+    }
+    // The origin stroke is committed at the boundary — the bridge no longer
+    // has a pending commit for this pointer.
+    activeNativePenAcceptedRef.current = false;
+    lastPenInPageWorldRef.current = null;
+
+    // Clip-commit batch: in-page prefix + exit phase-2 + phase-3 (atomic —
+    // pushed directly once the pen bridge is idle, awaited BEFORE the
+    // handoff re-expresses the camera).
+    const clipBatch: NativeWebviewPenSample[] = [
+      ...prefix,
+      buildPenSampleAtClient(exitClient.x, exitClient.y, 2, state.exitPenState, sample.timestampMs, state.isEraser),
+      buildPenSampleAtClient(exitClient.x, exitClient.y, 3, state.exitPenState, sample.timestampMs, state.isEraser),
+    ];
+
+    void runCrossPageStrokeHandoff({
+      buffer: state.buffer,
+      exitPenState: state.exitPenState,
+      exitTimestampMs: sample.timestampMs,
+      exitWorld,
+      entryClient,
+      destRect: target.rect,
+      getWorldFrame: getHandoffWorldFrame,
+      pushClipCommit: async () => {
+        await waitForPenBridgeIdle(500);
+        if (state.cancelled) return false;
+        return pushNativePenSamples(clipBatch);
+      },
+      beginHandoff: () => ctx.beginHandoffToSlot(target),
+      awaitHandoffCompletion: () => ctx.awaitHandoffCompletion(),
+      isPenUpPending: () => state.penUpPending,
+      isCancelled: () => state.cancelled,
+      emitReplay: (points) => {
+        const batch: NativeWebviewPenSample[] = points.map((p) => buildReplayPenSample(p, state.isEraser));
+        forwardNativeWebviewPenSamples(batch, true);
+      },
+    }).then((outcome) => {
+      if (crossPageStrokeRef.current === state) {
+        crossPageStrokeRef.current = null;
+      }
+      lastPenInPageWorldRef.current = null;
+      if (outcome === 'replayed' && !state.penUpPending) {
+        // The destination stroke is live on the engine — a later pointerup
+        // commits it (normal bridge end path).
+        activeNativePenAcceptedRef.current = true;
+        return;
+      }
+      // Pen already up (replayed with phase 3) or aborted/cancelled: the
+      // stroke sequence is over — run the native-stroke end cleanup.
+      activeNativePenAcceptedRef.current = false;
+      recoveryService.notifyNativeStrokeEnd();
+      if (useUiStore.getState().isDrawing) {
+        uiStoreActions.setIsDrawing(false);
+      }
+      if (tempEraserPrevToolRef.current !== null) {
+        const prev = tempEraserPrevToolRef.current;
+        tempEraserPrevToolRef.current = null;
+        toolStoreActions.selectTool(prev);
+      }
+      restoreTouchSwappedTool();
+    });
+  };
+
+  /**
+   * Phase 3 — cross-page stroke routing (pen hot path). Returns the samples
+   * to forward through the pen bridge NOW:
+   *  - the FULL batch when every point stays inside the active page (the
+   *    in-page path is byte-identical — same array reference, same forward
+   *    call as Phase 2B),
+   *  - the in-page prefix when a page crossing starts (the tail + crossing
+   *    point are buffered by the handoff sequence),
+   *  - [] while a handoff buffers incoming points.
+   * Single-page mode (no registered context) returns the batch untouched —
+   * zero overhead (one null check per pointermove batch).
+   */
+  const routePenSamplesAcrossPages = (
+    samples: NativeWebviewPenSample[],
+    pointerId: number
+  ): NativeWebviewPenSample[] => {
+    const xState = crossPageStrokeRef.current;
+    if (xState) {
+      if (xState.pointerId !== pointerId) return samples;
+      // Buffering window: every incoming point is buffered (never forwarded,
+      // never lost) until the handoff sequence replays or aborts it.
+      const dpr = getEffectivePhysicalDpr();
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        xState.buffer.push(
+          s.physX / dpr,
+          s.physY / dpr,
+          s.pressure,
+          s.tiltX,
+          s.tiltY,
+          s.twist,
+          s.timestampMs
+        );
+      }
+      return [];
+    }
+    const ctx = getNotebookStrokeHandoffContext();
+    if (!ctx || activeNativePenIsNavRef.current) return samples;
+    const layout = ctx.getLayout();
+    const active = ctx.getActiveRect();
+    const camera = ctx.getCamera();
+    const el = viewportRef.current;
+    if (!layout || !active || !camera || !el) return samples;
+    const vpRect = el.getBoundingClientRect();
+    const viewportLeft = vpRect.left;
+    const viewportTop = vpRect.top;
+    const dpr = getEffectivePhysicalDpr();
+    const forward: NativeWebviewPenSample[] = [];
+    let crossing: {
+      sample: NativeWebviewPenSample;
+      world: WorldPoint;
+      target: LayoutSlot;
+      lastInside: WorldPoint | null;
+    } | null = null;
+    let lastInside = lastPenInPageWorldRef.current;
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      const world = worldPointFromScreenPoint(
+        { x: s.physX / dpr - viewportLeft, y: s.physY / dpr - viewportTop },
+        camera,
+        active
+      );
+      if (isWorldPointInsideRect(world.x, world.y, active)) {
+        lastInside = world;
+        if (!crossing) forward.push(s);
+        continue;
+      }
+      if (crossing) continue; // tail of an in-progress crossing — buffered later
+      // Out of the active page — resolve the crossing target by SLOT:
+      // 1. exact slot containment (ALL slots — cross arms repeat pageIds),
+      // 2. the pageGap band between the active rect and an adjacent slot.
+      let target = hitTestSlotAtWorldPoint(world.x, world.y, layout.slots);
+      if (target && target.pageId === active.pageId) target = null;
+      if (!target) {
+        const gapTarget = findGapTargetSlot(world, active, layout.slots, layout.pageGap);
+        if (gapTarget && gapTarget.pageId !== active.pageId) target = gapTarget;
+      }
+      if (!target) {
+        // No neighbor across the boundary (gap void / same-page duplicate /
+        // outside the layout): drop the point — stray marks outside the
+        // active page are never drawn.
+        continue;
+      }
+      crossing = { sample: s, world, target, lastInside };
+    }
+    lastPenInPageWorldRef.current = lastInside;
+    if (!crossing) {
+      // Fully in-page (or every out-of-page point dropped): forward the kept
+      // samples. When nothing was dropped this IS the original batch.
+      return forward.length === samples.length ? samples : forward;
+    }
+    startCrossPageStrokeHandoff(pointerId, samples, forward, crossing);
+    return [];
   };
 
   const scheduleNativeWebviewPenHover = (e: React.PointerEvent<HTMLElement>) => {
@@ -1929,6 +2290,27 @@ export function useCanvasPointerHandlers({
       const hasLivePressure =
         typeof e.pressure === 'number' && Number.isFinite(e.pressure) && e.pressure > 0.01;
       if (typeof e.buttons === 'number' && e.buttons === 0 && !hasLivePressure) {
+        // Phase 3 — a cross-page handoff is in flight: the handoff sequence
+        // owns the stroke end (destination replay + phase 3). Mark the pen-up
+        // pending and clear the bridge pointer state WITHOUT sending phase 3.
+        const xState = crossPageStrokeRef.current;
+        if (xState && xState.pointerId === e.pointerId) {
+          xState.penUpPending = true;
+          clearNativePenFallbackEndListener();
+          activeNativePenPointerIdRef.current = null;
+          activeNativePenIsNavRef.current = false;
+          activeNativePenAcceptedRef.current = false;
+          const target = (e.currentTarget as HTMLElement | null) ?? activeNativePenTargetRef.current;
+          activeNativePenTargetRef.current = null;
+          try {
+            if (target?.hasPointerCapture?.(e.pointerId)) {
+              target.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // Ignore synthetic capture release errors
+          }
+          return;
+        }
         endNativeWebviewPenBridge(e);
         recoveryService.notifyNativeStrokeEnd();
         if (useUiStore.getState().isDrawing) {
@@ -1955,7 +2337,13 @@ export function useCanvasPointerHandlers({
               ? coalesced.map((ev) => buildNativeWebviewPenSample(ev, 2, mods))
               : [buildNativeWebviewPenSample(e, 2, mods)];
           })();
-      forwardNativeWebviewPenSamples(samples, false);
+      // Phase 3 — cross-page stroke routing: in-page batches pass through
+      // byte-identical (same reference); a page crossing buffers the tail and
+      // starts the handoff sequence; the buffering window forwards nothing.
+      const routed = routePenSamplesAcrossPages(samples, e.pointerId);
+      if (routed.length > 0) {
+        forwardNativeWebviewPenSamples(routed, false);
+      }
       return;
     }
     if (activeNativeTouchPointerIdRef.current === e.pointerId && e.pointerType === 'touch') {
@@ -2067,6 +2455,29 @@ export function useCanvasPointerHandlers({
     if (e.pointerType === 'touch') {
       activeTouchIdsRef.current.delete(e.pointerId);
     }
+    // Phase 3 — a cross-page handoff is in flight: mark the pen-up pending;
+    // the handoff sequence emits the destination stroke's phase 3 and runs
+    // the end cleanup when the replay completes (or aborts). The bridge
+    // pointer state is cleared here WITHOUT sending phase 3 (the orchestrator
+    // owns the commit).
+    const xState = crossPageStrokeRef.current;
+    if (xState && xState.pointerId === e.pointerId) {
+      xState.penUpPending = true;
+      clearNativePenFallbackEndListener();
+      activeNativePenPointerIdRef.current = null;
+      activeNativePenIsNavRef.current = false;
+      activeNativePenAcceptedRef.current = false;
+      const target = (e.currentTarget as HTMLElement | null) ?? activeNativePenTargetRef.current;
+      activeNativePenTargetRef.current = null;
+      try {
+        if (target?.hasPointerCapture?.(e.pointerId)) {
+          target.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore synthetic capture release errors
+      }
+      return;
+    }
     const endedNativePen = endNativeWebviewPenBridge(e);
     const endedNativeTouch = endNativeWebviewTouchBridge(e, false);
     const isTrackedDomStroke = activeDomPointerIdRef.current === e.pointerId;
@@ -2117,6 +2528,27 @@ export function useCanvasPointerHandlers({
     if (e.pointerType === 'touch' && activeNativeTouchPointerIdRef.current === e.pointerId) {
       activeTouchIdsRef.current.delete(e.pointerId);
       endNativeWebviewTouchBridge(e, true);
+      return;
+    }
+    // Phase 3 — a cancelled cross-page stroke drops the buffered replay
+    // (the origin stroke stays committed at the boundary).
+    const xState = crossPageStrokeRef.current;
+    if (xState && xState.pointerId === e.pointerId) {
+      xState.cancelled = true;
+      xState.penUpPending = true;
+      clearNativePenFallbackEndListener();
+      activeNativePenPointerIdRef.current = null;
+      activeNativePenIsNavRef.current = false;
+      activeNativePenAcceptedRef.current = false;
+      const target = (e.currentTarget as HTMLElement | null) ?? activeNativePenTargetRef.current;
+      activeNativePenTargetRef.current = null;
+      try {
+        if (target?.hasPointerCapture?.(e.pointerId)) {
+          target.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore synthetic capture release errors
+      }
       return;
     }
     handleCanvasPointerUp(e);
