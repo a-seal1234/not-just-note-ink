@@ -194,7 +194,11 @@ export const PdfTextLayerOverlay: React.FC<PdfTextLayerOverlayProps> = ({
     <div
       data-testid="pdf-text-layer-overlay"
       data-pointer-events={textSelectEnabled ? 'auto' : 'none'}
-      className="absolute inset-0 z-25"
+      className={`absolute inset-0 z-25 ${
+        textSelectEnabled
+          ? 'pointer-events-auto'
+          : 'pointer-events-none [&_*]:pointer-events-none'
+      }`}
       style={{
         pointerEvents: textSelectEnabled ? 'auto' : 'none',
         userSelect: textSelectEnabled ? 'text' : 'none',

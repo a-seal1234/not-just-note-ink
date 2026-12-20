@@ -131,15 +131,26 @@ describe('PdfLinkedOverlay & layer ordering', () => {
     expect(html).toBe('');
   });
 
-  it('partitions PdfLinked layers into underlay and overlay relative to ink order', () => {
+  it('partitions PdfLinked layers into underlay and overlay relative to ink order (top-first)', () => {
+    // App layers array is top-first: index 0 is topmost, Background is last.
     const layers = [
-      makePdfLayer('pdf-bg'),
-      makeRasterLayer('ink-main'),
       makePdfLayer('pdf-top'),
+      makeRasterLayer('ink-main'),
+      makePdfLayer('pdf-bg'),
     ];
     const { underlay, overlay } = partitionPdfLinkedLayersByInkOrder(layers);
     expect(underlay.map((l) => l.id)).toEqual(['pdf-bg']);
     expect(overlay.map((l) => l.id)).toEqual(['pdf-top']);
+
+    // Typical PDF notebook stack: [Layer 1, PDF Page, Background] -> PDF is underlay.
+    const notebookLayers = [
+      makeRasterLayer('layer-1'),
+      makePdfLayer('pdf-page'),
+      makeRasterLayer('background'),
+    ];
+    const nb = partitionPdfLinkedLayersByInkOrder(notebookLayers);
+    expect(nb.underlay.map((l) => l.id)).toEqual(['pdf-page']);
+    expect(nb.overlay).toEqual([]);
   });
 
   it('maps blend modes safely to CSS mix-blend-mode', () => {
@@ -305,6 +316,91 @@ describe('Transparent Text Layer pointer-events gating', () => {
     expect(selectHtml).toContain('user-select:text');
     expect(selectHtml).toContain('color:transparent');
     expect(selectHtml).toContain('matrix(1, 0, 0, 1, 10, 20)');
+  });
+
+  it('enforces pointer-events isolation across entire PdfLinkedOverlay and PdfTextLayerOverlay subtrees when textSelectEnabled is false', () => {
+    const pdfLayers = [
+      makePdfLayer('pdf-engine'),
+      makePdfLayer('pdf-dom', { cropRect: [0, 0, 300, 400] }),
+    ];
+    const spans = {
+      'src-1:0': [
+        { text: 'Header text', rect: [20, 40, 200, 24] as [number, number, number, number], pageIndex: 0 },
+        { text: 'Body text', rect: [20, 100, 260, 18] as [number, number, number, number], pageIndex: 0 },
+      ],
+    };
+    const pageSizes = { 'src-1:0': { widthPt: 600, heightPt: 800 } };
+
+    // 1. PdfLinkedOverlay (both engine-eligible and legacy DOM canvas layers)
+    const linkedHtml = renderToStaticMarkup(
+      <PdfLinkedOverlay
+        docId="doc-1"
+        layers={pdfLayers}
+        dimensions={{ width: 600, height: 800 }}
+        pan={{ x: 0, y: 0 }}
+        zoom={1}
+        rotation={0}
+        flipX={false}
+        flipY={false}
+        placement="all"
+      />
+    );
+    expect(linkedHtml).toContain('pointer-events-none');
+    expect(linkedHtml).toContain('[&amp;_*]:pointer-events-none');
+    expect(linkedHtml).not.toContain('pointer-events-auto');
+    expect(linkedHtml).not.toContain('pointer-events:auto');
+
+    // 2. PdfTextLayerOverlay with textSelectEnabled=false -> zero pointer-events:auto anywhere
+    const textOffHtml = renderToStaticMarkup(
+      <PdfTextLayerOverlay
+        docId="doc-1"
+        layers={pdfLayers}
+        dimensions={{ width: 600, height: 800 }}
+        textSelectEnabled={false}
+        pageSizes={pageSizes}
+        initialSpans={spans}
+      />
+    );
+    expect(textOffHtml).toContain('pointer-events-none');
+    expect(textOffHtml).toContain('[&amp;_*]:pointer-events-none');
+    expect(textOffHtml).not.toContain('pointer-events-auto');
+    expect(textOffHtml).not.toContain('pointer-events:auto');
+    expect(textOffHtml).not.toContain('data-pointer-events="auto"');
+    const offSpanMatches = textOffHtml.match(/data-testid="pdf-text-span"[^>]*style="([^"]*)"/g) ?? [];
+    expect(offSpanMatches.length).toBeGreaterThanOrEqual(2);
+    for (const m of offSpanMatches) {
+      expect(m).toContain('pointer-events:none');
+      expect(m).not.toContain('pointer-events:auto');
+    }
+
+    // 3. Toggle textSelectEnabled=true -> enables selection on wrapper, layer, and spans
+    const textOnHtml = renderToStaticMarkup(
+      <PdfTextLayerOverlay
+        docId="doc-1"
+        layers={pdfLayers}
+        dimensions={{ width: 600, height: 800 }}
+        textSelectEnabled={true}
+        pageSizes={pageSizes}
+        initialSpans={spans}
+      />
+    );
+    expect(textOnHtml).toContain('pointer-events-auto');
+    expect(textOnHtml).not.toContain('[&amp;_*]:pointer-events-none');
+    expect(textOnHtml).toContain('data-pointer-events="auto"');
+    expect(textOnHtml).toContain('user-select:text');
+
+    // 4. Toggle back false -> immediately restores inert state
+    const textOffAgainHtml = renderToStaticMarkup(
+      <PdfTextLayerOverlay
+        docId="doc-1"
+        layers={pdfLayers}
+        dimensions={{ width: 600, height: 800 }}
+        textSelectEnabled={false}
+        pageSizes={pageSizes}
+        initialSpans={spans}
+      />
+    );
+    expect(textOffAgainHtml).toBe(textOffHtml);
   });
 });
 

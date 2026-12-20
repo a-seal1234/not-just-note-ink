@@ -96,9 +96,10 @@ export function partitionPdfLinkedLayersByInkOrder(
   const underlay: LayerItem[] = [];
   const overlay: LayerItem[] = [];
 
-  // In this app's layer list convention, index 0 is bottommost or topmost?
-  // Find the lowest visible non-pdf-linked drawable layer; any PdfLinked layer
-  // that appears below it is an underlay, otherwise an overlay.
+  // App `layers` array is top-first (index 0 is the topmost layer, Background
+  // is last — see DocumentLifecycleManager.tsx). Find the topmost visible
+  // non-pdf-linked drawable layer; any PdfLinked layer at a lower index sits
+  // above it (overlay), while one at a higher index sits below it (underlay).
   const firstInkIndex = layers.findIndex(
     (l) => !isPdfLinkedLayer(l) && l.type !== 'folder' && isLayerEffectivelyVisible(l)
   );
@@ -106,7 +107,7 @@ export function partitionPdfLinkedLayersByInkOrder(
   layers.forEach((layer, idx) => {
     if (!isPdfLinkedLayer(layer) || !isLayerEffectivelyVisible(layer)) return;
     if (!getPdfLinkedMeta(layer)) return;
-    if (firstInkIndex === -1 || idx <= firstInkIndex) {
+    if (firstInkIndex === -1 || idx > firstInkIndex) {
       underlay.push(layer);
     } else {
       overlay.push(layer);
@@ -432,7 +433,7 @@ export const PdfLinkedOverlay: React.FC<PdfLinkedOverlayProps> = ({
   return (
     <div
       data-testid={`pdf-linked-overlay-${placement}`}
-      className="absolute top-0 left-0 origin-top-left pointer-events-none select-none"
+      className="absolute top-0 left-0 origin-top-left pointer-events-none [&_*]:pointer-events-none select-none"
       style={{
         width: dimensions.width,
         height: dimensions.height,

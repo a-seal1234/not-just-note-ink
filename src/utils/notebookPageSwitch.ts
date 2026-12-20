@@ -35,6 +35,7 @@ import {
   createNativeDocument,
   fromNativeLayerNodeMeta,
   openNativeDocumentBytes,
+  setNativeActiveLayer,
   type NativeDocumentMetaSnapshot,
   type NativeOpenDocumentResult,
 } from './nativeEngineBridge';
@@ -327,6 +328,11 @@ export async function switchNotebookPage(
         ((d: string, l: LayerItem, i: number, r: boolean) =>
           addNativeLayer(d, l, i, r));
       await add(docId, pdfLayer, insertAt, false);
+      // Restore the working ink layer as active because native_engine_add_layer
+      // hardcodes select_new = true in both ink-wasm and src-tauri.
+      if (activeLayerId) {
+        await setNativeActiveLayer(docId, activeLayerId);
+      }
     } catch {
       // Non-fatal: the page works without its background binding; the
       // overlay/next switch can re-add it.

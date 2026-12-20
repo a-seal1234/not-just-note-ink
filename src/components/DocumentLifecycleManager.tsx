@@ -120,6 +120,7 @@ import {
   saveNativeInkDocument,
   saveNativeInkDocumentIncremental,
   saveNativeInkDocumentWithDialog,
+  setNativeActiveLayer,
   setNativeCanvasTexture,
   setNativeMemoryBudget,
   subscribeNativeCanvasActive,
@@ -709,10 +710,16 @@ export function useDocumentLifecycle({
         // seed into the engine so the compositor can upload its render tiles
         // underneath the ink. addNativeLayer awaits any in-flight document
         // creation (resetToNewCanvas fires createNativeDocument async).
-        void addNativeLayer(newDocId, pdfLayer, insertAt, false).catch(() => {
-          // Transient bridge failure — JS layer state remains valid; the
-          // overlay retries the upload on the next zoom-tier change.
-        });
+        // Restore `topId` afterwards because `native_engine_add_layer`
+        // hardcodes `select_new = true` in both `ink-wasm` and `src-tauri`,
+        // which would otherwise leave the locked PdfLinked layer active on
+        // the engine side and silently drop strokes (`dabs: 0`).
+        void addNativeLayer(newDocId, pdfLayer, insertAt, false)
+          .then(() => setNativeActiveLayer(newDocId, topId))
+          .catch(() => {
+            // Transient bridge failure — JS layer state remains valid; the
+            // overlay retries the upload on the next zoom-tier change.
+          });
       }
 
       const newDoc: DocumentTab = {
