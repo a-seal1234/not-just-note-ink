@@ -24,6 +24,21 @@ import {
 } from '../utils/nativeEngineBridge';
 import { recoveryService } from '../services/recoveryService';
 import { formatRotationDegrees } from '../utils/canvasUtils';
+import type { NotebookWorldLayout, PageWorldRect, WorldPoint } from '../utils/notebookLayout';
+import {
+  computeNavigatorStripWindow,
+  computeStripMetrics,
+  computeStripViewportQuad,
+  computeStripWorldBounds,
+  stripPointToWorld,
+  type StripMetrics,
+} from '../utils/notebookNavigator';
+import {
+  computeViewportWorldRect,
+  panToCenterWorldPoint,
+  viewportCenterToWorld,
+  type WorldCameraState,
+} from '../utils/notebookWorldCamera';
 import {
   applyPerceptualGrayscaleToImageData,
   clampNavigatorSplitRatio,
@@ -234,6 +249,26 @@ export function computeNavigatorSplitRatioFromClientX(
   return clampNavigatorSplitRatio(rel);
 }
 
+/**
+ * Continuous Scroll — World-Space state for the Navigator's `[n-1, n, n+1]`
+ * strip. When present (notebook + Continuous Scroll enabled), the Navigator
+ * renders the 3-page local window centered on the ANCHOR page instead of the
+ * single active artboard; the red viewport indicator slides across page
+ * boundaries while panning. When absent, single-page behavior is unchanged.
+ */
+export interface NavigatorWorldNavState {
+  layout: NotebookWorldLayout;
+  activeRect: PageWorldRect;
+  /** Anchor page index (hysteresis-resolved during pans) the strip centers on. */
+  anchorPageIndex: number;
+  /** Active page index (subtle indicator distinguishing it from neighbors). */
+  activePageIndex: number;
+  /** Per-page preview thumbnail (PDF tier-1 / ink preview); null → paper backdrop. */
+  loadPagePreview: (pageId: string) => Promise<{ width: number; height: number; rgba: Uint8Array } | null>;
+  /** Paper backdrop color for a page (template); defaults to white. */
+  pageBackdrop?: (pageId: string) => string;
+}
+
 export interface NavigatorPanelProps {
   viewportRef: React.RefObject<HTMLDivElement | null>;
   navigation: CanvasNavigationHandle;
@@ -262,6 +297,8 @@ export interface NavigatorPanelProps {
   onToggleValueCheck?: () => void;
   themePreset?: ThemePreset;
   throttleMs?: number;
+  /** Continuous Scroll — World-Space strip state (undefined → single-page mode). */
+  worldNav?: NavigatorWorldNavState;
 }
 
 export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
@@ -293,6 +330,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     onToggleValueCheck,
     themePreset = 'modern',
     throttleMs = NAVIGATOR_PREVIEW_THROTTLE_MS,
+    worldNav,
   }) => {
     const { t } = useI18n();
     const storePreviewMode = useWorkspaceStore((s) => s.navigatorPreviewMode);
@@ -360,7 +398,17 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     const metricsRef = useRef<PreviewBoxMetrics>(
       computePreviewBoxMetrics(200, 120, dimensions)
     );
-    metricsRef.current = computePreviewBoxMetrics(stageSize.width, stageSize.height, dimensions);
+    if (worldNav && worldNav.layout.rects.length > 0) {
+      // Continuous Scroll — fit the [n-1, n, n+1] World-Space strip into the stage.
+      const stripWin = computeNavigatorStripWindow(
+        worldNav.anchorPageIndex,
+        worldNav.layout.rects.length
+      );
+      const stripBounds = computeStripWorldBounds(worldNav.layout, stripWin);
+      metricsRef.current = computeStripMetrics(stageSize.width, stageSize.height, stripBounds);
+    } else {
+      metricsRef.current = computePreviewBoxMetrics(stageSize.width, stageSize.height, dimensions);
+    }
 
     const latestSceneRef = useRef({
       layers,
@@ -401,6 +449,13 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       initialPan: null,
     });
     const activeStageTouchIdsRef = useRef<Set<number>>(new Set());
+
+    // Continuous Scroll — World-Space strip state (null → single-page mode).
+    const worldNavRef = useRef<NavigatorWorldNavState | null>(worldNav ?? null);
+    worldNavRef.current = worldNav ?? null;
+    const stripThumbCacheRef = useRef<Map<string, { width: number; height: number; rgba: Uint8Array }>>(new Map());
+    const stripTmpCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const stripGenRef = useRef(0);
 
     const getMainViewportSize = useCallback((): { vw: number; vh: number } => {
       const vp = viewportRef.current;
@@ -446,15 +501,34 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           ctx.restore();
           return;
         }
+        const worldNav = worldNavRef.current;
         const { vw, vh } = getMainViewportSize();
-        const quad = computeViewportQuadInDoc(vw, vh, activeCam, sceneDims);
-
-        const pts = Array.isArray(quad)
-          ? quad.map((p) => ({
-              x: m.offsetX + p.x * m.scale,
-              y: m.offsetY + p.y * m.scale,
-            }))
-          : [];
+        let pts: { x: number; y: number }[];
+        if (worldNav) {
+          // Continuous Scroll — project the viewport's World-Space rect into the
+          // [n-1, n, n+1] strip so the indicator slides across page boundaries.
+          const navVp = navigation.getViewportSize?.();
+          const vpW = navVp && navVp.width > 0 ? navVp.width : vw;
+          const vpH = navVp && navVp.height > 0 ? navVp.height : vh;
+          const worldCam: WorldCameraState = {
+            pan: activeCam.pan,
+            zoom: activeCam.zoom,
+            rotation: activeCam.rotation,
+            flipX: activeCam.flipX,
+            flipY: activeCam.flipY,
+          };
+          const worldRect = computeViewportWorldRect(worldCam, worldNav.activeRect, vpW, vpH);
+          // In strip mode metricsRef holds StripMetrics (a PreviewBoxMetrics superset).
+          pts = computeStripViewportQuad(worldRect, m as StripMetrics);
+        } else {
+          const quad = computeViewportQuadInDoc(vw, vh, activeCam, sceneDims);
+          pts = Array.isArray(quad)
+            ? quad.map((p) => ({
+                x: m.offsetX + p.x * m.scale,
+                y: m.offsetY + p.y * m.scale,
+              }))
+            : [];
+        }
 
         if (
           pts.length < 4 ||
@@ -479,22 +553,24 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         ctx.stroke();
 
         // Top-edge orientation indicator tick (makes rotation & flipY immediately readable)
-        const topMidX = (pts[0].x + pts[1].x) * 0.5;
-        const topMidY = (pts[0].y + pts[1].y) * 0.5;
-        const cx = (pts[0].x + pts[2].x) * 0.5;
-        const cy = (pts[0].y + pts[2].y) * 0.5;
-        const vx = topMidX - cx;
-        const vy = topMidY - cy;
-        const len = Math.hypot(vx, vy);
-        if (len > 4) {
-          const ux = vx / len;
-          const uy = vy / len;
-          ctx.beginPath();
-          ctx.moveTo(topMidX, topMidY);
-          ctx.lineTo(topMidX + ux * 4, topMidY + uy * 4);
-          ctx.strokeStyle = '#f87171';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
+        if (!worldNav) {
+          const topMidX = (pts[0].x + pts[1].x) * 0.5;
+          const topMidY = (pts[0].y + pts[1].y) * 0.5;
+          const cx = (pts[0].x + pts[2].x) * 0.5;
+          const cy = (pts[0].y + pts[2].y) * 0.5;
+          const vx = topMidX - cx;
+          const vy = topMidY - cy;
+          const len = Math.hypot(vx, vy);
+          if (len > 4) {
+            const ux = vx / len;
+            const uy = vy / len;
+            ctx.beginPath();
+            ctx.moveTo(topMidX, topMidY);
+            ctx.lineTo(topMidX + ux * 4, topMidY + uy * 4);
+            ctx.strokeStyle = '#f87171';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
         }
 
         ctx.restore();
@@ -615,9 +691,86 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     // Set once `scheduleThrottledPreview` exists (it is declared after `renderPreviewNow`).
     const schedulePreviewRetryRef = useRef<((delayMs: number) => void) | null>(null);
 
+    // Continuous Scroll — [n-1, n, n+1] strip composite: draws the window's pages
+    // (thumbnails when loaded, paper backdrop otherwise) at their World-Space
+    // positions into the color buffer, then presents through the usual
+    // Color/Split/B/W path. Active page gets a subtle accent ring.
+    const renderStripPreviewNow = useCallback(() => {
+      const worldNav = worldNavRef.current;
+      const displayCanvas = previewCanvasRef.current;
+      if (!worldNav || !displayCanvas || typeof document === 'undefined') return;
+      const pageCount = worldNav.layout.rects.length;
+      if (pageCount === 0) return;
+      const win = computeNavigatorStripWindow(worldNav.anchorPageIndex, pageCount);
+      const stripBounds = computeStripWorldBounds(worldNav.layout, win);
+      const scale = Math.min(
+        1,
+        MAX_PREVIEW_LONG_EDGE / Math.max(stripBounds.width, stripBounds.height)
+      );
+      const targetW = Math.max(1, Math.round(stripBounds.width * scale));
+      const targetH = Math.max(1, Math.round(stripBounds.height * scale));
+      if (!colorBufferCanvasRef.current) {
+        colorBufferCanvasRef.current = document.createElement('canvas');
+      }
+      const colorCanvas = colorBufferCanvasRef.current;
+      if (colorCanvas.width !== targetW) colorCanvas.width = targetW;
+      if (colorCanvas.height !== targetH) colorCanvas.height = targetH;
+      const ctx = colorCanvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, targetW, targetH);
+      const thumbs = stripThumbCacheRef.current;
+      for (let i = win.start; i <= win.end; i++) {
+        const rect = worldNav.layout.rects[i];
+        if (!rect) continue;
+        const dx = (rect.x - stripBounds.x) * scale;
+        const dy = (rect.y - stripBounds.y) * scale;
+        const dw = rect.width * scale;
+        const dh = rect.height * scale;
+        const thumb = thumbs.get(rect.pageId);
+        if (thumb) {
+          // Scale the preview into the page rect (putImageData cannot scale).
+          let tmp = stripTmpCanvasRef.current;
+          if (!tmp) {
+            tmp = document.createElement('canvas');
+            stripTmpCanvasRef.current = tmp;
+          }
+          if (tmp.width !== thumb.width) tmp.width = thumb.width;
+          if (tmp.height !== thumb.height) tmp.height = thumb.height;
+          const tctx = tmp.getContext('2d');
+          if (tctx && typeof tctx.createImageData === 'function') {
+            const imgData = tctx.createImageData(thumb.width, thumb.height);
+            imgData.data.set(thumb.rgba);
+            tctx.putImageData(imgData, 0, 0);
+            ctx.drawImage(tmp, dx, dy, dw, dh);
+          }
+        } else {
+          ctx.fillStyle = worldNav.pageBackdrop?.(rect.pageId) ?? '#ffffff';
+          ctx.fillRect(dx, dy, dw, dh);
+        }
+        // Subtle page border; the ACTIVE page gets a slightly stronger accent ring.
+        const isActive = i === worldNav.activePageIndex;
+        ctx.strokeStyle = isActive
+          ? 'rgba(96, 165, 250, 0.85)'
+          : 'rgba(255, 255, 255, 0.25)';
+        ctx.lineWidth = isActive ? 1.5 : 1;
+        ctx.strokeRect(dx + 0.5, dy + 0.5, Math.max(1, dw - 1), Math.max(1, dh - 1));
+      }
+      ctx.restore();
+      colorGenRef.current += 1;
+      presentPreviewToDisplay();
+    }, [presentPreviewToDisplay]);
+
     const renderPreviewNow = useCallback(() => {
       const displayCanvas = previewCanvasRef.current;
       if (!displayCanvas || typeof document === 'undefined') return;
+      // Continuous Scroll — the strip composite replaces the single-artboard readback.
+      if (worldNavRef.current) {
+        renderStripPreviewNow();
+        return;
+      }
       const {
         dimensions: curDims,
         showCheckerboard: curCheck,
@@ -700,7 +853,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       }
       colorGenRef.current += 1;
       presentPreviewToDisplay();
-    }, [presentPreviewToDisplay]);
+    }, [presentPreviewToDisplay, renderStripPreviewNow]);
 
     const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
     const palettesHiddenRef = useRef(palettesHidden);
@@ -973,6 +1126,57 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       [getMainViewportSize, navigation]
     );
 
+    // Continuous Scroll — strip-local stage px → World Space point.
+    const pointerEventToWorld = useCallback(
+      (clientX: number, clientY: number): WorldPoint | null => {
+        const worldNav = worldNavRef.current;
+        const stage = stageRef.current;
+        if (!worldNav || !stage) return null;
+        const rect = stage.getBoundingClientRect();
+        return stripPointToWorld(
+          { x: clientX - rect.left, y: clientY - rect.top },
+          metricsRef.current as StripMetrics
+        );
+      },
+      []
+    );
+
+    // Continuous Scroll — pan the World-Space camera so `targetWorld` sits at the
+    // viewport center. setPanLive flows through useCanvasNavigation's clampPan,
+    // which applies the World-bounds clamp (no single-page clamp trap), and the
+    // continuous-scroll hook's camera subscription re-resolves the anchor page.
+    const applyPanForTargetWorld = useCallback(
+      (targetWorld: WorldPoint, commit: boolean) => {
+        const worldNav = worldNavRef.current;
+        if (!worldNav) return;
+        const camState = navigation.getCameraState();
+        const worldCam: WorldCameraState = {
+          pan: camState.pan,
+          zoom: camState.zoom,
+          rotation: camState.rotation,
+          flipX: camState.flipX,
+          flipY: camState.flipY,
+        };
+        const navVp = navigation.getViewportSize?.();
+        const mainVp = getMainViewportSize();
+        const vpW = navVp && navVp.width > 0 ? navVp.width : mainVp.vw;
+        const vpH = navVp && navVp.height > 0 ? navVp.height : mainVp.vh;
+        const nextPan = panToCenterWorldPoint(
+          targetWorld,
+          worldCam,
+          worldNav.activeRect,
+          vpW,
+          vpH
+        );
+        if (navigation.setPanLive) {
+          navigation.setPanLive(nextPan, commit);
+        } else {
+          navigation.panRef.current = nextPan;
+        }
+      },
+      [getMainViewportSize, navigation]
+    );
+
     const handleStagePointerDown = useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
         if (e.button !== 0) return;
@@ -1003,6 +1207,52 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           }
         }
         e.preventDefault();
+        const worldNav = worldNavRef.current;
+        if (worldNav) {
+          // Continuous Scroll — dragging inside the [n-1, n, n+1] strip pans the
+          // World-Space camera across pages (no single-page clamp trap); the
+          // hook's camera subscription re-resolves the anchor page live.
+          const ptWorld = pointerEventToWorld(e.clientX, e.clientY);
+          if (!ptWorld) return;
+          const camState = navigation.getCameraState();
+          const worldCam: WorldCameraState = {
+            pan: camState.pan,
+            zoom: camState.zoom,
+            rotation: camState.rotation,
+            flipX: camState.flipX,
+            flipY: camState.flipY,
+          };
+          const navVp = navigation.getViewportSize?.();
+          const mainVp = getMainViewportSize();
+          const vpW = navVp && navVp.width > 0 ? navVp.width : mainVp.vw;
+          const vpH = navVp && navVp.height > 0 ? navVp.height : mainVp.vh;
+          const worldRect = computeViewportWorldRect(worldCam, worldNav.activeRect, vpW, vpH);
+          let grabOffsetWorld: WorldPoint = { x: 0, y: 0 };
+          if (
+            ptWorld.x >= worldRect.x &&
+            ptWorld.x <= worldRect.x + worldRect.width &&
+            ptWorld.y >= worldRect.y &&
+            ptWorld.y <= worldRect.y + worldRect.height
+          ) {
+            const centerWorld = viewportCenterToWorld(worldCam, worldNav.activeRect, vpW, vpH);
+            grabOffsetWorld = { x: centerWorld.x - ptWorld.x, y: centerWorld.y - ptWorld.y };
+          } else {
+            applyPanForTargetWorld(ptWorld, false);
+          }
+          dragStateRef.current = {
+            active: true,
+            pointerId: e.pointerId,
+            grabOffsetDoc: grabOffsetWorld,
+            initialPan: { x: camState.pan.x, y: camState.pan.y },
+          };
+          setIsDraggingFrame(true);
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            // Ignore in synthetic pointer events
+          }
+          return;
+        }
         const ptDoc = pointerEventToDoc(e.clientX, e.clientY);
         if (!ptDoc) return;
 
@@ -1036,13 +1286,33 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           // Ignore in synthetic pointer events
         }
       },
-      [applyPanForTargetDoc, getMainViewportSize, navigation, pointerEventToDoc]
+      [
+        applyPanForTargetDoc,
+        applyPanForTargetWorld,
+        getMainViewportSize,
+        navigation,
+        pointerEventToDoc,
+        pointerEventToWorld,
+      ]
     );
 
     const handleStagePointerMove = useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
         if (!dragStateRef.current.active) return;
         if (e.pointerType === 'touch' && activeStageTouchIdsRef.current.size >= 2) return;
+        if (worldNavRef.current) {
+          // Continuous Scroll — World-Space drag across the strip.
+          const ptWorld = pointerEventToWorld(e.clientX, e.clientY);
+          if (!ptWorld) return;
+          applyPanForTargetWorld(
+            {
+              x: ptWorld.x + dragStateRef.current.grabOffsetDoc.x,
+              y: ptWorld.y + dragStateRef.current.grabOffsetDoc.y,
+            },
+            false
+          );
+          return;
+        }
         const ptDoc = pointerEventToDoc(e.clientX, e.clientY);
         if (!ptDoc) return;
         const targetDoc = {
@@ -1051,7 +1321,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         };
         applyPanForTargetDoc(targetDoc, false);
       },
-      [applyPanForTargetDoc, pointerEventToDoc]
+      [applyPanForTargetDoc, applyPanForTargetWorld, pointerEventToWorld, pointerEventToDoc]
     );
 
     const finishStageDrag = useCallback(
@@ -1076,6 +1346,50 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       },
       [navigation]
     );
+
+    // Continuous Scroll — load strip thumbnails for the current window and
+    // re-render the strip composite as each preview resolves.
+    const stripWindowKey = worldNav
+      ? `${worldNav.layout.rects.map((r) => r.pageId).join(',')}|${worldNav.anchorPageIndex}`
+      : '';
+    useEffect(() => {
+      const worldNav = worldNavRef.current;
+      if (!worldNav || !stripWindowKey) return;
+      const win = computeNavigatorStripWindow(
+        worldNav.anchorPageIndex,
+        worldNav.layout.rects.length
+      );
+      const gen = ++stripGenRef.current;
+      let cancelled = false;
+      void (async () => {
+        for (let i = win.start; i <= win.end; i++) {
+          const rect = worldNav.layout.rects[i];
+          if (!rect) continue;
+          if (stripThumbCacheRef.current.has(rect.pageId)) continue;
+          try {
+            const tex = await worldNav.loadPagePreview(rect.pageId);
+            if (cancelled || gen !== stripGenRef.current) return;
+            if (tex) {
+              stripThumbCacheRef.current.set(rect.pageId, tex);
+              renderStripPreviewNow();
+            }
+          } catch {
+            // Preview unavailable — keep the paper backdrop for this page.
+          }
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }, [stripWindowKey, renderStripPreviewNow]);
+
+    // Continuous Scroll — re-composite the strip (and its viewport indicator)
+    // when the stage resizes or the window re-centers on a new anchor page.
+    useEffect(() => {
+      if (!worldNavRef.current) return;
+      renderStripPreviewNow();
+      drawViewportOverlay(navigation.getCameraState());
+    }, [stageSize, stripWindowKey, renderStripPreviewNow, drawViewportOverlay, navigation]);
 
     const handleZoomSliderChange = useCallback(
       (zoomPct: number) => {
@@ -1207,6 +1521,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         <div
           ref={stageRef}
           data-testid="navigator-preview-stage"
+          data-world-nav={worldNav ? 'true' : 'false'}
           onPointerDown={handleStagePointerDown}
           onPointerMove={handleStagePointerMove}
           onPointerUp={finishStageDrag}

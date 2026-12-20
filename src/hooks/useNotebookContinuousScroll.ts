@@ -105,6 +105,12 @@ export interface NotebookContinuousScrollApi {
    * should consume the event).
    */
   handleNeighborPointerDown: (clientX: number, clientY: number) => boolean;
+  /**
+   * Canvas Navigator strip: per-page preview thumbnail (PDF tier-1 tile or
+   * flattened ink preview), or null when no preview exists yet (the strip
+   * then renders the paper backdrop only).
+   */
+  loadPagePreview: (pageId: string) => Promise<{ width: number; height: number; rgba: Uint8Array } | null>;
 }
 
 interface GhostTexture {
@@ -420,6 +426,19 @@ export function useNotebookContinuousScroll(
     [navigation, viewportRef, beginHandoffToPage]
   );
 
+  /**
+   * Canvas Navigator strip preview loader: binds the module-level ghost-texture
+   * loader (PDF tier-1 tile / flattened ink preview) to the active document.
+   */
+  const loadPagePreview = useCallback(
+    (pageId: string): Promise<GhostTexture | null> => {
+      if (!docId || !notebook) return Promise.resolve(null);
+      const pdfSource = notebook.sources?.find((s) => s.kind === 'pdf') ?? null;
+      return loadGhostTexture(docId, pageId, notebook, pdfSource);
+    },
+    [docId, notebook]
+  );
+
   return {
     enabled,
     worldLayout,
@@ -429,5 +448,6 @@ export function useNotebookContinuousScroll(
     beginHandoffToPage,
     jumpToPage,
     handleNeighborPointerDown,
+    loadPagePreview,
   };
 }

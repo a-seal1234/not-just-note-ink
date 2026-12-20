@@ -276,7 +276,25 @@ export function buildEngineNeighborSlots(
 }
 
 /**
- * Continuous-Scroll pan clamp: keeps at least `minVisibleMarginPx` of the
+ * Viewport-relative minimum visible margin for the world-bounds clamp.
+ *
+ * A flat 64px floor lets the user scroll almost the entire viewport into empty
+ * matte past page 1 / the last page (the bounds edge only has to stay 64px on
+ * screen). Requiring at least ~35% of the viewport extent (floor 64px, cap half
+ * the viewport) keeps overscroll within a reasonable viewport-relative margin:
+ * notebook content always covers a meaningful share of the screen at the ends.
+ */
+export function computeWorldMinVisibleMargin(
+  extent: number,
+  margin: number = WORLD_MIN_VISIBLE_MARGIN_PX
+): number {
+  if (!Number.isFinite(extent) || extent <= 0) return margin;
+  return Math.min(Math.max(margin, extent * 0.35), extent * 0.5);
+}
+
+/**
+ * Continuous-Scroll pan clamp: keeps at least `minVisibleMarginPx` (raised to a
+ * viewport-relative floor by {@link computeWorldMinVisibleMargin}) of the
  * laid-out multi-page World Space bounds reachable inside the viewport —
  * the world-bounds generalization of `clampPanToViewport` (single artboard).
  *
@@ -345,8 +363,8 @@ export function clampPanToWorldBounds(
     Number.isFinite(minVisibleMarginPx) && minVisibleMarginPx > 0
       ? minVisibleMarginPx
       : WORLD_MIN_VISIBLE_MARGIN_PX;
-  const minVisX = Math.min(margin, halfW * 2, viewportW * 0.5);
-  const minVisY = Math.min(margin, halfH * 2, viewportH * 0.5);
+  const minVisX = Math.min(computeWorldMinVisibleMargin(viewportW, margin), halfW * 2);
+  const minVisY = Math.min(computeWorldMinVisibleMargin(viewportH, margin), halfH * 2);
 
   // World bounds' screen center = pan + off; clamp it so ≥ minVis stays inside.
   const minPanX = minVisX - halfW - offX;

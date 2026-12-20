@@ -1264,6 +1264,21 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         onResetRotation: resetRotation,
         onToggleFlipHorizontal: toggleFlipHorizontal,
         onToggleFlipVertical: toggleFlipVertical,
+        // Continuous Scroll — Canvas Navigator renders the [n-1, n, n+1] World-Space
+        // strip centered on the anchor page (undefined → single-page mode unchanged).
+        worldNav:
+          continuousScroll.enabled &&
+          continuousScroll.worldLayout &&
+          continuousScroll.activeRect &&
+          continuousScroll.anchorPageIndex != null
+            ? {
+                layout: continuousScroll.worldLayout,
+                activeRect: continuousScroll.activeRect,
+                anchorPageIndex: continuousScroll.anchorPageIndex,
+                activePageIndex: continuousScroll.activeRect.index,
+                loadPagePreview: continuousScroll.loadPagePreview,
+              }
+            : undefined,
       }),
       [
         canvasProps.viewportRef,
@@ -1285,6 +1300,11 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         resetRotation,
         toggleFlipHorizontal,
         toggleFlipVertical,
+        continuousScroll.enabled,
+        continuousScroll.worldLayout,
+        continuousScroll.activeRect,
+        continuousScroll.anchorPageIndex,
+        continuousScroll.loadPagePreview,
       ]
     );
 

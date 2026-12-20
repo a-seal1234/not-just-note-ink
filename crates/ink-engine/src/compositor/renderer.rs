@@ -2095,7 +2095,14 @@ impl CompositorPipelines {
                 &pl,
                 &shader,
                 self.target_format,
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                // Write mode (no blending): the ghost pass runs on EVERY frame right
+                // before present (single-pass, stack-cache, and both fast paths), so
+                // its quads must deterministically REPLACE whatever FinalScene holds
+                // under them. Blending would double-composite translucent previews on
+                // redraw; with an opaque paper backdrop src-over is pixel-identical to
+                // writing, and the present shader composites the premultiplied result
+                // over the pasteboard matte outside the doc rect.
+                None,
             )
         })
     }
@@ -4420,6 +4427,19 @@ impl WgpuCompositor {
                     self.stack_tracker.stats.cache_hits += 1;
                     self.stack_tracker.stats.final_scene_hits += 1;
                     self.last_composite_scissor = Some(ScissorRect::full(0, 0));
+                    // Continuous Scroll: ghosts are redrawn (write mode = deterministic)
+                    // before EVERY present so the fast paths never skip them.
+                    render_neighbor_ghosts(
+                        device,
+                        queue,
+                        encoder,
+                        &self.pipelines,
+                        &mut self.arenas,
+                        &self.targets,
+                        &view,
+                        doc,
+                        &mut self.ghost_cache,
+                    );
                     let (ct_id, ct_view, ct_params) =
                         self.canvas_tex_cache.resolve(device, queue, doc.canvas_texture.as_ref());
                     present_scene_to_view(
@@ -4600,6 +4620,19 @@ impl WgpuCompositor {
                 self.stack_tracker.stats.cache_hits += 1;
                 self.stack_tracker.stats.live_stroke_zero_skips += 1;
                 self.last_composite_scissor = Some(ScissorRect::full(0, 0));
+                // Continuous Scroll: ghosts are redrawn (write mode = deterministic)
+                // before EVERY present so no fast path ever skips them.
+                render_neighbor_ghosts(
+                    device,
+                    queue,
+                    encoder,
+                    &self.pipelines,
+                    &mut self.arenas,
+                    &self.targets,
+                    &view,
+                    doc,
+                    &mut self.ghost_cache,
+                );
                 let (ct_id, ct_view, ct_params) =
                     self.canvas_tex_cache.resolve(device, queue, doc.canvas_texture.as_ref());
                 present_scene_to_view(
@@ -5585,18 +5618,8 @@ impl WgpuCompositor {
                 SurfaceId::FinalScene,
                 full_scissor,
             );
-            // Continuous Scroll: draw neighbor page ghosts below all active units.
-            render_neighbor_ghosts(
-                device,
-                queue,
-                encoder,
-                &self.pipelines,
-                &mut self.arenas,
-                &self.targets,
-                &view,
-                doc,
-                &mut self.ghost_cache,
-            );
+            // Continuous Scroll: neighbor ghosts are drawn once per frame immediately
+            // before present (Step 5 / both fast paths) so EVERY present path shows them.
             let units = self
                 .stack_tracker
                 .get_or_build_units(doc, &display.cel_visibility_overrides);
@@ -5731,6 +5754,22 @@ impl WgpuCompositor {
                 }
             }
         }
+
+        // Continuous Scroll: draw neighbor page ghosts immediately before present on the
+        // shared Step-5 path (covers BOTH the stack-cache composite and the single-pass
+        // render). Write-mode quads deterministically replace FinalScene pixels, so this
+        // runs on every frame whenever slots exist and is a no-op otherwise.
+        render_neighbor_ghosts(
+            device,
+            queue,
+            encoder,
+            &self.pipelines,
+            &mut self.arenas,
+            &self.targets,
+            &view,
+            doc,
+            &mut self.ghost_cache,
+        );
 
         // Step 5: Present FinalScene -> swapchain view with matte, artboard chrome,
         // checkerboard, canvas texture overlay, CMYK soft proof + gamut warning, value check, and pixel grid!

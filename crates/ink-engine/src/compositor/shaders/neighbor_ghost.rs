@@ -6,8 +6,12 @@
 //! (`[0..doc_w] x [0..doc_h]`) project through the SAME camera as live tiles and lock 1:1
 //! to them — no stitch-and-split, no pixel copying between pages.
 //!
-//! Output is premultiplied (backdrop "under" preview, both scaled by slot opacity) and the
-//! pipeline uses `PREMULTIPLIED_ALPHA_BLENDING`, matching `layer_quad`'s Normal variant.
+//! Output is premultiplied (backdrop "under" preview, both scaled by slot opacity). The
+//! pipeline runs in WRITE mode (no blending): the pass executes on every frame immediately
+//! before present — on the single-pass, stack-cache, and both fast paths — so its quads
+//! deterministically replace FinalScene pixels instead of double-compositing translucent
+//! previews on redraw. The present shader composites the premultiplied result over the
+//! pasteboard matte outside the active doc rect (`ghost_flags.x`).
 
 pub const NEIGHBOR_GHOST_WGSL: &str = r#"
 struct NeighborGhostUniforms {

@@ -13,6 +13,7 @@ import {
   buildEngineWorldLayout,
   clampPanToWorldBounds,
   computeViewportWorldRect,
+  computeWorldMinVisibleMargin,
   handoffPanCompensation,
   pageWorldCenter,
   panToCenterWorldPoint,
@@ -198,11 +199,11 @@ describe('clampPanToWorldBounds', () => {
 
   it('passes through pans that keep the world bounds comfortably visible', () => {
     const c = { zoom: 0.05, rotation: 0 };
-    const pan = { x: 500, y: 325 };
+    const pan = { x: 400, y: 325 };
     expect(clampPanToWorldBounds(pan, c.zoom, c.rotation, bounds, p1, 1000, 650)).toEqual(pan);
   });
 
-  it('clamps extreme down-scroll so a ≥64px strip of the world bounds stays visible', () => {
+  it('clamps extreme down-scroll so a viewport-relative strip of the world bounds stays visible', () => {
     const zoom = 0.312;
     const clamped = clampPanToWorldBounds(
       { x: 0, y: -100_000 },
@@ -213,18 +214,22 @@ describe('clampPanToWorldBounds', () => {
       1000,
       650
     );
-    // World bounds' bottom edge must sit ≥ 64px inside the top viewport edge.
+    // World bounds' bottom edge must sit inside the top viewport edge by at
+    // least the viewport-relative margin (35% of 650px, floor 64px) — the
+    // overscroll into empty matte past the last page stays bounded.
+    const minVisY = computeWorldMinVisibleMargin(650);
     const bottomScreen = worldPointToScreen(
       { x: 0, y: bounds.y + bounds.height },
       { pan: clamped, zoom, rotation: 0 },
       p1
     );
-    expect(bottomScreen.y).toBeGreaterThanOrEqual(WORLD_MIN_VISIBLE_MARGIN_PX - 1e-3);
+    expect(bottomScreen.y).toBeGreaterThanOrEqual(minVisY - 1e-3);
+    expect(minVisY).toBeGreaterThan(WORLD_MIN_VISIBLE_MARGIN_PX);
     // ...and the clamp must actually engage (extreme pan was reduced).
     expect(clamped.y).toBeGreaterThan(-100_000);
   });
 
-  it('clamps extreme up-scroll so a ≥64px strip stays visible', () => {
+  it('clamps extreme up-scroll so a viewport-relative strip stays visible', () => {
     const zoom = 0.312;
     const clamped = clampPanToWorldBounds(
       { x: 0, y: 100_000 },
@@ -235,12 +240,26 @@ describe('clampPanToWorldBounds', () => {
       1000,
       650
     );
+    const minVisY = computeWorldMinVisibleMargin(650);
     const topScreen = worldPointToScreen(
       { x: 0, y: bounds.y },
       { pan: clamped, zoom, rotation: 0 },
       p1
     );
-    expect(topScreen.y).toBeLessThanOrEqual(650 - WORLD_MIN_VISIBLE_MARGIN_PX + 1e-3);
+    expect(topScreen.y).toBeLessThanOrEqual(650 - minVisY + 1e-3);
+  });
+
+  it('caps the viewport-relative margin at half the viewport extent', () => {
+    // 35% of a huge extent stays under the 50% cap.
+    expect(computeWorldMinVisibleMargin(4000)).toBe(1400);
+    // An oversized explicit margin is capped at half the extent.
+    expect(computeWorldMinVisibleMargin(4000, 3000)).toBe(2000);
+    // Tiny extent: the half-extent cap binds before the 64px floor.
+    expect(computeWorldMinVisibleMargin(100)).toBe(50);
+    // Mid extent: the 64px floor wins over 35%.
+    expect(computeWorldMinVisibleMargin(150)).toBe(64);
+    // Invalid extent: fall back to the floor.
+    expect(computeWorldMinVisibleMargin(Number.NaN)).toBe(WORLD_MIN_VISIBLE_MARGIN_PX);
   });
 
   it('reaches deeper than the single-page clamp (multi-page world space)', () => {
