@@ -364,9 +364,13 @@ function isDarkHex(hex: string): boolean {
   return 0.299 * r + 0.587 * g + 0.114 * b < 110;
 }
 
-function findMatchingPreset(w: number, h: number): PresetCanvas | undefined {
+function findMatchingPreset(w: number, h: number, dpi?: number): PresetCanvas | undefined {
   return CANVAS_PRESETS.find(
-    (p) => p.category !== 'custom' && p.width === w && p.height === h
+    (p) =>
+      p.category !== 'custom' &&
+      p.width === w &&
+      p.height === h &&
+      (dpi === undefined || p.defaultDpi === dpi)
   );
 }
 
@@ -458,7 +462,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
       const safeW = clampPx(initialWidth);
       const safeH = clampPx(initialHeight);
       const safeDpi = clampDpi(initialDpi);
-      const matched = findMatchingPreset(safeW, safeH);
+      const matched = findMatchingPreset(safeW, safeH, safeDpi);
 
       setDocumentName((initialName || 'Untitled').replace(/\*+$/, '').trim() || 'Untitled');
       setWidth(safeW);
@@ -565,7 +569,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
       setRatioY(nextH);
     }
     setWidth(nextW);
-    const matched = findMatchingPreset(nextW, nextH);
+    const matched = findMatchingPreset(nextW, nextH, dpi);
     setSelectedPresetId(matched ? matched.id : 'custom');
   };
 
@@ -585,7 +589,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
       setRatioY(nextH);
     }
     setHeight(nextH);
-    const matched = findMatchingPreset(nextW, nextH);
+    const matched = findMatchingPreset(nextW, nextH, dpi);
     setSelectedPresetId(matched ? matched.id : 'custom');
   };
 
@@ -616,27 +620,29 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
     setRatioX(ratioY);
     setRatioY(ratioX);
     syncDimensionDrafts(nextW, nextH, unit, dpi);
-    const matched = findMatchingPreset(nextW, nextH);
+    const matched = findMatchingPreset(nextW, nextH, dpi);
     setSelectedPresetId(matched ? matched.id : 'custom');
   };
 
   const applyDpiChange = useCallback(
     (nextDpiRaw: number) => {
       const nextDpi = clampDpi(nextDpiRaw);
+      let nextW = width;
+      let nextH = height;
       if (unit !== 'px') {
         // Preserve physical print size when editing in cm/mm/in
         const physW = pxToUnit(width, unit, dpi);
         const physH = pxToUnit(height, unit, dpi);
-        const nextW = unitToPx(physW, unit, nextDpi);
-        const nextH = unitToPx(physH, unit, nextDpi);
+        nextW = unitToPx(physW, unit, nextDpi);
+        nextH = unitToPx(physH, unit, nextDpi);
         setWidth(nextW);
         setHeight(nextH);
         setRatioX(nextW);
         setRatioY(nextH);
         syncDimensionDrafts(nextW, nextH, unit, nextDpi);
-        const matched = findMatchingPreset(nextW, nextH);
-        setSelectedPresetId(matched ? matched.id : 'custom');
       }
+      const matched = findMatchingPreset(nextW, nextH, nextDpi);
+      setSelectedPresetId(matched ? matched.id : 'custom');
       setDpi(nextDpi);
       setDpiDraft(String(nextDpi));
     },
@@ -737,6 +743,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
 
   if (!isOpen) return null;
 
+  const isPdfSelected = docMode === 'notebook' && pdfSource !== null;
   const isTransparent = backgroundColor === 'transparent';
   const isCustomBg =
     !isTransparent &&
@@ -965,38 +972,42 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             {/* TASK-214 Slice 3 — notebook-only: page template + Start from PDF */}
             {docMode === 'notebook' && (
               <section className="space-y-2" data-testid="notebook-options">
-                <span className="text-[11px] font-medium text-ui-muted block">
-                  {t('Page Template')}
-                </span>
-                <div
-                  className="grid grid-cols-4 gap-1"
-                  role="radiogroup"
-                  aria-label={t('Page Template')}
-                  data-testid="notebook-page-templates"
-                >
-                  {NOTEBOOK_PAGE_TEMPLATES.map((tpl) => {
-                    const active = pageTemplate === tpl.id;
-                    return (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        data-testid={`page-template-${tpl.id}`}
-                        onClick={() => setPageTemplate(tpl.id)}
-                        className={`px-2 py-1.5 rounded-ui-sm border text-[11px] transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-ui-control-active text-ui-primary border-ui-accent-border font-medium'
-                            : 'bg-ui-panel/70 text-ui-secondary border-transparent hover:bg-ui-control-hover hover:text-ui-primary'
-                        }`}
-                      >
-                        {td(tpl.label)}
-                      </button>
-                    );
-                  })}
-                </div>
+                {!isPdfSelected && (
+                  <>
+                    <span className="text-[11px] font-medium text-ui-muted block">
+                      {t('Page Template')}
+                    </span>
+                    <div
+                      className="grid grid-cols-4 gap-1"
+                      role="radiogroup"
+                      aria-label={t('Page Template')}
+                      data-testid="notebook-page-templates"
+                    >
+                      {NOTEBOOK_PAGE_TEMPLATES.map((tpl) => {
+                        const active = pageTemplate === tpl.id;
+                        return (
+                          <button
+                            key={tpl.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            data-testid={`page-template-${tpl.id}`}
+                            onClick={() => setPageTemplate(tpl.id)}
+                            className={`px-2 py-1.5 rounded-ui-sm border text-[11px] transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-ui-control-active text-ui-primary border-ui-accent-border font-medium'
+                                : 'bg-ui-panel/70 text-ui-secondary border-transparent hover:bg-ui-control-hover hover:text-ui-primary'
+                            }`}
+                          >
+                            {td(tpl.label)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
 
-                <div className="space-y-1.5 pt-1">
+                <div className={`space-y-1.5 ${isPdfSelected ? '' : 'pt-1'}`}>
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-medium text-ui-muted">
                       {t('Start from PDF')}
@@ -1007,29 +1018,39 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                   </div>
                   {pdfSource ? (
                     <div
-                      className="flex items-center gap-2 px-2.5 py-1.5 rounded-ui-sm bg-ui-input border border-ui-subtle"
+                      className="space-y-2"
                       data-testid="pdf-source-selected"
                     >
-                      <FileText className="w-3.5 h-3.5 text-ui-accent shrink-0" />
-                      <span className="text-[11px] text-ui-primary truncate flex-1">
-                        {pdfSource.name}
-                      </span>
-                      <span className="text-[10px] font-ui-mono text-ui-muted shrink-0">
-                        {(pdfSource.sizeBytes / 1024 / 1024).toFixed(1)} MB
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPdfSource(null);
-                          setPdfSourceError(null);
-                        }}
-                        className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
-                        title={t('Remove PDF')}
-                        aria-label={t('Remove PDF')}
-                        data-testid="pdf-source-remove"
+                      <div className="flex items-center gap-2 px-2.5 py-2 rounded-ui-sm bg-ui-input border border-ui-accent-border/60">
+                        <FileText className="w-3.5 h-3.5 text-ui-accent shrink-0" />
+                        <span className="text-[11px] font-medium text-ui-primary truncate flex-1">
+                          {pdfSource.name}
+                        </span>
+                        <span className="text-[10px] font-ui-mono text-ui-muted shrink-0">
+                          {(pdfSource.sizeBytes / 1024 / 1024).toFixed(1)} MB
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPdfSource(null);
+                            setPdfSourceError(null);
+                          }}
+                          className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
+                          title={t('Remove PDF')}
+                          aria-label={t('Remove PDF')}
+                          data-testid="pdf-source-remove"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                      <p
+                        className="text-[10px] text-ui-secondary leading-snug bg-ui-header border border-ui-subtle rounded-ui-sm px-2.5 py-2"
+                        data-testid="pdf-source-summary"
                       >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
+                        {t(
+                          'Page dimensions and count are read automatically from this PDF (one notebook page per PDF page). Remove the PDF above to configure blank page size and template.'
+                        )}
+                      </p>
                     </div>
                   ) : (
                     <button
@@ -1059,15 +1080,17 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                   )}
                   <p className="text-[10px] text-ui-muted leading-snug">
                     {t(
-                      'PDF pages are linked (not copied) into the notebook and stay editable as vector layers.'
+                      'PDF pages are stored inside the notebook as locked background layers with selectable text; original PDF pages are preserved on export.'
                     )}
                   </p>
                 </div>
               </section>
             )}
 
-            {/* Dimensions + Unit + Orientation */}
-            <section className="space-y-2">
+            {/* Dimensions + Unit + Orientation (hidden when a PDF defines page geometry) */}
+            {!isPdfSelected && (
+            <>
+            <section className="space-y-2" data-testid="canvas-dimensions-section">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium text-ui-muted">{t('Dimensions')}</span>
                 <div className="inline-flex bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm gap-0.5">
@@ -1187,7 +1210,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             </section>
 
             {/* Resolution (DPI) */}
-            <section className="space-y-1.5">
+            <section className="space-y-1.5" data-testid="canvas-dpi-section">
               <div className="flex items-center justify-between">
                 <label htmlFor={dpiInputId} className="text-[11px] font-medium text-ui-muted">
                   {t('Resolution (DPI)')}
@@ -1240,7 +1263,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             </section>
 
             {/* Color Mode */}
-            <section className="space-y-2">
+            <section className="space-y-2" data-testid="canvas-color-mode-section">
               <span className="text-[11px] font-medium text-ui-muted block">{t('Color Mode')}</span>
 
               <div className="grid grid-cols-3 gap-1.5">
@@ -1343,7 +1366,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             </section>
 
             {/* Paper Background */}
-            <section className="space-y-1.5">
+            <section className="space-y-1.5" data-testid="canvas-background-section">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-ui-muted">{t('Background')}</span>
                 <span className="text-[10px] font-ui-mono text-ui-muted">
@@ -1432,7 +1455,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             </section>
 
             {/* Canvas / Paper Texture Overlay */}
-            <section className="space-y-2">
+            <section className="space-y-2" data-testid="canvas-texture-section">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-ui-muted">
                   {t('Canvas Texture')}
@@ -1449,6 +1472,8 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                 onChange={setCanvasTexture}
               />
             </section>
+            </>
+            )}
           </div>
         </div>
 
