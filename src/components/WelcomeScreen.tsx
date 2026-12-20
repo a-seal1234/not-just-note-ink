@@ -38,6 +38,7 @@ import { NOTEBOOK_PRESETS } from '../utils/notebookModel';
 // TASK-214 — OPFS Page-1 thumbnails as Recent Projects covers (pure helper;
 // keeps the home screen free of capture/PDF deps).
 import { bytesToDataUrl } from '../utils/dataUrl';
+import { formatAppVersion, formatBuildInfoClipboard } from '../utils/buildInfo';
 import type { WebCatalogEntry, StorageEstimateInfo } from '../utils/webStorage/types';
 
 export interface WelcomeQuickPreset {
@@ -335,6 +336,39 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   const [greetingIndex] = useState<number>(() =>
     Math.floor(Math.random() * GREETING_VARIANTS.length)
   );
+  // Automatic build version badge (footer corner) — click/tap copies the full
+  // build info to the clipboard with a brief "Copied" feedback.
+  const [buildInfoCopied, setBuildInfoCopied] = useState<boolean>(false);
+  const handleCopyBuildInfo = () => {
+    const text = formatBuildInfoClipboard();
+    const done = () => {
+      setBuildInfoCopied(true);
+      window.setTimeout(() => setBuildInfoCopied(false), 1600);
+    };
+    const legacyCopy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        // Clipboard unavailable — feedback still shows; copy is best-effort.
+      }
+    };
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {
+        legacyCopy();
+        done();
+      });
+    } else {
+      legacyCopy();
+      done();
+    }
+  };
   // TASK-214 Slice 3 — quick-start mode switcher. Default 'canvas' keeps the
   // 1-click blank-note path byte-identical (Invariant 1); switching to
   // 'notebook' only changes the target format of the same 1-click action.
@@ -1107,9 +1141,20 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           data-chrome-style={chromeStyle}
           className={`mt-auto flex flex-wrap items-center justify-between gap-2 ${footerChrome}`}
         >
-          <span className="text-[10px] font-ui-mono text-ui-muted">
-            {t('Ink Studio · Free & Open Source')}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[10px] font-ui-mono text-ui-muted">
+              {t('Ink Studio · Free & Open Source')}
+            </span>
+            <button
+              type="button"
+              data-testid="app-build-version"
+              onClick={handleCopyBuildInfo}
+              title={t('Copy build info to clipboard')}
+              className="text-[10px] font-ui-mono text-ui-muted hover:text-ui-primary transition-colors cursor-pointer rounded-ui-xs px-1 focus:outline-none focus-visible:ring-1 focus-visible:ring-ui-focus"
+            >
+              {buildInfoCopied ? t('Copied') : formatAppVersion()}
+            </button>
+          </div>
           <nav
             aria-label={t('Community and support links')}
             className="flex flex-wrap items-center gap-1"

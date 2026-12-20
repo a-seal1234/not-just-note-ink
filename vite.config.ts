@@ -5,6 +5,8 @@ import process from "node:process";
 // @ts-expect-error type error without @types/node package
 import fs from "node:fs";
 // @ts-expect-error type error without @types/node package
+import { execSync } from "node:child_process";
+// @ts-expect-error type error without @types/node package
 import { fileURLToPath } from "node:url";
 
 const host = process.env.TAURI_DEV_HOST;
@@ -18,6 +20,48 @@ const webTarget = process.env.INK_WEB_TARGET === "1";
 // "/", which is the default. Set INK_WEB_BASE for sub-path hosting, e.g.
 // INK_WEB_BASE=/inkstudio/ for a project-page-style prefix.
 const webBase = process.env.INK_WEB_BASE ?? "/";
+
+// ── Build-time version badge info (injected as __APP_BUILD_INFO__ via define) ──
+// Consumed by src/utils/buildInfo.ts + the WelcomeScreen version badge.
+function gitOutput(cmd: string, fallback: string): string {
+  try {
+    const out = execSync(cmd, { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+    return out || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const pkgJson = JSON.parse(
+  fs.readFileSync(fileURLToPath(new URL("./package.json", import.meta.url)), "utf8"),
+) as { version?: string };
+
+/** True when a `--base` CLI flag carries a /beta/ path (manual beta builds). */
+function cliArgHasBetaBase(argv: readonly string[]): boolean {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--base") {
+      if (argv[i + 1]?.includes("/beta/")) return true;
+    } else if (arg.startsWith("--base=") && arg.includes("/beta/")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const betaBase = webBase.includes("/beta/") || cliArgHasBetaBase(process.argv);
+// Detached HEAD (CI checkout by sha) => symbolic-ref fails => treat as stable
+// unless the base path says beta. Real branches: anything but main is beta.
+const gitBranch = gitOutput("git symbolic-ref --short -q HEAD", "");
+const appBuildInfo = {
+  version: pkgJson.version ?? "0.0.0",
+  commitCount: gitOutput("git rev-list --count HEAD", "0"),
+  sha: gitOutput("git rev-parse --short HEAD", process.env.GITHUB_SHA?.slice(0, 7) || "dev"),
+  channel: (betaBase || (gitBranch !== "" && gitBranch !== "main") ? "beta" : "stable") as
+    | "beta"
+    | "stable",
+  builtAt: new Date().toISOString(),
+};
 const shimDir = "./src/web/shims";
 const tauriShimAliases: Array<{ find: string; replacement: string }> = [
   { find: "@tauri-apps/api/core", replacement: fileURLToPath(new URL(`${shimDir}/tauriApiCore.ts`, import.meta.url)) },
@@ -92,6 +136,9 @@ function excludeBuiltin3DModelsFromWeb(): Plugin {
 // https://vite.dev/config/
 export default defineConfig(() => ({
   base: webBase,
+  define: {
+    __APP_BUILD_INFO__: JSON.stringify(appBuildInfo),
+  },
   plugins: [noCacheDevAssets(), excludeBuiltin3DModelsFromWeb(), react(), tailwindcss()],
   resolve: {
     alias: webTarget ? tauriShimAliases : [],
