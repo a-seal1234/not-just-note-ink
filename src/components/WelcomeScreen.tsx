@@ -35,6 +35,9 @@ import { GITHUB_ISSUES_URL, openExternalUrl } from '../utils/externalLinks';
 import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
 import { isWebEngineMode } from '../utils/engineTransport';
 import { NOTEBOOK_PRESETS } from '../utils/notebookModel';
+// TASK-214 — OPFS Page-1 thumbnails as Recent Projects covers (pure helper;
+// keeps the home screen free of capture/PDF deps).
+import { bytesToDataUrl } from '../utils/dataUrl';
 import type { WebCatalogEntry, StorageEstimateInfo } from '../utils/webStorage/types';
 
 export interface WelcomeQuickPreset {
@@ -223,13 +226,21 @@ export function mergeProjectEntries(
           : recent?.fileType;
       const resolvedTitle = entry.title || recent?.title || entry.docId;
       const resolvedUpdatedAt = Math.max(entry.updatedAt ?? 0, recent?.lastOpened ?? 0);
+      // TASK-214 — cover resolution: the localStorage recent entry wins; when
+      // it has no cover (e.g. recent entries were cleared), fall back to the
+      // OPFS Page-1 thumbnail stored with the catalog entry.
+      const opfsCoverUrl =
+        entry.thumbnail && entry.thumbnail.byteLength > 0
+          ? bytesToDataUrl(entry.thumbnail, 'image/png')
+          : undefined;
+      const resolvedCoverUrl = recent?.coverUrl ?? opfsCoverUrl;
 
       unified.set(entry.docId, {
         id: entry.docId,
         title: resolvedTitle,
         path: recent?.path ?? '',
         size: metaSize,
-        coverUrl: recent?.coverUrl,
+        coverUrl: resolvedCoverUrl,
         lastOpened: resolvedUpdatedAt,
         isStarred: Boolean(recent?.isStarred),
         fileType: metaFileType,

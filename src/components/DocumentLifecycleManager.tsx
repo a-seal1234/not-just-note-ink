@@ -23,6 +23,8 @@ import {
   extractNotebookFromDocMeta,
 } from '../utils/webStorage/notebookMeta';
 import { detectNoteinkFile } from '../utils/noteinkFileFormat';
+// TASK-214 — Page-1 thumbnail capture (OPFS `thumbnail.png` for Recent Projects).
+import { captureSaveThumbnail, ensurePageOneThumbnail } from '../utils/webThumbnail';
 import { ingestPdfFile, type PdfIngestSourceMeta } from '../services/pdfIngest';
 import { getPdfRendererClient } from '../services/pdf';
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
@@ -683,6 +685,12 @@ export function useDocumentLifecycle({
             dpi: typeof page1.dpi === 'number' && Number.isFinite(page1.dpi) ? page1.dpi : safeDpi,
           };
         }
+        // TASK-214 — fire-and-forget Page-1 cover for the new PDF notebook:
+        // render page 1 from PDFium into OPFS `thumbnail.png` so Recent
+        // Projects shows a real cover before the first save/checkpoint.
+        // Best effort (the PDF source is already in OPFS via ingest) — the
+        // next save re-derives the thumbnail if this fails.
+        void ensurePageOneThumbnail(newDocId, notebookMeta);
       }
 
       const { layers: initialLayers, activeLayerId: topId } = resetToNewCanvas(
@@ -2504,6 +2512,13 @@ export function useDocumentLifecycle({
                 }
               }
             }
+            // TASK-214 — Page-1 cover thumbnail (Recent Projects). The
+            // Page-1 guard lives inside captureSaveThumbnail: viewing Page 2+
+            // never overwrites an existing Page-1 cover.
+            const thumbnail = await captureSaveThumbnail(docId, {
+              notebook: targetDoc.notebook ?? null,
+              inkBytes,
+            });
             await webDocumentStorage.saveDocument(
               docId,
               {
@@ -2511,6 +2526,7 @@ export function useDocumentLifecycle({
                 title: cleanNameForSave,
                 inkBytes,
                 meta: notebookMetaPayload,
+                thumbnail,
               },
               { truncateWal: true }
             );

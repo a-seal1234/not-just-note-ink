@@ -25,6 +25,8 @@ import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
 // TASK-214: notebook metadata carrier — autosave checkpoints must never drop
 // the frontend notebook model (pages/sources/activePageIndex) from doc-meta.
 import { buildNotebookDocMeta } from '../utils/webStorage/notebookMeta';
+// TASK-214: Page-1 thumbnail capture on autosave (Page-1 guard inside).
+import { captureSaveThumbnail } from '../utils/webThumbnail';
 import { webSerializeInk } from '../utils/wasmEngineClient';
 // TASK-209: WAL frame format moved to utils/webStorage/walFormat (shared with the
 // web OPFS storage stack). Local imports for the entry types used below.
@@ -960,6 +962,14 @@ class RecoveryService {
       notebook: safeManifest.notebook ?? null,
     });
 
+    // TASK-214 — Page-1 cover thumbnail on autosave (Page-1 guard inside:
+    // viewing Page 2+ never overwrites an existing Page-1 cover). Best
+    // effort — a thumbnail failure must never fail the checkpoint.
+    const thumbnail = await captureSaveThumbnail(sessionId, {
+      notebook: safeManifest.notebook ?? null,
+      inkBytes,
+    });
+
     await webDocumentStorage.saveDocument(
       sessionId,
       {
@@ -968,6 +978,7 @@ class RecoveryService {
         strokes: strokesByLayer,
         inkBytes,
         meta: notebookMeta,
+        thumbnail,
       },
       // TASK-214 (DESIGN.md §4.2) — recovery checkpoints NEVER re-pack
       // embedded PDFs: `includeSources: false` keeps the stored
