@@ -36,27 +36,27 @@ import {
 } from '../utils/nativeEngineBridge';
 import {
   computeNotebookSlotLayout,
-  getVisiblePages,
   hitTestPageAtWorldPoint,
   resolveAnchorPage,
   type NotebookWorldLayout,
   type PageWorldRect,
 } from '../utils/notebookLayout';
 import {
-  buildEngineNeighborSlots,
   buildEngineWorldLayout,
   computeDynamicMinZoom,
-  computeViewportWorldRect,
   handoffPanCompensation,
   pageWorldCenter,
   panToCenterWorldPoint,
   screenToWorldPoint,
+  toActiveRelativeTuple,
   viewportCenterToWorld,
   type EngineNeighborSlot,
   type NotebookWorldClamp,
   type WorldCameraState,
 } from '../utils/notebookWorldCamera';
 import { computeFocusWindowBounds } from '../utils/notebookNavigator';
+import { GhostRenderQueue, NotebookRingCache } from '../utils/notebookRingCache';
+import { RING_TIER_CORE, type RingTier } from '../utils/notebookContracts';
 import type { NotebookGridSize, NotebookLayoutMode } from '../utils/notebookContracts';
 import { getPdfRendererClient } from '../services/pdf/pdfRendererClient';
 import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
@@ -66,6 +66,9 @@ import type { CanvasNavigationHandle } from './useCanvasNavigation';
 
 /** Low-res PDF tile tier for ghost previews (same tier the base quad uses). */
 const GHOST_PDF_ZOOM_TIER = 1;
+/** Phase 2B outer-ring tier: half-res fast preview (PDF pages only — ink
+ *  previews come from the serializer's fixed-resolution `preview.png`). */
+const GHOST_PDF_ZOOM_TIER_OUTER = 0.5;
 /** White paper backdrop for every ghost slot (Phase 1: template lines omitted). */
 const GHOST_BACKDROP: [number, number, number, number] = [1, 1, 1, 1];
 /** Anchor hysteresis deadzone ratio (matches notebookLayout's default). */
@@ -136,7 +139,8 @@ async function loadGhostTexture(
   docId: string,
   pageId: string,
   notebook: NotebookDocumentMeta,
-  pdfSource: NoteinkSourceMeta | null
+  pdfSource: NoteinkSourceMeta | null,
+  zoomTier: number = GHOST_PDF_ZOOM_TIER
 ): Promise<GhostTexture | null> {
   const pageIndex = notebook.pages.findIndex((p) => p.id === pageId);
   if (pageIndex < 0) return null;
@@ -149,7 +153,7 @@ async function loadGhostTexture(
         sourceId: pdfSource.id,
         pageIndex,
         cropRect: null,
-        zoomTier: GHOST_PDF_ZOOM_TIER,
+        zoomTier,
         renderBg: 'opaque',
       });
       if (tile.width > 0 && tile.height > 0 && tile.rgba) {
@@ -209,11 +213,9 @@ export function useNotebookContinuousScroll(
   const onSelectPageRef = useRef(onSelectPage);
   onSelectPageRef.current = onSelectPage;
 
-  // ------------------------------------------------- anchor + visible pages
+  // ------------------------------------------------- anchor tracking
   const [anchorPageId, setAnchorPageId] = useState<string | null>(null);
-  const [visiblePageIds, setVisiblePageIds] = useState<string[]>([]);
   const anchorPageIdRef = useRef<string | null>(null);
-  const visibleKeyRef = useRef<string>('');
 
   const getViewportSize = useCallback((): { width: number; height: number } => {
     if (navigation.getViewportSize) return navigation.getViewportSize();
@@ -222,8 +224,10 @@ export function useNotebookContinuousScroll(
   }, [navigation, viewportRef]);
 
   /**
-   * Resolves the anchor page (hysteresis) + visible neighbor set from the
-   * current camera. Pure state updates — never touches the camera itself.
+   * Resolves the anchor page (hysteresis) from the current camera. Pure state
+   * update — never touches the camera itself. (Phase 2B: the visible-neighbor
+   * set moved to the anchor-centric ring cache — the per-pan visible-page scan
+   * is gone, keeping the camera hot path allocation-light.)
    */
   const resolveViewport = useCallback(
     (camera: WorldCameraState) => {
@@ -244,18 +248,6 @@ export function useNotebookContinuousScroll(
         anchorPageIdRef.current = nextAnchor;
         setAnchorPageId(nextAnchor);
       }
-
-      const viewRect = computeViewportWorldRect(camera, active, vp.width, vp.height);
-      const safeZoom = Number.isFinite(camera.zoom) && camera.zoom > 0 ? camera.zoom : 1;
-      // Half a viewport of overscan so ghosts are ready before they scroll in.
-      const overscan = Math.max(vp.width, vp.height) / safeZoom / 2;
-      const visible = getVisiblePages(viewRect, layout, overscan);
-      const ids = visible.map((r) => r.pageId);
-      const key = ids.join(',');
-      if (key !== visibleKeyRef.current) {
-        visibleKeyRef.current = key;
-        setVisiblePageIds(ids);
-      }
     },
     [getViewportSize]
   );
@@ -265,9 +257,7 @@ export function useNotebookContinuousScroll(
   useEffect(() => {
     if (!enabled || !worldLayout || !activeRect) {
       anchorPageIdRef.current = null;
-      visibleKeyRef.current = '';
       setAnchorPageId(null);
-      setVisiblePageIds([]);
       return;
     }
     resolveViewport(navigation.getCameraState());
@@ -334,12 +324,82 @@ export function useNotebookContinuousScroll(
   }, [enabled, worldLayout, activeRect]);
 
   // ------------------------------------------------ engine: ghost slots
+  // Phase 2B: ring-cache-driven ghost set — anchor-centric tier assignments
+  // under the VRAM budget replace the Phase 1 visible-page scan. The live
+  // document's primary rect is skipped (the engine renders the active page
+  // there); cross-arm slots repeating the active pageId ARE ghosts (the
+  // engine texture map dedups pixel data per page_id).
+  const ringCacheRef = useRef<NotebookRingCache | null>(null);
+  if (!ringCacheRef.current) ringCacheRef.current = new NotebookRingCache();
+  const ghostQueueRef = useRef<GhostRenderQueue | null>(null);
+  if (!ghostQueueRef.current) ghostQueueRef.current = new GhostRenderQueue();
+  const ghostGenRef = useRef(0);
+  const ghostInFlightRef = useRef<Set<string>>(new Set());
+  const ghostDrainingRef = useRef(false);
+  // Latest-value context for the queue drain (stable identity — the recursive
+  // drain must never capture stale doc/notebook/quality data).
+  const ghostRenderCtxRef = useRef<{
+    docId: string | null;
+    notebook: NotebookDocumentMeta | null;
+    bestTier: Map<string, RingTier>;
+  }>({ docId: null, notebook: null, bestTier: new Map() });
+
+  const ringResult = useMemo(() => {
+    if (!enabled || !worldLayout || worldLayout.slots.length === 0) return null;
+    const anchorIdx = anchorPageIndex ?? notebook?.activePageIndex ?? 0;
+    const cache = ringCacheRef.current;
+    if (!cache) return null;
+    // assignRings BEFORE applyBudget on the SAME instance (the budget resolves
+    // slot rects from the last assignRings input).
+    const assignments = cache.assignRings(worldLayout.slots, anchorIdx);
+    const { accepted, evictedPageIds } = cache.applyBudget(assignments);
+    // Texture quality per pageId = the highest tier any of its slots reached
+    // (one GPU texture per pageId — the engine map dedups by page_id).
+    const bestTier = new Map<string, RingTier>();
+    for (const a of accepted) {
+      const cur = bestTier.get(a.pageId);
+      if (cur === undefined || a.tier > cur) bestTier.set(a.pageId, a.tier);
+    }
+    return { accepted, evictedPageIds, bestTier };
+  }, [enabled, worldLayout, anchorPageIndex, notebook]);
+
   const neighborSlots = useMemo<EngineNeighborSlot[]>(() => {
-    if (!enabled || !worldLayout || !activeRect) return [];
-    const visibleSet = new Set(visiblePageIds);
-    const visible = worldLayout.rects.filter((r) => visibleSet.has(r.pageId));
-    return buildEngineNeighborSlots(visible, activeRect, () => GHOST_BACKDROP, GHOST_OPACITY);
-  }, [enabled, worldLayout, activeRect, visiblePageIds]);
+    if (!enabled || !worldLayout || !activeRect || !ringResult) return [];
+    const slotById = new Map(worldLayout.slots.map((s) => [s.slotId, s]));
+    const slots: EngineNeighborSlot[] = [];
+    for (const a of ringResult.accepted) {
+      const slot = slotById.get(a.slotId);
+      if (!slot) continue;
+      // Skip the live document's primary rect — cross-arm duplicates of the
+      // active pageId at OTHER rects stay as ghosts.
+      if (
+        slot.pageId === activeRect.pageId &&
+        slot.rect.x === activeRect.x &&
+        slot.rect.y === activeRect.y &&
+        slot.rect.width === activeRect.width &&
+        slot.rect.height === activeRect.height
+      ) {
+        continue;
+      }
+      slots.push({
+        pageId: a.pageId,
+        worldRect: toActiveRelativeTuple(
+          {
+            x: slot.rect.x,
+            y: slot.rect.y,
+            width: slot.rect.width,
+            height: slot.rect.height,
+            index: a.pageIndex,
+            pageId: a.pageId,
+          },
+          activeRect
+        ),
+        backdrop: GHOST_BACKDROP,
+        opacity: GHOST_OPACITY,
+      });
+    }
+    return slots;
+  }, [enabled, worldLayout, activeRect, ringResult]);
 
   useEffect(() => {
     if (!enabled || !docId) {
@@ -359,7 +419,6 @@ export function useNotebookContinuousScroll(
   // wipes uploaded textures, so the cache must not survive a switch.
   const textureCacheRef = useRef<Map<string, GhostTexture>>(new Map());
   const cacheKeyRef = useRef<string>('');
-  const textureGenRef = useRef(0);
 
   useEffect(() => {
     const key = `${docId ?? ''}:${switchEpoch}`;
@@ -369,27 +428,110 @@ export function useNotebookContinuousScroll(
     }
   }, [docId, switchEpoch]);
 
+  /**
+   * Phase 2B: priority-queue drain — pulls ghost-render requests (closest to
+   * anchor first, max 2 concurrent via the queue) and uploads each texture.
+   * The generation check drops uploads whose requests were superseded by a
+   * faster scroll or an engine-side page switch. Recursive: every completion
+   * pulls the next request.
+   */
+  const drainGhostQueue = useCallback(() => {
+    if (ghostDrainingRef.current) return;
+    ghostDrainingRef.current = true;
+    try {
+      const queue = ghostQueueRef.current;
+      if (!queue) return;
+      let req = queue.dequeue();
+      while (req) {
+        const { docId, notebook, bestTier } = ghostRenderCtxRef.current;
+        const pageId = req.pageId;
+        if (!docId || !notebook) {
+          queue.fail(pageId);
+          req = queue.dequeue();
+          continue;
+        }
+        const gen = ghostGenRef.current;
+        ghostInFlightRef.current.add(pageId);
+        const pdfSource = notebook.sources?.find((s) => s.kind === 'pdf') ?? null;
+        // Tier quality: core/active rings get the crisp tier; outer-ring arms
+        // get the half-res fast preview (PDF pages; ink previews are fixed-res).
+        const tier = bestTier.get(pageId) ?? RING_TIER_CORE;
+        const zoomTier = tier >= RING_TIER_CORE ? GHOST_PDF_ZOOM_TIER : GHOST_PDF_ZOOM_TIER_OUTER;
+        void (async () => {
+          try {
+            const tex = await loadGhostTexture(docId, pageId, notebook, pdfSource, zoomTier);
+            if (gen === ghostGenRef.current && tex) {
+              textureCacheRef.current.set(pageId, tex);
+              await setNativeNeighborSlotTexture({
+                docId,
+                pageId,
+                width: tex.width,
+                height: tex.height,
+                bytes: tex.rgba,
+              });
+            }
+            queue.complete(pageId);
+          } catch {
+            queue.fail(pageId);
+          } finally {
+            ghostInFlightRef.current.delete(pageId);
+            drainGhostQueue();
+          }
+        })();
+        req = queue.dequeue();
+      }
+    } finally {
+      ghostDrainingRef.current = false;
+    }
+  }, []);
+
+  // Submit ghost-render requests for accepted (non-evicted) pageIds — one per
+  // unique pageId (dedup), priority = distance from anchor, max 2 concurrent
+  // via the queue. The generation bump cancels pending stale requests
+  // (fast-scroll abort); in-flight uploads are dropped by the gen check.
   useEffect(() => {
-    const gen = ++textureGenRef.current;
-    if (!enabled || !docId || !notebook) return;
-    const pdfSource = notebook.sources?.find((s) => s.kind === 'pdf') ?? null;
-    for (const slot of neighborSlots) {
-      const pageId = slot.pageId;
-      if (textureCacheRef.current.has(pageId)) continue;
-      void loadGhostTexture(docId, pageId, notebook, pdfSource).then((tex) => {
-        // Drop stale results (layout/switch changed while loading).
-        if (gen !== textureGenRef.current || !tex) return;
-        textureCacheRef.current.set(pageId, tex);
-        void setNativeNeighborSlotTexture({
-          docId,
-          pageId,
-          width: tex.width,
-          height: tex.height,
-          bytes: tex.rgba,
-        }).catch(() => {});
+    ghostRenderCtxRef.current = {
+      docId,
+      notebook,
+      bestTier: ringResult?.bestTier ?? new Map(),
+    };
+    if (!enabled || !docId || !notebook || !ringResult) return;
+    const queue = ghostQueueRef.current;
+    if (!queue) return;
+    ghostGenRef.current = queue.nextGeneration();
+    const gen = ghostGenRef.current;
+    const submitted = new Set<string>();
+    for (const a of ringResult.accepted) {
+      if (submitted.has(a.pageId)) continue;
+      submitted.add(a.pageId);
+      if (textureCacheRef.current.has(a.pageId)) continue;
+      if (ghostInFlightRef.current.has(a.pageId)) continue;
+      queue.submit({
+        pageId: a.pageId,
+        slotId: a.slotId,
+        priority: a.distanceFromAnchor,
+        generation: gen,
       });
     }
-  }, [enabled, docId, notebook, neighborSlots, switchEpoch]);
+    drainGhostQueue();
+  }, [enabled, docId, notebook, ringResult, switchEpoch, drainGhostQueue]);
+
+  // Phase 2B: budget-evicted pageIds release their JS bitmap + engine GPU
+  // texture (empty rgba removes it — doc.rs contract), keeping VRAM ≤ budget.
+  useEffect(() => {
+    if (!docId || !ringResult) return;
+    for (const pageId of ringResult.evictedPageIds) {
+      if (!textureCacheRef.current.has(pageId)) continue;
+      textureCacheRef.current.delete(pageId);
+      void setNativeNeighborSlotTexture({
+        docId,
+        pageId,
+        width: 1,
+        height: 1,
+        bytes: new Uint8Array(0),
+      }).catch(() => {});
+    }
+  }, [docId, ringResult]);
 
   // ------------------------------------------------------- handoff & jump
   const applyPan = useCallback(
