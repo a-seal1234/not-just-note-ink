@@ -335,9 +335,13 @@ describe('computeFocusWindowSlots — grid', () => {
 
 describe('computeFocusWindowSlots — cross', () => {
   it('shows the anchor cell neighborhood without diagonal quadrants', () => {
-    // 12 pages, K=3: page 4 = center cell (0,0) → the 9 center-block slots
-    // (arm cells sit at Chebyshev distance 2 and are excluded).
-    const layout = layoutOfPages(12, 'cross');
+    // 12 pages, K=3, focus page 4: the focus page owns the center cell (0,0),
+    // so anchoring on it yields the 9 center-block slots. Arm cells sit at
+    // Chebyshev distance 2 (excluded) and the diagonal quadrants are empty.
+    const layout = computeNotebookWorldLayout(
+      Array.from({ length: 12 }, (_, i) => ({ id: `p${i + 1}`, dimensions: A4 })),
+      { arrangement: 'cross', centerSize: 3, focusIndex: 4 }
+    );
     const window = computeFocusWindowSlots(layout, 4);
     expect(window).toHaveLength(9);
     for (const slot of window) {
@@ -348,11 +352,12 @@ describe('computeFocusWindowSlots — cross', () => {
 
   it('shows arm slots around an arm anchor (no diagonal drift)', () => {
     const layout = layoutOfPages(12, 'cross');
-    // Anchor page 9 (c10) lives in the down arm at (0,2) → window = the cells
-    // within Chebyshev distance 1: the center-block row (−1,1),(0,1),(1,1)
-    // plus the arm cells (0,2),(0,3). The diagonal neighbors (±1,2)/(±1,3)
-    // never receive slots in cross, so nothing drifts into the matte.
-    const window = computeFocusWindowSlots(layout, 9);
+    // focus=0: the center block holds pages 0-4 and the ↓ arm's first cell
+    // (0,2) holds page 5 (c6). Anchoring on it → window = the cells within
+    // Chebyshev distance 1: the center-block row (−1,1),(0,1),(1,1) plus the
+    // arm cells (0,2),(0,3). The diagonal neighbors (±1,2)/(±1,3) never
+    // receive slots in cross, so nothing drifts into the matte.
+    const window = computeFocusWindowSlots(layout, 5);
     expect(window.map((s) => s.gridCoord)).toEqual([
       { gx: -1, gy: 1 },
       { gx: 0, gy: 1 },
@@ -360,7 +365,7 @@ describe('computeFocusWindowSlots — cross', () => {
       { gx: 0, gy: 2 },
       { gx: 0, gy: 3 },
     ]);
-    expect(window.map((s) => s.pageId)).toEqual(['p7', 'p8', 'p9', 'p10', 'p11']);
+    expect(window.map((s) => s.pageId)).toEqual(['p3', 'p4', 'p5', 'p6', 'p7']);
   });
 
   it('hit-tests window slots via focusWindowSlotAtPoint (unique slot keys)', () => {

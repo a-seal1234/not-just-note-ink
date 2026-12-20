@@ -1217,10 +1217,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onTouchPanOnlyChange={(next) => handleChange('touchPanOnly', next)}
                 continuousScroll={localSettings.continuousScroll}
                 onContinuousScrollChange={(next) => handleChange('continuousScroll', next)}
-                layoutMode={localSettings.layoutMode}
-                onLayoutModeChange={(next) => handleChange('layoutMode', next)}
-                centerSize={localSettings.centerSize}
-                onCenterSizeChange={(next) => handleChange('centerSize', next)}
                 onOpenModifierKeys={() => setActiveTab('modifiers')}
                 onShowToast={onShowToast}
               />

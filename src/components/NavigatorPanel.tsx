@@ -754,13 +754,25 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           ctx.fillStyle = worldNav.pageBackdrop?.(slot.pageId) ?? '#ffffff';
           ctx.fillRect(dx, dy, dw, dh);
         }
-        // Subtle page border; the ACTIVE page gets a slightly stronger accent ring.
+        // Subtle page border; the ACTIVE page gets a stronger accent ring —
+        // in `cross` the focus page is unmistakable (thicker ring + soft glow).
         const isActive = slot.pageIndex === worldNav.activePageIndex;
-        ctx.strokeStyle = isActive
-          ? 'rgba(96, 165, 250, 0.85)'
-          : 'rgba(255, 255, 255, 0.25)';
-        ctx.lineWidth = isActive ? 1.5 : 1;
-        ctx.strokeRect(dx + 0.5, dy + 0.5, Math.max(1, dw - 1), Math.max(1, dh - 1));
+        const isCrossArrangement = worldNav.layout.arrangement === 'cross';
+        if (isActive && isCrossArrangement) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(96, 165, 250, 0.95)';
+          ctx.lineWidth = 2;
+          ctx.shadowColor = 'rgba(96, 165, 250, 0.55)';
+          ctx.shadowBlur = 6;
+          ctx.strokeRect(dx + 1, dy + 1, Math.max(1, dw - 2), Math.max(1, dh - 2));
+          ctx.restore();
+        } else {
+          ctx.strokeStyle = isActive
+            ? 'rgba(96, 165, 250, 0.85)'
+            : 'rgba(255, 255, 255, 0.25)';
+          ctx.lineWidth = isActive ? 1.5 : 1;
+          ctx.strokeRect(dx + 0.5, dy + 0.5, Math.max(1, dw - 1), Math.max(1, dh - 1));
+        }
       }
       ctx.restore();
       colorGenRef.current += 1;

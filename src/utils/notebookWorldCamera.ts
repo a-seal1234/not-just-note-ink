@@ -567,3 +567,63 @@ export function clampPanToWorldClamp(
     viewportH
   );
 }
+
+// ---------------------------------------------------------------------------
+// Focus Cross — re-center camera on the active (focus) page
+// ---------------------------------------------------------------------------
+
+export interface RecenterCameraInput {
+  /** World rect of the page to center on (the focus page in `cross`). */
+  rect: PageWorldRect;
+  /** Current camera (pan/zoom/rotation source of truth). */
+  camera: WorldCameraState;
+  /** Zoom to start from (usually the current zoom). */
+  currentZoom: number;
+  /** Layout-aware minimum zoom (`undefined` → no floor). */
+  minZoom: number | undefined;
+  /** Viewport size in CSS pixels. */
+  viewport: { width: number; height: number };
+  /** `true` → fit the whole page; `false` → keep current zoom (clamped). */
+  fit: boolean;
+}
+
+export interface RecenterCameraResult {
+  pan: { x: number; y: number };
+  zoom: number;
+}
+
+/**
+ * Continuous Scroll — Focus Cross auto re-center (pure, testable).
+ *
+ * Computes the camera state that centers `rect` in the viewport:
+ * - `fit` → zoom so the page fits the viewport; otherwise keep `currentZoom`.
+ * - The result zoom never drops below `minZoom` (viewport never stranded in
+ *   empty matte after a layout switch shrinks the floor).
+ * - Pan places the page's world center at the viewport center.
+ *
+ * Returns `null` when the viewport is invalid (zero/negative size) so callers
+ * can skip the re-center instead of producing NaN.
+ */
+export function computeRecenteredCamera(input: RecenterCameraInput): RecenterCameraResult | null {
+  const { rect, camera, currentZoom, minZoom, viewport, fit } = input;
+  if (!(viewport.width > 0) || !(viewport.height > 0)) return null;
+  let zoom = currentZoom;
+  if (fit) {
+    zoom = Math.min(
+      viewport.width / Math.max(1, rect.width),
+      viewport.height / Math.max(1, rect.height)
+    );
+  }
+  if (typeof minZoom === 'number' && Number.isFinite(minZoom) && zoom < minZoom) {
+    zoom = minZoom;
+  }
+  const zoomAt = Number.isFinite(zoom) && zoom > 0 ? zoom : camera.zoom;
+  const pan = panToCenterWorldPoint(
+    pageWorldCenter(rect),
+    { ...camera, zoom: zoomAt },
+    rect,
+    viewport.width,
+    viewport.height
+  );
+  return { pan, zoom: zoomAt };
+}

@@ -56,6 +56,13 @@ export interface NotebookLayoutOptions {
   arrangement?: NotebookLayoutMode;
   /** Center block / grid size K for `grid`/`cross` arrangements. Defaults to 3. */
   centerSize?: NotebookGridSize;
+  /**
+   * Focus (active) page index for the `cross` arrangement — the focus page
+   * occupies the center cell (0, 0) and the arms fan out around it. Ignored
+   * by every other arrangement. `null`/undefined → page 0 (deterministic
+   * fallback). Out-of-range values clamp to [0, n-1].
+   */
+  focusIndex?: number | null;
   /** Gap between consecutive pages in doc px. Defaults to {@link DEFAULT_PAGE_GAP}. */
   pageGap?: number;
 }
@@ -343,46 +350,56 @@ function buildGridSlots(
 }
 
 /**
- * `cross` — a center K×K block (r = (K-1)/2) with 4 arms (↑ ↓ ← →) and EMPTY
+ * `cross` — FOCUS-CENTERED: the focus (active) page occupies the center cell
+ * (0, 0) of a K×K block, with 4 one-page-wide arms (↑ ↓ ← →) and EMPTY
  * diagonal quadrants: no slot ever sits where |gx| > r && |gy| > r.
  *
- * INTERPRETATION (documented per the Phase 2A spec — deterministic from the
- * page list alone, no anchor needed):
+ * INTERPRETATION (Focus Cross refinement — deterministic from the page list
+ * plus the focus index):
  *
- * - The center K×K block holds the FIRST min(K², n) pages, row-major: page i
- *   sits at gridCoord (i % K − r, floor(i / K) − r), so page 0 is the block's
- *   top-left cell (−r, −r).
- * - The overflow pages (indices ≥ K²) continue through the POSITIVE arms: the
- *   down arm (center column, below the block) takes the next ceil(m/2) pages,
- *   the right arm (center row, right of the block) takes the rest, where m is
- *   the overflow count. Arm tips clamp-repeat the last page when a chunk runs
- *   short.
- * - The NEGATIVE arms extend toward page 0: with the center block starting at
- *   page 0 there are no preceding pages, so the up/left arm slots
- *   clamp-repeat page 0 (the document start). This is why `slotId` — never
- *   `pageId` — is the unique key: arms legitimately repeat pageIds.
- * - Arm length L = max(r, 1, ceil(m/2)) so every page gets at least one slot
- *   (Phase 1 `rects` compatibility) while keeping the plus shape symmetric.
+ * - The center K×K block is the focus page's NEIGHBORHOOD: cell (gx, gy)
+ *   holds page `focus + gx + gy·K` (row-major, stride K), clamped to
+ *   [0, n−1] — document-start/end pages clamp-repeat at the block edges.
+ *   The focus page is ALWAYS the center cell (0, 0).
+ * - The arms carry the pages OUTSIDE the block's neighborhood as CONTINUOUS
+ *   SEQUENTIAL chains (Focus Cross UX): both arms of an axis walk the SAME
+ *   page sequence, so scrolling vertically OR horizontally never skips a page:
+ *   * Previous pages (focus−baseOffset … 0): ↑ arm (cells (0, −r−1−j)) AND
+ *     ← arm (cells (−r−1−j, 0)) both walk focus−baseOffset, focus−baseOffset−1,
+ *     … , 0 in order (j ascending).
+ *   * Next pages (focus+baseOffset … n−1): ↓ arm (cells (0, r+1+j)) AND → arm
+ *     (cells (r+1+j, 0)) both walk focus+baseOffset, …, n−1 in order.
+ *   Offsets start beyond the block neighborhood (|offset| > r·K + r). Because
+ *   the two arms of an axis share a sequence, a page legitimately appears on
+ *   BOTH arms (duplicate page_id slots — doc.rs shares their textures).
+ * - Arms TERMINATE at the document edges (no clamp-repeat there — the chain
+ *   "extends toward page 0 / the last page" and stops). This is why
+ *   `slotId` — never `pageId` — is the unique key: block-edge clamping and the
+ *   shared arm sequences may legitimately repeat pageIds.
  * - Cells are uniform: cell size = widest/tallest page of the notebook; the
  *   laid-out page is centered in its cell; adjacent cells are separated by
  *   `pageGap`. The whole cross is translated so the union of slot rects starts
  *   at (0, 0) (Phase 1 bounds convention).
  * - `slotId` = `slot:<gx>:<gy>` (unique per cell, distinct from pageIds);
- *   `gridCoord` is centered ({gx, gy} with 0 at the center block's middle).
+ *   `gridCoord` is centered ({gx, gy} with 0 at the focus page's cell).
  * - Slot order: center block row-major, then arms in ↑ ← ↓ → order.
  */
+function clampFocusIndex(focusIndex: number | null | undefined, pageCount: number): number {
+  if (pageCount <= 0) return 0;
+  if (focusIndex == null || !Number.isFinite(focusIndex)) return 0;
+  return Math.min(pageCount - 1, Math.max(0, Math.round(focusIndex)));
+}
+
 function buildCrossSlots(
   rects: PageWorldRect[],
   pageGap: number,
-  centerSize: NotebookGridSize
+  centerSize: NotebookGridSize,
+  focusIndex: number | null | undefined
 ): LayoutSlot[] {
   const k = centerSize;
   const r = (k - 1) / 2;
   const n = rects.length;
-  const capacity = k * k;
-  const overflow = Math.max(0, n - capacity);
-  const downCount = Math.ceil(overflow / 2);
-  const armLength = Math.max(r, 1, downCount);
+  const focus = clampFocusIndex(focusIndex, n);
 
   const cellW = rects.reduce((max, rect) => Math.max(max, rect.width), 0);
   const cellH = rects.reduce((max, rect) => Math.max(max, rect.height), 0);
@@ -405,30 +422,35 @@ function buildCrossSlots(
   });
 
   const slots: LayoutSlot[] = [];
-  // Center block: first min(capacity, n) pages, row-major.
-  const blockCount = Math.min(capacity, n);
-  for (let i = 0; i < blockCount; i++) {
-    slots.push(armSlot((i % k) - r, Math.floor(i / k) - r, rects[i]));
+  // Center block: the focus page's K×K neighborhood (row-major), clamped.
+  for (let gy = -r; gy <= r; gy++) {
+    for (let gx = -r; gx <= r; gx++) {
+      const pageIdx = Math.min(n - 1, Math.max(0, focus + gx + gy * k));
+      slots.push(armSlot(gx, gy, rects[pageIdx]));
+    }
   }
-  const firstPage = rects[0];
-  const lastPage = rects[n - 1];
-  // ↑ arm (negative y, toward page 0): clamp-repeats page 0.
-  for (let j = 0; j < armLength; j++) {
-    slots.push(armSlot(0, -r - 1 - j, firstPage));
+  // Arms: pages outside the block neighborhood, as CONTINUOUS SEQUENTIAL
+  // chains. Both arms of an axis walk the SAME page sequence (Focus Cross UX:
+  // vertical/horizontal scrolling never skips a page). Duplicate page_id slots
+  // are supported by doc.rs (shared textures). First offset beyond the block:
+  // r·K + r + 1 (the block spans ±(r·K + r)).
+  const baseOffset = r * k + r + 1;
+  // ↑ arm (previous): cells (0, −r−1−j) walk focus−baseOffset … 0 (j ascending).
+  for (let d = baseOffset, j = 0; d <= focus; d++, j++) {
+    slots.push(armSlot(0, -r - 1 - j, rects[focus - d]));
   }
-  // ← arm (negative x, toward page 0): clamp-repeats page 0.
-  for (let j = 0; j < armLength; j++) {
-    slots.push(armSlot(-r - 1 - j, 0, firstPage));
+  // ← arm (previous): the SAME sequence at cells (−r−1−j, 0).
+  for (let d = baseOffset, j = 0; d <= focus; d++, j++) {
+    slots.push(armSlot(-r - 1 - j, 0, rects[focus - d]));
   }
-  // ↓ arm (positive y, toward the last page): overflow chunk 1.
-  for (let j = 0; j < armLength; j++) {
-    const pageIdx = capacity + j;
-    slots.push(armSlot(0, r + 1 + j, pageIdx < n ? rects[pageIdx] : lastPage));
+  // ↓ arm (next): cells (0, r+1+j) walk focus+baseOffset … n−1 (j ascending).
+  const nextLimit = n - 1 - focus;
+  for (let d = baseOffset, j = 0; d <= nextLimit; d++, j++) {
+    slots.push(armSlot(0, r + 1 + j, rects[focus + d]));
   }
-  // → arm (positive x, toward the last page): overflow chunk 2.
-  for (let j = 0; j < armLength; j++) {
-    const pageIdx = capacity + downCount + j;
-    slots.push(armSlot(r + 1 + j, 0, pageIdx < n ? rects[pageIdx] : lastPage));
+  // → arm (next): the SAME sequence at cells (r+1+j, 0).
+  for (let d = baseOffset, j = 0; d <= nextLimit; d++, j++) {
+    slots.push(armSlot(r + 1 + j, 0, rects[focus + d]));
   }
 
   // Translate so the union of slot rects starts at (0, 0) (Phase 1 convention).
@@ -501,7 +523,7 @@ export function computeNotebookSlotLayout(
       : arrangement === 'grid'
         ? buildGridSlots(rects, pageGap, centerSize)
         : arrangement === 'cross'
-          ? buildCrossSlots(rects, pageGap, centerSize)
+          ? buildCrossSlots(rects, pageGap, centerSize, options.focusIndex)
           : buildLinearSlots(rects, pageGap, direction);
 
   // Primary rect per page (first slot occurrence) — Phase 1 compatibility.
@@ -525,6 +547,21 @@ export function computeNotebookSlotLayout(
         height: first?.height ?? rect.height,
       };
     });
+    // Focus page's primary rect = the CENTER cell (0, 0): the focus page is
+    // always centered, even when document-edge clamping duplicates it in
+    // earlier row-major block cells (e.g. focus=0 repeats page 0 top-left).
+    const focus = clampFocusIndex(options.focusIndex, rects.length);
+    const centerSlot = slots.find((s) => s.gridCoord?.gx === 0 && s.gridCoord?.gy === 0);
+    if (centerSlot && primaryRects[focus]) {
+      primaryRects[focus] = {
+        pageId: rects[focus].pageId,
+        index: focus,
+        x: centerSlot.rect.x,
+        y: centerSlot.rect.y,
+        width: centerSlot.rect.width,
+        height: centerSlot.rect.height,
+      };
+    }
   }
 
   return {

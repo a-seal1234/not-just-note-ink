@@ -10,6 +10,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import type { LayoutSlot } from '../notebookContracts';
 import {
   DEFAULT_PAGE_GAP,
   computeNotebookSlotLayout,
@@ -469,131 +470,205 @@ describe('computeNotebookSlotLayout — grid', () => {
   });
 });
 
-describe('computeNotebookSlotLayout — cross', () => {
+describe('computeNotebookSlotLayout — cross (focus-centered)', () => {
   const CROSS_PAGES: NotebookLayoutPage[] = Array.from({ length: 12 }, (_, i) =>
     page(`c${i + 1}`, A4)
   );
 
-  it('fills the center K×K block row-major with the first K² pages', () => {
-    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
-    const r = 1; // (3-1)/2
-    // Center block: page i at (i % K − r, floor(i / K) − r); page 0 at (−r, −r).
-    for (let i = 0; i < 9; i++) {
-      const slot = layout.slots[i];
-      expect(slot.gridCoord).toEqual({ gx: (i % 3) - r, gy: Math.floor(i / 3) - r });
-      expect(slot.pageId).toBe(`c${i + 1}`);
+  const byCoord = (layout: { slots: LayoutSlot[] }) =>
+    new Map(layout.slots.map((s) => [`${s.gridCoord!.gx},${s.gridCoord!.gy}`, s]));
+
+  it('K=1: focus page sits at center (0,0) with continuous 4-way arms', () => {
+    // 12 pages, focus = c6 (index 5): center c6; BOTH previous arms (↑ and ←)
+    // walk c5, c4, c3, c2, c1 and BOTH next arms (↓ and →) walk c7…c12 —
+    // continuous sequential chains, so neither axis ever skips a page.
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, {
+      arrangement: 'cross',
+      centerSize: 1,
+      focusIndex: 5,
+    });
+    const m = byCoord(layout);
+    // Center cell = the focus page.
+    expect(m.get('0,0')!.pageId).toBe('c6');
+    // ↑ arm (previous): c5, c4, c3, c2, c1 (continuous, no skips).
+    expect(m.get('0,-1')!.pageId).toBe('c5');
+    expect(m.get('0,-2')!.pageId).toBe('c4');
+    expect(m.get('0,-3')!.pageId).toBe('c3');
+    expect(m.get('0,-4')!.pageId).toBe('c2');
+    expect(m.get('0,-5')!.pageId).toBe('c1');
+    // ← arm (previous): the SAME sequence c5, c4, c3, c2, c1.
+    expect(m.get('-1,0')!.pageId).toBe('c5');
+    expect(m.get('-2,0')!.pageId).toBe('c4');
+    expect(m.get('-3,0')!.pageId).toBe('c3');
+    expect(m.get('-4,0')!.pageId).toBe('c2');
+    expect(m.get('-5,0')!.pageId).toBe('c1');
+    // ↓ arm (next): c7, c8, c9, c10, c11, c12 (continuous).
+    expect(m.get('0,1')!.pageId).toBe('c7');
+    expect(m.get('0,2')!.pageId).toBe('c8');
+    expect(m.get('0,3')!.pageId).toBe('c9');
+    expect(m.get('0,4')!.pageId).toBe('c10');
+    expect(m.get('0,5')!.pageId).toBe('c11');
+    expect(m.get('0,6')!.pageId).toBe('c12');
+    // → arm (next): the SAME sequence c7…c12.
+    expect(m.get('1,0')!.pageId).toBe('c7');
+    expect(m.get('2,0')!.pageId).toBe('c8');
+    expect(m.get('3,0')!.pageId).toBe('c9');
+    expect(m.get('4,0')!.pageId).toBe('c10');
+    expect(m.get('5,0')!.pageId).toBe('c11');
+    expect(m.get('6,0')!.pageId).toBe('c12');
+    // 1 center + 5 ↑ + 5 ← + 6 ↓ + 6 → = 23 slots; the shared arm sequences
+    // duplicate pageIds (doc.rs shares their textures), so 12 unique pages.
+    expect(layout.slots).toHaveLength(23);
+    expect(new Set(layout.slots.map((s) => s.pageId)).size).toBe(12);
+  });
+
+  it('K=3: center block is the focus neighborhood; arms carry the overflow', () => {
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, {
+      arrangement: 'cross',
+      centerSize: 3,
+      focusIndex: 5,
+    });
+    const r = 1;
+    // Block: cell (gx,gy) holds page focus + gx + gy*K (row-major).
+    for (let gy = -r; gy <= r; gy++) {
+      for (let gx = -r; gx <= r; gx++) {
+        const slot = layout.slots.find(
+          (s) => s.gridCoord!.gx === gx && s.gridCoord!.gy === gy
+        )!;
+        expect(slot.pageIndex).toBe(5 + gx + gy * 3);
+      }
     }
-    expect(layout.slots[0].gridCoord).toEqual({ gx: -1, gy: -1 });
+    expect(layout.slots.find((s) => s.gridCoord!.gx === 0 && s.gridCoord!.gy === 0)!.pageId).toBe(
+      'c6'
+    );
+    const m = byCoord(layout);
+    // Previous beyond the block: c1 (d=5) on BOTH ↑ and ← arms (shared chain).
+    expect(m.get('0,-2')!.pageId).toBe('c1');
+    expect(m.get('-2,0')!.pageId).toBe('c1');
+    // Next beyond the block: c11 (d=5), c12 (d=6) on BOTH ↓ and → arms.
+    expect(m.get('0,2')!.pageId).toBe('c11');
+    expect(m.get('0,3')!.pageId).toBe('c12');
+    expect(m.get('2,0')!.pageId).toBe('c11');
+    expect(m.get('3,0')!.pageId).toBe('c12');
+    // 9 block + 2 prev (↑,←) + 4 next (↓,↓,→,→) = 15 slots.
+    expect(layout.slots).toHaveLength(9 + 6);
   });
 
-  it('extends 4 arms with overflow pages; negative arms clamp-repeat page 0', () => {
-    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
-    // 12 pages, K=3 → capacity 9, overflow m=3; downCount=2, armLength=max(1,2)=2.
-    expect(layout.slots).toHaveLength(9 + 4 * 2);
-    const byCoord = new Map(layout.slots.map((s) => [`${s.gridCoord!.gx},${s.gridCoord!.gy}`, s]));
-    // ↑ arm (toward page 0) clamp-repeats page 0.
-    expect(byCoord.get('0,-2')!.pageId).toBe('c1');
-    expect(byCoord.get('0,-3')!.pageId).toBe('c1');
-    // ← arm (toward page 0) clamp-repeats page 0.
-    expect(byCoord.get('-2,0')!.pageId).toBe('c1');
-    expect(byCoord.get('-3,0')!.pageId).toBe('c1');
-    // ↓ arm takes overflow chunk 1 (pages 9, 10).
-    expect(byCoord.get('0,2')!.pageId).toBe('c10');
-    expect(byCoord.get('0,3')!.pageId).toBe('c11');
-    // → arm takes overflow chunk 2 (page 11, then clamp-repeats the last page).
-    expect(byCoord.get('2,0')!.pageId).toBe('c12');
-    expect(byCoord.get('3,0')!.pageId).toBe('c12');
+  it('clamps the block at document edges and terminates arms there', () => {
+    // focus = c1 (index 0): block neighborhood extends into negative indices →
+    // clamp-repeat c1; previous chain empty; next chain fills ↓/→ arms.
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, {
+      arrangement: 'cross',
+      centerSize: 3,
+      focusIndex: 0,
+    });
+    const m = byCoord(layout);
+    expect(m.get('0,0')!.pageId).toBe('c1');
+    // Top row + left column clamp-repeat c1.
+    expect(m.get('-1,-1')!.pageId).toBe('c1');
+    expect(m.get('0,-1')!.pageId).toBe('c1');
+    expect(m.get('1,-1')!.pageId).toBe('c1');
+    expect(m.get('-1,0')!.pageId).toBe('c1');
+    // Previous arms empty (no pages before c1).
+    expect(m.get('0,-2')).toBeUndefined();
+    expect(m.get('-2,0')).toBeUndefined();
+    // Next: c6..c12 (d=5..11) — BOTH ↓ and → arms walk the same chain.
+    expect(m.get('0,2')!.pageId).toBe('c6');
+    expect(m.get('0,3')!.pageId).toBe('c7');
+    expect(m.get('0,4')!.pageId).toBe('c8');
+    expect(m.get('0,5')!.pageId).toBe('c9');
+    expect(m.get('0,6')!.pageId).toBe('c10');
+    expect(m.get('0,7')!.pageId).toBe('c11');
+    expect(m.get('0,8')!.pageId).toBe('c12');
+    expect(m.get('2,0')!.pageId).toBe('c6');
+    expect(m.get('3,0')!.pageId).toBe('c7');
+    expect(m.get('4,0')!.pageId).toBe('c8');
+    expect(m.get('5,0')!.pageId).toBe('c9');
+    expect(m.get('6,0')!.pageId).toBe('c10');
+    expect(m.get('7,0')!.pageId).toBe('c11');
+    expect(m.get('8,0')!.pageId).toBe('c12');
+    expect(m.get('9,0')).toBeUndefined();
   });
 
-  it('repeats pageIds across arms but keeps slotIds unique', () => {
-    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
+  it('focusIndex defaults to page 0 and clamps out-of-range values', () => {
+    const a = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 1 });
+    const b = computeNotebookSlotLayout(CROSS_PAGES, {
+      arrangement: 'cross',
+      centerSize: 1,
+      focusIndex: 0,
+    });
+    expect(a).toEqual(b); // null → page 0
+    const last = computeNotebookSlotLayout(CROSS_PAGES, {
+      arrangement: 'cross',
+      centerSize: 1,
+      focusIndex: 99,
+    });
+    expect(last.slots.find((s) => s.gridCoord!.gx === 0 && s.gridCoord!.gy === 0)!.pageId).toBe(
+      'c12'
+    );
+    const neg = computeNotebookSlotLayout(CROSS_PAGES, {
+      arrangement: 'cross',
+      centerSize: 1,
+      focusIndex: -5,
+    });
+    expect(neg.slots.find((s) => s.gridCoord!.gx === 0 && s.gridCoord!.gy === 0)!.pageId).toBe(
+      'c1'
+    );
+  });
+
+  it('keeps slotIds unique, diagonals empty, and order block → ↑ ← ↓ →', () => {
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, {
+      arrangement: 'cross',
+      centerSize: 3,
+      focusIndex: 5,
+    });
     const slotIds = layout.slots.map((s) => s.slotId);
-    expect(new Set(slotIds).size).toBe(slotIds.length); // unique
-    const pageIds = layout.slots.map((s) => s.pageId);
-    expect(new Set(pageIds).size).toBeLessThan(pageIds.length); // duplicates expected
-    // slotIds never collide with pageIds.
+    expect(new Set(slotIds).size).toBe(slotIds.length);
     expect(slotIds.some((id) => id.startsWith('c'))).toBe(false);
-    // Slot order: center block row-major, then arms ↑ ← ↓ →.
-    expect(layout.slots.slice(0, 9).map((s) => s.pageIndex)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(layout.slots.slice(9, 11).map((s) => s.gridCoord)).toEqual([
-      { gx: 0, gy: -2 },
-      { gx: 0, gy: -3 },
-    ]);
-    expect(layout.slots.slice(11, 13).map((s) => s.gridCoord)).toEqual([
-      { gx: -2, gy: 0 },
-      { gx: -3, gy: 0 },
-    ]);
-    expect(layout.slots.slice(13, 15).map((s) => s.gridCoord)).toEqual([
-      { gx: 0, gy: 2 },
-      { gx: 0, gy: 3 },
-    ]);
-    expect(layout.slots.slice(15, 17).map((s) => s.gridCoord)).toEqual([
-      { gx: 2, gy: 0 },
-      { gx: 3, gy: 0 },
-    ]);
-  });
-
-  it('leaves the diagonal quadrants empty', () => {
-    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
     const r = 1;
     for (const slot of layout.slots) {
       const { gx, gy } = slot.gridCoord!;
-      // No slot may sit in a diagonal quadrant (|gx| > r && |gy| > r).
       expect(Math.abs(gx) > r && Math.abs(gy) > r).toBe(false);
     }
+    // Slot order: center block row-major (9), then arms ↑ ← ↓ →. With
+    // continuous chains each arm of an axis repeats the SAME page sequence,
+    // so the arm cells are: ↑(0,-2) ←(-2,0) ↓(0,2)(0,3) →(2,0)(3,0).
+    expect(layout.slots.slice(0, 9).map((s) => s.gridCoord)).toEqual([
+      { gx: -1, gy: -1 }, { gx: 0, gy: -1 }, { gx: 1, gy: -1 },
+      { gx: -1, gy: 0 }, { gx: 0, gy: 0 }, { gx: 1, gy: 0 },
+      { gx: -1, gy: 1 }, { gx: 0, gy: 1 }, { gx: 1, gy: 1 },
+    ]);
+    expect(layout.slots.slice(9).map((s) => s.gridCoord)).toEqual([
+      { gx: 0, gy: -2 }, // ↑ (c1)
+      { gx: -2, gy: 0 }, // ← (c1, same chain)
+      { gx: 0, gy: 2 }, // ↓ (c11)
+      { gx: 0, gy: 3 }, // ↓ (c12)
+      { gx: 2, gy: 0 }, // → (c11, same chain)
+      { gx: 3, gy: 0 }, // → (c12)
+    ]);
   });
 
-  it('produces one primary rect per page (first slot occurrence) starting at (0,0)', () => {
-    const layout = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', centerSize: 3 });
+  it('focus page primary rect is the CENTER cell even when edges clamp-duplicate it', () => {
+    // focus = 0: page c1 repeats in earlier row-major block cells, but its
+    // primary rect must be the center cell (0,0) geometry.
+    const layout = computeNotebookSlotLayout(CROSS_PAGES, {
+      arrangement: 'cross',
+      centerSize: 3,
+      focusIndex: 0,
+    });
+    const center = layout.slots.find((s) => s.gridCoord!.gx === 0 && s.gridCoord!.gy === 0)!;
+    expect(layout.rects[0].x).toBe(center.rect.x);
+    expect(layout.rects[0].y).toBe(center.rect.y);
     expect(layout.rects).toHaveLength(12);
-    expect(layout.rects.map((r) => r.pageId)).toEqual(CROSS_PAGES.map((p) => p.id));
     expect(layout.bounds.x).toBe(0);
     expect(layout.bounds.y).toBe(0);
-    // Every page's primary rect matches its first slot occurrence.
-    const firstByPage = new Map<number, { x: number; y: number }>();
-    for (const slot of layout.slots) {
-      if (!firstByPage.has(slot.pageIndex)) firstByPage.set(slot.pageIndex, slot.rect);
-    }
-    for (let i = 0; i < 12; i++) {
-      expect(layout.rects[i].x).toBe(firstByPage.get(i)!.x);
-      expect(layout.rects[i].y).toBe(firstByPage.get(i)!.y);
-    }
-  });
-
-  it('handles fewer pages than the center block (arms clamp-repeat)', () => {
-    const layout = computeNotebookSlotLayout(
-      [page('x1', A4), page('x2', A4)],
-      { arrangement: 'cross', centerSize: 3 }
-    );
-    // Center block holds both pages; overflow 0 → arms clamp-repeat x1/x2.
-    expect(layout.slots).toHaveLength(2 + 4);
-    const byCoord = new Map(layout.slots.map((s) => [`${s.gridCoord!.gx},${s.gridCoord!.gy}`, s]));
-    expect(byCoord.get('0,-2')!.pageId).toBe('x1');
-    expect(byCoord.get('-2,0')!.pageId).toBe('x1');
-    expect(byCoord.get('0,2')!.pageId).toBe('x2');
-    expect(byCoord.get('2,0')!.pageId).toBe('x2');
-  });
-
-  it('supports K=1 (single center cell + 4 arms)', () => {
-    const layout = computeNotebookSlotLayout([page('k1', A4), page('k2', A4)], {
-      arrangement: 'cross',
-      centerSize: 1,
-    });
-    // r=0: center cell (0,0)=k1; overflow 1 → downCount 1, armLength 1.
-    expect(layout.slots).toHaveLength(5);
-    const byCoord = new Map(layout.slots.map((s) => [`${s.gridCoord!.gx},${s.gridCoord!.gy}`, s]));
-    expect(byCoord.get('0,0')!.pageId).toBe('k1');
-    expect(byCoord.get('0,-1')!.pageId).toBe('k1');
-    expect(byCoord.get('-1,0')!.pageId).toBe('k1');
-    expect(byCoord.get('0,1')!.pageId).toBe('k2');
-    expect(byCoord.get('1,0')!.pageId).toBe('k2');
   });
 
   it('is deterministic and handles an empty notebook', () => {
-    const a = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross' });
-    const b = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross' });
+    const a = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', focusIndex: 3 });
+    const b = computeNotebookSlotLayout(CROSS_PAGES, { arrangement: 'cross', focusIndex: 3 });
     expect(a).toEqual(b);
-    const empty = computeNotebookSlotLayout([], { arrangement: 'cross' });
+    const empty = computeNotebookSlotLayout([], { arrangement: 'cross', focusIndex: 2 });
     expect(empty.slots).toEqual([]);
     expect(empty.bounds).toEqual({ x: 0, y: 0, width: 0, height: 0 });
   });

@@ -16,6 +16,7 @@ import {
   clampPanToWorldBounds,
   clampPanToWorldClamp,
   computeDynamicMinZoom,
+  computeRecenteredCamera,
   computeViewportWorldRect,
   computeWorldMinVisibleMargin,
   handoffPanCompensation,
@@ -567,11 +568,14 @@ describe('computeDynamicMinZoom', () => {
 });
 
 describe('clampPanToWorldClamp (arm-aware cross clamp)', () => {
+  // Focus-centered cross (Focus Cross UX): an explicit focusIndex keeps the
+  // geometry deterministic — the hook always passes the active page index, so
+  // the focus page (c6, index 5) owns the center cell (0, 0).
   const crossLayout = computeNotebookWorldLayout(
     Array.from({ length: 12 }, (_, i) => ({ id: `c${i + 1}`, dimensions: A4 })),
-    { arrangement: 'cross', centerSize: 3 }
+    { arrangement: 'cross', centerSize: 3, focusIndex: 5 }
   );
-  const activeRect = crossLayout.rects[4]; // center cell (0,0)
+  const activeRect = crossLayout.rects[5]; // center cell (0,0) = focus page c6
   const crossClamp = {
     bounds: crossLayout.bounds,
     activeRect,
@@ -613,11 +617,42 @@ describe('clampPanToWorldClamp (arm-aware cross clamp)', () => {
 
   it('snaps a viewport drifting deep into the empty diagonal matte', () => {
     // Zoom 1 → the 1000×650 viewport is smaller than the arm spacing, so it
-    // can sit entirely in the upper-right diagonal quadrant (pure matte).
+    // can sit entirely in empty matte (the diagonal quadrants are empty by
+    // design in the focus-centered cross). Scan for such a point instead of
+    // hardcoding coordinates, so the test tracks the layout geometry.
     const zoom = 1;
-    const mattePoint = { x: 13_000, y: 5000 }; // inside the AABB, outside every slot
+    const viewW = viewport.w / zoom;
+    const viewH = viewport.h / zoom;
+    const touchesAt = (x: number, y: number): boolean =>
+      crossLayout.slots.some((slot) => {
+        const r = slot.rect;
+        return (
+          x - viewW / 2 < r.x + r.width &&
+          x + viewW / 2 > r.x &&
+          y - viewH / 2 < r.y + r.height &&
+          y + viewH / 2 > r.y
+        );
+      });
+    let mattePoint: { x: number; y: number } | null = null;
+    outer: for (
+      let y = crossLayout.bounds.y + viewH / 2;
+      y <= crossLayout.bounds.y + crossLayout.bounds.height - viewH / 2;
+      y += 250
+    ) {
+      for (
+        let x = crossLayout.bounds.x + viewW / 2;
+        x <= crossLayout.bounds.x + crossLayout.bounds.width - viewW / 2;
+        x += 250
+      ) {
+        if (!touchesAt(x, y)) {
+          mattePoint = { x, y };
+          break outer;
+        }
+      }
+    }
+    expect(mattePoint).not.toBeNull();
     const driftingPan = panToCenterWorldPoint(
-      mattePoint,
+      mattePoint!,
       cam({ zoom, rotation: 0 }),
       activeRect,
       viewport.w,
@@ -684,5 +719,149 @@ describe('clampPanToWorldClamp (arm-aware cross clamp)', () => {
     expect(
       clampPanToWorldClamp({ x: Number.NaN, y: 5 }, 1, 0, crossClamp, 0, viewport.h)
     ).toEqual({ x: 0, y: 5 });
+  });
+});
+
+describe('computeRecenteredCamera (Focus Cross auto re-center)', () => {
+  const rect = { pageId: 'r1', index: 0, x: 0, y: 0, width: 100, height: 200 };
+  const vp = { width: 800, height: 600 };
+
+  it('centers the page: the page world center lands on the viewport center', () => {
+    const next = computeRecenteredCamera({
+      rect,
+      camera: cam(),
+      currentZoom: 1,
+      minZoom: undefined,
+      viewport: vp,
+      fit: false,
+    });
+    expect(next).not.toBeNull();
+    expect(next!.zoom).toBe(1);
+    // Round-trip: with the computed pan/zoom the page center maps to the
+    // viewport center.
+    const screen = worldPointToScreen(
+      pageWorldCenter(rect),
+      { ...cam(), pan: next!.pan, zoom: next!.zoom },
+      rect
+    );
+    expect(screen.x).toBeCloseTo(vp.width / 2, 6);
+    expect(screen.y).toBeCloseTo(vp.height / 2, 6);
+  });
+
+  it('centers offset pages regardless of world origin', () => {
+    const offset = { pageId: 'r2', index: 1, x: 5000, y: -3000, width: 100, height: 200 };
+    const next = computeRecenteredCamera({
+      rect: offset,
+      camera: cam(),
+      currentZoom: 0.7,
+      minZoom: undefined,
+      viewport: vp,
+      fit: false,
+    });
+    const screen = worldPointToScreen(
+      pageWorldCenter(offset),
+      { ...cam(), pan: next!.pan, zoom: next!.zoom },
+      offset
+    );
+    expect(screen.x).toBeCloseTo(vp.width / 2, 6);
+    expect(screen.y).toBeCloseTo(vp.height / 2, 6);
+  });
+
+  it('enforces the minZoom floor (viewport never stranded in empty matte)', () => {
+    const next = computeRecenteredCamera({
+      rect,
+      camera: cam(),
+      currentZoom: 0.5,
+      minZoom: 0.8,
+      viewport: vp,
+      fit: false,
+    });
+    expect(next!.zoom).toBe(0.8);
+  });
+
+  it('fit scales the page to the viewport (contain)', () => {
+    const next = computeRecenteredCamera({
+      rect,
+      camera: cam(),
+      currentZoom: 1,
+      minZoom: undefined,
+      viewport: vp,
+      fit: true,
+    });
+    expect(next!.zoom).toBeCloseTo(Math.min(vp.width / 100, vp.height / 200), 6); // 3
+  });
+
+  it('fit respects the minZoom floor', () => {
+    const next = computeRecenteredCamera({
+      rect,
+      camera: cam(),
+      currentZoom: 1,
+      minZoom: 5,
+      viewport: vp,
+      fit: true,
+    });
+    expect(next!.zoom).toBe(5);
+  });
+
+  it('falls back to the camera zoom when currentZoom is invalid', () => {
+    const next = computeRecenteredCamera({
+      rect,
+      camera: cam({ zoom: 1.25 }),
+      currentZoom: 0,
+      minZoom: undefined,
+      viewport: vp,
+      fit: false,
+    });
+    expect(next!.zoom).toBe(1.25);
+  });
+
+  it('returns null for an invalid viewport', () => {
+    expect(
+      computeRecenteredCamera({
+        rect, camera: cam(), currentZoom: 1, minZoom: undefined,
+        viewport: { width: 0, height: 600 }, fit: false,
+      })
+    ).toBeNull();
+    expect(
+      computeRecenteredCamera({
+        rect, camera: cam(), currentZoom: 1, minZoom: undefined,
+        viewport: { width: 800, height: -1 }, fit: false,
+      })
+    ).toBeNull();
+  });
+
+  it('cross 1×1: re-centering the focus page centers the center cell', () => {
+    // Focus-centered cross layout: the active page (index 3) sits in the
+    // center cell; re-centering its rect must land the page center on the
+    // viewport center (the auto re-center on layout switch / page change).
+    const pages = Array.from({ length: 7 }, (_, i) => ({ id: `p${i}`, dimensions: A4 }));
+    const layout = computeNotebookWorldLayout(pages, {
+      arrangement: 'cross',
+      centerSize: 1,
+      focusIndex: 3,
+    });
+    expect(layout.arrangement).toBe('cross');
+    // Center cell (first slot, row-major center block) is the focus page.
+    const focusSlot = layout.slots[0];
+    expect(focusSlot.pageId).toBe('p3');
+    // The focus page's primary rect IS the center cell.
+    const focusRect = layout.rects[3];
+    expect(focusRect.x).toBe(focusSlot.rect.x);
+    expect(focusRect.y).toBe(focusSlot.rect.y);
+    const next = computeRecenteredCamera({
+      rect: focusRect,
+      camera: cam(),
+      currentZoom: 1,
+      minZoom: undefined,
+      viewport: vp,
+      fit: false,
+    });
+    const screen = worldPointToScreen(
+      pageWorldCenter(focusRect),
+      { ...cam(), pan: next!.pan, zoom: next!.zoom },
+      focusRect
+    );
+    expect(screen.x).toBeCloseTo(vp.width / 2, 6);
+    expect(screen.y).toBeCloseTo(vp.height / 2, 6);
   });
 });

@@ -1,7 +1,6 @@
 import React from 'react';
 import { Info, RotateCcw, ShieldAlert, SlidersHorizontal } from 'lucide-react';
 import type { ToolType } from '../types/editor';
-import type { NotebookGridSize, NotebookLayoutMode } from '../utils/notebookContracts';
 import {
   DEFAULT_TOUCH_GESTURE_SETTINGS,
   FINGER_ASSIGNABLE_TOOLS,
@@ -37,12 +36,6 @@ interface TouchSettingsTabProps {
   /** Continuous Scroll — tri-state (undefined = default ON for notebooks). */
   continuousScroll?: boolean;
   onContinuousScrollChange?: (next: boolean) => void;
-  /** Continuous Scroll layout arrangement (Phase 2A; notebook-mode only). */
-  layoutMode?: NotebookLayoutMode;
-  onLayoutModeChange?: (next: NotebookLayoutMode) => void;
-  /** Center block / grid size K for grid/cross arrangements (notebook-mode only). */
-  centerSize?: NotebookGridSize;
-  onCenterSizeChange?: (next: NotebookGridSize) => void;
   onOpenModifierKeys: () => void;
   onShowToast: (message: string) => void;
 }
@@ -178,10 +171,6 @@ export const TouchSettingsTab: React.FC<TouchSettingsTabProps> = ({
   onTouchPanOnlyChange,
   continuousScroll,
   onContinuousScrollChange,
-  layoutMode,
-  onLayoutModeChange,
-  centerSize,
-  onCenterSizeChange,
   onOpenModifierKeys,
   onShowToast,
 }) => {
@@ -296,50 +285,8 @@ export const TouchSettingsTab: React.FC<TouchSettingsTabProps> = ({
           </label>
         )}
 
-        {/* Continuous Scroll layout arrangement (Phase 2A; notebook-mode only) */}
-        {onLayoutModeChange && (
-          <div className="flex items-center justify-between gap-3 pl-5">
-            <div className="min-w-0">
-              <div className="text-xs text-ui-primary">{t('Notebook Layout')}</div>
-              <div className="text-[10px] text-ui-muted">
-                {t('How notebook pages are arranged in the world space. Notebooks only — single-page canvases are unaffected.')}
-              </div>
-            </div>
-            <select
-              data-testid="notebook-layout-mode-select"
-              value={layoutMode ?? 'linear'}
-              onChange={(e) => onLayoutModeChange(e.target.value as NotebookLayoutMode)}
-              className={SELECT_CLS}
-            >
-              <option value="linear">{t('Linear')}</option>
-              <option value="spread">{t('Spread')}</option>
-              <option value="grid">{t('Grid')}</option>
-              <option value="cross">{t('Cross')}</option>
-            </select>
-          </div>
-        )}
-
-        {/* Continuous Scroll center block size (Phase 2A; notebook-mode only) */}
-        {onCenterSizeChange && (
-          <div className="flex items-center justify-between gap-3 pl-5">
-            <div className="min-w-0">
-              <div className="text-xs text-ui-primary">{t('Center Block Size')}</div>
-              <div className="text-[10px] text-ui-muted">
-                {t('Grid/cross center block size K. 3 keeps the classic 3-page navigator strip.')}
-              </div>
-            </div>
-            <select
-              data-testid="notebook-center-size-select"
-              value={centerSize ?? 3}
-              onChange={(e) => onCenterSizeChange(Number(e.target.value) as NotebookGridSize)}
-              className={SELECT_CLS}
-            >
-              <option value={1}>1</option>
-              <option value={3}>3</option>
-              <option value={5}>5</option>
-            </select>
-          </div>
-        )}
+        {/* Continuous Scroll layout arrangement + center block size moved to
+            the top-bar Notebook Layout switcher + View menu (Focus Cross UX). */}
 
         {/* Use tools with finger */}
         <label className="flex items-center gap-2.5 cursor-pointer select-none">

@@ -85,6 +85,9 @@ export interface HeaderProps {
   softProofSettings?: SoftProofSettings;
   appView?: 'home' | 'workspace';
   onSelectAppView?: (view: 'home' | 'workspace') => void;
+  /** Notebook Layout quick switcher (top bar) — rendered only for Notebook
+   *  documents; single-page Canvas mode passes nothing (hidden). */
+  notebookLayoutSwitcher?: React.ReactNode;
 }
 
 export const Header: React.FC<HeaderProps> = React.memo(({
@@ -125,6 +128,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   softProofSettings,
   appView = 'workspace',
   onSelectAppView,
+  notebookLayoutSwitcher,
 }) => {
   const { t } = useI18n();
   const propRotated = Math.abs(rotation % 360) > 0.05;
@@ -322,6 +326,9 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             </span>
           </button>
         )}
+
+        {/* Notebook Layout quick switcher (Notebook documents only) */}
+        {hasOpenDocument && notebookLayoutSwitcher}
 
         {/* Compact Zoom Control */}
         <div

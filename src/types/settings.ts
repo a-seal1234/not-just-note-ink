@@ -9,7 +9,7 @@ import {
   sanitizeAppearanceConfig,
 } from './appearance';
 import { safeLocalStorageSetItem } from '../utils/safeStorage';
-import type { NotebookGridSize, NotebookLayoutMode } from '../utils/notebookContracts';
+import type { NotebookGridSize, NotebookLayoutDirection, NotebookLayoutMode } from '../utils/notebookContracts';
 import {
   DEFAULT_NOTEBOOK_GRID_SIZE,
   DEFAULT_NOTEBOOK_LAYOUT_MODE,
@@ -359,6 +359,9 @@ export interface AppSettings {
    *  When undefined, defaults to 3 — preserves the Phase 1 `[n-1, n, n+1]`
    *  navigator strip (r = 1). Notebook-mode only. */
   centerSize?: NotebookGridSize;
+  /** Stacking axis for the `linear` arrangement (`vertical` | `horizontal`).
+   *  When undefined, defaults to `'vertical'`. Notebook-mode only. */
+  layoutDirection?: NotebookLayoutDirection;
   useNativeRustAcceleration: boolean;
   preview3DMaxResolution: Preview3DMaxResolution;
   preview3DAntialias: boolean;
@@ -751,6 +754,10 @@ export function loadAppSettings(): AppSettings {
         parsed.centerSize === 1 || parsed.centerSize === 3 || parsed.centerSize === 5
           ? parsed.centerSize
           : undefined;
+      const validLayoutDirection: NotebookLayoutDirection | undefined =
+        parsed.layoutDirection === 'vertical' || parsed.layoutDirection === 'horizontal'
+          ? parsed.layoutDirection
+          : undefined;
       // 'webgl2' is a legacy WebGL-renderer value; the DX12 engine treats it exactly like 'auto'.
       const validRenderBackend: RenderBackend = ['auto', 'canvas2d'].includes(
         parsed.renderBackend
@@ -932,6 +939,7 @@ export function loadAppSettings(): AppSettings {
         ...(validContinuousScroll !== undefined ? { continuousScroll: validContinuousScroll } : {}),
         ...(validLayoutMode !== undefined ? { layoutMode: validLayoutMode } : {}),
         ...(validCenterSize !== undefined ? { centerSize: validCenterSize } : {}),
+        ...(validLayoutDirection !== undefined ? { layoutDirection: validLayoutDirection } : {}),
         useNativeRustAcceleration: validUseNativeRustAcceleration,
         preview3DMaxResolution: validPreview3DMaxResolution,
         preview3DAntialias: validPreview3DAntialias,
@@ -1101,6 +1109,32 @@ export function resolveEffectiveCenterSize(
   return centerSize === 1 || centerSize === 3 || centerSize === 5
     ? centerSize
     : DEFAULT_NOTEBOOK_GRID_SIZE;
+}
+
+/**
+ * Mode-aware center size (Focus Cross refinement). The `cross` arrangement
+ * defaults to a 1×1 focus center (K = 1) when no explicit size is stored;
+ * every other arrangement keeps the Phase 1 default (3). An explicitly stored
+ * size always wins (the layout switcher writes it on pick).
+ */
+export function resolveEffectiveCenterSizeForMode(
+  layoutMode: NotebookLayoutMode,
+  centerSize: NotebookGridSize | undefined
+): NotebookGridSize {
+  if (layoutMode === 'cross') {
+    return centerSize === 1 || centerSize === 3 || centerSize === 5 ? centerSize : 1;
+  }
+  return resolveEffectiveCenterSize(centerSize);
+}
+
+/**
+ * Stacking axis for the `linear` arrangement. Defaults to `'vertical'`.
+ * Runtime-guarded against invalid stored values.
+ */
+export function resolveEffectiveLayoutDirection(
+  layoutDirection: NotebookLayoutDirection | undefined
+): NotebookLayoutDirection {
+  return layoutDirection === 'horizontal' ? 'horizontal' : 'vertical';
 }
 
 export function saveAppSettings(settings: AppSettings): void {

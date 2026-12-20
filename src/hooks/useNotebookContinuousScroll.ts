@@ -59,6 +59,7 @@ import {
 import {
   buildEngineWorldLayout,
   computeDynamicMinZoom,
+  computeRecenteredCamera,
   handoffPanCompensation,
   pageWorldCenter,
   panToCenterWorldPoint,
@@ -72,7 +73,17 @@ import {
 import { computeFocusWindowBounds } from '../utils/notebookNavigator';
 import { GhostRenderQueue, NotebookRingCache } from '../utils/notebookRingCache';
 import { RING_TIER_CORE, type RingTier } from '../utils/notebookContracts';
-import type { LayoutSlot, NotebookGridSize, NotebookLayoutMode } from '../utils/notebookContracts';
+import type {
+  LayoutSlot,
+  NotebookGridSize,
+  NotebookLayoutDirection,
+  NotebookLayoutMode,
+} from '../utils/notebookContracts';
+import {
+  notifyNotebookFocusOverlay,
+  setNotebookFocusOverlayProvider,
+  type NotebookFocusOverlayProvider,
+} from '../utils/notebookFocusOverlay';
 import { getPdfRendererClient } from '../services/pdf/pdfRendererClient';
 import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
 import { decodePngToRgba, extractInkPreviewPng } from '../utils/webThumbnail';
@@ -106,6 +117,8 @@ export interface UseNotebookContinuousScrollParams {
   layoutMode?: NotebookLayoutMode;
   /** Resolved center block / grid size K (resolveEffectiveCenterSize; default 3). */
   centerSize?: NotebookGridSize;
+  /** Resolved linear stacking axis (resolveEffectiveLayoutDirection; default 'vertical'). */
+  direction?: NotebookLayoutDirection;
   /** Shared with useCanvasNavigation's clampPan (World-aware clamp when set). */
   worldClampRef: React.MutableRefObject<NotebookWorldClamp | null>;
   /** Page selection callback (AppShell's handleSelectNotebookPage). */
@@ -132,6 +145,11 @@ export interface NotebookContinuousScrollApi {
   beginHandoffToSlot: (slot: LayoutSlot | null | undefined) => boolean;
   /** Pan to a page's World rect center, then select it (nav click). */
   jumpToPage: (index: number) => void;
+  /**
+   * "Fit Current Page" (toolbar switcher): snap zoom/pan so the active focus
+   * page fills the viewport (zoom clamped to the dynamic minZoom floor).
+   */
+  fitCurrentPage: () => void;
   /**
    * Pointerdown interception: returns true when the point landed inside a
    * visible NEIGHBOR page and a seamless handoff was initiated (the caller
@@ -216,7 +234,7 @@ async function loadGhostTexture(
 export function useNotebookContinuousScroll(
   params: UseNotebookContinuousScrollParams
 ): NotebookContinuousScrollApi {
-  const { notebook, navigation, docId, viewportRef, enabled, layoutMode, centerSize, worldClampRef, onSelectPage } =
+  const { notebook, navigation, docId, viewportRef, enabled, layoutMode, centerSize, direction, worldClampRef, onSelectPage } =
     params;
 
   // Engine-side page-switch completion signal (the engine Document is
@@ -226,10 +244,19 @@ export function useNotebookContinuousScroll(
   // ---------------------------------------------------------------- layout
   // Phase 2A: arrangement strategy + center size come from the resolved
   // settings (defaults 'linear'/3 → Phase 1 geometry byte-for-byte).
+  // Focus Cross refinement: `cross` is focus-centered — the memo re-runs on
+  // every active-page change (the notebook identity carries activePageIndex)
+  // so the focus page always re-lays out at the cross center. Other
+  // arrangements pass focusIndex=null → layout-stable across page switches.
   const worldLayout = useMemo<NotebookWorldLayout | null>(() => {
     if (!enabled || !notebook || notebook.pages.length === 0) return null;
-    return computeNotebookSlotLayout(notebook.pages, { arrangement: layoutMode, centerSize });
-  }, [enabled, notebook, layoutMode, centerSize]);
+    return computeNotebookSlotLayout(notebook.pages, {
+      arrangement: layoutMode,
+      centerSize,
+      direction,
+      focusIndex: layoutMode === 'cross' ? notebook.activePageIndex : null,
+    });
+  }, [enabled, notebook, layoutMode, centerSize, direction]);
 
   // Phase 3 — slot-anchored handoff override (see ActiveSlotOverride).
   const [activeSlotOverride, setActiveSlotOverride] = useState<ActiveSlotOverride | null>(null);
@@ -244,7 +271,12 @@ export function useNotebookContinuousScroll(
     const override = activeSlotOverride;
     if (override && override.pageIndex === idx) {
       const slot = worldLayout.slots.find((s) => s.slotId === override.slotId);
-      if (slot) return slotRectToPageWorldRect(slot);
+      // Focus-centered cross re-lays out on every page switch: the stored
+      // slotId may now hold a DIFFERENT page. Only honor the override while
+      // it still resolves to the active page's own geometry.
+      if (slot && slot.pageId === worldLayout.rects[idx].pageId) {
+        return slotRectToPageWorldRect(slot);
+      }
     }
     return worldLayout.rects[idx];
   }, [worldLayout, notebook, activeSlotOverride]);
@@ -406,6 +438,73 @@ export function useNotebookContinuousScroll(
       worldClampRef.current = null;
     };
   }, [enabled, worldLayout, activeRect, anchorPageIndex, buildWorldClamp, worldClampRef]);
+
+  // ------------------------------------------------- Focus Cross re-centering
+  /**
+   * Re-centers the camera on the active page's World rect (Focus Cross: the
+   * focus page is always centered) and enforces the dynamic minZoom floor so
+   * the viewport never gets stranded in empty matte. `fit` additionally
+   * scales the page to fit the viewport ("Fit Current Page"). Pan + zoom are
+   * applied atomically through setCameraLive, which clamps zoom to
+   * [minZoom, MAX_ZOOM] and pan to the arm-aware world clamp.
+   */
+  const recenterCameraOnActive = useCallback(
+    (fit = false) => {
+      if (!enabledRef.current) return;
+      const rect = activeRectRef.current;
+      if (!rect) return;
+      const vp = getViewportSize();
+      const camera = navigation.getCameraState();
+      // Pure math (centering + minZoom floor + fit) — see computeRecenteredCamera.
+      const next = computeRecenteredCamera({
+        rect,
+        camera,
+        currentZoom: navigation.zoomRef.current,
+        minZoom: worldClampRef.current?.minZoom,
+        viewport: vp,
+        fit,
+      });
+      if (!next) return; // Invalid viewport — skip instead of producing NaN.
+      if (navigation.setCameraLive) {
+        navigation.setCameraLive({ pan: next.pan, zoom: next.zoom }, true, 'programmatic');
+      } else {
+        navigation.setPanLive?.(next.pan, true);
+        if (Math.abs(next.zoom - navigation.zoomRef.current) > 1e-9) {
+          navigation.setZoomLive?.(next.zoom, true);
+        }
+      }
+    },
+    [navigation, worldClampRef, getViewportSize]
+  );
+
+  // Focus Cross: the focus page is ALWAYS centered — re-center the camera
+  // whenever the active rect changes (page switch / handoff / re-layout).
+  const isCrossLayout = layoutMode === 'cross';
+  useEffect(() => {
+    if (!enabled || !isCrossLayout || !activeRect) return;
+    recenterCameraOnActive(false);
+  }, [enabled, isCrossLayout, activeRect, recenterCameraOnActive]);
+
+  // Auto Re-center on Layout Switch: whenever the arrangement / center size /
+  // direction changes, re-center on the active page and enforce the new
+  // minZoom floor. Compared against the previous param values (StrictMode-
+  // safe: an effect remount with unchanged params is a no-op).
+  const recenterRef = useRef(recenterCameraOnActive);
+  recenterRef.current = recenterCameraOnActive;
+  const prevLayoutParamsRef = useRef({ layoutMode, centerSize, direction });
+  useEffect(() => {
+    const prev = prevLayoutParamsRef.current;
+    prevLayoutParamsRef.current = { layoutMode, centerSize, direction };
+    if (prev.layoutMode === layoutMode && prev.centerSize === centerSize && prev.direction === direction) {
+      return;
+    }
+    recenterRef.current(false);
+  }, [layoutMode, centerSize, direction]);
+
+  // "Fit Current Page" (toolbar switcher): snap zoom/pan to the active page.
+  const fitCurrentPage = useCallback(() => {
+    recenterCameraOnActive(true);
+  }, [recenterCameraOnActive]);
 
   // ------------------------------------------------- engine: world layout
   // EngineCore-level state (survives engine Document replacement) — pushed
@@ -653,6 +752,16 @@ export function useNotebookContinuousScroll(
       const target = layout.rects[targetIndex];
       if (target.pageId === active.pageId) return false;
 
+      // Focus Cross: the layout re-centers on the target after the switch
+      // (the re-center effect places the camera on the new focus page); the
+      // 0-px compensation + clamp pre-update assume STATIC geometry and
+      // would fight the re-layout — skip both.
+      if (layout.arrangement === 'cross') {
+        onSelectPageRef.current?.(targetIndex);
+        setActiveSlotOverride(null);
+        return true;
+      }
+
       const camera = navigation.getCameraState();
       // Update the clamp to the TARGET page's rect BEFORE applying the
       // compensated pan, so clampPan validates against the new origin.
@@ -687,6 +796,16 @@ export function useNotebookContinuousScroll(
       const targetIndex = slot.pageIndex;
       if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= layout.rects.length) {
         return false;
+      }
+      // Focus Cross: same rationale as beginHandoffToPage — the re-center
+      // effect places the camera on the new focus page; skip the 0-px
+      // compensation, the immediate activeRectRef write, and the slot
+      // override (the re-layout invalidates the stored slotId).
+      if (layout.arrangement === 'cross') {
+        armHandoffCompletion();
+        onSelectPageRef.current?.(targetIndex);
+        setActiveSlotOverride(null);
+        return true;
       }
       const primary = layout.rects[targetIndex];
       // Compensate against the slot rect when it differs from the primary
@@ -803,6 +922,33 @@ export function useNotebookContinuousScroll(
     };
   }, [enabled]);
 
+  // --------------------------------------------- focus overlay registration
+  // Display-only seam for the canvas focus highlight (NotebookFocusOverlay):
+  // registered while Continuous Scroll is enabled; single-page mode never
+  // registers → the overlay stays hidden with zero overhead.
+  const focusOverlayProviderRef = useRef<NotebookFocusOverlayProvider | null>(null);
+  if (!focusOverlayProviderRef.current) {
+    focusOverlayProviderRef.current = {
+      getActiveRect: () => activeRectRef.current,
+      getArrangement: () => layoutRef.current?.arrangement ?? null,
+      getNavigation: () => navigationRef.current,
+    };
+  }
+  useEffect(() => {
+    if (!enabled) return;
+    const provider = focusOverlayProviderRef.current;
+    if (provider) setNotebookFocusOverlayProvider(provider);
+    return () => {
+      setNotebookFocusOverlayProvider(null);
+    };
+  }, [enabled]);
+  // Notify overlay listeners when the active rect / arrangement changes
+  // (the provider identity is stable; camera updates flow through
+  // subscribeCamera inside the overlay component).
+  useEffect(() => {
+    notifyNotebookFocusOverlay();
+  }, [activeRect, worldLayout]);
+
   return {
     enabled,
     worldLayout,
@@ -812,6 +958,7 @@ export function useNotebookContinuousScroll(
     beginHandoffToPage,
     beginHandoffToSlot,
     jumpToPage,
+    fitCurrentPage,
     handleNeighborPointerDown,
     loadPagePreview,
   };

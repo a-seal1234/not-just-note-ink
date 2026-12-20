@@ -40,13 +40,24 @@ import {
   ModifierAction,
   ResizeCanvasOptions,
   resolveEffectiveContinuousScroll,
-  resolveEffectiveCenterSize,
+  resolveEffectiveCenterSizeForMode,
+  resolveEffectiveLayoutDirection,
   resolveEffectiveLayoutMode,
   resolveEffectiveTouchPanOnly,
 } from '../types/settings';
 import { applyAppearanceTokens } from '../utils/themeEngine';
 import { CanvasNavigationHandle } from '../hooks/useCanvasNavigation';
 import { useNotebookContinuousScroll } from '../hooks/useNotebookContinuousScroll';
+import {
+  NotebookLayoutSwitcher,
+  buildNotebookLayoutMenuItems,
+  injectNotebookLayoutMenuItems,
+} from './NotebookLayoutSwitcher';
+import type {
+  NotebookGridSize,
+  NotebookLayoutDirection,
+  NotebookLayoutMode,
+} from '../utils/notebookContracts';
 import type { NotebookWorldClamp } from '../utils/notebookWorldCamera';
 import {
   TextPlacementSession,
@@ -809,8 +820,11 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     const continuousScrollSetting = useUiStore((s) => s.appSettings.continuousScroll);
     // Phase 2A — layout arrangement + center block size (tri-state; defaults
     // 'linear'/3 — single-page canvases always resolve to 'linear').
+    // Focus Cross UX — `cross` defaults to a 1×1 focus center; `layoutDirection`
+    // picks the linear stacking axis (default 'vertical').
     const layoutModeSetting = useUiStore((s) => s.appSettings.layoutMode);
     const centerSizeSetting = useUiStore((s) => s.appSettings.centerSize);
+    const layoutDirectionSetting = useUiStore((s) => s.appSettings.layoutDirection);
 
     useEffect(() => {
       void applyInterfaceScale(interfaceScale);
@@ -1071,17 +1085,91 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     // across all pages; single-page mode leaves it null (zero overhead).
     const internalWorldClampRef = useRef<NotebookWorldClamp | null>(null);
     const worldClampRef = notebookWorldClampRef ?? internalWorldClampRef;
+    // Focus Cross UX: resolved arrangement (shared by the hook + top-bar switcher).
+    const effectiveNotebookLayoutMode = resolveEffectiveLayoutMode(
+      layoutModeSetting,
+      activeNotebook != null
+    );
     const continuousScroll = useNotebookContinuousScroll({
       notebook: activeNotebook,
       navigation: canvasProps.navigation,
       docId: activeDocument?.id ?? null,
       viewportRef: canvasProps.viewportRef,
       enabled: resolveEffectiveContinuousScroll(continuousScrollSetting, activeNotebook != null),
-      layoutMode: resolveEffectiveLayoutMode(layoutModeSetting, activeNotebook != null),
-      centerSize: resolveEffectiveCenterSize(centerSizeSetting),
+      layoutMode: effectiveNotebookLayoutMode,
+      centerSize: resolveEffectiveCenterSizeForMode(effectiveNotebookLayoutMode, centerSizeSetting),
+      direction: resolveEffectiveLayoutDirection(layoutDirectionSetting),
       worldClampRef,
       onSelectPage: handleSelectNotebookPage,
     });
+
+    // ------------------------------------------------ Notebook Layout switcher
+    // Top-bar quick switcher + View-menu injection (Notebook documents only —
+    // single-page Canvas mode hides both). Handlers write appSettings through
+    // the same path SettingsModal used before the layout controls moved out.
+    const handleNotebookLayoutModeChange = useCallback(
+      (mode: NotebookLayoutMode) => {
+        const current = useUiStore.getState().appSettings;
+        uiStoreActions.updateAppSettings({ ...current, layoutMode: mode });
+      },
+      []
+    );
+    const handleNotebookCenterSizeChange = useCallback(
+      (size: NotebookGridSize) => {
+        const current = useUiStore.getState().appSettings;
+        uiStoreActions.updateAppSettings({ ...current, centerSize: size });
+      },
+      []
+    );
+    const handleNotebookLayoutDirectionChange = useCallback(
+      (direction: NotebookLayoutDirection) => {
+        const current = useUiStore.getState().appSettings;
+        uiStoreActions.updateAppSettings({ ...current, layoutDirection: direction });
+      },
+      []
+    );
+    const effectiveNotebookCenterSize = resolveEffectiveCenterSizeForMode(
+      effectiveNotebookLayoutMode,
+      centerSizeSetting
+    );
+    const effectiveNotebookDirection = resolveEffectiveLayoutDirection(layoutDirectionSetting);
+    const notebookLayoutSwitcherProps = useMemo(
+      () =>
+        activeNotebook
+          ? {
+              layoutMode: effectiveNotebookLayoutMode,
+              centerSize: effectiveNotebookCenterSize,
+              direction: effectiveNotebookDirection,
+              onLayoutModeChange: handleNotebookLayoutModeChange,
+              onCenterSizeChange: handleNotebookCenterSizeChange,
+              onDirectionChange: handleNotebookLayoutDirectionChange,
+              onFitCurrentPage: continuousScroll.fitCurrentPage,
+            }
+          : null,
+      [
+        activeNotebook,
+        effectiveNotebookLayoutMode,
+        effectiveNotebookCenterSize,
+        effectiveNotebookDirection,
+        handleNotebookLayoutModeChange,
+        handleNotebookCenterSizeChange,
+        handleNotebookLayoutDirectionChange,
+        continuousScroll.fitCurrentPage,
+      ]
+    );
+    const menuSectionsWithNotebookLayout = useMemo(
+      () =>
+        notebookLayoutSwitcherProps
+          ? injectNotebookLayoutMenuItems(
+              menuSections,
+              buildNotebookLayoutMenuItems(notebookLayoutSwitcherProps, t)
+            )
+          : menuSections,
+      [menuSections, notebookLayoutSwitcherProps, t]
+    );
+    const notebookLayoutSwitcherElement = notebookLayoutSwitcherProps ? (
+      <NotebookLayoutSwitcher {...notebookLayoutSwitcherProps} />
+    ) : null;
 
     const handleNoteinkUpgradeAccept = useCallback(() => {
       const doc = activeDocument;
@@ -1548,8 +1636,9 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
             onToggleValueCheck={handleToggleValueCheck}
             dimensions={dimensions}
             colorMode={colorMode}
-            menuSections={menuSections}
+            menuSections={menuSectionsWithNotebookLayout}
             hasOpenDocument={hasOpenDocument}
+            notebookLayoutSwitcher={notebookLayoutSwitcherElement}
             documents={documents}
             activeDocumentId={activeDocumentId}
             onSelectDocument={handleSelectDocument}

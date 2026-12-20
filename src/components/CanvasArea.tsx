@@ -19,6 +19,7 @@ import { CanvasArtboardOverlays } from './canvasArea/CanvasArtboardOverlays';
 import { CanvasViewportHud } from './canvasArea/CanvasViewportHud';
 import { NativeEngineRecoveryBanner } from './canvasArea/NativeEngineRecoveryBanner';
 import { GpuCrashFallbackNotice } from './canvasArea/GpuCrashFallbackNotice';
+import { NotebookFocusOverlay } from './NotebookFocusOverlay';
 import { useNativeEngineViewport } from '../hooks/useNativeEngineViewport';
 
 export { extractCoalescedEvents };
@@ -510,6 +511,10 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         nativeCanvasActive={nativeActive}
         onClearNativeCanvas={onClearNativeCanvas}
       />
+
+      {/* Focus Cross — focus page highlight (display-only; hidden outside
+          `cross` arrangements / single-page mode via the hook's provider) */}
+      <NotebookFocusOverlay />
     </main>
   );
 });
