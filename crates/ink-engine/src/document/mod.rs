@@ -5,7 +5,7 @@ pub mod doc;
 pub mod manager;
 pub mod types;
 
-pub use doc::{Document, LayerNode};
+pub use doc::{Document, LayerNode, LayerQuadBuffer, LayerQuadSlot, LayerQuads};
 pub use manager::{DocumentManager, MemoryPurgeOutcome};
 pub use types::{
     BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, ComicFrame, DocumentId,

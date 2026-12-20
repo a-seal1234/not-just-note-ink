@@ -13,7 +13,7 @@ use crate::compositor::{
     CompositorDisplayConfig, DocBounds, FlattenOptions, InStackOverlays, LiveGpuStrokeOverlay,
     ScissorRect, StackCacheStats, WgpuCompositor,
 };
-use crate::document::{CanvasColorMode, CanvasDimensions, Document, LayerNode, LayerType};
+use crate::document::{CanvasColorMode, CanvasDimensions, Document, LayerNode};
 use crate::memory::{
     layer_mono_mipmap_threshold, regenerate_grid_lods_batched_with_mono, GpuPoolStats, GpuTileKey,
     GpuTilePool, ScratchBackend,
@@ -4609,15 +4609,10 @@ impl GpuRenderer {
             .layers
             .iter()
             .filter(|l| {
-                // PdfLinked layers are metadata-only by design (TASK-214 Rev. 2 §2),
-                // but the web PDF pipeline ingests rendered page tiles into them
-                // (`native_engine_ingest_dirty_rect`) so the compositor draws the PDF
-                // underneath the ink layers. Include them once they carry tiles;
-                // serialization/WAL/collab still skip them (`has_tiles()` stays false,
-                // so the tiles remain transient render caches, never persisted pixels).
-                (l.meta.layer_type.has_tiles()
-                    || (l.meta.layer_type == LayerType::PdfLinked && !l.grid.tiles.is_empty()))
-                    && doc.is_layer_effectively_visible(&l.meta.id)
+                // `LayerType::PdfLinked` layers use decoupled transient RGBA8 quads
+                // rendered by `WgpuCompositor` directly in layer z-order — never
+                // allocate or upload them into `SparseLayerGrid` / `GpuTilePool`.
+                l.meta.layer_type.has_tiles() && doc.is_layer_effectively_visible(&l.meta.id)
             })
             .map(|l| l.meta.id.clone())
             .collect();

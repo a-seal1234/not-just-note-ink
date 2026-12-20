@@ -228,6 +228,60 @@ pub fn ingest_dirty_rect(
     }
 }
 
+/// Zero-copy decoupled `PdfLinked` quad upload (PR 6): borrows `Uint8Array` as `&[u8]`
+/// and stores it in the layer's transient `base` or `lod` slot (never `SparseLayerGrid`).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn set_layer_quad(
+    doc_id: &str,
+    layer_id: &str,
+    slot: &str,
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<JsValue, JsValue> {
+    match try_with_app(|app| {
+        commands::set_layer_quad(
+            app,
+            doc_id,
+            layer_id,
+            slot,
+            [rect_x, rect_y, rect_w, rect_h],
+            width,
+            height,
+            bytes,
+        )
+    }) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
+/// Clears one slot (`Some("base" | "lod")`) or both slots (`None`) of a layer's transient quad.
+#[wasm_bindgen]
+pub fn clear_layer_quad(
+    doc_id: &str,
+    layer_id: &str,
+    slot: Option<String>,
+) -> Result<JsValue, JsValue> {
+    match try_with_app(|app| {
+        commands::clear_layer_quad(app, doc_id, layer_id, slot.as_deref())
+    }) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
 /// Push packed finger-touch samples as a `Float32Array` (same 9-float layout;
 /// `pressure`/`tilt*` may be zero — the parser defaults apply). backend 4 = winink.
 #[wasm_bindgen]

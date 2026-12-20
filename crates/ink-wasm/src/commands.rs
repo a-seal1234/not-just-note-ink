@@ -173,6 +173,55 @@ pub fn ingest_dirty_rect(
     result
 }
 
+/// Decoupled `PdfLinked` GPU quad upload (PR 6): writes transient RGBA8 bytes into a
+/// layer's `base` or `lod` quad slot without touching `SparseLayerGrid` or recording history.
+#[allow(clippy::too_many_arguments)]
+pub fn set_layer_quad(
+    app: &mut WasmApp,
+    doc_id: &str,
+    layer_id: &str,
+    slot: &str,
+    doc_rect: [f32; 4],
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let slot_enum = ink_engine::LayerQuadSlot::parse(slot)?;
+    let version = {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.set_layer_quad(layer_id, slot_enum, doc_rect, width, height, bytes.to_vec())?
+    };
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "version": version, "slot": slot_enum.as_str() }))
+}
+
+/// Clears one slot (`Some("base" | "lod")`) or both slots (`None`) of a layer's transient quad.
+pub fn clear_layer_quad(
+    app: &mut WasmApp,
+    doc_id: &str,
+    layer_id: &str,
+    slot: Option<&str>,
+) -> Result<Value, String> {
+    let slot_enum = match slot {
+        Some(s) if !s.is_empty() => Some(ink_engine::LayerQuadSlot::parse(s)?),
+        _ => None,
+    };
+    {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.clear_layer_quad(layer_id, slot_enum)?;
+    }
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "cleared": true }))
+}
+
 pub fn parse_f32_samples(buf: &[f32], backend: u8) -> Result<Vec<NativeInputSample>, String> {
     if buf.len() % F32_SAMPLE_FLOATS != 0 {
         return Err(format!(
@@ -788,6 +837,24 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 str_arg(&args, "strokeId"),
                 &bytes,
             )
+        }
+
+        // Decoupled `PdfLinked` quad upload — JSON-args fallback (web uses zero-copy `set_layer_quad`).
+        "native_engine_set_layer_quad" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let slot = str_arg(&args, "slot").ok_or("slot required")?;
+            let doc_rect: [f32; 4] = typed_arg(&args, "docRect")?.ok_or("docRect required")?;
+            let width = u32_arg(&args, "width", 0);
+            let height = u32_arg(&args, "height", 0);
+            let bytes: Vec<u8> = typed_arg(&args, "bytes")?.ok_or("bytes required")?;
+            set_layer_quad(app, &doc_id, &layer_id, &slot, doc_rect, width, height, &bytes)
+        }
+        "native_engine_clear_layer_quad" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let slot = str_arg(&args, "slot");
+            clear_layer_quad(app, &doc_id, &layer_id, slot.as_deref())
         }
 
         // ================= collab web parity (NET-1) =================

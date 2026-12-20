@@ -658,21 +658,40 @@ pub fn composite_document_downscaled_rgba(
             continue;
         }
         let eff_opacity = doc.effective_opacity(&layer.meta.id);
-        if eff_opacity <= 0.001 || layer.grid.tiles.is_empty() {
+        let quad = doc.layer_quad(&layer.meta.id).filter(|q| !q.is_empty());
+        if eff_opacity <= 0.001 || (layer.grid.tiles.is_empty() && quad.is_none()) {
             if !layer.meta.clipped.unwrap_or(false) {
                 last_base_alpha = Some(vec![0u8; (out_w as usize) * (out_h as usize)]);
             }
             continue;
         }
 
-        let (_, _, mut layer_rgba) = render_layer_thumbnail_rgba(
-            layer,
-            doc.dimensions.width,
-            doc.dimensions.height,
-            out_w,
-            out_h,
-            scratch,
-        )?;
+        let mut layer_rgba = if let Some(quads) = quad {
+            let mut buf = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+            let sx = doc.dimensions.width as f32 / out_w.max(1) as f32;
+            let sy = doc.dimensions.height as f32 / out_h.max(1) as f32;
+            for py in 0..out_h {
+                let dy = (py as f32 + 0.5) * sy;
+                for px in 0..out_w {
+                    let dx = (px as f32 + 0.5) * sx;
+                    if let Some(rgba) = quads.sample_doc_rgba8(dx, dy) {
+                        let i = ((py * out_w + px) * 4) as usize;
+                        buf[i..i + 4].copy_from_slice(&rgba);
+                    }
+                }
+            }
+            buf
+        } else {
+            let (_, _, rgba) = render_layer_thumbnail_rgba(
+                layer,
+                doc.dimensions.width,
+                doc.dimensions.height,
+                out_w,
+                out_h,
+                scratch,
+            )?;
+            rgba
+        };
 
         // Apply non-destructive 8-bit layer mask
         if layer.grid.has_mask && layer.meta.mask_enabled.unwrap_or(true) {
@@ -750,14 +769,30 @@ pub fn composite_document_full_rgba(
             continue;
         }
         let eff_opacity = doc.effective_opacity(&layer.meta.id);
-        if eff_opacity <= 0.001 || layer.grid.tiles.is_empty() {
+        let quad = doc.layer_quad(&layer.meta.id).filter(|q| !q.is_empty());
+        if eff_opacity <= 0.001 || (layer.grid.tiles.is_empty() && quad.is_none()) {
             if !layer.meta.clipped.unwrap_or(false) {
                 last_base_alpha = Some(vec![0u8; (w as usize) * (h as usize)]);
             }
             continue;
         }
 
-        let mut layer_rgba = layer.grid.read_rgba8_rect(rect, false, scratch)?;
+        let mut layer_rgba = if let Some(quads) = quad {
+            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+            for py in 0..h {
+                let dy = py as f32 + 0.5;
+                for px in 0..w {
+                    let dx = px as f32 + 0.5;
+                    if let Some(rgba) = quads.sample_doc_rgba8(dx, dy) {
+                        let i = ((py * w + px) * 4) as usize;
+                        buf[i..i + 4].copy_from_slice(&rgba);
+                    }
+                }
+            }
+            buf
+        } else {
+            layer.grid.read_rgba8_rect(rect, false, scratch)?
+        };
         if layer.meta.layer_color_enabled.unwrap_or(false) {
             let primary = layer
                 .meta

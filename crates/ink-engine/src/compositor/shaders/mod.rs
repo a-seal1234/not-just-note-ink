@@ -5,6 +5,7 @@ pub mod blend_modes;
 pub mod blit;
 pub mod frame_poly;
 pub mod impasto_lighting;
+pub mod layer_quad;
 pub mod layer_styles;
 pub mod layer_tile;
 pub mod live_dab;
@@ -18,6 +19,7 @@ pub use blend_modes::{
 pub use blit::{build_blit_normal_shader_wgsl, build_blit_shader_wgsl};
 pub use frame_poly::FRAME_POLY_SHADER_WGSL;
 pub use impasto_lighting::{IMPASTO_HEIGHT_PROJECT_WGSL, IMPASTO_LIGHTING_WGSL};
+pub use layer_quad::{build_layer_quad_normal_shader_wgsl, build_layer_quad_shader_wgsl};
 pub use layer_styles::{
     LAYER_STYLES_COMPOSITE_WGSL, SEPARABLE_ALPHA_BLUR_WGSL, STROKE_SDF_HORIZ_WGSL,
     STROKE_SDF_VERT_WGSL,

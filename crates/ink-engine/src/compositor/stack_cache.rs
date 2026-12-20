@@ -624,6 +624,42 @@ pub(crate) fn hash_compositing_unit(
     }
 }
 
+/// Hash all transient `PdfLinked` layer quads (`base` + `lod` version & doc_rect) so
+/// uploading, replacing, or clearing either slot invalidates cached slices immediately.
+pub(crate) fn hash_doc_layer_quads(h: &mut Fnv1a64, doc: &Document) {
+    if doc.layer_quads.is_empty() {
+        0u32.hash(h);
+        return;
+    }
+    let mut count = 0u32;
+    for l in &doc.layers {
+        let Some(q) = doc.layer_quads.get(&l.meta.id) else {
+            continue;
+        };
+        count += 1;
+        l.meta.id.hash(h);
+        if let Some(b) = &q.base {
+            h.write_bool(true);
+            b.version.hash(h);
+            for v in b.doc_rect {
+                h.write_f32(v);
+            }
+        } else {
+            h.write_bool(false);
+        }
+        if let Some(lod) = &q.lod {
+            h.write_bool(true);
+            lod.version.hash(h);
+            for v in lod.doc_rect {
+                h.write_f32(v);
+            }
+        } else {
+            h.write_bool(false);
+        }
+    }
+    count.hash(h);
+}
+
 fn hash_onion_skins(
     h: &mut Fnv1a64,
     onion_frames: &[OnionSkinFrame],
@@ -856,6 +892,7 @@ impl LayerStackCacheTracker {
             doc.color_mode,
         );
         hash_onion_skins(&mut hb, &display.onion_skin_frames, doc);
+        hash_doc_layer_quads(&mut hb, doc);
         partition.below_units.len().hash(&mut hb);
         for unit in &partition.below_units {
             hash_compositing_unit(&mut hb, unit, &doc.layers, &display.cel_visibility_overrides);
@@ -878,6 +915,7 @@ impl LayerStackCacheTracker {
             );
             (partition.above_strategy as u8).hash(&mut ha);
             (partition.above_cache_blend_mode as u8).hash(&mut ha);
+            hash_doc_layer_quads(&mut ha, doc);
             partition.above_cached_units.len().hash(&mut ha);
             for unit in &partition.above_cached_units {
                 hash_compositing_unit(&mut ha, unit, &doc.layers, &display.cel_visibility_overrides);

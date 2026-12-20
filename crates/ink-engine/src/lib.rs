@@ -86,7 +86,8 @@ pub use compositor::{
 pub use document::{
     BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, ComicFrame, Document,
     DocumentId, DocumentManager, DocumentMetaSnapshot, ExpressionColor, LayerColorLabel, LayerId,
-    LayerNode, LayerNodeMeta, LayerPropsPatch, LayerType, ToneDensityType, ToneDotShape,
+    LayerNode, LayerNodeMeta, LayerPropsPatch, LayerQuadBuffer, LayerQuadSlot, LayerQuads,
+    LayerType, ToneDensityType, ToneDotShape,
 };
 pub use engine::{EngineConfig, EngineCore, EngineHandle, EnginePerfSnapshot, EnginePerfStages};
 pub use history::{

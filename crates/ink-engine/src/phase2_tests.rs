@@ -1263,3 +1263,136 @@ fn test_pdf_linked_layer_ingests_transient_render_tiles() {
         "PdfLinked must keep has_tiles() == false so tiles stay transient"
     );
 }
+
+#[test]
+fn test_pdf_linked_layer_quad_slots_transient_and_not_serialized() {
+    use crate::document::LayerQuadSlot;
+    use crate::io::ink_format::{
+        parse_zip_directory, serialize_ink_document, serialize_noteink_document, NoteinkPage,
+        NoteinkSource,
+    };
+
+    let mut doc = Document::new_blank(
+        "doc-pdf-quad",
+        "PDF Quad Test",
+        CanvasDimensions {
+            width: 256,
+            height: 256,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        50,
+    );
+    let mut pdf_meta = LayerNodeMeta::new_raster("pdf-quad-layer", "PDF Page 1");
+    pdf_meta.layer_type = LayerType::PdfLinked;
+    pdf_meta.pdf_linked = Some(PdfLinkedMeta {
+        source_id: "src-quad".to_string(),
+        page_index: 0,
+        crop_rect: None,
+        transform: None,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        render_bg: Some("opaque".to_string()),
+    });
+    // Put PdfLinked BELOW the default raster layer (index 1, right above bg or bottommost).
+    doc.add_layer(pdf_meta, Some(1), false, false);
+
+    // 1. Set base quad (2x2 solid red) covering full doc [0, 0, 256, 256].
+    let base_rgba = vec![
+        255, 0, 0, 255, 255, 0, 0, 255,
+        255, 0, 0, 255, 255, 0, 0, 255,
+    ];
+    let v_base = doc
+        .set_layer_quad("pdf-quad-layer", LayerQuadSlot::Base, [0.0, 0.0, 256.0, 256.0], 2, 2, base_rgba)
+        .expect("set base quad failed");
+    assert!(v_base > 0);
+    assert!(doc.layer("pdf-quad-layer").unwrap().grid.tiles.is_empty());
+    assert!(!LayerType::PdfLinked.has_tiles());
+
+    // 2. Set LOD quad (2x2 solid blue) covering sub-rect [64, 64, 64, 64].
+    let lod_rgba = vec![
+        0, 0, 255, 255, 0, 0, 255, 255,
+        0, 0, 255, 255, 0, 0, 255, 255,
+    ];
+    let v_lod = doc
+        .set_layer_quad("pdf-quad-layer", LayerQuadSlot::Lod, [64.0, 64.0, 64.0, 64.0], 2, 2, lod_rgba)
+        .expect("set lod quad failed");
+    assert!(v_lod > v_base);
+
+    // Sampling prefers LOD inside sub-rect and falls back to base outside.
+    let q = doc.layer_quad("pdf-quad-layer").expect("quad missing");
+    assert_eq!(q.sample_doc_rgba8(10.0, 10.0), Some([255, 0, 0, 255]));
+    assert_eq!(q.sample_doc_rgba8(96.0, 96.0), Some([0, 0, 255, 255]));
+
+    // CPU composite fallback renders base + LOD in layer z-order.
+    let comp = crate::io::compositor_cpu::composite_document_full_rgba(&doc, None)
+        .expect("cpu composite failed");
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 256 + x) * 4;
+        [comp[i], comp[i + 1], comp[i + 2], comp[i + 3]]
+    };
+    assert_eq!(px(10, 10), [255, 0, 0, 255]);
+    assert_eq!(px(96, 96), [0, 0, 255, 255]);
+
+    // 3. Serialization (.ink and .noteink) must NEVER persist quad bytes or tiles for PdfLinked.
+    let ink = serialize_ink_document(&doc, 1, None).expect("serialize_ink failed");
+    let ink_entries = parse_zip_directory(&ink.bytes).unwrap();
+    let ink_names: Vec<&str> = ink_entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(
+        !ink_names
+            .iter()
+            .any(|n| n.starts_with("tiles/") && n.contains("pdf-quad-layer") || n.contains("quad-slot")),
+        ".ink archive must never store transient quad buffers, found entries: {ink_names:?}"
+    );
+    let pages = [NoteinkPage {
+        id: "p1".to_string(),
+        template: None,
+        document: &doc,
+    }];
+    let pdf_bytes = b"%PDF-1.4\n%%EOF".to_vec();
+    let sources = [NoteinkSource {
+        id: "src-quad".to_string(),
+        kind: "pdf",
+        sha256: None,
+        page_count: Some(1),
+        title: None,
+        embed_mode: None,
+        bytes: Some(pdf_bytes.as_slice()),
+    }];
+    let noteink = serialize_noteink_document(&pages, &sources, "Quad NB", true, 1, None)
+        .expect("serialize_noteink failed");
+    let noteink_entries = parse_zip_directory(&noteink.bytes).unwrap();
+    let noteink_names: Vec<&str> = noteink_entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(
+        !noteink_names.iter().any(|n| n.contains("pdf-quad-layer")),
+        ".noteink archive must never store transient quad buffers or tiles, found entries: {noteink_names:?}"
+    );
+    // Also assert neither manifest JSON nor any non-preview entry contains the raw quad payload.
+    assert!(
+        !ink_names.iter().any(|n| n.contains("pdf-quad-layer")),
+        "expected no pdf-quad-layer entries in .ink, got: {ink_names:?}"
+    );
+
+    // 4. Clear LOD only -> base remains; clear all -> entry removed.
+    doc.clear_layer_quad("pdf-quad-layer", Some(LayerQuadSlot::Lod))
+        .expect("clear lod failed");
+    let q = doc.layer_quad("pdf-quad-layer").expect("base should survive lod clear");
+    assert!(q.base.is_some());
+    assert!(q.lod.is_none());
+    assert_eq!(q.sample_doc_rgba8(96.0, 96.0), Some([255, 0, 0, 255]));
+
+    doc.clear_layer_quad("pdf-quad-layer", None)
+        .expect("clear all quads failed");
+    assert!(doc.layer_quad("pdf-quad-layer").is_none());
+
+    // 5. Validation errors: bad slot, bad dims, bad buffer length.
+    assert!(LayerQuadSlot::parse("invalid").is_err());
+    assert!(doc
+        .set_layer_quad("pdf-quad-layer", LayerQuadSlot::Base, [0.0, 0.0, 10.0, 10.0], 2, 2, vec![0; 4])
+        .is_err());
+    assert!(doc
+        .set_layer_quad("missing", LayerQuadSlot::Base, [0.0, 0.0, 10.0, 10.0], 1, 1, vec![0; 4])
+        .is_err());
+}

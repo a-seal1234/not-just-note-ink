@@ -424,8 +424,11 @@ impl CpuViewportRenderer {
                 });
                 continue;
             }
-            // An empty layer still contributes while a collaborator's live stroke is on it.
+            // An empty layer still contributes while a collaborator's live stroke is on it,
+            // or when it holds decoupled `PdfLinked` quad textures.
+            let has_quad = doc.layer_quad(&meta.id).is_some_and(|q| !q.is_empty());
             let empty = layer.grid.tiles.is_empty()
+                && !has_quad
                 && !drafts.is_some_and(|d| d.layer_has_drafts(&meta.id));
             if !visible || opacity <= 0.001 || empty {
                 if !clipped {
@@ -499,6 +502,20 @@ impl CpuViewportRenderer {
                 h.u64(u32::from_le_bytes(p) as u64);
                 h.u64(u32::from_le_bytes(s) as u64);
             }
+            if let Some(q) = doc.layer_quad(&layer.meta.id) {
+                if let Some(b) = &q.base {
+                    h.u64(b.version);
+                    for v in b.doc_rect {
+                        h.u64(v.to_bits() as u64);
+                    }
+                }
+                if let Some(lod) = &q.lod {
+                    h.u64(lod.version);
+                    for v in lod.doc_rect {
+                        h.u64(v.to_bits() as u64);
+                    }
+                }
+            }
             if e.adjustment.is_some() {
                 if let Some(ref v) = layer.meta.adjustment_data {
                     h.bytes(v.to_string().as_bytes());
@@ -570,6 +587,9 @@ impl CpuViewportRenderer {
                 for tx in vis.tx0..vis.tx0 + vis.cols {
                     for e in &stack {
                         let layer = &doc.layers[e.doc_layer_index];
+                        if layer.meta.layer_type == LayerType::PdfLinked {
+                            continue;
+                        }
                         if e.adjustment.is_none() {
                             let k = LodKey {
                                 layer: e.key,
@@ -1122,7 +1142,32 @@ fn build_flat_tile(
         }
 
         // Source pixels (straight RGBA8).
-        let src: Option<&[u8]> = if lod == 0 {
+        let src: Option<&[u8]> = if layer.meta.layer_type == LayerType::PdfLinked {
+            if let Some(quads) = doc.layer_quad(&layer.meta.id) {
+                let scale = 1u32 << lod;
+                let base_x = (tx * TILE_SIZE as i32) * scale as i32;
+                let base_y = (ty * TILE_SIZE as i32) * scale as i32;
+                tmp.clear();
+                tmp.resize(BYTES_32BIT, 0);
+                let mut any = false;
+                for py in 0..TILE_SIZE {
+                    let dy = (base_y as f32) + (py as f32 + 0.5) * (scale as f32);
+                    for px in 0..TILE_SIZE {
+                        let dx = (base_x as f32) + (px as f32 + 0.5) * (scale as f32);
+                        if let Some(rgba) = quads.sample_doc_rgba8(dx, dy) {
+                            let i = ((py * TILE_SIZE + px) * 4) as usize;
+                            tmp[i..i + 4].copy_from_slice(&rgba);
+                            if rgba[3] != 0 {
+                                any = true;
+                            }
+                        }
+                    }
+                }
+                any.then_some(&tmp[..])
+            } else {
+                None
+            }
+        } else if lod == 0 {
             match layer.grid.tiles.get(&coord) {
                 Some(t) => {
                     let thresh = layer.meta.mono_threshold.unwrap_or(128);

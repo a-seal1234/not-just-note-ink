@@ -428,15 +428,15 @@ impl<W: Write> StreamingZipWriter<W> {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedZipEntryRef<'a> {
-    name: String,
+pub(crate) struct ParsedZipEntryRef<'a> {
+    pub(crate) name: String,
     compression_method: u16,
     crc32: u32,
     uncompressed_len: usize,
     compressed_slice: &'a [u8],
 }
 
-fn parse_zip_directory(bytes: &[u8]) -> Result<Vec<ParsedZipEntryRef<'_>>, String> {
+pub(crate) fn parse_zip_directory(bytes: &[u8]) -> Result<Vec<ParsedZipEntryRef<'_>>, String> {
     if bytes.len() < 22 {
         return Err("Invalid .ink ZIP archive: file too short".to_string());
     }
