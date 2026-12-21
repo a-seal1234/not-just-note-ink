@@ -21,16 +21,14 @@ import {
 } from '../types/editor';
 import {
   appendNotebookPage,
-  buildNotebookExportLayersByPage,
   createNotebookFromInkDocument,
   createPdfLinkedLayer,
   sanitizePdfLinkedMeta,
   selectNotebookPage,
 } from '../utils/notebookModel';
-import {
-  createOpfsPdfSourceProvider,
-  exportNotebookHybridPdf,
-} from '../services/hybridPdfExport';
+// INK-NB-VEC — the hybrid export service + pdf-lib load lazily through the
+// runner (dynamic import), never as a static main-bundle import (Invariant 1).
+import { runNotebookHybridPdfExport } from '../utils/notebookHybridExportRunner';
 import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
 import type { CloneSourceIndicator } from '../hooks/drawing/useRetouchTool';
 import type { QuickShapePreviewState } from '../utils/quickShapeEngine';
@@ -106,6 +104,7 @@ import { StatusBar } from './StatusBar';
 import { DockWorkspace } from './DockWorkspace';
 import { NotebookPageNav, NotebookSourceBadge } from './NotebookPageNav';
 import { NoteinkUpgradePrompt } from './NoteinkUpgradePrompt';
+import { ExportProgressDialog } from './ExportProgressDialog';
 import { WorkspaceCommandHandlers } from './CommandBar';
 import type { CollabRoomOverlayProps } from './CollabRoomOverlay';
 import { ToolOptionsBar } from './ToolOptionsBar';
@@ -1205,6 +1204,14 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     const canExportHybridPdf =
       hasOpenDocument && (activeNotebook != null || hasPdfLinkedLayers(layers));
 
+    // INK-NB-VEC — export progress + cancel. `exportProgress` drives the
+    // ExportProgressDialog; `exportAbortRef` holds the per-export
+    // AbortController so Cancel aborts cleanly between pages (no partial file).
+    const [exportProgress, setExportProgress] = useState<{ done: number; total: number } | null>(
+      null
+    );
+    const exportAbortRef = useRef<AbortController | null>(null);
+
     const handleExportHybridPdf = useCallback(async () => {
       const doc = activeDocument;
       const notebook = doc?.notebook ?? null;
@@ -1212,19 +1219,22 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         showToast(t('Hybrid PDF export requires a notebook document'));
         return;
       }
+      const controller = new AbortController();
+      exportAbortRef.current = controller;
+      setExportProgress({ done: 0, total: notebook.pages.length });
       try {
-        // OPFS-backed provider: real bytes from sources/pdf/<sourceId>.pdf
-        // (degraded-read fallback preserved by readPdfSourceBytes).
-        const sourceProvider = createOpfsPdfSourceProvider((sourceId) =>
-          webDocumentStorage.readPdfSourceBytes(doc.id, sourceId)
-        );
-        // TASK-214 (task 3): every page gets its own PdfLinked background
-        // reference (pageIndex = page index) so the export embeds the correct
-        // original PDF page per notebook page. The live layer state belongs
-        // to the active page and is reused for it when possible.
-        const layersByPage = buildNotebookExportLayersByPage(notebook, layers);
-        const result = await exportNotebookHybridPdf(notebook, layersByPage, {
-          sourceProvider,
+        // INK-NB-VEC — the runner loads hybridPdfExport + pdf-lib lazily
+        // (Invariant 1), wires BOTH deps (computePageStrokeOverlay +
+        // capturePageInkRaster) and the options (inkOcg / abortSignal /
+        // onProgress). Single-page Canvas mode never reaches here.
+        const result = await runNotebookHybridPdfExport({
+          docId: doc.id,
+          notebook,
+          layers,
+          readSourceBytes: (sourceId) => webDocumentStorage.readPdfSourceBytes(doc.id, sourceId),
+          readPageInk: (id, pageId) => webDocumentStorage.readPageInk(id, pageId),
+          signal: controller.signal,
+          onProgress: (done, total) => setExportProgress({ done, total }),
         });
         // Browser file download.
         const blob = new Blob([result.bytes as BlobPart], {
@@ -1241,14 +1251,34 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         showToast(
           t('Hybrid PDF exported ({pages} pages)', { pages: result.pageCount })
         );
+        if (result.rasterLimitations.length > 0) {
+          showToast(
+            t('Raster ink on {count} page(s) could not be captured on web and was skipped.', {
+              count: result.rasterLimitations.length,
+            })
+          );
+        }
       } catch (err) {
-        showToast(
-          t('Hybrid PDF export failed: {reason}', {
-            reason: err instanceof Error ? err.message : String(err),
-          })
-        );
+        if (err instanceof Error && err.name === 'HybridPdfExportAbortError') {
+          // Clean cancel: the service threw between pages, before writing any
+          // partial file — nothing was saved.
+          showToast(t('Hybrid PDF export cancelled'));
+        } else {
+          showToast(
+            t('Hybrid PDF export failed: {reason}', {
+              reason: err instanceof Error ? err.message : String(err),
+            })
+          );
+        }
+      } finally {
+        exportAbortRef.current = null;
+        setExportProgress(null);
       }
     }, [activeDocument, layers, showToast, t]);
+
+    const handleExportProgressCancel = useCallback(() => {
+      exportAbortRef.current?.abort();
+    }, []);
 
     // Global touch gesture controller for palettes (2-finger palette tap, 3-finger navigator tap,
     // Limit Touch Operation on palettes, and touch-triggered Clear Layer).
@@ -1893,6 +1923,14 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
           documentName={activeDocument?.name}
           onAccept={handleNoteinkUpgradeAccept}
           onDismiss={handleNoteinkUpgradeDismiss}
+        />
+
+        {/* INK-NB-VEC — Hybrid PDF export progress & cancel. */}
+        <ExportProgressDialog
+          open={exportProgress != null}
+          done={exportProgress?.done ?? 0}
+          total={exportProgress?.total ?? 0}
+          onCancel={handleExportProgressCancel}
         />
 
         {children}

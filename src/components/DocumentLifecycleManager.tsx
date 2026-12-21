@@ -25,7 +25,10 @@ import {
 import { detectNoteinkFile } from '../utils/noteinkFileFormat';
 // TASK-214 — Page-1 thumbnail capture (OPFS `thumbnail.png` for Recent Projects).
 import { captureSaveThumbnail, ensurePageOneThumbnail } from '../utils/webThumbnail';
-import { ingestPdfFile, type PdfIngestSourceMeta } from '../services/pdfIngest';
+// Type-only import: pdfIngest (and its static pdf-lib dependency) must stay
+// OUT of the main bundle (Invariant 1) — the runtime module is loaded via a
+// dynamic import at the single PDF-ingest call site below.
+import type { PdfIngestSourceMeta } from '../services/pdfIngest';
 import { getPdfRendererClient } from '../services/pdf';
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
 import { openFile } from '../utils/imageLoader';
@@ -633,6 +636,9 @@ export function useDocumentLifecycle({
               )
             : Promise.resolve(null);
         try {
+          // Dynamic import keeps pdfIngest (+ its pdf-lib dependency) out of
+          // the main bundle (Invariant 1); the chunk loads on first PDF import.
+          const { ingestPdfFile } = await import('../services/pdfIngest');
           const [ingested, inlineBytes] = await Promise.all([
             ingestPdfFile({
               docId: newDocId,
