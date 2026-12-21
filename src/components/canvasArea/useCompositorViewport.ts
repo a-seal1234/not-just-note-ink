@@ -350,14 +350,82 @@ export function useCompositorViewport({
   }, [navigation, artboardRef, cursorRingRef, cursorConfigRef, lastPointerPosRef]);
 
   useEffect(() => {
-    if (viewportRef.current) {
-      onViewportReady?.(viewportRef.current);
-      const raf = requestAnimationFrame(() => {
-        if (viewportRef.current) {
-          onViewportReady?.(viewportRef.current);
-        }
-      });
-      return () => cancelAnimationFrame(raf);
-    }
+    return scheduleViewportReadyNotifications(viewportRef, onViewportReady);
   }, [onViewportReady, viewportRef]);
+}
+
+/**
+ * Notify `onViewportReady` until the viewport reports a real (non-zero) size.
+ *
+ * Legacy contract: fire immediately on mount and once more on the next
+ * animation frame. Consumers (e.g. the adaptive camera fit in
+ * DocumentLifecycleManager.handleViewportReady) early-return while the
+ * viewport is still 0×0 — which is exactly what happens when the workspace
+ * mounts during a home→workspace transition — so a fire-once effect could
+ * silently drop the one-shot adaptive fit ("blank document renders
+ * completely white": the default camera zoom 1.0 / pan {0,0} is never
+ * replaced by a fitted view). This helper RE-ARMS until the viewport has a
+ * real size: a ResizeObserver on the element plus a bounded rAF backstop
+ * (covers a not-yet-attached ref and environments without ResizeObserver).
+ *
+ * Consumers are expected to be idempotent (the adaptive-fit consumer gates
+ * on its own needsAdaptiveFit flag). Returns a cleanup function; `maxTicks`
+ * bounds the rAF backstop so a permanently-0×0 viewport cannot spin forever.
+ */
+export function scheduleViewportReadyNotifications<T extends HTMLElement>(
+  viewportRef: { current: T | null },
+  onViewportReady: ((viewport: T) => void) | undefined,
+  maxTicks: number = 600
+): () => void {
+  let disposed = false;
+  let raf = 0;
+  let ro: ResizeObserver | null = null;
+
+  const notify = (): boolean => {
+    const vp = viewportRef.current;
+    if (!vp) return false;
+    onViewportReady?.(vp);
+    return vp.clientWidth > 0 && vp.clientHeight > 0;
+  };
+
+  const cleanup = () => {
+    disposed = true;
+    cancelAnimationFrame(raf);
+    if (ro) {
+      ro.disconnect();
+      ro = null;
+    }
+  };
+
+  const startReArm = () => {
+    if (disposed) return;
+    const vp = viewportRef.current;
+    if (vp && typeof ResizeObserver !== 'undefined' && !ro) {
+      ro = new ResizeObserver(() => {
+        if (disposed) return;
+        if (notify()) cleanup();
+      });
+      ro.observe(vp);
+    }
+    // rAF backstop: bounded so a permanently-0×0 viewport can't spin forever.
+    let ticks = 0;
+    const tick = () => {
+      if (disposed) return;
+      if (notify()) {
+        cleanup();
+        return;
+      }
+      if (++ticks < maxTicks) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+  };
+
+  // Legacy behavior first: immediate fire + one next-frame fire.
+  const readyNow = notify();
+  raf = requestAnimationFrame(() => {
+    if (disposed) return;
+    if (!notify() && !readyNow) startReArm();
+  });
+
+  return cleanup;
 }

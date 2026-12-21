@@ -429,7 +429,8 @@ export interface UseDocumentLifecycleParams {
     mode: CanvasColorMode,
     defaultFreq: number,
     docId: string,
-    canvasTexture?: CanvasTextureSettings | null
+    canvasTexture?: CanvasTextureSettings | null,
+    workingLayerType?: 'raster' | 'vector'
   ) => { layers: LayerItem[]; activeLayerId: string };
   setDefaultToneFrequency: (freq: number) => void;
   clearDocument: () => void;
@@ -701,7 +702,10 @@ export function useDocumentLifecycle({
         safeColorMode,
         defaultFreq,
         newDocId,
-        safeCanvasTexture
+        safeCanvasTexture,
+        // Notebook pages default to a Vector working layer; single-page
+        // canvases stay raster (see resetToNewCanvas).
+        options?.mode === 'notebook' ? 'vector' : 'raster'
       );
 
       let finalLayers: LayerItem[] = Array.isArray(initialLayers) ? initialLayers : [];
@@ -3208,7 +3212,8 @@ export interface DocumentLifecycleManagerProps {
     mode: CanvasColorMode,
     defaultFreq: number,
     docId: string,
-    canvasTexture?: CanvasTextureSettings | null
+    canvasTexture?: CanvasTextureSettings | null,
+    workingLayerType?: 'raster' | 'vector'
   ) => { layers: LayerItem[]; activeLayerId: string };
   onSelectDocument: (id: string) => void;
   onOpenFilePaths?: (paths: readonly string[]) => Promise<void>;
@@ -3296,7 +3301,10 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
             activeTab.colorMode,
             activeTab.defaultFrequency || 60,
             activeTab.id,
-            activeTab.canvasTexture ?? null
+            activeTab.canvasTexture ?? null,
+            // Keep the hydration seed consistent with the create-time default:
+            // notebook docs get the Vector working layer, canvases stay raster.
+            activeTab.notebook ? 'vector' : 'raster'
           );
           documentStoreActions.setDocuments((prev) =>
             prev.map((d) =>

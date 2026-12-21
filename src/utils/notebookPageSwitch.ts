@@ -104,7 +104,14 @@ export interface NotebookPageSwitchResult {
   error?: string;
 }
 
-/** Blank-page layer pair matching the resetToNewCanvas convention. */
+/**
+ * Blank-page layer pair matching the resetToNewCanvas convention — except
+ * the working layer defaults to VECTOR for notebook pages (resolution-
+ * independent strokes + vector eraser), mirroring the notebook branch of
+ * resetToNewCanvas. The Background layer stays raster/locked in both.
+ * Existing saved pages are unaffected: they restore from their ink snapshot
+ * with the layer types they were saved with (backward compatible).
+ */
 function buildBlankPageLayers(
   docId: string,
   colorMode: CanvasColorMode,
@@ -116,8 +123,8 @@ function buildBlankPageLayers(
   return [
     {
       id: topId,
-      name: 'Layer 1',
-      type: 'raster',
+      name: 'Vector Layer',
+      type: 'vector',
       visible: true,
       opacity: 1,
       blendMode: 'normal',

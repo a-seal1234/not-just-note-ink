@@ -485,6 +485,44 @@ export function useNotebookContinuousScroll(
     recenterCameraOnActive(false);
   }, [enabled, isCrossLayout, activeRect, recenterCameraOnActive]);
 
+  // Create-time centering (ALL arrangements, incl. linear): a freshly
+  // created/opened notebook must not inherit the single-canvas camera
+  // (zoom 1.0 / pan {0,0} default, or a window-estimate fit taken while the
+  // viewport was still 0×0 during the home→workspace transition — the
+  // "blank Notebook renders completely white" bug). Fit the active page's
+  // world rect once the viewport reports a real size. Cross layout keeps
+  // its always-center effect above; page switches within a doc keep the
+  // user's camera (linear is free-pan). Once per docId.
+  const createCenteredDocRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!enabled || !docId) {
+      createCenteredDocRef.current = null;
+      return;
+    }
+    if (createCenteredDocRef.current === docId) return;
+    if (!worldLayout || !activeRect) return; // wait for the layout to resolve
+    let disposed = false;
+    let raf = 0;
+    let ticks = 0;
+    const attempt = () => {
+      if (disposed) return;
+      const vp = getViewportSize();
+      if (vp.width > 0 && vp.height > 0) {
+        recenterCameraOnActive(true);
+        createCenteredDocRef.current = docId;
+        return;
+      }
+      // Viewport still 0×0 (element not laid out yet) — retry, bounded.
+      if (++ticks < 600) raf = requestAnimationFrame(attempt);
+      else createCenteredDocRef.current = docId; // give up; don't spin forever
+    };
+    raf = requestAnimationFrame(attempt);
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [enabled, docId, worldLayout, activeRect, getViewportSize, recenterCameraOnActive]);
+
   // Auto Re-center on Layout Switch: whenever the arrangement / center size /
   // direction changes, re-center on the active page and enforce the new
   // minZoom floor. Compared against the previous param values (StrictMode-

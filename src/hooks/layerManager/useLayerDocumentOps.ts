@@ -273,7 +273,8 @@ export function useLayerDocumentOps(
       _mode: CanvasColorMode = 'color',
       defaultToneFrequency: number = 60,
       targetDocumentId?: string,
-      canvasTexture?: CanvasTextureSettings | null
+      canvasTexture?: CanvasTextureSettings | null,
+      workingLayerType: 'raster' | 'vector' = 'raster'
     ) => {
       defaultToneFrequencyRef.current = Math.max(
         20,
@@ -326,8 +327,11 @@ export function useLayerDocumentOps(
       const initialLayers: LayerItem[] = [
         {
           id: topId,
-          name: 'Layer 1',
-          type: 'raster',
+          // Notebook pages default to a Vector working layer (resolution-
+          // independent strokes + vector eraser); single-page canvases keep
+          // the raster default. The Background layer stays raster in both.
+          name: workingLayerType === 'vector' ? 'Vector Layer' : 'Layer 1',
+          type: workingLayerType,
           visible: true,
           opacity: 1,
           blendMode: 'normal',
