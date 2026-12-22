@@ -18,12 +18,23 @@ import {
   fromNativeLayerNodeMeta,
   importNativeImageLayer,
   ingestNativeDirtyRect,
+  isTauriDesktopRuntime,
+  nativeRasterizeVectorLayer,
   nativeSelectionCopy,
   nativeSelectionFillColor,
   nativeSelectionPaste,
   requestNativeThumbnails,
 } from '../../utils/nativeEngineBridge';
+import { toNativeVectorStrokes } from '../drawing/useVectorDrawing';
+import { syncImportedStrokesToGrid } from '../../utils/vectorLayerRenderer';
 import { createLayerTreeSnapshotDelta } from './layerTreeOps';
+import {
+  isSvgFile,
+  parseSvgToVectorStrokes,
+  mapSvgStrokesToCanvas,
+  mappedStrokeToVectorStroke,
+} from '../../utils/svgVectorImport';
+import { multiplayerService } from '../../services/multiplayerService';
 import { LayerManagerContext } from './types';
 import { t } from '../../i18n';
 
@@ -35,6 +46,8 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     layersRef,
     setActiveLayerId,
     activeLayerIdRef,
+    dimensionsRef,
+    recordLayerHistory,
   } = ctx;
 
   const layerClipboardRef = useRef<{
@@ -481,6 +494,113 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     [importImageBytesAsLayer]
   );
 
+  // SVG import → Vector layer: parse the SVG geometry into vector strokes
+  // (editable ink, vector eraser, hybrid-PDF vector outlines) instead of
+  // rasterizing it like a bitmap image. Returns null when the file carries
+  // no importable geometry (caller shows the toast).
+  const importSvgFileAsVectorLayer = useCallback(
+    async (
+      file: File,
+      insertTarget?: LayerInsertTarget
+    ): Promise<{ id: string; name: string } | null> => {
+      if (!isSvgFile(file)) return null;
+      let text: string;
+      try {
+        text = await file.text();
+      } catch {
+        return null;
+      }
+      const parsed = parseSvgToVectorStrokes(text);
+      if (parsed.strokes.length === 0) return null;
+      const dims = dimensionsRef.current;
+      const mapping = mapSvgStrokesToCanvas(parsed, { width: dims.width, height: dims.height });
+      if (mapping.strokes.length === 0) return null;
+
+      const baseName = file.name.replace(/\.svg$/i, '');
+      const layerName = sanitizeImportedLayerName(baseName) || t('SVG Import');
+      const newId = `vector-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      const vectorStrokes = mapping.strokes.map((s, i) => mappedStrokeToVectorStroke(s, newId, i));
+      const docId = activeSessionIdRef.current;
+
+      // Native-first: register the vector layer (with its strokes) in the
+      // engine so it renders like any other vector layer.
+      if (docId) {
+        const layerItem: LayerItem = {
+          id: newId,
+          name: layerName,
+          type: 'vector',
+          visible: true,
+          opacity: 1,
+          blendMode: 'normal',
+          locked: false,
+          collapsed: false,
+          parentId: null,
+          thumbnailUrl: '',
+          vectorStrokes,
+        };
+        const snap = await addNativeLayer(docId, layerItem, undefined, true).catch(() => null);
+        if (snap) {
+          const hydrated = snap.layers.map(fromNativeLayerNodeMeta);
+          layersRef.current = hydrated;
+          setLayers(hydrated);
+          setActiveLayerId(newId);
+          // Bake the imported strokes into layer pixels so the artwork is
+          // visible: desktop re-rasterizes via the engine's vector rasterizer
+          // (same path as collab vector layers); web has no wasm rasterizer
+          // command, so bake through a bounded chunked canvas instead.
+          if (isTauriDesktopRuntime()) {
+            await nativeRasterizeVectorLayer(
+              newId,
+              toNativeVectorStrokes(vectorStrokes),
+              false,
+              docId
+            ).catch(() => {});
+          } else {
+            await syncImportedStrokesToGrid(newId, vectorStrokes, dims, docId, false).catch(() => {});
+          }
+          void requestNativeThumbnails(docId, [newId]);
+          return { id: newId, name: layerName };
+        }
+      }
+
+      // JS fallback (no active native document / engine not ready yet).
+      const beforeLayers = layersRef.current;
+      const beforeActiveLayerId = activeLayerIdRef.current;
+      insertNewLayerItem(
+        newId,
+        layerName,
+        'normal',
+        1,
+        '',
+        { type: 'vector', vectorStrokes },
+        insertTarget
+      );
+      setActiveLayerId(newId);
+      const layerTreeDelta = createLayerTreeSnapshotDelta(
+        beforeLayers,
+        layersRef.current,
+        beforeActiveLayerId,
+        newId
+      );
+      recordLayerHistory(t('Import SVG'), newId, layerTreeDelta);
+      if (multiplayerService.isConnected()) {
+        multiplayerService.sendLayerUpdate(newId, { vectorStrokes });
+      }
+      return { id: newId, name: layerName };
+    },
+    [
+      activeLayerIdRef,
+      activeSessionIdRef,
+      dimensionsRef,
+      insertNewLayerItem,
+      layersRef,
+      recordLayerHistory,
+      setActiveLayerId,
+      setLayers,
+      t,
+    ]
+  );
+
   const pasteLayerFromFile = useCallback(
     async (file: File, insertTarget?: LayerInsertTarget): Promise<string> => {
       const { name } = await importImageFileAsLayer(file, insertTarget);
@@ -497,6 +617,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     markSelectionCopied,
     pasteLayer,
     importImageFileAsLayer,
+    importSvgFileAsVectorLayer,
     pasteLayerFromFile,
   };
 }

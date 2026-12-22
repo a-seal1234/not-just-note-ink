@@ -16,6 +16,7 @@ import {
   stepBrushSizePreset,
 } from '../utils/brushPresetManager';
 import { importBrushFile, isSupportedBrushFileName } from '../utils/inkbBrushFormat';
+import { filterDroppedImageFiles } from '../utils/fileDropImport';
 import { TonalCorrectionType } from '../utils/toolConfigs';
 import { toggleCanvasGrid } from '../utils/canvasGrid';
 import {
@@ -1069,6 +1070,12 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
             } finally {
               uiStoreActions.setLoading(false, '');
             }
+            return;
+          }
+          // With a document open, image/SVG drops are layer imports handled by
+          // useExternalFileDrop — skip the document opener so the file is not
+          // also (mis)processed as a document to open, which fails for images.
+          if (p.hasOpenDocument && filterDroppedImageFiles([file]).accepted.length > 0) {
             return;
           }
           p.handleProcessFile(file);

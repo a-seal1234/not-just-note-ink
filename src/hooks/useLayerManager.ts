@@ -415,6 +415,7 @@ export function useLayerManager({
     pasteLayerFromCanvas: clipboard.pasteLayerFromCanvas,
     fillScreentoneSelection: clipboard.fillScreentoneSelection,
     importImageFileAsLayer: clipboard.importImageFileAsLayer,
+    importSvgFileAsVectorLayer: clipboard.importSvgFileAsVectorLayer,
     pasteLayerFromFile: clipboard.pasteLayerFromFile,
     resizeCanvas: resize.resizeCanvas,
     toggleVisibility: propertiesAndMasks.toggleVisibility,

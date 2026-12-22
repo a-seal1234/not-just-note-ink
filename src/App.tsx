@@ -2614,6 +2614,7 @@ export function App() {
     enabled: hasOpenDocument && appView === 'workspace',
     is3DModeActive: is3DLayerOpen,
     importImageFileAsLayer: layerMgr.importImageFileAsLayer,
+    importSvgFileAsVectorLayer: layerMgr.importSvgFileAsVectorLayer,
     import3DModelFile: handleImportDropped3DModelFile,
     onImageImported: selectionTools.handleStartTransformLayer,
     onMarkDirty: handleMarkActiveDocumentDirty,
