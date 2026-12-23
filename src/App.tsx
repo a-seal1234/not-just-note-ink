@@ -1403,11 +1403,15 @@ export function App() {
 
   // Auto-Action Recording Wrappers for common layer/filter commands
   const handleRecordedAddLayer = useCallback(
-    (type: 'raster' | 'folder' = 'raster') => {
+    (type: 'raster' | 'folder' | 'vector' = 'raster') => {
       collab.handleAddLayer(type);
       autoActionStoreActions.recordStep(
         type === 'folder' ? 'create-folder' : 'create-layer',
-        type === 'folder' ? t('Create Folder') : t('Create Layer')
+        type === 'folder'
+          ? t('Create Folder')
+          : type === 'vector'
+            ? t('Create Vector Layer')
+            : t('Create Layer')
       );
     },
     [collab.handleAddLayer]

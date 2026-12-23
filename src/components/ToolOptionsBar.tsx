@@ -39,6 +39,7 @@ import {
   GradientBlendMode,
   GradientRepeatMode,
   GradientType,
+  LayerItem,
   LiquifyMode,
   LiquifyTarget,
   LIQUIFY_TARGET_OPTIONS,
@@ -48,6 +49,8 @@ import {
   ShapeDrawMode,
   ShapeKind,
   ToolType,
+  VectorCapStyle,
+  VectorJoinStyle,
   isBrushLikeTool,
   isPaintTool,
 } from '../types/editor';
@@ -86,6 +89,11 @@ import { isImeComposing, useI18n } from '../i18n';
 export interface ToolOptionsBarProps {
   /** Optional override to force visibility (useful in isolated tests/previews). */
   forceVisible?: boolean;
+  /**
+   * Type of the currently active layer — lets the brush segment surface the
+   * vector-stroke controls (cap/join) only while a Vector Layer is active.
+   */
+  activeLayerType?: LayerItem['type'];
   onDeselect?: () => void;
   onTransformSelection?: () => void;
   onInvertSelection?: () => void;
@@ -237,7 +245,10 @@ const compactSelectClass =
  * Brush / Eraser / Decoration contextual controls — isolated subscription so brush scrubbing
  * only updates this row and never touches Header, DockWorkspace, or Layers.
  */
-const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) => {
+const BrushOptionsSegment: React.FC<{
+  tool: ToolType;
+  activeLayerType?: LayerItem['type'];
+}> = React.memo(({ tool, activeLayerType }) => {
   const { t, tc, td } = useI18n();
   const brushSettings = useToolStore((s) => s.brushSettings);
   const activePresetId = useToolStore((s) => s.activePresetId);
@@ -748,6 +759,54 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
           handlePatchBrushSettings({ smoothing: !brushSettings.smoothing })
         }
       />
+
+      {/* Vector Layer stroke-shape controls (cap/join). Size, pressure,
+          taper, smoothing and stabilization live in the shared controls
+          above — the vector commit consumes them directly (and stamps
+          cap/join onto each new stroke for screen + Hybrid PDF parity). */}
+      {activeLayerType === 'vector' && (
+        <>
+          <BarDivider />
+          <div
+            className="flex items-center gap-1 shrink-0"
+            data-testid="vector-brush-style-controls"
+          >
+            <span className="text-[10px] text-ui-muted shrink-0">{t('Cap')}</span>
+            <select
+              data-testid="vector-cap-style"
+              aria-label={t('Stroke end cap style')}
+              title={t('Vector stroke end cap style')}
+              className={compactSelectClass}
+              value={brushSettings.vectorCapStyle ?? 'round'}
+              onChange={(e) =>
+                handlePatchBrushSettings({
+                  vectorCapStyle: e.target.value as VectorCapStyle,
+                })
+              }
+            >
+              <option value="round">{t('Round')}</option>
+              <option value="butt">{t('Butt')}</option>
+              <option value="square">{t('Square')}</option>
+            </select>
+            <span className="text-[10px] text-ui-muted shrink-0">{t('Join')}</span>
+            <select
+              data-testid="vector-join-style"
+              aria-label={t('Stroke corner join style')}
+              title={t('Vector stroke corner join style')}
+              className={compactSelectClass}
+              value={brushSettings.vectorJoinStyle ?? 'miter'}
+              onChange={(e) =>
+                handlePatchBrushSettings({
+                  vectorJoinStyle: e.target.value as VectorJoinStyle,
+                })
+              }
+            >
+              <option value="miter">{t('Miter')}</option>
+              <option value="round">{t('Round')}</option>
+            </select>
+          </div>
+        </>
+      )}
 
       {isPaintTool(tool) && (
         <ToggleChip
@@ -2035,6 +2094,7 @@ MiscToolOptionsSegment.displayName = 'MiscToolOptionsSegment';
 
 const ToolOptionsBarInner: React.FC<Omit<ToolOptionsBarProps, 'forceVisible'>> = React.memo(
   ({
+    activeLayerType,
     onDeselect,
     onTransformSelection,
     onInvertSelection,
@@ -2049,7 +2109,7 @@ const ToolOptionsBarInner: React.FC<Omit<ToolOptionsBarProps, 'forceVisible'>> =
 
     const renderToolSegment = () => {
       if (isBrushLikeTool(tool)) {
-        return <BrushOptionsSegment tool={tool} />;
+        return <BrushOptionsSegment tool={tool} activeLayerType={activeLayerType} />;
       }
       if (tool === 'fill') {
         return <FillOptionsSegment />;

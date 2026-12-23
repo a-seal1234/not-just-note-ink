@@ -22,6 +22,12 @@ Fork-specific work on top of upstream 2.1.0, recorded from the task board
   (Phase 2B), slot-aware cross-page stroke handoff (Phase 3), quick layout switcher
 - Notebook pages default to a vector layer; Notebook presets separated from Canvas presets
 - SVG drop imports as an editable vector layer with baked pixels
+- Vector Layer UI (2026-12-23 round): "New Vector Layer" button + per-stage Vector/Raster
+  badge in the Layer panel, Vector Brush cap/join controls in the tool options bar (shown
+  on vector layers; size/pressure/taper/smoothing/stabilization live in the shared brush
+  controls), incremental web vector bake (dirty-rect re-bake — no whole-layer clear per
+  stroke) sharing one variable-width outline pipeline with the Hybrid PDF exporter, and a
+  labeled "Export PDF" button in the notebook chrome
 - Android: raw-binary IPC envelope so 3D bakes reach the engine on WebView-based builds;
   background-restore fix
 - WelcomeScreen build version + commit badge
@@ -41,10 +47,13 @@ Fork-specific work on top of upstream 2.1.0, recorded from the task board
   document opener)
 - Unsolicited clipboard permission prompts on focus (TASK-213)
 
-**Beta limitations (recorded 2026-12-23):** Vector Layer UI/Brush is not finished yet;
-PNG export on web is still blocked on the window engine; the Export PDF button does not
-appear in the UI yet — the hybrid export pipeline is wired into AppShell but the entry
-point is pending. These ride the next round (Vector UI + f64 Deep Zoom).
+**Beta limitations (updated 2026-12-23, Vector UI round):** Vector Layer core is exposed
+(creation button, type badge, cap/join controls, incremental web bake, labeled Export PDF
+button). Still open: live in-stroke preview for vector brushes on web (ink appears at
+commit), web bake for collab-hydrated strokes, and bezier-handle fidelity in the shared
+outline pipeline (handles render as a smooth polyline — same as the PDF export). PNG
+export on web is still blocked on the window engine (deferred to the Parity Audit round;
+the error message now explains what works instead). The f64 Deep Zoom round follows.
 
 ## v2.1.0
 

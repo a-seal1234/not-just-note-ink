@@ -38,6 +38,7 @@ import {
   Tag,
   X,
   Ban,
+  Spline,
 } from 'lucide-react';
 import {
   HistoryItemMeta,
@@ -170,7 +171,7 @@ export interface RightSidebarProps {
   onToggleLayerSelection?: (id: string, isShift: boolean, isCtrl: boolean) => void;
   onGroupSelectedLayers?: () => void;
   onDeleteSelectedLayers?: () => void;
-  onAddLayer: (type?: 'raster' | 'folder') => void;
+  onAddLayer: (type?: 'raster' | 'folder' | 'vector') => void;
   onOpen3DLayer?: () => void;
   onDuplicateLayer: (id: string) => void;
   onDeleteLayer: (id: string) => void;
@@ -2439,6 +2440,28 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
                         {/* Compact Metadata Badges */}
                         <div className="flex items-center gap-1 shrink-0 text-[9px] font-ui-mono tabular-nums text-ui-muted">
+                          {layer.type === 'vector' && (
+                            <span
+                              data-testid="layer-type-vector"
+                              data-layer-kind="vector"
+                              title={t('Vector Layer')}
+                              aria-label={t('Vector Layer')}
+                              className="text-ui-accent font-semibold"
+                            >
+                              V
+                            </span>
+                          )}
+                          {layer.type === 'raster' && (
+                            <span
+                              data-testid="layer-type-raster"
+                              data-layer-kind="raster"
+                              title={t('Raster Layer')}
+                              aria-label={t('Raster Layer')}
+                              className="font-semibold"
+                            >
+                              R
+                            </span>
+                          )}
                           {isBackgroundLayerId(layer.id) && onSetBackgroundColor && (
                             <button
                               type="button"
@@ -2765,6 +2788,13 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       onClick={() => onAddLayer('raster')}
                       title={t('New Layer (Ctrl+Shift+N)')}
                       icon={<Plus className="w-3.5 h-3.5" />}
+                    />
+                    <IconButton
+                      size="xs"
+                      data-testid="add-vector-layer"
+                      onClick={() => onAddLayer('vector')}
+                      title={t('New Vector Layer')}
+                      icon={<Spline className="w-3.5 h-3.5" />}
                     />
                     <IconButton
                       size="xs"

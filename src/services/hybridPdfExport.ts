@@ -62,8 +62,16 @@ import type {
   LayerItem,
   NotebookDocumentMeta,
   PdfLinkedMeta,
+  VectorCapStyle,
+  VectorJoinStyle,
 } from '../types/editor';
 import { getPdfLinkedMeta } from '../types/editor';
+import {
+  buildStrokeOutline,
+  catmullRomResample,
+  round2,
+  sanitizeStrokePoints,
+} from '../utils/vectorStrokeGeometry';
 
 /** US Letter in PDF points — default page size when none is given. */
 export const DEFAULT_PDF_PAGE_WIDTH = 612;
@@ -110,6 +118,14 @@ export interface HybridPdfStrokePath {
   opacity?: number;
   /** highlighter strokes use 'multiply' so the underlying text stays crisp. */
   blend?: 'normal' | 'multiply';
+  /**
+   * End cap style (default 'round'). Stamped from the vector brush panel at
+   * commit time; rendered by the SHARED outline geometry so screen and PDF
+   * match. Optional → legacy callers/paths keep the historical round cap.
+   */
+  capStyle?: VectorCapStyle;
+  /** Corner join style (default 'miter' = sharp offset, historical shape). */
+  joinStyle?: VectorJoinStyle;
 }
 
 /** Vector stroke overlay for one page (already computed by the engine). */
@@ -228,257 +244,6 @@ function normalizeHexColor(raw: string): { r: number; g: number; b: number } {
     g: parseInt(full.slice(2, 4), 16) / 255,
     b: parseInt(full.slice(4, 6), 16) / 255,
   };
-}
-
-// ---------------------------------------------------------------------------
-// Variable-width vector outline geometry (top-left input space → PDF space).
-// ---------------------------------------------------------------------------
-
-/** A point on the smoothed centerline in PDF space (Y already flipped). */
-interface InkCenterPoint {
-  x: number;
-  y: number;
-  /** Full stroke width at this point, in PDF points. */
-  w: number;
-}
-
-/** A point on the closed filled outline polygon (PDF space). */
-interface InkOutlinePoint {
-  x: number;
-  y: number;
-}
-
-/** Sanity cap for garbage widths (points, not inches). */
-const MAX_INK_WIDTH = 1000;
-
-/** Round to 2 decimals; keeps content streams compact and avoids "-0". */
-function round2(v: number): number {
-  const r = Math.round(v * 100) / 100;
-  return r === 0 ? 0 : r;
-}
-
-/**
- * Sanitize raw dense samples: drop non-finite points, clamp widths,
- * collapse consecutive duplicates, and flip Y (canvas top-left origin →
- * PDF bottom-left origin).
- */
-function sanitizeStrokePoints(
-  points: ReadonlyArray<HybridPdfStrokePoint>,
-  overlayHeight: number
-): InkCenterPoint[] {
-  const out: InkCenterPoint[] = [];
-  for (const p of points) {
-    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
-    const w = Number.isFinite(p.width)
-      ? Math.min(Math.max(p.width, 0), MAX_INK_WIDTH)
-      : 1;
-    const y = overlayHeight - p.y;
-    const last = out[out.length - 1];
-    if (last && Math.abs(last.x - p.x) < 1e-9 && Math.abs(last.y - y) < 1e-9) {
-      continue;
-    }
-    out.push({ x: p.x, y, w });
-  }
-  return out;
-}
-
-/**
- * Evaluate a centripetal Catmull-Rom spline segment (p1 → p2) at t ∈ [0,1].
- * The centripetal parameterization (alpha = 0.5) avoids cusps and
- * self-intersections at sharp direction changes — important because the
- * centerline is offset into an outline. Widths interpolate linearly (no
- * overshoot).
- */
-function catmullRomEval(
-  p0: InkCenterPoint,
-  p1: InkCenterPoint,
-  p2: InkCenterPoint,
-  p3: InkCenterPoint,
-  t: number
-): InkCenterPoint {
-  const alpha = 0.5;
-  const d01 = Math.pow(Math.hypot(p1.x - p0.x, p1.y - p0.y), alpha) || 1e-6;
-  const d12 = Math.pow(Math.hypot(p2.x - p1.x, p2.y - p1.y), alpha) || 1e-6;
-  const d23 = Math.pow(Math.hypot(p3.x - p2.x, p3.y - p2.y), alpha) || 1e-6;
-  const t0 = 0;
-  const t1 = t0 + d01;
-  const t2 = t1 + d12;
-  const t3 = t2 + d23;
-  const u = t1 + t * (t2 - t1);
-  const mix = (a: number, b: number, f: number) => a + (b - a) * f;
-  const ax = mix(p0.x, p1.x, (u - t0) / (t1 - t0));
-  const ay = mix(p0.y, p1.y, (u - t0) / (t1 - t0));
-  const bx = mix(p1.x, p2.x, (u - t1) / (t2 - t1));
-  const by = mix(p1.y, p2.y, (u - t1) / (t2 - t1));
-  const cx = mix(p2.x, p3.x, (u - t2) / (t3 - t2));
-  const cy = mix(p2.y, p3.y, (u - t2) / (t3 - t2));
-  const dx = mix(ax, bx, (u - t0) / (t2 - t0));
-  const dy = mix(ay, by, (u - t0) / (t2 - t0));
-  const ex = mix(bx, cx, (u - t1) / (t3 - t1));
-  const ey = mix(by, cy, (u - t1) / (t3 - t1));
-  return {
-    x: mix(dx, ex, (u - t1) / (t2 - t1)),
-    y: mix(dy, ey, (u - t1) / (t2 - t1)),
-    w: mix(p1.w, p2.w, t),
-  };
-}
-
-/**
- * Resample the raw dense samples along a centripetal Catmull-Rom spline.
- * Segments are adaptively subdivided (long/sparse segments get more
- * samples; already-dense segments pass through essentially unchanged), so
- * smoothing cost stays proportional to the ink's complexity.
- */
-function catmullRomResample(pts: InkCenterPoint[]): InkCenterPoint[] {
-  const n = pts.length;
-  if (n < 3) return pts; // straight segments need no smoothing
-  const out: InkCenterPoint[] = [];
-  const at = (i: number): InkCenterPoint =>
-    pts[i < 0 ? 0 : i > n - 1 ? n - 1 : i];
-  for (let i = 0; i < n - 1; i++) {
-    const p0 = at(i - 1);
-    const p1 = at(i);
-    const p2 = at(i + 1);
-    const p3 = at(i + 2);
-    const segLen = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-    const subdiv =
-      segLen <= 2 ? 1 : segLen <= 6 ? 2 : Math.min(8, Math.ceil(segLen / 3));
-    for (let s = 0; s < subdiv; s++) {
-      out.push(catmullRomEval(p0, p1, p2, p3, s / subdiv));
-    }
-  }
-  out.push(pts[n - 1]);
-  return out;
-}
-
-/**
- * Append a round cap to the outline: a semicircle of radius w/2 around the
- * end (dir = +1, bulging along the tangent) or the start (dir = -1,
- * bulging against it). The two endpoint angles are omitted — the caller's
- * side points (and closePath for the start) already provide them.
- */
-function pushRoundCap(
-  outline: InkOutlinePoint[],
-  c: InkCenterPoint,
-  t: { x: number; y: number },
-  dir: 1 | -1
-): void {
-  const h = c.w / 2;
-  if (h <= 0) return; // zero width: degenerate pinch, no cap geometry
-  const nx = -t.y;
-  const ny = t.x;
-  const segs = Math.min(16, Math.max(4, Math.round(h)));
-  for (let k = 1; k < segs; k++) {
-    const theta = (Math.PI * k) / segs;
-    const cos = Math.cos(theta);
-    const sin = Math.sin(theta);
-    outline.push({
-      x: c.x + h * (cos * nx + dir * sin * t.x),
-      y: c.y + h * (cos * ny + dir * sin * t.y),
-    });
-  }
-}
-
-/**
- * Build the closed filled outline polygon for a variable-width stroke:
- * offset the smoothed centerline by ±w/2 along its normal and close it
- * with round caps at both ends. The result is emitted as ONE filled path
- * (`m … l … h f`) — never as constant-width stroke lines.
- */
-function buildStrokeOutline(
-  center: InkCenterPoint[]
-): InkOutlinePoint[] | null {
-  const n = center.length;
-  if (n === 0) return null;
-  if (n === 1) {
-    // A single tap: a filled dot (round cap of zero length).
-    const r = center[0].w / 2;
-    if (r <= 0) return null;
-    const segs = 12;
-    const dot: InkOutlinePoint[] = [];
-    for (let k = 0; k < segs; k++) {
-      const a = (2 * Math.PI * k) / segs;
-      dot.push({
-        x: center[0].x + r * Math.cos(a),
-        y: center[0].y + r * Math.sin(a),
-      });
-    }
-    return dot;
-  }
-
-  // Unit tangents: central differences, one-sided at the ends.
-  const tangents: Array<{ x: number; y: number }> = new Array(n);
-  for (let i = 0; i < n; i++) {
-    let tx: number;
-    let ty: number;
-    if (i === 0) {
-      tx = center[1].x - center[0].x;
-      ty = center[1].y - center[0].y;
-    } else if (i === n - 1) {
-      tx = center[n - 1].x - center[n - 2].x;
-      ty = center[n - 1].y - center[n - 2].y;
-    } else {
-      tx = center[i + 1].x - center[i - 1].x;
-      ty = center[i + 1].y - center[i - 1].y;
-    }
-    let len = Math.hypot(tx, ty);
-    if (len < 1e-9) {
-      // Degenerate tangent: search outward for a usable direction.
-      tx = 0;
-      ty = 0;
-      len = 0;
-      for (let k = i + 1; k < n && !len; k++) {
-        const ddx = center[k].x - center[i].x;
-        const ddy = center[k].y - center[i].y;
-        const dl = Math.hypot(ddx, ddy);
-        if (dl > 1e-9) {
-          tx = ddx;
-          ty = ddy;
-          len = dl;
-        }
-      }
-      for (let k = i - 1; k >= 0 && !len; k--) {
-        const ddx = center[i].x - center[k].x;
-        const ddy = center[i].y - center[k].y;
-        const dl = Math.hypot(ddx, ddy);
-        if (dl > 1e-9) {
-          tx = ddx;
-          ty = ddy;
-          len = dl;
-        }
-      }
-    }
-    if (len < 1e-9) {
-      tx = 1;
-      ty = 0;
-      len = 1;
-    }
-    tangents[i] = { x: tx / len, y: ty / len };
-  }
-
-  const left: InkOutlinePoint[] = new Array(n);
-  const right: InkOutlinePoint[] = new Array(n);
-  for (let i = 0; i < n; i++) {
-    const { x, y, w } = center[i];
-    const t = tangents[i];
-    const nx = -t.y;
-    const ny = t.x;
-    const h = w / 2;
-    left[i] = { x: x + nx * h, y: y + ny * h };
-    right[i] = { x: x - nx * h, y: y - ny * h };
-  }
-
-  const outline: InkOutlinePoint[] = [];
-  // Left side, start → end.
-  for (let i = 0; i < n; i++) outline.push(left[i]);
-  // End cap: round, from left[n-1] around the tip toward right[n-1].
-  pushRoundCap(outline, center[n - 1], tangents[n - 1], 1);
-  // Right side, end → start.
-  for (let i = n - 1; i >= 0; i--) outline.push(right[i]);
-  // Start cap: round, from right[0] around the tail back toward left[0]
-  // (closePath() closes the final gap).
-  pushRoundCap(outline, center[0], tangents[0], -1);
-  return outline;
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +369,10 @@ function pushStrokePathOperators(
   const center = sanitizeStrokePoints(path.points, overlayHeight);
   if (center.length === 0) return;
   const smoothed = center.length >= 3 ? catmullRomResample(center) : center;
-  const outline = buildStrokeOutline(smoothed);
+  const outline = buildStrokeOutline(smoothed, {
+    capStyle: path.capStyle,
+    joinStyle: path.joinStyle,
+  });
   if (!outline || outline.length < 3) return;
 
   const { r, g, b } = normalizeHexColor(path.color);

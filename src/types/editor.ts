@@ -724,6 +724,10 @@ export interface BrushSettings {
   naturalPaint?: NaturalPaintSettings;
   impasto?: ImpastoSettings;
   importWarnings?: string[];
+  // Vector-layer brush panel (stamped onto new VectorStrokes at commit time;
+  // optional so persisted brush settings from older builds stay valid).
+  vectorCapStyle?: VectorCapStyle;
+  vectorJoinStyle?: VectorJoinStyle;
 }
 
 export interface OnionSkinSettings {
@@ -1127,6 +1131,11 @@ export interface VectorKnot {
   handleType?: BezierHandleType;
 }
 
+/** Stroke end cap style (shared: web bake + Hybrid PDF outline parity). */
+export type VectorCapStyle = 'round' | 'butt' | 'square';
+/** Stroke corner join style (shared: web bake + Hybrid PDF outline parity). */
+export type VectorJoinStyle = 'round' | 'miter';
+
 export interface VectorStroke {
   id: string;
   layerId: string;
@@ -1140,6 +1149,14 @@ export interface VectorStroke {
   opacity: number;
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
   deleted?: boolean;
+  /**
+   * End cap style stamped from the vector brush panel at commit time.
+   * Optional + defaulting to 'round' keeps pre-existing strokes (saved
+   * before this field) rendering exactly as before — shared-OPFS safe.
+   */
+  capStyle?: VectorCapStyle;
+  /** Corner join style; optional, default 'round'. Same compat rule as capStyle. */
+  joinStyle?: VectorJoinStyle;
 }
 
 export type PenToolMode = 'draw' | 'edit';

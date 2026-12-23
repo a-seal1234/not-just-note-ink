@@ -42,6 +42,7 @@ import type {
   VectorKnot,
   VectorStroke,
 } from '../types/editor';
+import { resolveKnotWidth } from './vectorStrokeGeometry';
 
 // ---------------------------------------------------------------------------
 // Canvas/document space → PDF page space mapping
@@ -195,11 +196,10 @@ export function convertVectorStrokesToOverlay(
     let maxWidth = 0;
     for (const knot of knots) {
       if (!knot || !Number.isFinite(knot.x) || !Number.isFinite(knot.y)) continue;
-      const fallbackWidth =
-        Math.max(0, Number.isFinite(stroke.baseWidth) ? stroke.baseWidth : 0) *
-        (Number.isFinite(knot.pressure) ? knot.pressure : 1);
-      const widthPx =
-        Number.isFinite(knot.width) && knot.width > 0 ? knot.width : fallbackWidth;
+      // Shared width formula (knot.width, else baseWidth * pressure) — the
+      // web bake (vectorLayerRenderer) uses the same helper so screen and
+      // PDF resolve identical widths.
+      const widthPx = resolveKnotWidth(knot, stroke.baseWidth);
       const p = mapping.mapPoint(knot.x, knot.y);
       const widthPt = mapping.scaleLength(widthPx);
       if (widthPt > maxWidth) maxWidth = widthPt;
@@ -217,6 +217,11 @@ export function convertVectorStrokesToOverlay(
     if (layerBlendMode === 'multiply') {
       path.blend = 'multiply';
     }
+    // Cap/join parity: stamped by the vector brush panel at commit time.
+    // Only forwarded when explicitly set — unset strokes keep the historical
+    // round-cap / sharp-offset rendering, so old exports stay byte-identical.
+    if (stroke.capStyle) path.capStyle = stroke.capStyle;
+    if (stroke.joinStyle) path.joinStyle = stroke.joinStyle;
     paths.push(path);
   }
   if (paths.length === 0) return null;

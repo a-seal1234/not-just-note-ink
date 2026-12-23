@@ -4,6 +4,7 @@ import { buildInkStudioXmpMetadata, sanitizeWorkTimeMs } from '../artworkTimeTra
 import {
   exportNativeDocumentImage,
   exportNativeDocumentImageToPath,
+  isTauriDesktopRuntime,
   saveNativeInkDocument,
   syncNativeDocumentMeta,
 } from '../nativeEngineBridge';
@@ -116,6 +117,14 @@ export async function exportImage(
     options: { fillWhiteBackground: fillWhite },
   });
   if (!encodedBytes) {
+    if (!isTauriDesktopRuntime()) {
+      // Web build: the window-engine image export is deferred to the Parity
+      // Audit round — tell the active user clearly what works instead of a
+      // cryptic native-engine error. Hybrid PDF export is the alternative.
+      throw new Error(
+        t('Image export is not available in the browser build yet — it needs the desktop engine. Use "Export PDF" for notebook documents; web image export is planned for a later parity round.')
+      );
+    }
     throw new Error(t('Native image export requires the Windows desktop Rust engine.'));
   }
 

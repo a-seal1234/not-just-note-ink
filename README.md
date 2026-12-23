@@ -21,10 +21,13 @@ are kept below).
   as an editable vector layer. Earlier (2026-12-18, device-verified on Pad 8): web OPFS
   persistence + crash restore, canvas/paper texture restore, collab web parity, Android
   3D-bake raw-body IPC envelope + BG restore.
-- **Caveats (beta):** Vector Layer UI/Brush work is not finished yet; web PNG export is
-  still blocked on the window engine; the Export PDF button is not exposed in the UI yet
-  (the hybrid export pipeline is wired into AppShell, entry point pending); the 2-peer
-  GPU smoke test is pending.
+- **Caveats (beta, updated 2026-12-23):** Vector Layer core is exposed (creation button,
+  type badge, cap/join brush controls, incremental web bake with PDF-parity outlines,
+  labeled "Export PDF" button in the notebook chrome). Still open: live in-stroke vector
+  preview on web, web bake for collab-hydrated strokes, bezier-handle fidelity in the
+  shared outline pipeline; web PNG export is still blocked on the window engine (deferred
+  to the Parity Audit round — the error message now explains what works instead); the
+  2-peer GPU smoke test is pending.
 
 # Ink Studio
 

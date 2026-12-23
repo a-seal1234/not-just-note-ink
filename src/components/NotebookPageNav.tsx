@@ -101,7 +101,7 @@ export const NotebookPageNav: React.FC<NotebookPageNavProps> = ({
       data-testid="notebook-page-nav"
       data-page-count={pages.length}
       data-active-page={indicatorIndex}
-      className={`relative z-20 flex items-center gap-1.5 px-2 py-1.5 bg-ui-header border-t border-ui-subtle shrink-0 ${className}`}
+      className={`relative z-20 flex flex-wrap items-center gap-1.5 px-2 py-1.5 bg-ui-header border-t border-ui-subtle shrink-0 ${className}`}
       role="navigation"
       aria-label={t('Notebook pages')}
     >
@@ -187,10 +187,11 @@ export const NotebookPageNav: React.FC<NotebookPageNavProps> = ({
           data-testid="notebook-export-pdf"
           onClick={onExportPdf}
           title={t('Export Hybrid PDF')}
-          aria-label={t('Export Hybrid PDF')}
-          className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
+          aria-label={t('Export PDF')}
+          className="h-6 px-1.5 rounded-ui-xs flex items-center gap-1 text-[10px] font-medium text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0 border border-ui-subtle bg-ui-input/60"
         >
-          <FileDown className="w-3.5 h-3.5" />
+          <FileDown className="w-3 h-3" />
+          <span>{t('Export PDF')}</span>
         </button>
       )}
     </div>

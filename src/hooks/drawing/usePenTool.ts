@@ -19,9 +19,11 @@ import {
 } from '../../utils/bezierEngine';
 import { documentStore } from '../../utils/documentStore';
 import {
+  isTauriDesktopRuntime,
   nativeRasterizeBezier,
   nativeRasterizeVectorLayer,
 } from '../../utils/nativeEngineBridge';
+import { bakeVectorStrokeRegionToGrid } from '../../utils/vectorLayerRenderer';
 import { toNativeVectorStrokes } from './useVectorDrawing';
 import { multiplayerService } from '../../services/multiplayerService';
 import { interactiveToolBridge, toolStoreActions, useToolStore } from '../../stores';
@@ -76,6 +78,7 @@ function resolvePenFillColor(
 }
 
 export function usePenTool({
+  dimensions,
   activeLayer,
   activeLayerId,
   zoomRef,
@@ -207,14 +210,39 @@ export function usePenTool({
           : [...prevStrokes, bezierStroke];
       activeLayer.vectorStrokes = updatedStrokes;
 
-      void nativeRasterizeVectorLayer(
-        activeLayerId,
-        toNativeVectorStrokes(updatedStrokes),
-        true,
-        docId
-      )
-        .then(() => updateLayerThumbnail(activeLayerId, true))
-        .catch(() => {});
+      if (isTauriDesktopRuntime()) {
+        void nativeRasterizeVectorLayer(
+          activeLayerId,
+          toNativeVectorStrokes(updatedStrokes),
+          true,
+          docId
+        )
+          .then(() => updateLayerThumbnail(activeLayerId, true))
+          .catch(() => {});
+      } else {
+        // Web: incremental bake of ONLY this stroke's dirty rect (bounds +
+        // pad) — the shared outline pipeline keeps screen and PDF alike.
+        const penPad = Math.ceil(Math.max(16, penSettings.strokeEnabled ? strokeWidth : 8));
+        void bakeVectorStrokeRegionToGrid({
+          layerId: activeLayerId,
+          strokes: updatedStrokes,
+          region: {
+            x: Math.max(0, Math.floor(bounds.minX - penPad)),
+            y: Math.max(0, Math.floor(bounds.minY - penPad)),
+            width:
+              Math.min(dimensions.width, Math.ceil(bounds.maxX + penPad)) -
+              Math.max(0, Math.floor(bounds.minX - penPad)),
+            height:
+              Math.min(dimensions.height, Math.ceil(bounds.maxY + penPad)) -
+              Math.max(0, Math.floor(bounds.minY - penPad)),
+          },
+          dimensions,
+          explicitDocId: docId,
+          label: existingIdx >= 0 ? 'edit Bézier path' : 'draw Bézier path',
+        })
+          .then(() => updateLayerThumbnail(activeLayerId, true))
+          .catch(() => {});
+      }
 
       pushHistoryStep(
         'pen',
@@ -267,6 +295,7 @@ export function usePenTool({
   }, [
     activeLayer,
     activeLayerId,
+    dimensions,
     flushPendingHistoryTasks,
     isLayerEffectivelyVisible,
     pushHistoryStep,

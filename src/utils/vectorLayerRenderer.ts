@@ -11,6 +11,14 @@ import {
   ingestNativeDirtyRect,
   requestNativeThumbnails,
 } from './nativeEngineBridge';
+import {
+  buildStrokeOutline,
+  catmullRomResample,
+  resolveKnotWidth,
+  resolveStrokeCapStyle,
+  resolveStrokeJoinStyle,
+  sanitizeStrokePoints,
+} from './vectorStrokeGeometry';
 import { useDocumentStore } from '../stores';
 
 /**
@@ -309,6 +317,224 @@ export function syncImportedStrokesToGrid(
 
   return (async () => {
     await clearNativeLayer(nativeDocId, layerId, false);
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i];
+      await ingestNativeDirtyRect({
+        docId: nativeDocId,
+        layerId,
+        x: c.x,
+        y: c.y,
+        width: c.w,
+        height: c.h,
+        bytes: c.bytes,
+        recordHistory: recordHistory && i === chunks.length - 1,
+        actionType: 'raster',
+        label,
+      });
+    }
+    await requestNativeThumbnails(nativeDocId, [layerId]);
+  })();
+}
+
+// ---------------------------------------------------------------------------
+// Incremental vector stroke bake (web) — dirty-rect region re-bake.
+//
+// Parity + performance contract (task VECTOR goals 1 & 2):
+//  - NEVER clearNativeLayer + full-layer re-bake per committed stroke. The
+//    engine's `write_rgba8_rect` REPLACES the target rect with the ingested
+//    bytes (grid.rs copy_from_slice), so the ingested bytes must already
+//    contain the full composite for that rect: every stroke intersecting the
+//    dirty region (old AND new) is re-drawn into a bounded scratch canvas and
+//    ingested as one atomic replace. No flicker, no whole-layer cost.
+//  - Open strokes render through the SHARED outline geometry
+//    (utils/vectorStrokeGeometry) — the exact same sanitize → resample →
+//    outline pipeline the Hybrid PDF exporter runs — so screen and PDF agree.
+// ---------------------------------------------------------------------------
+
+/**
+ * Fresh pixel bounds for a stroke (knots expanded by half the max resolved
+ * width + a 1px margin). Computed from knots rather than the cached
+ * `stroke.bounds`, which can be stale after eraser splits/trimming.
+ */
+function strokePixelBounds(s: VectorStroke): {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+} | null {
+  if (!s.knots || s.knots.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxHalf = 0;
+  for (const k of s.knots) {
+    if (!k || !Number.isFinite(k.x) || !Number.isFinite(k.y)) continue;
+    if (k.x < minX) minX = k.x;
+    if (k.y < minY) minY = k.y;
+    if (k.x > maxX) maxX = k.x;
+    if (k.y > maxY) maxY = k.y;
+    const w = resolveKnotWidth(k, s.baseWidth);
+    if (w / 2 > maxHalf) maxHalf = w / 2;
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+  const m = maxHalf + 1; // cap/join overshoot margin
+  return { minX: minX - m, minY: minY - m, maxX: maxX + m, maxY: maxY + m };
+}
+
+/**
+ * Draw one stroke into the scratch context using the SHARED outline pipeline
+ * (open strokes) or the legacy constant-width path (closed shapes with
+ * fill — SVG-import fidelity, unchanged).
+ */
+function drawStrokeSharedOutline(
+  ctx: CanvasRenderingContext2D,
+  s: VectorStroke
+): void {
+  const color = s.color === 'none' ? '#000000' : s.color;
+  ctx.globalAlpha = Number.isFinite(s.opacity)
+    ? Math.max(0, Math.min(1, s.opacity))
+    : 1;
+  if (s.closed) {
+    // Closed shape (SVG import / pen loop): legacy path + fill.
+    if (s.knots.length < 2) return;
+    ctx.beginPath();
+    ctx.moveTo(s.knots[0].x, s.knots[0].y);
+    for (let i = 1; i < s.knots.length; i++) {
+      ctx.lineTo(s.knots[i].x, s.knots[i].y);
+    }
+    ctx.closePath();
+    if (s.fillColor) {
+      ctx.fillStyle = s.fillColor;
+      ctx.fill();
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(0.5, s.baseWidth || 4);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    return;
+  }
+  // Open stroke: shared variable-width outline (same math as Hybrid PDF).
+  const pts = sanitizeStrokePoints(
+    s.knots.map((k) => ({
+      x: k.x,
+      y: k.y,
+      width: resolveKnotWidth(k, s.baseWidth),
+    }))
+  );
+  if (pts.length === 0) return;
+  const smoothed = pts.length >= 3 ? catmullRomResample(pts) : pts;
+  const outline = buildStrokeOutline(smoothed, {
+    capStyle: resolveStrokeCapStyle(s),
+    joinStyle: resolveStrokeJoinStyle(s),
+  });
+  if (!outline || outline.length < 3) return;
+  ctx.beginPath();
+  ctx.moveTo(outline[0].x, outline[0].y);
+  for (let i = 1; i < outline.length; i++) {
+    ctx.lineTo(outline[i].x, outline[i].y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+
+export interface BakeVectorStrokeRegionArgs {
+  layerId: string;
+  /** ALL current strokes of the layer (post-commit state). */
+  strokes: VectorStroke[];
+  /** Dirty region in document coordinates (will be clamped to the canvas). */
+  region: { x: number; y: number; width: number; height: number };
+  dimensions: CanvasDimensions;
+  explicitDocId?: string | null;
+  /** History is normally owned by pushHistoryStep at the commit site. */
+  recordHistory?: boolean;
+  label?: string;
+}
+
+/**
+ * Incrementally re-bake ONE dirty region of a vector layer into engine tiles.
+ *
+ * Add path: pass the new stroke's bounds (+ pad) as `region` — only strokes
+ * intersecting it are re-drawn, so cost follows stroke density locally,
+ * not layer size. Erase path: pass the eraser bbox (+ radius pad). The
+ * region is REPLACed (not merged) with the recomputed composite, which is
+ * exactly right for both cases because every intersecting stroke — including
+ * survivors of an erase — is redrawn from the post-edit stroke list.
+ */
+export function bakeVectorStrokeRegionToGrid(
+  args: BakeVectorStrokeRegionArgs
+): Promise<void> {
+  const { layerId, strokes, dimensions } = args;
+  if (typeof document === 'undefined') return Promise.resolve();
+  if (dimensions.width <= 0 || dimensions.height <= 0) return Promise.resolve();
+  const rx = Math.max(0, Math.floor(args.region.x));
+  const ry = Math.max(0, Math.floor(args.region.y));
+  const rw =
+    Math.min(dimensions.width, Math.ceil(args.region.x + args.region.width)) - rx;
+  const rh =
+    Math.min(dimensions.height, Math.ceil(args.region.y + args.region.height)) - ry;
+  if (rw <= 0 || rh <= 0) return Promise.resolve();
+  const nativeDocId =
+    args.explicitDocId ?? useDocumentStore.getState().activeDocumentId;
+  if (!nativeDocId) return Promise.resolve();
+
+  // Strokes intersecting the dirty region (fresh bounds — cached bounds may
+  // be stale after eraser splits).
+  const relevant = strokes.filter((s) => {
+    if (!s || s.deleted) return false;
+    const b = strokePixelBounds(s);
+    if (!b) return false;
+    return b.maxX >= rx && b.minX <= rx + rw && b.maxY >= ry && b.minY <= ry + rh;
+  });
+
+  // Bounded chunked scratch render (<= 1024px chunks — never a
+  // full-document canvas, matching syncImportedStrokesToGrid's discipline).
+  const CHUNK = 1024;
+  const chunks: Array<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    bytes: Uint8Array;
+  }> = [];
+  const scratch = document.createElement('canvas');
+  scratch.width = Math.min(CHUNK, rw);
+  scratch.height = Math.min(CHUNK, rh);
+  const ctx = scratch.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    releaseTemporaryCanvas(scratch);
+    return Promise.resolve();
+  }
+  for (let cy = ry; cy < ry + rh; cy += CHUNK) {
+    const ch = Math.min(CHUNK, ry + rh - cy);
+    for (let cx = rx; cx < rx + rw; cx += CHUNK) {
+      const cw = Math.min(CHUNK, rx + rw - cx);
+      if (scratch.width !== cw) scratch.width = cw;
+      if (scratch.height !== ch) scratch.height = ch;
+      ctx.clearRect(0, 0, cw, ch);
+      ctx.save();
+      ctx.translate(-cx, -cy);
+      for (const s of relevant) {
+        drawStrokeSharedOutline(ctx, s);
+      }
+      ctx.restore();
+      const imgData = ctx.getImageData(0, 0, cw, ch);
+      const copy = new Uint8Array(imgData.data.byteLength);
+      copy.set(imgData.data);
+      chunks.push({ x: cx, y: cy, w: cw, h: ch, bytes: copy });
+    }
+  }
+  releaseTemporaryCanvas(scratch);
+
+  const recordHistory = args.recordHistory ?? false;
+  const label = args.label ?? 'update vector layer';
+  return (async () => {
+    // No clearNativeLayer: each ingest REPLACES its rect with these bytes
+    // (engine write_rgba8_rect semantics), and the bytes already contain the
+    // full composite for the region — every intersecting stroke is redrawn
+    // above — so the replace is correct for both add and erase paths.
     for (let i = 0; i < chunks.length; i++) {
       const c = chunks[i];
       await ingestNativeDirtyRect({

@@ -604,7 +604,7 @@ export interface AppShellProps {
   toggleLayerSelection: (id: string, isShift: boolean, isCtrl: boolean) => void;
   handleGroupSelectedLayers: () => void;
   handleDeleteSelectedLayers: () => void;
-  handleAddLayer: (type?: 'raster' | 'folder') => void;
+  handleAddLayer: (type?: 'raster' | 'folder' | 'vector') => void;
   duplicateLayer: (id: string) => void;
   handleDeleteLayer: (id: string) => void;
   handleToggleVisibility: (id: string) => void;
@@ -1698,6 +1698,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         {/* Optional Single-Row Contextual Tool Options Bar (retracted in Focus Mode) */}
         {hasOpenDocument && appView === 'workspace' && !palettesHidden && (
           <ToolOptionsBar
+            activeLayerType={layers.find((l) => l.id === activeLayerId)?.type}
             onDeselect={canvasProps.onDeselect}
             onTransformSelection={canvasProps.onTransformSelection}
             onInvertSelection={canvasProps.onInvertSelection}

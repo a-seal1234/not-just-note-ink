@@ -9,7 +9,9 @@
  *
  * Also verifies the persistence contract on the default vector layer:
  * committed strokes land in `layer.vectorStrokes` (the JS-side source of
- * truth; engine rasterization is desktop-only) and the vector eraser
+ * truth), the web runtime incrementally bakes ONLY the new stroke's dirty
+ * rect into the engine grid (no whole-layer clear per stroke), the desktop
+ * (Tauri) runtime rasterizes natively, and the vector eraser
  * (`applyVectorEraser` via commitVectorStrokeOrErase) works on them.
  */
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -23,6 +25,7 @@ import type {
   LayerItem,
   NotebookDocumentMeta,
   Point,
+  VectorStroke,
 } from '../../types/editor';
 import { commitVectorStrokeOrErase } from '../../hooks/drawing/useVectorDrawing';
 import { applyVectorEraser } from '../vectorEngine';
@@ -42,6 +45,25 @@ vi.mock('../../utils/nativeEngineBridge', async () => {
     ...actual,
     createNativeDocument: vi.fn(async () => null),
     nativeRasterizeVectorLayer: vi.fn(async () => null),
+  };
+});
+
+// Web incremental-bake spy: on non-Tauri runtimes a committed stroke bakes
+// ONLY its dirty rect into the engine grid instead of calling the
+// desktop-only native rasterizer (no whole-layer clear per stroke).
+interface BakeRegionArgs {
+  layerId: string;
+  strokes: VectorStroke[];
+  region: { x: number; y: number; width: number; height: number };
+}
+const mockBakeVectorStrokeRegion = vi.hoisted(() =>
+  vi.fn(async (_args: BakeRegionArgs) => {})
+);
+vi.mock('../vectorLayerRenderer', async () => {
+  const actual = await vi.importActual<Record<string, unknown>>('../vectorLayerRenderer');
+  return {
+    ...actual,
+    bakeVectorStrokeRegionToGrid: (args: BakeRegionArgs) => mockBakeVectorStrokeRegion(args),
   };
 });
 
@@ -330,10 +352,12 @@ function commitHorizontalStroke(layer: LayerItem): void {
 describe('vector stroke persistence on the default vector layer', () => {
   beforeEach(() => {
     vi.mocked(nativeRasterizeVectorLayer).mockClear();
+    mockBakeVectorStrokeRegion.mockClear();
+    delete (globalThis as unknown as Record<string, unknown>).window;
     documentStore.setActiveDocument('doc-vec');
   });
 
-  it('a committed stroke lands in layer.vectorStrokes and rasterizes', () => {
+  it('a committed stroke lands in layer.vectorStrokes and incrementally bakes on web', () => {
     const layer = makeVectorLayer();
     const pushHistoryStep = vi.fn();
     const stroke = commitVectorStrokeOrErase({
@@ -357,11 +381,48 @@ describe('vector stroke persistence on the default vector layer', () => {
     expect(layer.vectorStrokes![0].color).toBe('#123456');
     expect(layer.vectorStrokes![0].layerId).toBe(layer.id);
     expect(pushHistoryStep).toHaveBeenCalled();
-    // Engine rasterization received the stroke (desktop-only in production;
-    // stubbed here — the JS vectorStrokes array is the source of truth).
-    expect(vi.mocked(nativeRasterizeVectorLayer)).toHaveBeenCalledTimes(1);
-    const rasterized = vi.mocked(nativeRasterizeVectorLayer).mock.calls[0][1];
-    expect(rasterized).toHaveLength(1);
+    // Web runtime (no Tauri globals): the desktop-only native rasterizer is
+    // NOT called; instead ONLY the new stroke's dirty rect is incrementally
+    // baked into the engine grid — strokes outside the rect are untouched.
+    expect(vi.mocked(nativeRasterizeVectorLayer)).not.toHaveBeenCalled();
+    expect(mockBakeVectorStrokeRegion).toHaveBeenCalledTimes(1);
+    const bakeArgs = mockBakeVectorStrokeRegion.mock.calls[0][0];
+    expect(bakeArgs.layerId).toBe(layer.id);
+    expect(bakeArgs.strokes).toHaveLength(1);
+    // Region covers the stroke bounds (x 50..200, y ~100) plus a pad.
+    expect(bakeArgs.region.x).toBeLessThanOrEqual(50);
+    expect(bakeArgs.region.x + bakeArgs.region.width).toBeGreaterThanOrEqual(200);
+    expect(bakeArgs.region.y).toBeLessThanOrEqual(100);
+    expect(bakeArgs.region.y + bakeArgs.region.height).toBeGreaterThanOrEqual(100);
+  });
+
+  it('desktop (Tauri) runtime rasterizes natively instead of web-baking', () => {
+    (globalThis as unknown as Record<string, unknown>).window = { __TAURI_INTERNALS__: {} };
+    try {
+      const layer = makeVectorLayer();
+      commitVectorStrokeOrErase({
+        activeLayer: layer,
+        currentLayerId: layer.id,
+        allPoints: HORIZONTAL_STROKE_POINTS,
+        bs: makeBrush(),
+        isEraser: false,
+        isPencil: false,
+        isMonochrome: false,
+        strokeColor: '#123456',
+        dims: { width: 2480, height: 3508 },
+        mergedDirty: null,
+        strokeId: 'vec-test-1',
+        pushHistoryStep: vi.fn(),
+      });
+      // Engine rasterization received the stroke (desktop-only in production;
+      // stubbed here — the JS vectorStrokes array is the source of truth).
+      expect(vi.mocked(nativeRasterizeVectorLayer)).toHaveBeenCalledTimes(1);
+      const rasterized = vi.mocked(nativeRasterizeVectorLayer).mock.calls[0][1];
+      expect(rasterized).toHaveLength(1);
+      expect(mockBakeVectorStrokeRegion).not.toHaveBeenCalled();
+    } finally {
+      delete (globalThis as unknown as Record<string, unknown>).window;
+    }
   });
 
   it('the vector eraser removes strokes committed on the default vector layer', () => {
