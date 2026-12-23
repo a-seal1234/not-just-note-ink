@@ -1,5 +1,51 @@
 # Changelog
 
+## Not Just Note fork — web/WASM + Android (unreleased, recorded 2026-12-23)
+
+Fork-specific work on top of upstream 2.1.0, recorded from the task board
+(`docs/njn/tasks/` + the umbrella-root master board). Not part of upstream Ink Studio.
+
+### Added
+- Web/WASM build (Vite + WebAssembly + WebGPU) published on GitHub Pages, dual-path:
+  stable at `/not-just-note-ink/` (branch `main`) and beta at `/beta/`
+  (branch `stage1/collab-android-rawbody`)
+- OPFS-based local persistence for the web build: storage adapter + live wiring, crash
+  restore, multi-page Notebook state across save & reopen, Page-1 default thumbnails in
+  Recent Projects (TASK-209/210)
+- PDF notebooks on web: PDFium WASM worker render with selectable text layer, decoupled
+  PdfLinked GPU quad slots + WGSL shader, viewport LOD controller, Start-from-PDF flow,
+  per-page ink persist/restore and per-page export (TASK-214)
+- Hybrid PDF export: original PDF base + ink, full-vector variable-width stroke outlines,
+  toggleable "Ink Annotations" OCG layer, per-page raster fallback
+- Continuous scroll for notebooks: world-space multi-page layout (Phase 1A), multi-layout
+  strategies + dynamic minZoom (Phase 2A), 3-tier ring cache with ghost VRAM budget
+  (Phase 2B), slot-aware cross-page stroke handoff (Phase 3), quick layout switcher
+- Notebook pages default to a vector layer; Notebook presets separated from Canvas presets
+- SVG drop imports as an editable vector layer with baked pixels
+- Android: raw-binary IPC envelope so 3D bakes reach the engine on WebView-based builds;
+  background-restore fix
+- WelcomeScreen build version + commit badge
+
+### Improved
+- PDF render path: zero-copy transfer, parallel warmup & byte prime, skip 1:1 canvas copy
+- `touchPanOnly` 1-finger pan mode with pen priority; default on for PDF-linked docs
+- WASM performance audit + safe quick wins, `simd128` enabled for the wasm32 release build
+  (TASK-212)
+
+### Fixed
+- Web cold-start races: workspace mount + wasm init awaited before document open; PDF
+  seed ink-layer restore, underlay order, overlay pointer-events
+- Blank notebook white canvas (0×0 viewport at home→workspace mount dropped the adaptive
+  fit) + create-time recenter for all layouts
+- Double-drop crash when a document was already open (image/SVG drops also hit the
+  document opener)
+- Unsolicited clipboard permission prompts on focus (TASK-213)
+
+**Beta limitations (recorded 2026-12-23):** Vector Layer UI/Brush is not finished yet;
+PNG export on web is still blocked on the window engine; the Export PDF button does not
+appear in the UI yet — the hybrid export pipeline is wired into AppShell but the entry
+point is pending. These ride the next round (Vector UI + f64 Deep Zoom).
+
 ## v2.1.0
 
 ### New

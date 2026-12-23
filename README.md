@@ -4,17 +4,27 @@ Fork of [Ink Studio](https://github.com/praisesora/inkstudio) carrying the web/W
 Android/Tauri work for the Not Just Note family (upstream product docs and attribution
 are kept below).
 
-- **Live WebGPU build:** <https://a-seal1234.github.io/not-just-note-ink/> — GitHub Pages,
-  branch `main`, sub-path `/not-just-note-ink/` (`.github/workflows/deploy-gh-pages.yml`)
+- **Live WebGPU builds:** GitHub Pages, dual-path via `.github/workflows/deploy-gh-pages.yml`
+  (workflow_dispatch): stable <https://a-seal1234.github.io/not-just-note-ink/> (branch `main`)
+  and beta <https://a-seal1234.github.io/not-just-note-ink/beta/> (branch
+  `stage1/collab-android-rawbody`, the active work branch)
 - **Sibling repos:** [not-just-note-main](https://github.com/a-seal1234/not-just-note-main)
   (hub: roadmap, task board, Krita patch series) ·
   [not-just-note-krita](https://github.com/a-seal1234/not-just-note-krita) (Krita fork, branch `pen-pdf`)
 - **Docs:** `docs/njn/` — web build guide `docs/njn/INK-STUDIO-WEB.md`, task records
   `docs/njn/tasks/TASK-*`
-- **Status (2026-12-18):** web OPFS persistence + crash restore, canvas/paper texture
-  restore, collab web parity, and the Android 3D-bake raw-body IPC envelope + BG restore
-  are landed and device-verified on Pad 8.
-- **Caveats:** web PNG export still pending; the 2-peer GPU smoke test is pending.
+- **Status (2026-12-23):** branch `stage1/collab-android-rawbody` @ `7064200` (pushed) —
+  TASK-214 PDF Core MVP (PDFium WASM worker render with selectable text, Start-from-PDF
+  notebooks, per-page dimensions, engine-backed PdfLinked layers, page navigation),
+  continuous scroll Phase 1A→3 + quick layout switcher, blank-notebook canvas fix +
+  vector-layer default, full-vector hybrid PDF export with OCG layer, and SVG drop import
+  as an editable vector layer. Earlier (2026-12-18, device-verified on Pad 8): web OPFS
+  persistence + crash restore, canvas/paper texture restore, collab web parity, Android
+  3D-bake raw-body IPC envelope + BG restore.
+- **Caveats (beta):** Vector Layer UI/Brush work is not finished yet; web PNG export is
+  still blocked on the window engine; the Export PDF button is not exposed in the UI yet
+  (the hybrid export pipeline is wired into AppShell, entry point pending); the 2-peer
+  GPU smoke test is pending.
 
 # Ink Studio
 
