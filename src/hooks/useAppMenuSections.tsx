@@ -125,7 +125,7 @@ export interface UseAppMenuSectionsParams {
   handleMoveActiveLayer?: (direction: 'up' | 'down') => void;
   handleToggleActiveLayerProperty?: (prop: 'clipping' | 'alphaLock' | 'lock' | 'visibility') => void;
   rotateViewBy?: (deltaDeg: number) => void;
-  handleAddLayer: (type?: 'raster' | 'folder') => void;
+  handleAddLayer: (type?: 'raster' | 'folder' | 'vector') => void;
   handleFillScreentone?: () => void;
   toggleTone?: (layerId: string) => void;
   handleOpenAdjustmentModal: (
@@ -410,6 +410,13 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             label: t('Export Image...'),
             disabled: !hasOpenDocument,
             onClick: handleExportImage,
+          },
+          {
+            id: 'file-export-debug-log',
+            label: t('Export Debug Log'),
+            onClick: () => {
+              import('../utils/debugLog').then((m) => m.exportDebugLog());
+            },
           },
           {
             id: 'file-timelapse-submenu',
@@ -826,6 +833,12 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             shortcut: sc('layer.newRaster'),
             disabled: !hasOpenDocument,
             onClick: () => handleAddLayer('raster'),
+          },
+          {
+            id: 'layer-new-vector',
+            label: t('New Vector Layer'),
+            disabled: !hasOpenDocument,
+            onClick: () => handleAddLayer('vector'),
           },
           {
             id: 'layer-new-folder',

@@ -22,6 +22,7 @@ import {
   setFrameCel,
 } from './utils/animationEngine';
 import { screenToCanvas } from './utils/canvasUtils';
+import { installConsoleCapture, installWebGPUCapture } from './utils/debugLog';
 import { createDefaultPageFrame } from './utils/frameEngine';
 import { AutoAction, AutoActionExecutionContext, executeAutoAction } from './utils/autoActionEngine';
 import { globalTimelapseManager, TimelapseLiveCaptureContext } from './utils/timelapseEngine';
@@ -160,6 +161,12 @@ export function App() {
   // Delayed silent startup check for desktop Tauri updates (never blocks startup or crash recovery)
   useEffect(() => {
     return updaterService.scheduleStartupUpdateCheck(4500);
+  }, []);
+
+  // Temporary debug log capture for GPU vector pass investigation
+  useEffect(() => {
+    installConsoleCapture();
+    installWebGPUCapture();
   }, []);
 
   // Signal native Tauri splash screen handoff once App mounts and completes its first paint
@@ -2480,6 +2487,7 @@ export function App() {
       onPointerDown: handlePointerDown,
       onPointerMove: handlePointerMove,
       onPointerUp: handlePointerUp,
+      onPointerCancel: drawing.handlePointerCancel,
       onPointerEnter: drawing.handlePointerEnter,
       onPointerLeave: drawing.handlePointerLeave,
       layers: layerMgr.layers,

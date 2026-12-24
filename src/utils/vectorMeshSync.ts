@@ -10,6 +10,7 @@
 
 import { generateVectorLayerMesh } from './vectorMeshGenerator';
 import { updateVectorMesh, clearVectorMesh } from './nativeEngineBridge';
+import { logVectorMeshSync } from './debugLog';
 import type { VectorStroke } from '../types/editor';
 
 /** Parse a hex color to [r, g, b, a] floats (0–1). */
@@ -35,7 +36,7 @@ export async function syncVectorMesh(
 ): Promise<void> {
   const visible = (strokes || []).filter((s) => !s.deleted && s.knots.length > 0);
   if (visible.length === 0) {
-    console.log('[vectorMeshSync] no visible strokes → clear', docId, layerId);
+    logVectorMeshSync('no visible strokes → clear', docId, layerId);
     await clearVectorMesh(docId, layerId).catch((err) => {
       console.warn('[vectorMeshSync] clearVectorMesh failed:', docId, layerId, err);
     });
@@ -44,7 +45,7 @@ export async function syncVectorMesh(
 
   const mesh = generateVectorLayerMesh(visible);
   if (!mesh) {
-    console.log('[vectorMeshSync] generateVectorLayerMesh returned null → clear', docId, layerId);
+    logVectorMeshSync('generateVectorLayerMesh returned null → clear', docId, layerId);
     await clearVectorMesh(docId, layerId).catch((err) => {
       console.warn('[vectorMeshSync] clearVectorMesh (empty mesh) failed:', docId, layerId, err);
     });
@@ -55,9 +56,8 @@ export async function syncVectorMesh(
   const color = hexToRgba(visible[0].color === 'none' ? '#000000' : visible[0].color);
   const opacity = visible[0].opacity ?? 1.0;
 
-  console.log('[vectorMeshSync] uploading mesh', docId, layerId,
-    'verts:', mesh.vertices.length / 2, 'tris:', mesh.indices.length / 3,
-    'color:', color, 'opacity:', opacity);
+  logVectorMeshSync('uploading mesh', docId, layerId,
+    { verts: mesh.vertices.length / 2, tris: mesh.indices.length / 3, color, opacity });
   await updateVectorMesh(
     docId,
     layerId,

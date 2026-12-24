@@ -2795,6 +2795,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       onClick={() => onAddLayer('vector')}
                       title={t('New Vector Layer')}
                       icon={<Spline className="w-3.5 h-3.5" />}
+                      label="V"
                     />
                     <IconButton
                       size="xs"

@@ -186,6 +186,7 @@ export interface UseBrushStrokeSessionResult {
     predictedEvents?: PointerEvent[]
   ) => void;
   handlePointerUp: (e: React.PointerEvent<HTMLElement>) => void;
+  handlePointerCancel: (e: React.PointerEvent<HTMLElement>) => void;
   handlePointerEnter: () => void;
   handlePointerLeave: () => void;
 }
@@ -755,11 +756,40 @@ export function useBrushStrokeSession(
     }
   }, [dispatchPointerStat, isDrawingRef]);
 
+  const handlePointerCancel = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      const s = vectorStateRef.current;
+      if (!isDrawingRef.current || e.pointerId !== s.activePointerId) return;
+
+      // Release pointer capture and reset state (same as pointerup, but without committing the stroke)
+      try {
+        if (interactionRef.current?.hasPointerCapture?.(e.pointerId)) {
+          interactionRef.current.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore release errors
+      }
+
+      s.activePointerId = null;
+      s.strokeId = null;
+      s.points = [];
+      s.minX = Infinity;
+      s.minY = Infinity;
+      s.maxX = -Infinity;
+      s.maxY = -Infinity;
+      isDrawingRef.current = false;
+      recoveryService.setDrawingActive(false);
+      uiStoreActions.setIsDrawing(false);
+    },
+    [interactionRef, isDrawingRef]
+  );
+
   return {
     abortActiveStroke,
     handlePointerDown,
     handlePointerMove,
     handlePointerUp,
+    handlePointerCancel,
     handlePointerEnter,
     handlePointerLeave,
   };

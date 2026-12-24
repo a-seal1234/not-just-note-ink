@@ -58,6 +58,8 @@ export const JA_MENU: TranslationDictionary = {
 
   // Layer menu
   'New Raster Layer': '新規ラスターレイヤー',
+  'New Vector Layer': '新規ベクトルレイヤー',
+  'Export Debug Log': 'デバッグログをエクスポート',
   'New Folder': '新規レイヤーフォルダー',
   'New Screentone Layer...': '新規トーンレイヤー...',
   'New 3D Reference Layer...': '新規3D参照レイヤー...',

@@ -183,6 +183,7 @@ export function useCanvasDrawing({
     handlePointerDown: brushSession.handlePointerDown,
     handlePointerMove: brushSession.handlePointerMove,
     handlePointerUp: brushSession.handlePointerUp,
+    handlePointerCancel: brushSession.handlePointerCancel,
     handlePointerEnter: brushSession.handlePointerEnter,
     handlePointerLeave: brushSession.handlePointerLeave,
     undo: history.undo,

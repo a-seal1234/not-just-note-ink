@@ -58,6 +58,8 @@ export const ES_MENU: TranslationDictionary = {
 
   // Layer menu
   'New Raster Layer': 'Nueva capa rasterizada',
+  'New Vector Layer': 'Nueva capa vectorial',
+  'Export Debug Log': 'Exportar log de depuración',
   'New Folder': 'Nueva carpeta',
   'New Screentone Layer...': 'Nueva capa de tramado...',
   'New 3D Reference Layer...': 'Nueva capa de referencia 3D...',
