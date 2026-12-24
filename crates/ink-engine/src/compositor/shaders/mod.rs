@@ -12,6 +12,7 @@ pub mod live_dab;
 pub mod neighbor_ghost;
 pub mod screentone;
 pub mod viewport_present;
+pub mod vector_mesh;
 
 pub use adjustment::build_adjustment_shader_wgsl;
 pub use blend_modes::{

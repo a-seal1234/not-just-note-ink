@@ -5100,8 +5100,12 @@ impl EngineCore {
                     self.dirty = true;
                 }
                 EngineCommand::UpdateVectorMesh { doc_id, layer_id, vertices, indices, color, opacity } => {
-                    // Phase 2: store transient vector mesh for the GPU vector pass.
-                    // Runtime-only — never persisted to OPFS.
+                    // Phase 2: Forward to the compositor for GPU rendering first
+                    // (the compositor needs the data before we move it into the HashMap).
+                    if let Some(r) = self.renderer.0.as_mut() {
+                        r.update_vector_mesh(&layer_id, vertices.clone(), indices.clone(), color, opacity);
+                    }
+                    // Store in the engine's runtime HashMap (never persisted to OPFS).
                     self.vector_meshes.insert(
                         (doc_id, layer_id),
                         crate::vector_mesh::VectorMeshData {
@@ -5114,6 +5118,9 @@ impl EngineCore {
                     self.dirty = true;
                 }
                 EngineCommand::ClearVectorMesh { doc_id, layer_id } => {
+                    if let Some(r) = self.renderer.0.as_mut() {
+                        r.clear_vector_mesh(&layer_id);
+                    }
                     self.vector_meshes.remove(&(doc_id, layer_id));
                     self.dirty = true;
                 }

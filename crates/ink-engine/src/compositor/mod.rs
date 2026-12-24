@@ -25,6 +25,7 @@ pub mod stack_cache;
 pub mod target_policy;
 pub mod targets;
 pub mod tone_maps;
+pub mod vector_gpu;
 
 pub use renderer::{
     InStackOverlays, LiveGpuStrokeOverlay, LiveImpastoOverlay, WgpuCompositor,

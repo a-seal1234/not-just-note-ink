@@ -3680,6 +3680,12 @@ pub struct WgpuCompositor {
     canvas_tex_cache: CanvasTextureGpuCache,
     tone_map_cache: ToneMapGpuCache,
     quad_cache: LayerQuadGpuCache,
+    /// Phase 2: Transient vector mesh textures (viewport-sized, per-layer).
+    vector_texture_cache: super::vector_gpu::VectorTextureCache,
+    /// Phase 2: Lazy GPU pipeline for vector mesh flat-color fill.
+    vector_mesh_pipeline: Option<super::vector_gpu::VectorMeshPipeline>,
+    /// Phase 2: Per-layer mesh data (transient, never persisted).
+    vector_mesh_data: std::collections::HashMap<String, crate::vector_mesh::VectorMeshData>,
     /// Continuous-Scroll neighbor ghost page GPU textures (keyed by `(doc_id, page_id)`).
     ghost_cache: NeighborGhostGpuCache,
     stack_tracker: LayerStackCacheTracker,
@@ -3812,6 +3818,9 @@ impl WgpuCompositor {
             canvas_tex_cache: CanvasTextureGpuCache::new(device, queue),
             tone_map_cache: ToneMapGpuCache::new(device, queue),
             quad_cache: LayerQuadGpuCache::new(device, queue),
+            vector_texture_cache: super::vector_gpu::VectorTextureCache::new(),
+            vector_mesh_pipeline: None,
+            vector_mesh_data: std::collections::HashMap::new(),
             ghost_cache: NeighborGhostGpuCache::new(device, queue),
             stack_tracker: LayerStackCacheTracker::new(),
             live_stroke: LiveStrokeSession::default(),
@@ -3986,6 +3995,92 @@ impl WgpuCompositor {
             self.tone_map_cache.clear();
             self.bg_cache.clear();
         }
+    }
+
+    /// Phase 2: Update the transient vector mesh for a layer.
+    /// Called from the engine's `UpdateVectorMesh` command handler.
+    pub fn update_vector_mesh(
+        &mut self,
+        layer_id: &str,
+        vertices: Vec<f64>,
+        indices: Vec<u32>,
+        color: [f32; 4],
+        opacity: f32,
+    ) {
+        self.vector_mesh_data.insert(
+            layer_id.to_string(),
+            crate::vector_mesh::VectorMeshData {
+                vertices,
+                indices,
+                color,
+                opacity,
+            },
+        );
+    }
+
+    /// Phase 2: Clear the transient vector mesh for a layer.
+    pub fn clear_vector_mesh(&mut self, layer_id: &str) {
+        self.vector_mesh_data.remove(layer_id);
+    }
+
+    /// Phase 2: Render all vector meshes to viewport-sized textures.
+    /// Called at the start of each frame, before the layer compositing pass.
+    pub fn render_vector_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        vp_w: u32,
+        vp_h: u32,
+    ) {
+        if self.vector_mesh_data.is_empty() {
+            return;
+        }
+        // Lazily create the pipeline
+        if self.vector_mesh_pipeline.is_none() {
+            self.vector_mesh_pipeline = Some(super::vector_gpu::VectorMeshPipeline::new(device));
+        }
+        let pipeline = self.vector_mesh_pipeline.as_mut().unwrap();
+
+        for (layer_id, mesh) in &self.vector_mesh_data {
+            // Ensure texture exists
+            self.vector_texture_cache.ensure_texture(device, layer_id, vp_w, vp_h);
+            let Some(target_view) = self.vector_texture_cache.get_view(layer_id) else {
+                continue;
+            };
+
+            // Convert f64 document-space vertices to f32 screen-space
+            // (The CPU does the camera transform; for now we pass through
+            // document-space coordinates — the offscreen pass uses an
+            // orthographic projection that maps document → texture.)
+            let vertices_3f: Vec<[f32; 2]> = mesh
+                .vertices
+                .chunks(2)
+                .map(|pair| [pair[0] as f32, pair[1] as f32])
+                .collect();
+
+            pipeline.render_to_texture(
+                device,
+                queue,
+                encoder,
+                target_view,
+                &vertices_3f,
+                &mesh.indices,
+                &mesh.color,
+                vp_w,
+                vp_h,
+            );
+        }
+    }
+
+    /// Phase 2: Get the vector texture view for a layer (None if not cached).
+    pub fn get_vector_texture_view(&self, layer_id: &str) -> Option<&wgpu::TextureView> {
+        self.vector_texture_cache.get_view(layer_id)
+    }
+
+    /// Phase 2: Check if a layer has a cached vector texture.
+    pub fn has_vector_texture(&self, layer_id: &str) -> bool {
+        self.vector_texture_cache.get_view(layer_id).is_some()
     }
 
     pub fn targets_allocated_vram_bytes(&self) -> u64 {
@@ -4291,6 +4386,9 @@ impl WgpuCompositor {
         tile_pool.begin_frame();
         tile_pool.unpin_all_pinned();
         self.styled_cache.begin_frame();
+
+        // Phase 2: Render vector meshes to viewport-sized textures before compositing.
+        self.render_vector_meshes(device, queue, encoder, vp_w, vp_h);
 
         let liquify_active = liquify_engine.is_some_and(|l| l.is_active());
         let transform_or_tool_active = in_stack_overlays
@@ -4756,6 +4854,7 @@ impl WgpuCompositor {
                         styled_cache: &mut self.styled_cache,
                         tone_maps: &mut self.tone_map_cache,
                 quad_cache: &mut self.quad_cache,
+                        vector_texture_cache: &self.vector_texture_cache,
                         doc,
                         scratch,
                         cel_overrides: &display.cel_visibility_overrides,
@@ -4809,6 +4908,7 @@ impl WgpuCompositor {
                         styled_cache: &mut self.styled_cache,
                         tone_maps: &mut self.tone_map_cache,
                 quad_cache: &mut self.quad_cache,
+                        vector_texture_cache: &self.vector_texture_cache,
                         doc,
                         scratch,
                         cel_overrides: &display.cel_visibility_overrides,
@@ -4932,6 +5032,7 @@ impl WgpuCompositor {
                                 styled_cache: &mut self.styled_cache,
                                 tone_maps: &mut self.tone_map_cache,
                 quad_cache: &mut self.quad_cache,
+                                vector_texture_cache: &self.vector_texture_cache,
                                 doc,
                                 scratch,
                                 cel_overrides: &display.cel_visibility_overrides,
@@ -5090,6 +5191,7 @@ impl WgpuCompositor {
                                 styled_cache: &mut self.styled_cache,
                                 tone_maps: &mut self.tone_map_cache,
                 quad_cache: &mut self.quad_cache,
+                                vector_texture_cache: &self.vector_texture_cache,
                                 doc,
                                 scratch,
                                 cel_overrides: &display.cel_visibility_overrides,
@@ -5492,6 +5594,7 @@ impl WgpuCompositor {
                         styled_cache: &mut self.styled_cache,
                         tone_maps: &mut self.tone_map_cache,
                 quad_cache: &mut self.quad_cache,
+                        vector_texture_cache: &self.vector_texture_cache,
                         doc,
                         scratch,
                         cel_overrides: &display.cel_visibility_overrides,
@@ -5636,6 +5739,7 @@ impl WgpuCompositor {
                 styled_cache: &mut self.styled_cache,
                 tone_maps: &mut self.tone_map_cache,
                 quad_cache: &mut self.quad_cache,
+                vector_texture_cache: &self.vector_texture_cache,
                 doc,
                 scratch,
                 cel_overrides: &display.cel_visibility_overrides,
@@ -6003,6 +6107,7 @@ impl WgpuCompositor {
                         styled_cache: &mut self.styled_cache,
                         tone_maps: &mut self.tone_map_cache,
                 quad_cache: &mut self.quad_cache,
+                        vector_texture_cache: &self.vector_texture_cache,
                         doc,
                         scratch,
                         cel_overrides: &options.cel_visibility_overrides,
@@ -6273,6 +6378,7 @@ impl WgpuCompositor {
                 styled_cache: &mut self.styled_cache,
                 tone_maps: &mut self.tone_map_cache,
                 quad_cache: &mut self.quad_cache,
+                vector_texture_cache: &self.vector_texture_cache,
                 doc,
                 scratch,
                 cel_overrides: &empty_overrides,
@@ -7181,6 +7287,8 @@ struct PassCtx<'a> {
     styled_cache: &'a mut StyledLayerCache,
     tone_maps: &'a mut ToneMapGpuCache,
     quad_cache: &'a mut LayerQuadGpuCache,
+    /// Phase 2: Vector layer texture cache (viewport-sized, per-layer).
+    vector_texture_cache: &'a super::vector_gpu::VectorTextureCache,
     doc: &'a Document,
     scratch: Option<&'a dyn ScratchBackend>,
     cel_overrides: &'a HashMap<String, bool>,

@@ -2427,6 +2427,23 @@ impl GpuRenderer {
         self.compositor.total_compositor_vram_bytes()
     }
 
+    /// Phase 2: Forward vector mesh update to the compositor.
+    pub fn update_vector_mesh(
+        &mut self,
+        layer_id: &str,
+        vertices: Vec<f64>,
+        indices: Vec<u32>,
+        color: [f32; 4],
+        opacity: f32,
+    ) {
+        self.compositor.update_vector_mesh(layer_id, vertices, indices, color, opacity);
+    }
+
+    /// Phase 2: Forward vector mesh clear to the compositor.
+    pub fn clear_vector_mesh(&mut self, layer_id: &str) {
+        self.compositor.clear_vector_mesh(layer_id);
+    }
+
     pub fn color_atlas_evictions(&self) -> u64 {
         self.tile_pool.color_atlas_evictions()
     }
