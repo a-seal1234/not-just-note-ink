@@ -382,18 +382,10 @@ describe('vector stroke persistence on the default vector layer', () => {
     expect(layer.vectorStrokes![0].layerId).toBe(layer.id);
     expect(pushHistoryStep).toHaveBeenCalled();
     // Web runtime (no Tauri globals): the desktop-only native rasterizer is
-    // NOT called; instead ONLY the new stroke's dirty rect is incrementally
-    // baked into the engine grid — strokes outside the rect are untouched.
+    // NOT called; Phase 2 GPU vector pass handles rendering — the raster
+    // bake is skipped to avoid ghost pixels from old OPFS documents.
     expect(vi.mocked(nativeRasterizeVectorLayer)).not.toHaveBeenCalled();
-    expect(mockBakeVectorStrokeRegion).toHaveBeenCalledTimes(1);
-    const bakeArgs = mockBakeVectorStrokeRegion.mock.calls[0][0];
-    expect(bakeArgs.layerId).toBe(layer.id);
-    expect(bakeArgs.strokes).toHaveLength(1);
-    // Region covers the stroke bounds (x 50..200, y ~100) plus a pad.
-    expect(bakeArgs.region.x).toBeLessThanOrEqual(50);
-    expect(bakeArgs.region.x + bakeArgs.region.width).toBeGreaterThanOrEqual(200);
-    expect(bakeArgs.region.y).toBeLessThanOrEqual(100);
-    expect(bakeArgs.region.y + bakeArgs.region.height).toBeGreaterThanOrEqual(100);
+    expect(mockBakeVectorStrokeRegion).not.toHaveBeenCalled();
   });
 
   it('desktop (Tauri) runtime rasterizes natively instead of web-baking', () => {

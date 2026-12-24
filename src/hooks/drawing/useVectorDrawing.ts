@@ -12,7 +12,6 @@ import {
   nativeRasterizeVectorLayer,
   type NativeVectorStrokePath,
 } from '../../utils/nativeEngineBridge';
-import { bakeVectorStrokeRegionToGrid } from '../../utils/vectorLayerRenderer';
 import {
   applyTaperToKnots,
   stabilizeVectorPoints,
@@ -120,32 +119,10 @@ export function commitVectorStrokeOrErase({
         docId
       ).catch(() => {});
     } else {
-      // Web: incremental re-bake of ONLY the affected bbox (eraser path +
-      // radius pad) — never a whole-layer clear + re-bake (goal 1).
-      const erasePad = Math.ceil(eraserRadius + 8);
-      const base = mergedDirty ?? {
-        minX: 0,
-        minY: 0,
-        maxX: dims.width,
-        maxY: dims.height,
-      };
-      const bx = Math.max(0, Math.floor(base.minX));
-      const by = Math.max(0, Math.floor(base.minY));
-      void bakeVectorStrokeRegionToGrid({
-        layerId: currentLayerId,
-        strokes: updatedStrokes,
-        region: {
-          x: Math.max(0, bx - erasePad),
-          y: Math.max(0, by - erasePad),
-          width:
-            Math.ceil(base.maxX) - bx + erasePad * 2,
-          height:
-            Math.ceil(base.maxY) - by + erasePad * 2,
-        },
-        dimensions: dims,
-        explicitDocId: docId,
-        label: 'erase vector strokes',
-      }).catch(() => {});
+      // Web: Phase 2 GPU vector pass handles rendering — skip raster bake
+      // to avoid ghost pixels from old OPFS documents. The GPU pass renders
+      // committed strokes at viewport resolution (crisp at any zoom).
+      // Desktop path is unchanged; OPFS schema is untouched.
     }
 
     pushHistoryStep(
@@ -211,18 +188,8 @@ export function commitVectorStrokeOrErase({
       true,
       docId
     ).catch(() => {});
-  } else if (vw > 0 && vh > 0) {
-    // Web: incremental bake of ONLY the new stroke's dirty rect — strokes
-    // outside the rect are never touched (goal 1: no flicker, no lag).
-    void bakeVectorStrokeRegionToGrid({
-      layerId: currentLayerId,
-      strokes: updatedStrokes,
-      region: { x: vx, y: vy, width: vw, height: vh },
-      dimensions: dims,
-      explicitDocId: docId,
-      label: 'draw vector stroke',
-    }).catch(() => {});
   }
+  // Web: Phase 2 GPU vector pass handles rendering — skip raster bake.
 
   pushHistoryStep(
     isPencil ? 'pencil' : 'brush',

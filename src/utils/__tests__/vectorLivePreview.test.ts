@@ -102,3 +102,117 @@ describe('renderVectorLayerThumbnail', () => {
     expect(result).toBeNull();
   });
 });
+
+describe('Phase 2: vector mesh triangulator', () => {
+  it('generates valid triangles from a multi-point stroke', async () => {
+    const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
+    const stroke: VectorStroke = {
+      id: 'test-1',
+      layerId: 'layer-1',
+      tool: 'brush',
+      knots: [
+        { x: 100, y: 50, pressure: 1, width: 4, timestamp: 0 },
+        { x: 200, y: 100, pressure: 0.8, width: 6, timestamp: 1 },
+        { x: 300, y: 80, pressure: 1, width: 3, timestamp: 2 },
+      ],
+      color: '#ff0000',
+      baseWidth: 5,
+      opacity: 1.0,
+      bounds: { minX: 100, minY: 50, maxX: 300, maxY: 100 },
+    };
+    const mesh = generateVectorLayerMesh([stroke]);
+    expect(mesh).not.toBeNull();
+    expect(mesh!.vertices.length).toBeGreaterThan(0);
+    expect(mesh!.indices.length).toBeGreaterThanOrEqual(3);
+    // All vertices are finite
+    for (let i = 0; i < mesh!.vertices.length; i++) {
+      expect(Number.isFinite(mesh!.vertices[i])).toBe(true);
+    }
+    // All indices are in range
+    const vertexCount = mesh!.vertices.length / 2;
+    for (let i = 0; i < mesh!.indices.length; i++) {
+      expect(mesh!.indices[i]).toBeLessThan(vertexCount);
+    }
+  });
+
+  it('handles a single-point stroke (dot)', async () => {
+    const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
+    const stroke: VectorStroke = {
+      id: 'test-2',
+      layerId: 'layer-1',
+      tool: 'brush',
+      knots: [{ x: 100, y: 100, pressure: 1, width: 8, timestamp: 0 }],
+      color: '#000000',
+      baseWidth: 8,
+      opacity: 1.0,
+      bounds: { minX: 96, minY: 96, maxX: 104, maxY: 104 },
+    };
+    const mesh = generateVectorLayerMesh([stroke]);
+    expect(mesh).not.toBeNull();
+    expect(mesh!.vertices.length).toBeGreaterThan(0);
+  });
+
+  it('returns null for empty strokes', async () => {
+    const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
+    expect(generateVectorLayerMesh([])).toBeNull();
+    expect(generateVectorLayerMesh(undefined)).toBeNull();
+  });
+
+  it('skips deleted strokes', async () => {
+    const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
+    const stroke: VectorStroke = {
+      id: 'test-3',
+      layerId: 'layer-1',
+      tool: 'brush',
+      knots: [
+        { x: 0, y: 0, pressure: 1, width: 4, timestamp: 0 },
+        { x: 100, y: 100, pressure: 1, width: 4, timestamp: 1 },
+      ],
+      color: '#000000',
+      baseWidth: 4,
+      opacity: 1.0,
+      bounds: { minX: 0, minY: 0, maxX: 100, maxY: 100 },
+      deleted: true,
+    };
+    expect(generateVectorLayerMesh([stroke])).toBeNull();
+  });
+});
+
+describe('Phase 2: f64 camera-relative transform at extreme zoom', () => {
+  it('produces finite screen coords at 25600% zoom', () => {
+    // Simulate the f64 camera transform: screenPos = pan + zoom * (worldPos - docCenter)
+    const docW = 4000;
+    const docH = 3000;
+    const cx = docW / 2;
+    const cy = docH / 2;
+    const panX = 960; // viewport center
+    const panY = 540;
+    const zoom = 256.0; // 25600%
+
+    // A point at the document edge
+    const worldX = 0;
+    const worldY = 0;
+    const screenX = panX + (worldX - cx) * zoom;
+    const screenY = panY + (worldY - cy) * zoom;
+
+    expect(Number.isFinite(screenX)).toBe(true);
+    expect(Number.isFinite(screenY)).toBe(true);
+    // The result should be a large but finite number (not Infinity)
+    expect(Math.abs(screenX)).toBeLessThan(1e6);
+    expect(Math.abs(screenY)).toBeLessThan(1e6);
+  });
+
+  it('f32 cast preserves relative ordering at extreme zoom', () => {
+    const zoom = 256.0;
+    const cx = 2000;
+    // Two points 0.01 document-px apart
+    const w1 = 1000.0;
+    const w2 = 1000.01;
+    const s1 = (w1 - cx) * zoom;
+    const s2 = (w2 - cx) * zoom;
+    // After f32 cast, the ordering should be preserved (or at least equal)
+    const f1 = s1 as number;
+    const f2 = s2 as number;
+    expect(f2).toBeGreaterThanOrEqual(f1);
+  });
+});

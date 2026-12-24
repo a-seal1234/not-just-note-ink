@@ -4025,6 +4025,8 @@ impl WgpuCompositor {
 
     /// Phase 2: Render all vector meshes to viewport-sized textures.
     /// Called at the start of each frame, before the layer compositing pass.
+    /// Applies the camera transform in f64 (worldPos → screenPos) before
+    /// casting to f32 for the GPU vertex buffer — avoids jitter at extreme zoom.
     pub fn render_vector_meshes(
         &mut self,
         device: &wgpu::Device,
@@ -4032,6 +4034,9 @@ impl WgpuCompositor {
         encoder: &mut wgpu::CommandEncoder,
         vp_w: u32,
         vp_h: u32,
+        camera: &crate::types::CameraState,
+        doc_w: f64,
+        doc_h: f64,
     ) {
         if self.vector_mesh_data.is_empty() {
             return;
@@ -4042,6 +4047,13 @@ impl WgpuCompositor {
         }
         let pipeline = self.vector_mesh_pipeline.as_mut().unwrap();
 
+        // f64 camera transform: screenPos = pan + zoom * (worldPos - docCenter)
+        let cx = doc_w / 2.0;
+        let cy = doc_h / 2.0;
+        let pan_x = camera.pan_x as f64;
+        let pan_y = camera.pan_y as f64;
+        let zoom = camera.zoom as f64;
+
         for (layer_id, mesh) in &self.vector_mesh_data {
             // Ensure texture exists
             self.vector_texture_cache.ensure_texture(device, layer_id, vp_w, vp_h);
@@ -4049,14 +4061,18 @@ impl WgpuCompositor {
                 continue;
             };
 
-            // Convert f64 document-space vertices to f32 screen-space
-            // (The CPU does the camera transform; for now we pass through
-            // document-space coordinates — the offscreen pass uses an
-            // orthographic projection that maps document → texture.)
+            // Convert f64 document-space vertices to f32 screen-space via camera transform
             let vertices_3f: Vec<[f32; 2]> = mesh
                 .vertices
                 .chunks(2)
-                .map(|pair| [pair[0] as f32, pair[1] as f32])
+                .map(|pair| {
+                    let wx = pair[0];
+                    let wy = pair[1];
+                    // f64 camera-relative transform
+                    let sx = pan_x + (wx - cx) * zoom;
+                    let sy = pan_y + (wy - cy) * zoom;
+                    [sx as f32, sy as f32]
+                })
                 .collect();
 
             pipeline.render_to_texture(
@@ -4388,7 +4404,7 @@ impl WgpuCompositor {
         self.styled_cache.begin_frame();
 
         // Phase 2: Render vector meshes to viewport-sized textures before compositing.
-        self.render_vector_meshes(device, queue, encoder, vp_w, vp_h);
+        self.render_vector_meshes(device, queue, encoder, vp_w, vp_h, camera, doc.dimensions.width as f64, doc.dimensions.height as f64);
 
         let liquify_active = liquify_engine.is_some_and(|l| l.is_active());
         let transform_or_tool_active = in_stack_overlays
@@ -7780,6 +7796,21 @@ fn render_tree_node(
                     source_atop,
                     scissor,
                 );
+            } else if layer.meta.layer_type == LayerType::Vector
+                && ctx.vector_texture_cache.get_view(&layer.meta.id).is_some()
+            {
+                // Phase 2: Vector Layer with GPU-rendered texture — draw in z-order slot.
+                render_vector_layer_texture(
+                    ctx,
+                    encoder,
+                    layer,
+                    dst,
+                    blend,
+                    eff_opacity,
+                    outer_clip,
+                    source_atop,
+                    scissor,
+                );
             } else {
                 render_raster_layer_tiles(
                     ctx,
@@ -11150,6 +11181,67 @@ fn resolve_expression_params(layer: &LayerNode, doc_color_mode: CanvasColorMode)
     let black = layer.meta.mono_express_black.unwrap_or(true);
     let white = layer.meta.mono_express_white.unwrap_or(true);
     (mode, thresh, black, white)
+}
+
+// ============================================================================
+// Phase 2: Vector Layer GPU Texture Draw (screen-aligned 1:1 blit)
+// ============================================================================
+
+/// Phase 2: Draw a Vector Layer's pre-rendered GPU texture as a screen-aligned
+/// quad. The texture is already in screen space (camera transform applied in
+/// the offscreen pass), so this is a simple 1:1 blit — no camera transform
+/// duplication. Inherits blend modes, opacity, clipping masks, and folder
+/// hierarchy from the existing compositing pipeline.
+#[allow(clippy::too_many_arguments)]
+fn render_vector_layer_texture(
+    ctx: &mut PassCtx<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    layer: &LayerNode,
+    dst: SurfaceId,
+    blend: BlendMode,
+    eff_opacity: f32,
+    outer_clip: Option<SurfaceId>,
+    source_atop: bool,
+    scissor: ScissorRect,
+) {
+    if eff_opacity <= 0.001 || scissor.is_empty() {
+        return;
+    }
+    let Some(src_view) = ctx.vector_texture_cache.get_view(&layer.meta.id) else {
+        return;
+    };
+    let needs_backdrop = blend_mode_needs_backdrop(blend);
+    if needs_backdrop {
+        ctx.targets.ensure_backdrop_scratch(ctx.device);
+        get_surface(ctx.targets, dst).copy_region_to(
+            encoder,
+            get_surface(ctx.targets, SurfaceId::BackdropScratch),
+            scissor,
+        );
+    }
+    blit_view_onto_inner(
+        ctx.device,
+        ctx.queue,
+        ctx.pipelines,
+        ctx.arenas,
+        ctx.targets,
+        ctx.bg_cache.as_deref_mut(),
+        None, // no src_surface_id (raw texture view)
+        None, // no src_view_id
+        ctx.doc_mask_cache,
+        &ctx.doc.id,
+        encoder,
+        src_view,
+        dst,
+        blend,
+        needs_backdrop,
+        eff_opacity,
+        None, // no mask_layer_id (vector layers don't have masks yet)
+        outer_clip,
+        source_atop,
+        ctx.view,
+        scissor,
+    );
 }
 
 // ============================================================================
