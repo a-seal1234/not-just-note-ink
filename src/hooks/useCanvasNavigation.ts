@@ -17,8 +17,8 @@ import {
   getActiveTouchScrubBaseSize,
 } from '../utils/touchGestureActions';
 
-export const MIN_ZOOM = 0.01; // 1%
-export const MAX_ZOOM = 32.0; // 3200%
+export const MIN_ZOOM = 0.001; // 0.1% — deep-zoom-out headroom (was 1%)
+export const MAX_ZOOM = 256.0; // 25600% — deep-zoom-in headroom (was 3200%)
 
 /** Debounce window (ms) before committing high-frequency camera updates to React UI state. */
 export const NAV_STATE_COMMIT_DEBOUNCE_MS = 120;
@@ -91,6 +91,10 @@ export const ZOOM_PRESETS = [
   16.0,
   24.0,
   32.0,
+  48.0,
+  64.0,
+  128.0,
+  256.0,
 ];
 
 export const ROTATE_CURSOR_SVG = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none"><path d="M16 5 A11 11 0 0 1 27 16 A11 11 0 0 1 24.5 22.5" stroke="%23ffffff" stroke-width="3.5" stroke-linecap="round"/><path d="M16 5 A11 11 0 0 1 27 16 A11 11 0 0 1 24.5 22.5" stroke="%231a1a1a" stroke-width="2" stroke-linecap="round"/><polygon points="25.5,18 28.5,24 22,24" fill="%231a1a1a" stroke="%23ffffff" stroke-width="1.5"/><path d="M16 27 A11 11 0 0 1 5 16 A11 11 0 0 1 7.5 9.5" stroke="%23ffffff" stroke-width="3.5" stroke-linecap="round"/><path d="M16 27 A11 11 0 0 1 5 16 A11 11 0 0 1 7.5 9.5" stroke="%231a1a1a" stroke-width="2" stroke-linecap="round"/><polygon points="6.5,14 3.5,8 10,8" fill="%231a1a1a" stroke="%23ffffff" stroke-width="1.5"/><circle cx="16" cy="16" r="2" fill="%231a1a1a" stroke="%23ffffff" stroke-width="1.5"/></svg>`;
@@ -940,6 +944,11 @@ export function computeSmoothRotationDelta(
 export function formatZoomPercent(zoom: number): string {
   const safeZoom = Number.isFinite(zoom) ? zoom : 1.0;
   const percent = safeZoom * 100;
+  if (percent >= 10000) {
+    // Extreme-zoom HUD: keep the readout compact (25600% → "25.6k%").
+    const k = Math.round(percent / 100) / 10;
+    return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k%`;
+  }
   if (percent >= 100) {
     return `${Math.round(percent)}%`;
   }

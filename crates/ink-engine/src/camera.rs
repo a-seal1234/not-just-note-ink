@@ -6,8 +6,8 @@
 
 use crate::types::{CameraState, NativeNavGesture, WorldLayoutBounds};
 
-pub const MIN_ZOOM: f32 = 0.01;
-pub const MAX_ZOOM: f32 = 32.0;
+pub const MIN_ZOOM: f32 = 0.001; // 0.1% — mirrors the TS clamp (deep-zoom-out headroom)
+pub const MAX_ZOOM: f32 = 256.0; // 25600% — mirrors the TS clamp (deep-zoom-in headroom)
 pub const ROTATION_CENTER_DAMP_RADIUS: f32 = 64.0;
 /// Minimum visible strip of the artboard (in viewport CSS pixels) kept reachable inside the
 /// viewport so accidental panning, scrolling, or anchor-zooming can never lose the canvas
