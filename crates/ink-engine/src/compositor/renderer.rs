@@ -4025,8 +4025,10 @@ impl WgpuCompositor {
 
     /// Phase 2: Render all vector meshes to viewport-sized textures.
     /// Called at the start of each frame, before the layer compositing pass.
-    /// Applies the camera transform in f64 (worldPos → screenPos) before
+    /// Applies the camera transform in f64 (worldPos → screenPos → NDC) before
     /// casting to f32 for the GPU vertex buffer — avoids jitter at extreme zoom.
+    /// Mirrors the canonical `layer_quad.rs` projection: CSS-pixel screen coords
+    /// are multiplied by DPR to get physical pixels, then mapped to NDC [-1, 1].
     pub fn render_vector_meshes(
         &mut self,
         device: &wgpu::Device,
@@ -4037,6 +4039,7 @@ impl WgpuCompositor {
         camera: &crate::types::CameraState,
         doc_w: f64,
         doc_h: f64,
+        dpr: f64,
     ) {
         if self.vector_mesh_data.is_empty() {
             return;
@@ -4061,17 +4064,18 @@ impl WgpuCompositor {
                 continue;
             };
 
-            // Convert f64 document-space vertices to f32 screen-space via camera transform
+            // Convert f64 document-space vertices to f32 NDC [-1, 1] via camera transform.
+            // Canonical layer_quad.rs pattern: CSS-pixel screen coords × DPR → physical px,
+            // then (phys / viewportSize) * 2 - 1 with Y flip (screen Y-down → NDC Y-up).
+            let vp_w_f = vp_w as f64;
+            let vp_h_f = vp_h as f64;
             let vertices_3f: Vec<[f32; 2]> = mesh
                 .vertices
                 .chunks(2)
                 .map(|pair| {
-                    let wx = pair[0];
-                    let wy = pair[1];
-                    // f64 camera-relative transform
-                    let sx = pan_x + (wx - cx) * zoom;
-                    let sy = pan_y + (wy - cy) * zoom;
-                    [sx as f32, sy as f32]
+                    crate::vector_mesh::doc_to_ndc(
+                        pair[0], pair[1], cx, cy, pan_x, pan_y, zoom, dpr, vp_w_f, vp_h_f,
+                    )
                 })
                 .collect();
 
@@ -4404,7 +4408,7 @@ impl WgpuCompositor {
         self.styled_cache.begin_frame();
 
         // Phase 2: Render vector meshes to viewport-sized textures before compositing.
-        self.render_vector_meshes(device, queue, encoder, vp_w, vp_h, camera, doc.dimensions.width as f64, doc.dimensions.height as f64);
+        self.render_vector_meshes(device, queue, encoder, vp_w, vp_h, camera, doc.dimensions.width as f64, doc.dimensions.height as f64, comp_dpr as f64);
 
         let liquify_active = liquify_engine.is_some_and(|l| l.is_active());
         let transform_or_tool_active = in_stack_overlays

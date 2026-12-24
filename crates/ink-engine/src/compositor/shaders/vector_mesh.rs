@@ -23,9 +23,8 @@ struct VertexOutput {
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
-    // Screen-space coordinates → NDC
-    // The CPU already transformed to screen pixels; we just map to clip space.
-    // viewport_size is passed via params.w (unused here — the CPU handles the transform)
+    // Input is already in NDC [-1, 1] — the CPU pre-transforms document-space
+    // vertices through the camera and maps screen pixels to clip space.
     output.clip_position = vec4<f32>(input.position, 0.0, 1.0);
     return output;
 }

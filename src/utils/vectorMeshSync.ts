@@ -35,13 +35,17 @@ export async function syncVectorMesh(
 ): Promise<void> {
   const visible = (strokes || []).filter((s) => !s.deleted && s.knots.length > 0);
   if (visible.length === 0) {
-    await clearVectorMesh(docId, layerId).catch(() => {});
+    await clearVectorMesh(docId, layerId).catch((err) => {
+      console.warn('[vectorMeshSync] clearVectorMesh failed:', docId, layerId, err);
+    });
     return;
   }
 
   const mesh = generateVectorLayerMesh(visible);
   if (!mesh) {
-    await clearVectorMesh(docId, layerId).catch(() => {});
+    await clearVectorMesh(docId, layerId).catch((err) => {
+      console.warn('[vectorMeshSync] clearVectorMesh (empty mesh) failed:', docId, layerId, err);
+    });
     return;
   }
 
@@ -56,7 +60,9 @@ export async function syncVectorMesh(
     Array.from(mesh.indices),
     color,
     opacity
-  ).catch(() => {});
+  ).catch((err) => {
+    console.error('[vectorMeshSync] updateVectorMesh failed:', docId, layerId, err);
+  });
 }
 
 /**
@@ -81,6 +87,8 @@ export async function clearVectorMeshesForLayers(
   layerIds: string[]
 ): Promise<void> {
   await Promise.all(
-    layerIds.map((id) => clearVectorMesh(docId, id).catch(() => {}))
+    layerIds.map((id) => clearVectorMesh(docId, id).catch((err) => {
+      console.warn('[vectorMeshSync] clearVectorMeshesForLayers failed:', docId, id, err);
+    }))
   );
 }

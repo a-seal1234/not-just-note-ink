@@ -3371,7 +3371,7 @@ export function updateVectorMesh(
   color: [number, number, number, number],
   opacity: number
 ): Promise<void> {
-  return invokeFireAndForget('native_engine_update_vector_mesh', {
+  return invokeNative<void>('native_engine_update_vector_mesh', {
     docId,
     layerId,
     vertices,
@@ -3383,7 +3383,7 @@ export function updateVectorMesh(
 
 /** Phase 2: Clear the transient vector mesh for a Vector Layer. */
 export function clearVectorMesh(docId: string, layerId: string): Promise<void> {
-  return invokeFireAndForget('native_engine_clear_vector_mesh', {
+  return invokeNative<void>('native_engine_clear_vector_mesh', {
     docId,
     layerId,
   });
