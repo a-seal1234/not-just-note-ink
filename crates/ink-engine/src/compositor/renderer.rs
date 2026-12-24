@@ -4060,6 +4060,9 @@ impl WgpuCompositor {
         let pan_x = camera.pan_x as f64;
         let pan_y = camera.pan_y as f64;
         let zoom = camera.zoom as f64;
+        let rotation_rad = camera.rotation as f64;
+        let flip_x = if camera.flip_x { -1.0 } else { 1.0 };
+        let flip_y = if camera.flip_y { -1.0 } else { 1.0 };
 
         for (layer_id, mesh) in &self.vector_mesh_data {
             // Ensure texture exists
@@ -4078,7 +4081,8 @@ impl WgpuCompositor {
                 .chunks(2)
                 .map(|pair| {
                     crate::vector_mesh::doc_to_ndc(
-                        pair[0], pair[1], cx, cy, pan_x, pan_y, zoom, dpr, vp_w_f, vp_h_f,
+                        pair[0], pair[1], cx, cy, pan_x, pan_y, zoom,
+                        rotation_rad, flip_x, flip_y, dpr, vp_w_f, vp_h_f,
                     )
                 })
                 .collect();
