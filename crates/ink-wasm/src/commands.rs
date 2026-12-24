@@ -966,6 +966,36 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             clear_layer_quad(app, &doc_id, &layer_id, slot.as_deref())
         }
 
+        // Phase 2: Vector layer mesh upload (transient runtime mesh for GPU vector pass).
+        // TS side triangulates vectorStrokeGeometry outlines → flat 2D triangles.
+        // Stored in a runtime HashMap (never persisted to OPFS).
+        "native_engine_update_vector_mesh" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let vertices: Vec<f64> = typed_arg(&args, "vertices")?.ok_or("vertices required")?;
+            let indices: Vec<u32> = typed_arg(&args, "indices")?.ok_or("indices required")?;
+            let color: [f32; 4] = typed_arg(&args, "color")?.ok_or("color required")?;
+            let opacity = f32_arg(&args, "opacity", 1.0);
+            app.handle.send_command(EngineCommand::UpdateVectorMesh {
+                doc_id,
+                layer_id,
+                vertices,
+                indices,
+                color,
+                opacity,
+            });
+            Ok(json!(null))
+        }
+        "native_engine_clear_vector_mesh" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            app.handle.send_command(EngineCommand::ClearVectorMesh {
+                doc_id,
+                layer_id,
+            });
+            Ok(json!(null))
+        }
+
         // ================= collab web parity (NET-1) =================
         // Mirrors src-tauri's native_collab_* commands (§9 native_tools.rs) on the
         // shared engine: live remote drafts map to EngineCommand::RemoteStroke*,

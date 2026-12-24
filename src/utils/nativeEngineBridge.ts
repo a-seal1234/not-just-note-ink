@@ -3362,6 +3362,33 @@ export function requestNativeThumbnails(docId: string, layerIds?: string[]): Pro
   });
 }
 
+/** Phase 2: Upload a transient vector mesh for a Vector Layer (GPU vector pass). */
+export function updateVectorMesh(
+  docId: string,
+  layerId: string,
+  vertices: number[],
+  indices: number[],
+  color: [number, number, number, number],
+  opacity: number
+): Promise<void> {
+  return invokeFireAndForget('native_engine_update_vector_mesh', {
+    docId,
+    layerId,
+    vertices,
+    indices,
+    color,
+    opacity,
+  });
+}
+
+/** Phase 2: Clear the transient vector mesh for a Vector Layer. */
+export function clearVectorMesh(docId: string, layerId: string): Promise<void> {
+  return invokeFireAndForget('native_engine_clear_vector_mesh', {
+    docId,
+    layerId,
+  });
+}
+
 export async function captureNativeTimelapseFrame(params: {
   docId: string;
   sessionId: string;

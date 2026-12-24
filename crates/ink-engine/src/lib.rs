@@ -24,6 +24,7 @@ pub mod gpu_adapters;
 pub use gpu_adapters::{enumerate_gpu_adapters, GpuAdapterKind, GpuAdapterSummary};
 pub mod gpu_sync;
 pub mod gpu_timing;
+pub mod vector_mesh;
 pub mod history;
 pub mod hit_test;
 pub mod io;

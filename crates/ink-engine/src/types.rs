@@ -868,6 +868,22 @@ pub enum EngineCommand {
     /// the next frame it renders (and schedules one); the CPU renderer copies its last frame.
     #[cfg(target_os = "linux")]
     CaptureViewportFrame { reply: ViewportFrameReply },
+    /// Phase 2: Uploads a transient vector mesh (triangulated outline triangles) for a
+    /// Vector Layer. Stored in a runtime HashMap — never persisted to OPFS. The compositor
+    /// draws these triangles in the layer's z-order slot with a flat-color shader.
+    UpdateVectorMesh {
+        doc_id: String,
+        layer_id: String,
+        vertices: Vec<f64>,
+        indices: Vec<u32>,
+        color: [f32; 4],
+        opacity: f32,
+    },
+    /// Phase 2: Clears the transient vector mesh for a Vector Layer (erase / undo / delete).
+    ClearVectorMesh {
+        doc_id: String,
+        layer_id: String,
+    },
     /// Requests a graceful shutdown of the engine thread.
     Shutdown,
 }

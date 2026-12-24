@@ -20,6 +20,8 @@ import {
   setVectorLiveBrushSettings,
   clearVectorLivePreview,
 } from '../../utils/vectorLivePreview';
+import { syncVectorMesh } from '../../utils/vectorMeshSync';
+import { documentStore } from '../../utils/documentStore';
 import { recoveryService } from '../../services/recoveryService';
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
 import { screenToCanvas } from '../../utils/canvasUtils';
@@ -693,6 +695,12 @@ export function useBrushStrokeSession(
           });
           // Clear the live preview overlay after commit
           clearVectorLivePreview();
+          // Phase 2: sync the GPU vector mesh after commit
+          void syncVectorMesh(
+            documentStore.getActiveDocumentId() || '',
+            p.activeLayerIdRef.current,
+            activeLayer.vectorStrokes
+          );
           artworkTimeTracker.recordArtworkAction();
           p.onUpdateLayerThumbnail(p.activeLayerIdRef.current);
           const last = s.points[s.points.length - 1];

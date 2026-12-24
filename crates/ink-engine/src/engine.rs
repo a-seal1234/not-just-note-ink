@@ -1572,6 +1572,8 @@ pub struct EngineCore {
     /// Live stroke being streamed to collaborators (see `engine/collab_live.rs`).
     collab_live: Option<collab_live::CollabLiveStroke>,
     deferred_readback_cmds: VecDeque<EngineCommand>,
+    /// Phase 2: Transient vector meshes per (doc_id, layer_id) — runtime-only, never persisted.
+    vector_meshes: std::collections::HashMap<(String, String), crate::vector_mesh::VectorMeshData>,
     /// Ephemeral brush tip/paper CPU cache snapshot extracted from `TipTextureCache` ONLY while
     /// a lost DX12 device is being dropped and rebuilt (`None` during normal operation — zero
     /// duplicate RAM vs `TipTextureCache`'s single bounded LRU CPU store!).
@@ -1777,6 +1779,7 @@ impl EngineCore {
             collab_points_enabled: false,
             collab_live: None,
             deferred_readback_cmds: VecDeque::new(),
+            vector_meshes: std::collections::HashMap::new(),
             pending_recovery_brush_cache: None,
             viewport: ViewportRect::default(),
             visible: false,
@@ -5094,6 +5097,24 @@ impl EngineCore {
                     if no_active_docs {
                         self.has_selection_cache.store(false, Ordering::Release);
                     }
+                    self.dirty = true;
+                }
+                EngineCommand::UpdateVectorMesh { doc_id, layer_id, vertices, indices, color, opacity } => {
+                    // Phase 2: store transient vector mesh for the GPU vector pass.
+                    // Runtime-only — never persisted to OPFS.
+                    self.vector_meshes.insert(
+                        (doc_id, layer_id),
+                        crate::vector_mesh::VectorMeshData {
+                            vertices,
+                            indices,
+                            color,
+                            opacity,
+                        },
+                    );
+                    self.dirty = true;
+                }
+                EngineCommand::ClearVectorMesh { doc_id, layer_id } => {
+                    self.vector_meshes.remove(&(doc_id, layer_id));
                     self.dirty = true;
                 }
                 cmd @ EngineCommand::RenderDocumentFlattened { .. }
