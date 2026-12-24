@@ -27,6 +27,7 @@ import {
 } from '../../utils/nativeEngineBridge';
 import { toNativeVectorStrokes } from '../drawing/useVectorDrawing';
 import { syncImportedStrokesToGrid } from '../../utils/vectorLayerRenderer';
+import { syncVectorMesh } from '../../utils/vectorMeshSync';
 import { createLayerTreeSnapshotDelta } from './layerTreeOps';
 import {
   isSvgFile,
@@ -559,6 +560,8 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
             await syncImportedStrokesToGrid(newId, vectorStrokes, dims, docId, false).catch(() => {});
           }
           void requestNativeThumbnails(docId, [newId]);
+          // Phase 2: Sync GPU vector mesh for the imported SVG layer.
+          void syncVectorMesh(docId, newId, vectorStrokes).catch(() => {});
           return { id: newId, name: layerName };
         }
       }

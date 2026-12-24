@@ -58,3 +58,29 @@ export async function syncVectorMesh(
     opacity
   ).catch(() => {});
 }
+
+/**
+ * Sync all vector layers in a document (load/reopen, undo/redo).
+ * Iterates layers and calls syncVectorMesh for each vector layer.
+ */
+export async function syncAllVectorMeshes(
+  docId: string,
+  layers: Array<{ id: string; type: string; vectorStrokes?: VectorStroke[] }>
+): Promise<void> {
+  const vectorLayers = layers.filter((l) => l.type === 'vector');
+  await Promise.all(
+    vectorLayers.map((l) => syncVectorMesh(docId, l.id, l.vectorStrokes))
+  );
+}
+
+/**
+ * Clear the vector mesh for a set of deleted layers.
+ */
+export async function clearVectorMeshesForLayers(
+  docId: string,
+  layerIds: string[]
+): Promise<void> {
+  await Promise.all(
+    layerIds.map((id) => clearVectorMesh(docId, id).catch(() => {}))
+  );
+}

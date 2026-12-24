@@ -17,6 +17,7 @@ import {
 } from './layerTreeOps';
 import { LayerManagerContext } from './types';
 import { t } from '../../i18n';
+import { clearVectorMeshesForLayers } from '../../utils/vectorMeshSync';
 
 export function useLayerCrud(ctx: LayerManagerContext) {
   const {
@@ -291,6 +292,8 @@ export function useLayerCrud(ctx: LayerManagerContext) {
         } else {
           void deleteNativeLayer(docId, id, true).catch(() => {});
         }
+        // Phase 2: Clear GPU vector meshes for deleted layers.
+        void clearVectorMeshesForLayers(docId, res.deletedIds).catch(() => {});
       }
     },
     [

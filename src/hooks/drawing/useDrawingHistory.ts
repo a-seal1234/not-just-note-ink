@@ -43,6 +43,7 @@ import {
   PushHistoryStepFn,
 } from './types';
 import { t } from '../../i18n';
+import { syncAllVectorMeshes } from '../../utils/vectorMeshSync';
 
 export interface UseDrawingHistoryParams {
   activeSessionId?: string | null;
@@ -565,6 +566,8 @@ export function useDrawingHistory({
       if (res && applyNativeMutationResult(res, 'undo', { opSeq, docGen })) {
         emitHistoryActionToast('undo', prevIndex, candidateLabel, res);
         syncNativeHistoryResultToPeers(res, docId, layersRef.current);
+        // Phase 2: Sync GPU vector meshes after undo (vector strokes may have changed).
+        void syncAllVectorMeshes(docId, layersRef.current ?? []).catch(() => {});
       }
       return res;
     });
@@ -583,6 +586,8 @@ export function useDrawingHistory({
       if (res && applyNativeMutationResult(res, 'redo', { opSeq, docGen })) {
         emitHistoryActionToast('redo', prevIndex, candidateLabel, res);
         syncNativeHistoryResultToPeers(res, docId, layersRef.current);
+        // Phase 2: Sync GPU vector meshes after redo (vector strokes may have changed).
+        void syncAllVectorMeshes(docId, layersRef.current ?? []).catch(() => {});
       }
       return res;
     });

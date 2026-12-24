@@ -19,6 +19,7 @@ import {
 } from '../../utils/nativeEngineBridge';
 import { documentStoreActions } from '../../stores';
 import { computeMergeFolderLayers, isBackgroundLayerId } from './layerTreeOps';
+import { syncAllVectorMeshes } from '../../utils/vectorMeshSync';
 import { LayerCanvasRegistryApi, LayerManagerContext } from './types';
 
 function normalizeBackgroundColorValue(raw: string): string | null {
@@ -422,6 +423,11 @@ export function useLayerDocumentOps(
       setLayers(doc.layers);
       layersRef.current = doc.layers;
       setActiveLayerId(initialActiveId);
+
+      // Phase 2: Sync GPU vector meshes for all vector layers on document load.
+      if (docId) {
+        void syncAllVectorMeshes(docId, doc.layers).catch(() => {});
+      }
     },
     [
       activeSessionIdRef,
