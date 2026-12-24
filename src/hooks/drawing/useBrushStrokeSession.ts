@@ -14,6 +14,12 @@ import { PerspectiveRuler, StraightRuler, ConstraintAxis } from '../../types/per
 import { QuickShapePreviewState } from '../../utils/quickShapeEngine';
 import { useToolStore, useUiStore, uiStoreActions } from '../../stores';
 import { multiplayerService } from '../../services/multiplayerService';
+import {
+  resetVectorLivePreview,
+  pushVectorLivePoint,
+  setVectorLiveBrushSettings,
+  clearVectorLivePreview,
+} from '../../utils/vectorLivePreview';
 import { recoveryService } from '../../services/recoveryService';
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
 import { screenToCanvas } from '../../utils/canvasUtils';
@@ -560,6 +566,19 @@ export function useBrushStrokeSession(
       s.maxX = pt.x + pt.width;
       s.maxY = pt.y + pt.width;
       isDrawingRef.current = true;
+
+      // Live vector preview: reset state and configure brush for the overlay
+      const bsDown = getBrushSettings();
+      resetVectorLivePreview();
+      setVectorLiveBrushSettings({
+        color: bsDown.color,
+        baseWidth: bsDown.size || 10,
+        usePressure: bsDown.usePressure !== false,
+        minSizeFactor: bsDown.minSizeFactor ?? 0.1,
+        capStyle: bsDown.vectorCapStyle,
+        joinStyle: bsDown.vectorJoinStyle,
+      });
+      pushVectorLivePoint(pt);
       recoveryService.setDrawingActive(true);
       uiStoreActions.setIsDrawing(true);
 
@@ -608,6 +627,8 @@ export function useBrushStrokeSession(
         s.minY = Math.min(s.minY, sample.y - sample.width);
         s.maxX = Math.max(s.maxX, sample.x + sample.width);
         s.maxY = Math.max(s.maxY, sample.y + sample.width);
+        // Live vector preview: push to the shared mutable state (no React re-render)
+        pushVectorLivePoint(sample);
       }
       if (s.liveAnnounced && s.strokeId) {
         for (const sample of samples) s.livePending.push(sample);
@@ -670,6 +691,8 @@ export function useBrushStrokeSession(
             strokeId: s.strokeId,
             pushHistoryStep: p.pushHistoryStep,
           });
+          // Clear the live preview overlay after commit
+          clearVectorLivePreview();
           artworkTimeTracker.recordArtworkAction();
           p.onUpdateLayerThumbnail(p.activeLayerIdRef.current);
           const last = s.points[s.points.length - 1];

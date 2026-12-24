@@ -16,6 +16,7 @@ import { useWasmCanvasMount } from './canvasArea/useWasmCanvasMount';
 import { WebEngineStatusBanner } from './canvasArea/WebEngineStatusBanner';
 import { WebEngineErrorOverlay } from './canvasArea/WebEngineErrorOverlay';
 import { CanvasArtboardOverlays } from './canvasArea/CanvasArtboardOverlays';
+import { VectorLivePreview } from './canvasArea/VectorLivePreview';
 import { CanvasViewportHud } from './canvasArea/CanvasViewportHud';
 import { NativeEngineRecoveryBanner } from './canvasArea/NativeEngineRecoveryBanner';
 import { GpuCrashFallbackNotice } from './canvasArea/GpuCrashFallbackNotice';
@@ -463,6 +464,16 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         liveFlipY={liveFlipY}
         docId={activeDocumentId}
         pdfPageSizes={pdfPageSizes}
+      />
+
+      {/* Live vector stroke preview (DPR Canvas2D overlay, rAF-driven) */}
+      <VectorLivePreview
+        dimensions={dimensions}
+        zoom={liveZoom}
+        pan={livePan}
+        rotation={liveRotation}
+        flipX={liveFlipX}
+        flipY={liveFlipY}
       />
 
       {/* SVG 1-bit Discrete Binary Threshold Filter for Manga WYSIWYG */}
