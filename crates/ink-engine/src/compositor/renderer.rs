@@ -11,6 +11,16 @@
 //! - Viewport display passes (onion skin, CMYK soft proof + gamut warning, value check, pixel grid)
 //! - Headless document-space GPU flattening (`render_document_flattened`) & layer thumbnails
 
+// Phase 2 debug: log to browser console on wasm32, stderr elsewhere.
+#[cfg(target_arch = "wasm32")]
+fn vec_log(msg: &str) {
+    web_sys::console::log_1(&msg.into());
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn vec_log(msg: &str) {
+    eprintln!("{}", msg);
+}
+
 use super::frame_geometry::{build_frame_border_triangles, triangulate_polygon};
 use super::layer_tree::{
     build_layer_tree, flatten_layer_tree_to_units, folder_is_true_pass_through,
@@ -4007,8 +4017,8 @@ impl WgpuCompositor {
         color: [f32; 4],
         opacity: f32,
     ) {
-        eprintln!("[update_vector_mesh] storing mesh for layer {} ({} verts, {} tris)",
-            layer_id, vertices.len() / 2, indices.len() / 3);
+        vec_log(&format!("[update_vector_mesh] storing mesh for layer {} ({} verts, {} tris)",
+            layer_id, vertices.len() / 2, indices.len() / 3));
         self.vector_mesh_data.insert(
             layer_id.to_string(),
             crate::vector_mesh::VectorMeshData {
@@ -4044,10 +4054,10 @@ impl WgpuCompositor {
         dpr: f64,
     ) {
         if self.vector_mesh_data.is_empty() {
-            eprintln!("[render_vector_meshes] vector_mesh_data is empty — skipping");
+            vec_log("[render_vector_meshes] vector_mesh_data is empty — skipping");
             return;
         }
-        eprintln!("[render_vector_meshes] rendering {} layers", self.vector_mesh_data.len());
+        vec_log(&format!("[render_vector_meshes] rendering {} layers", self.vector_mesh_data.len()));
         // Lazily create the pipeline
         if self.vector_mesh_pipeline.is_none() {
             self.vector_mesh_pipeline = Some(super::vector_gpu::VectorMeshPipeline::new(device));
@@ -7811,7 +7821,7 @@ fn render_tree_node(
             } else if layer.meta.layer_type == LayerType::Vector
                 && ctx.vector_texture_cache.get_view(&layer.meta.id).is_some()
             {
-                eprintln!("[compositing] Vector branch hit for layer {}", layer.meta.id);
+                vec_log(&format!("[compositing] Vector branch hit for layer {}", layer.meta.id));
                 // Phase 2: Vector Layer with GPU-rendered texture — draw in z-order slot.
                 render_vector_layer_texture(
                     ctx,
@@ -7825,7 +7835,7 @@ fn render_tree_node(
                     scissor,
                 );
             } else {
-                eprintln!("[compositing] Raster branch for layer {} (type={:?})", layer.meta.id, layer.meta.layer_type);
+                vec_log(&format!("[compositing] Raster branch for layer {} (type={:?})", layer.meta.id, layer.meta.layer_type));
                 render_raster_layer_tiles(
                     ctx,
                     encoder,
@@ -11218,9 +11228,9 @@ fn render_vector_layer_texture(
     source_atop: bool,
     scissor: ScissorRect,
 ) {
-    eprintln!("[render_vector_layer_texture] called for layer {}", layer.meta.id);
-    if eff_opacity <= 0.001 || scissor.is_empty() {
-        eprintln!("[render_vector_layer_texture] skipped: opacity={} scissor={}", eff_opacity, scissor.is_empty());
+    vec_log(&format!("[render_vector_layer_texture] called for layer {}", layer.meta.id));
+    if eff_opacity < 0.0 || scissor.is_empty() {
+        vec_log(&format!("[render_vector_layer_texture] skipped: opacity={} scissor={}", eff_opacity, scissor.is_empty()));
         return;
     }
     let Some(src_view) = ctx.vector_texture_cache.get_view(&layer.meta.id) else {
