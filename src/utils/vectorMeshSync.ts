@@ -10,6 +10,7 @@
 
 import { generateVectorLayerMesh } from './vectorMeshGenerator';
 import { updateVectorMesh, clearVectorMesh } from './nativeEngineBridge';
+import { webInvoke } from './engineTransport';
 import { logVectorMeshSync } from './debugLog';
 import type { VectorStroke } from '../types/editor';
 
@@ -68,6 +69,8 @@ export async function syncVectorMesh(
   ).catch((err) => {
     console.error('[vectorMeshSync] updateVectorMesh failed:', docId, layerId, err);
   });
+  // Trigger compositor re-render so the mesh appears immediately after commit
+  void webInvoke('native_engine_request_repaint', {});
 }
 
 /**
