@@ -2223,7 +2223,14 @@ export function useCanvasPointerHandlers({
               isMaskMode
             )
           : isNativeStrokeTool(effectiveTool))
-      : (nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(effectiveTool)));
+      : (nativeStrokeOwned ??
+        (nativeCanvasActive &&
+          isNativeStrokeTool(effectiveTool) &&
+          // Vector layers are DOM-owned: the native engine renders raster
+          // pixels only and cannot commit VectorStrokes. Routing a vector
+          // stroke through the pen bridge skips the live preview AND paints
+          // a raster brush mark instead of vector ink.
+          activeLayer?.type !== 'vector'));
 
     // When native DX12 `ink-engine` owns Brush/Decoration/Eraser strokes directly via lock-free SPSC
     // rings (WinTab/Windows Ink/native mouse/native touch), notify BOTH recoveryService and

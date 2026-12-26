@@ -176,6 +176,60 @@ describe('Phase 2: vector mesh triangulator', () => {
     };
     expect(generateVectorLayerMesh([stroke])).toBeNull();
   });
+
+  it('straight mouse-drawn line at size=0.5 stays thin and parallel (no crescent)', async () => {
+    const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
+    // 5 collinear points on a horizontal line — the exact mouse-drag scenario
+    // (Size: 0.5px, Real G-Pen, mouse pointerType). Each knot width = 0.5.
+    const w = 0.5;
+    const stroke: VectorStroke = {
+      id: 'test-straight',
+      layerId: 'layer-1',
+      tool: 'brush',
+      knots: [
+        { x: 0, y: 0, pressure: 0.8, width: w, timestamp: 0 },
+        { x: 25, y: 0, pressure: 0.8, width: w, timestamp: 1 },
+        { x: 50, y: 0, pressure: 0.8, width: w, timestamp: 2 },
+        { x: 75, y: 0, pressure: 0.8, width: w, timestamp: 3 },
+        { x: 100, y: 0, pressure: 0.8, width: w, timestamp: 4 },
+      ],
+      color: '#000000',
+      baseWidth: w,
+      opacity: 1.0,
+      bounds: { minX: -w, minY: -w, maxX: 100 + w, maxY: w },
+    };
+    const mesh = generateVectorLayerMesh([stroke]);
+    expect(mesh).not.toBeNull();
+
+    // 1. Max perpendicular extent (height) must NOT bloat beyond the stroke
+    //    width. A crescent/blade artifact would inflate this dramatically.
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 1; i < mesh!.vertices.length; i += 2) {
+      minY = Math.min(minY, mesh!.vertices[i]);
+      maxY = Math.max(maxY, mesh!.vertices[i]);
+    }
+    const height = maxY - minY;
+    // Round caps add at most w/2 beyond each end laterally; total height ≤ w.
+    expect(height).toBeLessThanOrEqual(w + 1e-6);
+    expect(height).toBeGreaterThan(0);
+
+    // 2. Left/right edges must be straight: every vertex stays within ±w/2
+    //    of the center line (y = 0). A curved crescent would push vertices
+    //    far outside this band.
+    for (let i = 1; i < mesh!.vertices.length; i += 2) {
+      expect(Math.abs(mesh!.vertices[i])).toBeLessThanOrEqual(w / 2 + 1e-6);
+    }
+
+    // 3. Sanity: the mesh covers the full stroke length (not collapsed).
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (let i = 0; i < mesh!.vertices.length; i += 2) {
+      minX = Math.min(minX, mesh!.vertices[i]);
+      maxX = Math.max(maxX, mesh!.vertices[i]);
+    }
+    expect(maxX - minX).toBeGreaterThan(90); // ~100px line minus cap insets
+  });
 });
 
 describe('Phase 2: f64 camera-relative transform at extreme zoom', () => {
