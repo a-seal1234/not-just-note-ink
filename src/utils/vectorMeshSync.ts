@@ -75,6 +75,11 @@ export async function syncVectorMesh(
   });
   // Trigger compositor re-render so the mesh appears immediately after commit
   void webInvoke('native_engine_request_repaint', {});
+  // Fallback: ensure the committed stroke appears even if the first repaint
+  // missed (e.g., engine busy with a previous command, or WASM bridge delay).
+  setTimeout(() => {
+    void webInvoke('native_engine_request_repaint', {});
+  }, 150);
 }
 
 /**
