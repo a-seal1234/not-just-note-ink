@@ -2392,7 +2392,10 @@ export function useCanvasPointerHandlers({
     ) {
       return;
     }
-    const isNativeOwned = nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(tool));
+    const isNativeOwned = nativeStrokeOwned ??
+      (nativeCanvasActive &&
+        isNativeStrokeTool(tool) &&
+        activeLayer?.type !== 'vector');
     if (isNativeOwned && activeDomPointerIdRef.current !== e.pointerId) {
       if (e.pointerType === 'pen') {
         if (!isPenEventInContact(e)) {
