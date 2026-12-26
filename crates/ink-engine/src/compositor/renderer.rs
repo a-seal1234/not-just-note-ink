@@ -4070,7 +4070,11 @@ impl WgpuCompositor {
         let pan_x = camera.pan_x as f64;
         let pan_y = camera.pan_y as f64;
         let zoom = camera.zoom as f64;
-        let rotation_rad = camera.rotation as f64;
+        // `camera.rotation` is in DEGREES (mirrors `formatArtboardTransform`'s
+        // `rotate(${rotation}deg)` and every other consumer: `FrameRenderView`
+        // `rot_rad`, `gpu.rs` cursor/ants, `gpu_ants.rs`). `doc_to_ndc` expects
+        // RADIANS — convert here or rotated canvases land off-position.
+        let rotation_rad = (camera.rotation as f64).to_radians();
         let flip_x = if camera.flip_x { -1.0 } else { 1.0 };
         let flip_y = if camera.flip_y { -1.0 } else { 1.0 };
 

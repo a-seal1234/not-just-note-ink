@@ -162,4 +162,78 @@ mod tests {
         assert!((rotated[0]).abs() < 0.05, "rotated X should be ~0.0, got {}", rotated[0]);
         assert!((rotated[1] - (-0.667)).abs() < 0.05, "rotated Y should be ~-0.667, got {}", rotated[1]);
     }
+
+    /// Parity check: `doc_to_ndc()` (GPU commit path) must land the same document
+    /// point as the TS `VectorLivePreview` Canvas2D overlay at the exact screen
+    /// position. Mirrors `VectorLivePreview.tsx` lines 98-123 independently, then
+    /// converts those CSS screen coords to NDC the same way the GPU pass does
+    /// (× dpr → physical px → 2/vp - 1 with Y flip).
+    ///
+    /// Scenario: dpr = 2.5, zoom = 1.5, pan = (120, -80), rotation = -67.6°.
+    #[test]
+    fn test_doc_to_ndc_matches_vector_live_preview() {
+        // --- Shared scenario parameters ---
+        let doc_w = 1000.0_f64;
+        let doc_h = 800.0_f64;
+        let doc_cx = doc_w / 2.0; // 500
+        let doc_cy = doc_h / 2.0; // 400
+        let zoom = 1.5_f64;
+        let pan_x = 120.0_f64;
+        let pan_y = -80.0_f64;
+        let rotation_deg = -67.6_f64;
+        let dpr = 2.5_f64;
+        let vp_w = 1920.0_f64; // physical px
+        let vp_h = 1080.0_f64; // physical px
+        let flip_x = 1.0_f64; // no flip
+        let flip_y = 1.0_f64;
+
+        // A document-space point (e.g. a stroke knot).
+        let wx = 700.0_f64;
+        let wy = 300.0_f64;
+
+        // --- TS VectorLivePreview formula (VectorLivePreview.tsx:98-123) ---
+        let rad = rotation_deg * std::f64::consts::PI / 180.0;
+        let cos_r = rad.cos();
+        let sin_r = rad.sin();
+        let sx = flip_x * zoom; // (flipX ? -1 : 1) * zoom
+        let sy = flip_y * zoom;
+        let dx = wx - doc_cx;
+        let dy = wy - doc_cy;
+        let fx = dx * sx;
+        let fy = dy * sy;
+        let rx = fx * cos_r - fy * sin_r;
+        let ry = fx * sin_r + fy * cos_r;
+        let ts_screen_x = pan_x + rx; // CSS px
+        let ts_screen_y = pan_y + ry; // CSS px
+
+        // --- GPU pass: doc_to_ndc with rotation in RADIANS (the fixed caller) ---
+        let rotation_rad = rotation_deg.to_radians();
+        let ndc = doc_to_ndc(
+            wx, wy, doc_cx, doc_cy, pan_x, pan_y, zoom,
+            rotation_rad, flip_x, flip_y, dpr, vp_w, vp_h,
+        );
+
+        // --- Convert TS screen coords to NDC the way the GPU pass does ---
+        let ts_phys_x = ts_screen_x * dpr;
+        let ts_phys_y = ts_screen_y * dpr;
+        let expected_ndc_x = ts_phys_x * (2.0 / vp_w) - 1.0;
+        let expected_ndc_y = 1.0 - ts_phys_y * (2.0 / vp_h);
+
+        // `doc_to_ndc` returns f32 (the GPU vertex buffer format); compare in f64
+        // with a tolerance that absorbs f32 quantization (~1e-7 relative).
+        assert!(
+            (ndc[0] as f64 - expected_ndc_x).abs() < 1e-5,
+            "NDC X mismatch: doc_to_ndc={} vs VectorLivePreview={}",
+            ndc[0], expected_ndc_x
+        );
+        assert!(
+            (ndc[1] as f64 - expected_ndc_y).abs() < 1e-5,
+            "NDC Y mismatch: doc_to_ndc={} vs VectorLivePreview={}",
+            ndc[1], expected_ndc_y
+        );
+
+        // Sanity: the point is off-screen top (sy_phys negative → ndc_y > 1),
+        // confirming the rotation actually moved it (not a degenerate identity).
+        assert!(ndc[1] > 1.0, "expected off-screen-top Y, got {}", ndc[1]);
+    }
 }

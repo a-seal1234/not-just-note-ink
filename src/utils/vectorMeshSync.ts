@@ -41,6 +41,9 @@ export async function syncVectorMesh(
     await clearVectorMesh(docId, layerId).catch((err) => {
       console.warn('[vectorMeshSync] clearVectorMesh failed:', docId, layerId, err);
     });
+    // Trigger compositor re-render so a cleared mesh (e.g. Undo of the last
+    // vector stroke) does not leave a ghost stroke on screen.
+    void webInvoke('native_engine_request_repaint', {});
     return;
   }
 
@@ -50,6 +53,7 @@ export async function syncVectorMesh(
     await clearVectorMesh(docId, layerId).catch((err) => {
       console.warn('[vectorMeshSync] clearVectorMesh (empty mesh) failed:', docId, layerId, err);
     });
+    void webInvoke('native_engine_request_repaint', {});
     return;
   }
 
@@ -99,4 +103,6 @@ export async function clearVectorMeshesForLayers(
       console.warn('[vectorMeshSync] clearVectorMeshesForLayers failed:', docId, id, err);
     }))
   );
+  // Trigger compositor re-render so deleted layers' meshes do not linger.
+  void webInvoke('native_engine_request_repaint', {});
 }
