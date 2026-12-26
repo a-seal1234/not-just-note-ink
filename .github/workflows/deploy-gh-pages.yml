@@ -65,11 +65,17 @@ jobs:
       - name: Build WASM engine (ink-wasm, simd128)
         run: npm run build:wasm:web
 
-      - name: Build web app (GitHub Pages subpath base)
+      - name: Build web app (stable — /not-just-note-ink/)
         env:
           INK_WEB_TARGET: "1"
           INK_WEB_BASE: /not-just-note-ink/
         run: npx vite build
+
+      - name: Build web app (beta — /not-just-note-ink/beta/)
+        env:
+          INK_WEB_TARGET: "1"
+          INK_WEB_BASE: /not-just-note-ink/beta/
+        run: npx vite build --outDir dist/beta
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
