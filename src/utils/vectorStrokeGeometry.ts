@@ -267,6 +267,74 @@ function roundSideCorners(
 }
 
 /**
+ * Compute the left and right offset polylines for a variable-width stroke
+ * WITHOUT caps. Shared by `buildStrokeOutline` (closed polygon) and the GPU
+ * mesh generator (quad-strip triangulation). Returns null for degenerate input.
+ */
+export function computeStrokeSides(
+  center: VectorGeometryPoint[],
+  joinStyle?: VectorJoinStyle
+): { left: VectorOutlinePoint[]; right: VectorOutlinePoint[] } | null {
+  const n = center.length;
+  if (n === 0) return null;
+
+  // Unit tangents: central differences, one-sided at the ends.
+  const tangents: Array<{ x: number; y: number }> = new Array(n);
+  for (let i = 0; i < n; i++) {
+    let tx: number;
+    let ty: number;
+    if (i === 0) {
+      tx = center[1].x - center[0].x;
+      ty = center[1].y - center[0].y;
+    } else if (i === n - 1) {
+      tx = center[n - 1].x - center[n - 2].x;
+      ty = center[n - 1].y - center[n - 2].y;
+    } else {
+      tx = center[i + 1].x - center[i - 1].x;
+      ty = center[i + 1].y - center[i - 1].y;
+    }
+    let len = Math.hypot(tx, ty);
+    if (len < 1e-9) {
+      tx = 0;
+      ty = 0;
+      len = 0;
+      for (let k = i + 1; k < n && !len; k++) {
+        const ddx = center[k].x - center[i].x;
+        const ddy = center[k].y - center[i].y;
+        const dl = Math.hypot(ddx, ddy);
+        if (dl > 1e-9) { tx = ddx; ty = ddy; len = dl; }
+      }
+      for (let k = i - 1; k >= 0 && !len; k--) {
+        const ddx = center[i].x - center[k].x;
+        const ddy = center[i].y - center[k].y;
+        const dl = Math.hypot(ddx, ddy);
+        if (dl > 1e-9) { tx = ddx; ty = ddy; len = dl; }
+      }
+    }
+    if (len < 1e-9) { tx = 1; ty = 0; len = 1; }
+    tangents[i] = { x: tx / len, y: ty / len };
+  }
+
+  const halfW = (i: number) => center[i].w / 2;
+  let left: VectorOutlinePoint[] = new Array(n);
+  let right: VectorOutlinePoint[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const { x, y } = center[i];
+    const t = tangents[i];
+    const nx = -t.y;
+    const ny = t.x;
+    const h = halfW(i);
+    left[i] = { x: x + nx * h, y: y + ny * h };
+    right[i] = { x: x - nx * h, y: y - ny * h };
+  }
+  if (joinStyle === 'round') {
+    left = roundSideCorners(left, halfW);
+    right = roundSideCorners(right, halfW);
+  }
+  return { left, right };
+}
+
+/**
  * Build the closed filled outline polygon for a variable-width stroke:
  * offset the smoothed centerline by ±w/2 along its normal, round corners
  * when `joinStyle === 'round'`, and close with caps at both ends per

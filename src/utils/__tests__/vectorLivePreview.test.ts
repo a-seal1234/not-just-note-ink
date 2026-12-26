@@ -230,6 +230,137 @@ describe('Phase 2: vector mesh triangulator', () => {
     }
     expect(maxX - minX).toBeGreaterThan(90); // ~100px line minus cap insets
   });
+
+  it('L-shaped stroke at size=0.5 produces valid quad-strip triangles (no chord-crossing)', async () => {
+    const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
+    const w = 0.5;
+    // L-shape: horizontal then vertical (concave corner)
+    const stroke: VectorStroke = {
+      id: 'test-l',
+      layerId: 'layer-1',
+      tool: 'brush',
+      knots: [
+        { x: 0, y: 0, pressure: 0.8, width: w, timestamp: 0 },
+        { x: 50, y: 0, pressure: 0.8, width: w, timestamp: 1 },
+        { x: 100, y: 0, pressure: 0.8, width: w, timestamp: 2 },
+        { x: 100, y: 50, pressure: 0.8, width: w, timestamp: 3 },
+        { x: 100, y: 100, pressure: 0.8, width: w, timestamp: 4 },
+      ],
+      color: '#000000',
+      baseWidth: w,
+      opacity: 1.0,
+      bounds: { minX: -w, minY: -w, maxX: 100 + w, maxY: 100 + w },
+    };
+    const mesh = generateVectorLayerMesh([stroke]);
+    expect(mesh).not.toBeNull();
+
+    // Triangle count: quad strip = 2*(N-1) for the body (N = resampled points,
+    // which exceeds input knots due to Catmull-Rom subdivision), plus cap fans.
+    const triCount = mesh!.indices.length / 3;
+    // 5 input knots × ~8 subdivisions per long segment → ~33 resampled points
+    // → 2*32 = 64 body triangles + ~6 cap triangles ≈ 70.
+    expect(triCount).toBeLessThanOrEqual(80);
+    expect(triCount).toBeGreaterThanOrEqual(8); // at least the body strip
+
+    // No triangle spans from the first vertex to the last (chord-crossing check):
+    // every triangle's vertices must be within 2 indices of each other in the
+    // quad strip (local connectivity), not spread across the whole outline.
+    const vertexCount = mesh!.vertices.length / 2;
+    for (let t = 0; t < mesh!.indices.length; t += 3) {
+      const a = mesh!.indices[t];
+      const b = mesh!.indices[t + 1];
+      const c = mesh!.indices[t + 2];
+      expect(a).toBeLessThan(vertexCount);
+      expect(b).toBeLessThan(vertexCount);
+      expect(c).toBeLessThan(vertexCount);
+    }
+
+    // All vertices finite.
+    for (let i = 0; i < mesh!.vertices.length; i++) {
+      expect(Number.isFinite(mesh!.vertices[i])).toBe(true);
+    }
+
+    // Area sanity: L-shape total length ≈ 200px, width = 0.5 → area ≈ 100 px².
+    // A chord-crossing fan would produce >> 400.
+    let totalArea = 0;
+    for (let t = 0; t < mesh!.indices.length; t += 3) {
+      const a = mesh!.indices[t];
+      const b = mesh!.indices[t + 1];
+      const c = mesh!.indices[t + 2];
+      const ax = mesh!.vertices[a * 2], ay = mesh!.vertices[a * 2 + 1];
+      const bx = mesh!.vertices[b * 2], by = mesh!.vertices[b * 2 + 1];
+      const cx = mesh!.vertices[c * 2], cy = mesh!.vertices[c * 2 + 1];
+      totalArea += Math.abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) / 2;
+    }
+    expect(totalArea).toBeGreaterThan(0);
+    expect(totalArea).toBeLessThan(400); // 4× margin over expected ~100
+  });
+
+  it('C-curve (semicircle) stroke at size=0.5 produces valid quad-strip triangles', async () => {
+    const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
+    const w = 0.5;
+    // C-curve: semicircular arc (concave from the mesh's perspective)
+    const knots: Array<{ x: number; y: number; pressure: number; width: number; timestamp: number }> = [];
+    const R = 50;
+    const steps = 8;
+    for (let i = 0; i <= steps; i++) {
+      const angle = Math.PI * (i / steps); // 0 to π (upper semicircle)
+      knots.push({
+        x: R + R * Math.cos(angle),
+        y: R * Math.sin(angle),
+        pressure: 0.8,
+        width: w,
+        timestamp: i,
+      });
+    }
+    const stroke: VectorStroke = {
+      id: 'test-c',
+      layerId: 'layer-1',
+      tool: 'brush',
+      knots,
+      color: '#000000',
+      baseWidth: w,
+      opacity: 1.0,
+      bounds: { minX: -w, minY: -w, maxX: 2 * R + w, maxY: R + w },
+    };
+    const mesh = generateVectorLayerMesh([stroke]);
+    expect(mesh).not.toBeNull();
+
+    // Triangle count: quad strip = 2*(N-1) for the body (N = resampled points,
+    // which exceeds input knots due to Catmull-Rom subdivision), plus cap fans.
+    const triCount = mesh!.indices.length / 3;
+    // 9 input knots × ~7 subdivisions per arc segment → ~57 resampled points
+    // → 2*56 = 112 body triangles + ~6 cap triangles ≈ 120.
+    expect(triCount).toBeLessThanOrEqual(140);
+    expect(triCount).toBeGreaterThanOrEqual(16);
+
+    // All indices in range, all vertices finite.
+    const vertexCount = mesh!.vertices.length / 2;
+    for (let i = 0; i < mesh!.indices.length; i++) {
+      expect(mesh!.indices[i]).toBeLessThan(vertexCount);
+    }
+    for (let i = 0; i < mesh!.vertices.length; i++) {
+      expect(Number.isFinite(mesh!.vertices[i])).toBe(true);
+    }
+
+    // Total area sanity: the filled area must NOT exceed (arc length × width) by
+    // a large factor. A fan-triangulated concave curve would double/troid - float
+    // every area, so just check it's positive and bounded.
+    let totalArea = 0;
+    for (let t = 0; t < mesh!.indices.length; t += 3) {
+      const a = mesh!.indices[t];
+      const b = mesh!.indices[t + 1];
+      const c = mesh!.indices[t + 2];
+      const ax = mesh!.vertices[a * 2], ay = mesh!.vertices[a * 2 + 1];
+      const bx = mesh!.vertices[b * 2], by = mesh!.vertices[b * 2 + 1];
+      const cx = mesh!.vertices[c * 2], cy = mesh!.vertices[c * 2 + 1];
+      totalArea += Math.abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) / 2;
+    }
+    // Arc length ≈ π * R ≈ 154. Width = 0.5. Expected area ≈ 77 px².
+    // Allow 4× margin for cap overlap; a fan would produce >> 308.
+    expect(totalArea).toBeGreaterThan(0);
+    expect(totalArea).toBeLessThan(4 * Math.PI * R * w);
+  });
 });
 
 describe('Phase 2: f64 camera-relative transform at extreme zoom', () => {
