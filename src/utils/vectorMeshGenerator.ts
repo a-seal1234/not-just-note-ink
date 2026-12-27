@@ -70,14 +70,14 @@ function quadStripTriangulate(
     indices.push(r0, r1, l1); // triangle 2
   }
 
-  // End cap (fan from center[n-1] through semicircle/square to right[n-1]).
-  if (capStyle !== 'butt' && n >= 2) {
-    const c = center[n - 1];
+  // End cap (fan from center[last] through semicircle/square to right[n-1]).
+  if (capStyle !== 'butt' && n >= 2 && center.length >= 2) {
+    const c = center[center.length - 1];
     const h = c.w / 2;
     if (h > 0) {
       // Tangent at the end (one-sided).
-      let tx = c.x - center[n - 2].x;
-      let ty = c.y - center[n - 2].y;
+      let tx = c.x - center[center.length - 2].x;
+      let ty = c.y - center[center.length - 2].y;
       const tl = Math.hypot(tx, ty);
       if (tl < 1e-9) { tx = 1; ty = 0; } else { tx /= tl; ty /= tl; }
       const nx = -ty;
@@ -202,7 +202,7 @@ export function generateVectorLayerMesh(strokes: VectorStroke[] | undefined): Ve
   let vertexOffset = 0;
 
   for (const stroke of strokes) {
-    if (stroke.deleted || stroke.knots.length === 0) continue;
+    if (stroke.visible === false || stroke.knots.length === 0) continue;
 
     const rawPoints = stroke.knots.map((k) => ({
       x: k.x,

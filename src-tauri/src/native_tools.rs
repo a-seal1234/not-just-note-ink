@@ -2315,3 +2315,409 @@ pub async fn native_engine_read_layer_mask_rgba(
     .map_err(|e| format!("Read layer mask worker failed: {e}"))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
+
+// ================= Phase 2 Hard Cutover: Rust-first vector runtime =================
+// Bug #7 fix: all four commands now route through the engine (EngineCommand::VectorStroke*),
+// which owns the in-flight stroke state and uses its LIVE CameraState for canvas→doc
+// conversion. The old detached `ACTIVE_VECTOR_IN_FLIGHT` static + `CameraState::default()`
+// camera are gone — the engine's real camera and in-flight state are the single source
+// of truth, identical to the WASM path.
+
+#[tauri::command]
+pub fn native_engine_vector_begin(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+    style: ink_engine::vector::ActiveVectorToolStyle,
+    sample: ink_engine::vector::RawPointerSample,
+) -> Result<(), String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    native_engine::vector_stroke_begin(did, layer_id, temp_id, style, sample);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_engine_vector_push_points(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+    samples: Vec<ink_engine::vector::RawPointerSample>,
+) -> Result<(), String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    native_engine::vector_stroke_push_points(did, layer_id, temp_id, samples);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_engine_vector_end(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+    defer_to_host: Option<bool>,
+) -> Result<Option<ink_engine::vector::VectorStrokeEndResult>, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let defer = defer_to_host.unwrap_or(false);
+    Ok(native_engine::vector_stroke_end(did, layer_id, temp_id, defer))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_cancel(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+) -> Result<(), String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    native_engine::vector_stroke_cancel(did, layer_id, temp_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_engine_vector_promote_pending(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+    vec_num: u64,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let promoted = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .ok_or("Vector state missing")?;
+        let promoted = state
+            .promote_pending(&temp_id, vec_num)
+            .map_err(|e| format!("promote_pending failed: {e:?}"))?;
+        layer.grid.bump_version();
+        promoted
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "vecNum": promoted.vec_num, "bounds": promoted.bounds, "rev": promoted.rev }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_add_strokes(
+    doc_id: Option<String>,
+    layer_id: String,
+    strokes: Vec<ink_engine::vector::VectorStroke>,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let vec_nums = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .get_or_insert_with(ink_engine::vector::VectorLayerState::new);
+        let nums = state.add_strokes(strokes);
+        layer.grid.bump_version();
+        nums
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "vecNums": vec_nums }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_patch(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+    patch: ink_engine::vector::VectorStrokePatch,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let rev = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .ok_or("Vector state missing")?;
+        let rev = state.patch_stroke(vec_num, patch);
+        layer.grid.bump_version();
+        rev
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "rev": rev }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_transform(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+    transform: [f64; 6],
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let rev = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .ok_or("Vector state missing")?;
+        let new_bounds = state
+            .strokes
+            .get(&vec_num)
+            .map(|s| ink_engine::vector::compute_world_bounds(&s.knots, &transform, s.base_width))
+            .unwrap_or_default();
+        let rev = state.transform_stroke(vec_num, transform, new_bounds);
+        layer.grid.bump_version();
+        rev
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "rev": rev }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_update_geometry(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+    knots: Vec<ink_engine::vector::VectorKnot>,
+    closed: bool,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let rev = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .ok_or("Vector state missing")?;
+        let new_bounds = state
+            .strokes
+            .get(&vec_num)
+            .map(|s| ink_engine::vector::compute_world_bounds(&knots, &s.transform, s.base_width))
+            .unwrap_or_default();
+        let rev = state.update_geometry(vec_num, knots, closed, new_bounds);
+        layer.grid.bump_version();
+        rev
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "rev": rev }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_delete(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let deleted = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let deleted = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .and_then(|s| s.delete_stroke(vec_num))
+            .is_some();
+        if deleted {
+            layer.grid.bump_version();
+        }
+        deleted
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "deleted": deleted }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_reorder(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+    to_index: usize,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let moved = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let moved = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .is_some_and(|s| s.reorder_stroke(vec_num, to_index));
+        if moved {
+            layer.grid.bump_version();
+        }
+        moved
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "moved": moved }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_undo(
+    doc_id: Option<String>,
+    layer_id: String,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let undone = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let undone = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .and_then(|s| s.undo())
+            .is_some();
+        if undone {
+            layer.grid.bump_version();
+        }
+        undone
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "undone": undone }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_redo(
+    doc_id: Option<String>,
+    layer_id: String,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let redone = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let redone = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .and_then(|s| s.redo())
+            .is_some();
+        if redone {
+            layer.grid.bump_version();
+        }
+        redone
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "redone": redone }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_get_summary(
+    doc_id: Option<String>,
+    layer_id: String,
+) -> Result<ink_engine::vector::VectorLayerSummary, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let mgr = docs.read();
+    Ok(mgr
+        .get_document(&did)
+        .and_then(|d| d.layer(&layer_id))
+        .and_then(|l| l.meta.vector_strokes.as_ref())
+        .map(|s| s.summary())
+        .unwrap_or_else(|| ink_engine::vector::VectorLayerState::default().summary()))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_get_stroke(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+) -> Result<Option<ink_engine::vector::VectorStroke>, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let mgr = docs.read();
+    Ok(mgr
+        .get_document(&did)
+        .and_then(|d| d.layer(&layer_id))
+        .and_then(|l| l.meta.vector_strokes.as_ref())
+        .and_then(|s| s.strokes.get(&vec_num))
+        .map(|arc| (**arc).clone()))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_hit_test(
+    doc_id: Option<String>,
+    layer_id: String,
+    doc_x: f64,
+    doc_y: f64,
+    tolerance: Option<f64>,
+) -> Result<Option<u64>, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let tol = tolerance.unwrap_or(6.0);
+    let docs = native_docs::documents_handle();
+    let mgr = docs.read();
+    Ok(mgr
+        .get_document(&did)
+        .and_then(|d| d.layer(&layer_id))
+        .and_then(|l| l.meta.vector_strokes.as_ref())
+        .and_then(|s| ink_engine::vector::hit_test_layer(s, doc_x, doc_y, tol)))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_export_layer(
+    doc_id: Option<String>,
+    layer_id: String,
+) -> Result<ink_engine::vector::VectorLayerState, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let mgr = docs.read();
+    Ok(mgr
+        .get_document(&did)
+        .and_then(|d| d.layer(&layer_id))
+        .and_then(|l| l.meta.vector_strokes.as_ref())
+        .cloned()
+        .unwrap_or_default())
+}

@@ -84,7 +84,7 @@ struct VectorStrokeWalPayload {
     #[serde(default)]
     layer_id: Option<String>,
     #[serde(default)]
-    strokes: Vec<serde_json::Value>,
+    strokes: Option<crate::vector::VectorLayerState>,
 }
 
 fn deflate_fast(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -419,12 +419,13 @@ pub fn replay_recovery_into_document(
                     if let Ok(vec_payload) =
                         serde_json::from_slice::<VectorStrokeWalPayload>(&raw_json)
                     {
-                        if let Some(lid) = vec_payload.layer_id.as_deref() {
+                        if let (Some(lid), Some(state)) =
+                            (vec_payload.layer_id.as_deref(), vec_payload.strokes)
+                        {
                             if let Some(layer_meta) =
                                 current_layers.iter_mut().find(|l| l.id == lid)
                             {
-                                layer_meta.vector_strokes =
-                                    Some(serde_json::Value::Array(vec_payload.strokes));
+                                layer_meta.vector_strokes = Some(state);
                                 strokes_replayed += 1;
                             }
                         }
@@ -438,14 +439,15 @@ pub fn replay_recovery_into_document(
                     {
                         if !mut_payload.layers.is_empty() {
                             // Preserve vectorStrokes when layer mutation WAL frames stripped them
-                            let prev_vectors: HashMap<String, serde_json::Value> = current_layers
-                                .iter()
-                                .filter_map(|l| {
-                                    l.vector_strokes
-                                        .as_ref()
-                                        .map(|vs| (l.id.clone(), vs.clone()))
-                                })
-                                .collect();
+                            let prev_vectors: HashMap<String, crate::vector::VectorLayerState> =
+                                current_layers
+                                    .iter()
+                                    .filter_map(|l| {
+                                        l.vector_strokes
+                                            .as_ref()
+                                            .map(|vs| (l.id.clone(), vs.clone()))
+                                    })
+                                    .collect();
                             let mut next_layers = mut_payload.layers;
                             for l in &mut next_layers {
                                 if l.vector_strokes.is_none() {

@@ -2263,9 +2263,67 @@ mod noteink_tests {
         let mut doc1 = test_doc("doc-p1", "Page One", 128, 128);
         let top1 = "layer-1-doc-p1";
         paint(&mut doc1, top1, [255, 0, 0, 255]);
-        doc1.layer_mut(top1).unwrap().meta.vector_strokes = Some(serde_json::json!([
-            {"id": "stroke-1", "points": [[1.0, 2.0], [3.0, 4.0]]}
-        ]));
+        let mut vstate = crate::vector::VectorLayerState::new();
+        vstate.insert_stroke(crate::vector::VectorStroke {
+            vec_num: 0,
+            layer_id: top1.to_string(),
+            parent_id: None,
+            name: None,
+            visible: true,
+            locked: false,
+            tool: crate::vector::VectorTool::Brush,
+            curve_type: crate::vector::VectorCurveType::CatmullRom,
+            closed: false,
+            color: "#000000".to_string(),
+            fill_color: None,
+            base_width: 2.0,
+            opacity: 1.0,
+            cap_style: crate::vector::VectorCapStyle::Round,
+            join_style: crate::vector::VectorJoinStyle::Round,
+            miter_limit: None,
+            brush_id: None,
+            brush_overrides: None,
+            seed: None,
+            knots: vec![
+                crate::vector::VectorKnot {
+                    x: 1.0,
+                    y: 2.0,
+                    pressure: 1.0,
+                    width: 2.0,
+                    timestamp: 0.0,
+                    angle: None,
+                    handle_in: None,
+                    handle_out: None,
+                    handle_type: None,
+                    tilt_x: None,
+                    tilt_y: None,
+                    twist: None,
+                },
+                crate::vector::VectorKnot {
+                    x: 3.0,
+                    y: 4.0,
+                    pressure: 1.0,
+                    width: 2.0,
+                    timestamp: 1.0,
+                    angle: None,
+                    handle_in: None,
+                    handle_out: None,
+                    handle_type: None,
+                    tilt_x: None,
+                    tilt_y: None,
+                    twist: None,
+                },
+            ],
+            transform: crate::vector::identity_transform(),
+            bounds: crate::vector::Bounds {
+                min_x: 1.0,
+                min_y: 2.0,
+                max_x: 3.0,
+                max_y: 4.0,
+            },
+            rev: 0,
+        });
+        doc1.layer_mut(top1).unwrap().meta.vector_strokes = Some(vstate);
         // PdfLinked layer: metadata-only, zero tile allocation.
         let mut pdf_meta = LayerNodeMeta::new_raster("pdf-layer-1", "Lecture PDF");
         pdf_meta.layer_type = LayerType::PdfLinked;
@@ -2375,7 +2433,7 @@ mod noteink_tests {
         let p1_json: serde_json::Value = serde_json::from_slice(&p1_raw).unwrap();
         let p1_layers = p1_json["layers"].as_array().unwrap();
         let stroke_layer = p1_layers.iter().find(|l| l["id"] == top1).unwrap();
-        assert!(stroke_layer["vectorStrokes"].is_array());
+        assert!(stroke_layer["vectorStrokes"].is_object());
         let pdf_layer_json = p1_layers
             .iter()
             .find(|l| l["id"] == "pdf-layer-1")
@@ -2430,7 +2488,7 @@ mod noteink_tests {
             .unwrap();
         assert_eq!(px2, [0, 0, 255, 255]);
 
-        // Vector strokes round-trip through layers/<pageId>.json.
+        // Vector strokes round-trip through layers/<pageId>.json as schema v2 object.
         let strokes = parsed.pages[0]
             .document
             .layer(top1)
@@ -2439,10 +2497,9 @@ mod noteink_tests {
             .vector_strokes
             .as_ref()
             .expect("vector strokes missing");
-        assert_eq!(
-            strokes,
-            &serde_json::json!([{"id": "stroke-1", "points": [[1.0, 2.0], [3.0, 4.0]]}])
-        );
+        assert_eq!(strokes.next_vec_num, 2);
+        assert_eq!(strokes.order, vec![1]);
+        assert_eq!(strokes.strokes.get(&1).unwrap().knots.len(), 2);
 
         // Sources metadata round-trips (embed_mode defaulted to "full").
         assert_eq!(parsed.sources.len(), 1);
@@ -2545,8 +2602,33 @@ mod noteink_tests {
         let mut doc = test_doc("doc-ink", "Legacy", 128, 96);
         let top = "layer-1-doc-ink";
         paint(&mut doc, top, [0, 128, 0, 255]);
-        doc.layer_mut(top).unwrap().meta.vector_strokes =
-            Some(serde_json::json!([{"id": "s1"}]));
+        let mut vstate = crate::vector::VectorLayerState::new();
+        vstate.insert_stroke(crate::vector::VectorStroke {
+            vec_num: 0,
+            layer_id: top.to_string(),
+            parent_id: None,
+            name: None,
+            visible: true,
+            locked: false,
+            tool: crate::vector::VectorTool::Brush,
+            curve_type: crate::vector::VectorCurveType::CatmullRom,
+            closed: false,
+            color: "#000000".to_string(),
+            fill_color: None,
+            base_width: 2.0,
+            opacity: 1.0,
+            cap_style: crate::vector::VectorCapStyle::Round,
+            join_style: crate::vector::VectorJoinStyle::Round,
+            miter_limit: None,
+            brush_id: None,
+            brush_overrides: None,
+            seed: None,
+            knots: vec![],
+            transform: crate::vector::identity_transform(),
+            bounds: crate::vector::Bounds::default(),
+            rev: 0,
+        });
+        doc.layer_mut(top).unwrap().meta.vector_strokes = Some(vstate);
 
         let saved = serialize_ink_document(&doc, 1, None).unwrap();
         assert!(saved.bytes.starts_with(b"PK\x03\x04"));
@@ -2565,12 +2647,12 @@ mod noteink_tests {
         .unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(&manifest_raw).unwrap();
         assert_eq!(manifest["format"], "ink-v2");
-        // vectorStrokes still live in the root manifest for .ink.
+        // vectorStrokes still live in the root manifest for .ink (now schema v2 object).
         assert!(manifest["layers"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|l| l["vectorStrokes"].is_array()));
+            .any(|l| l["vectorStrokes"].is_object()));
 
         let reloaded = parse_ink_document(&saved.bytes, "doc-ink-rt", "Legacy", 50)
             .expect("parse_ink_document failed");

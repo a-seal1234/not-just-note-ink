@@ -29,6 +29,7 @@
 
 import { unzipSync } from 'fflate';
 import { computePdfPageFitBox } from '../services/pdf/pdfCoordinates';
+import { tessellateBezierStroke } from './bezierEngine';
 import { encodeRgbaToPng } from './webThumbnail';
 import type { RgbaSnapshot } from './webThumbnail';
 import type {
@@ -172,12 +173,23 @@ export interface StrokeOverlaySource {
  * Convert persisted vector strokes into a `HybridPdfStrokeOverlay`.
  *
  * - RAW dense samples: every valid knot is mapped 1:1 (no smoothing, no
- *   simplification, no resampling) — the export service smooths.
+ *   simplification, no resampling) — the export service smooths. Bézier
+ *   strokes (`curveType === 'bezier'`) are the exception: their exact cubic
+ *   geometry is tessellated into dense samples (the on-screen renderer does
+ *   the same via `tessellateBezierStroke`), with resolved widths baked in.
+ * - Per-stroke affine `transform` (SVG [a,b,c,d,e,f]) is applied to knots
+ *   and handles BEFORE mapping, so transformed strokes land where they
+ *   appear on screen.
  * - Per-point width: prefer the knot's own `width` (pressure-modulated at
  *   capture); fall back to `baseWidth × pressure`. Scaled to PDF points.
  * - Highlighter representation: this codebase has no dedicated highlighter
  *   tool; the established signal is an owning layer whose `blendMode` is
  *   `'multiply'` → `blend: 'multiply'` (keeps underlying text crisp).
+ * - Closed loops (`stroke.closed`) are flagged on the path so the exporter
+ *   emits a capless closed ring instead of an open stroke with end caps.
+ * - `fillColor` is forwarded for closed shapes; `color: 'none'` is
+ *   preserved verbatim (the exporter skips the outline instead of
+ *   defaulting to black).
  * - Skips deleted strokes, eraser strokes (they modify other strokes, they
  *   are not ink), empty-knot strokes, and zero-width strokes.
  */
@@ -187,10 +199,43 @@ export function convertVectorStrokesToOverlay(
 ): HybridPdfStrokeOverlay | null {
   const paths: HybridPdfStrokePath[] = [];
   for (const { stroke, layerBlendMode } of sources) {
-    if (!stroke || stroke.deleted) continue;
+    if (!stroke || stroke.visible === false) continue;
     if (stroke.tool === 'eraser') continue;
-    const knots = stroke.knots;
+    let knots = stroke.knots;
     if (!Array.isArray(knots) || knots.length === 0) continue;
+
+    // Apply the stroke's commit-time affine transform (SVG [a,b,c,d,e,f]:
+    // x' = a*x + c*y + e, y' = b*x + d*y + f) to knots and Bézier handles.
+    const t = stroke.transform;
+    if (Array.isArray(t) && t.length === 6 && !isIdentityTransform(t)) {
+      const xf = (x: number, y: number): { x: number; y: number } => ({
+        x: t[0] * x + t[2] * y + t[4],
+        y: t[1] * x + t[3] * y + t[5],
+      });
+      knots = knots.map((k) => {
+        const p = xf(k.x, k.y);
+        const out: VectorKnot = { ...k, x: p.x, y: p.y };
+        if (k.handleIn) {
+          const h = xf(k.handleIn.x, k.handleIn.y);
+          out.handleIn = { x: h.x, y: h.y };
+        }
+        if (k.handleOut) {
+          const h = xf(k.handleOut.x, k.handleOut.y);
+          out.handleOut = { x: h.x, y: h.y };
+        }
+        return out;
+      });
+    }
+
+    // True cubic Bézier paths: tessellate the exact curve into dense
+    // samples (handles included) so the PDF geometry matches the screen.
+    if (stroke.curveType === 'bezier' && knots.length >= 2) {
+      const resolved = knots.map((k) => ({
+        ...k,
+        width: resolveKnotWidth(k, stroke.baseWidth),
+      }));
+      knots = tessellateBezierStroke({ ...stroke, knots: resolved } as VectorStroke);
+    }
 
     const points: HybridPdfStrokePoint[] = [];
     let maxWidth = 0;
@@ -222,10 +267,20 @@ export function convertVectorStrokesToOverlay(
     // round-cap / sharp-offset rendering, so old exports stay byte-identical.
     if (stroke.capStyle) path.capStyle = stroke.capStyle;
     if (stroke.joinStyle) path.joinStyle = stroke.joinStyle;
+    // Closed loops: the exporter renders a capless closed ring.
+    if (stroke.closed === true && points.length >= 2) path.closed = true;
+    // Interior fill for closed shapes (SVG import / pen loop parity).
+    if (typeof stroke.fillColor === 'string' && stroke.fillColor !== 'none') {
+      path.fillColor = stroke.fillColor;
+    }
     paths.push(path);
   }
   if (paths.length === 0) return null;
   return { width: mapping.overlayWidth, height: mapping.overlayHeight, paths };
+}
+
+function isIdentityTransform(t: ReadonlyArray<number>): boolean {
+  return t[0] === 1 && t[1] === 0 && t[2] === 0 && t[3] === 1 && t[4] === 0 && t[5] === 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -264,9 +319,19 @@ function parseInkManifestLayers(inkBytes: Uint8Array): InkManifestLayer[] {
 }
 
 function sanitizeManifestStrokes(raw: unknown): VectorStroke[] {
-  if (!Array.isArray(raw)) return [];
+  // Bug #1 / hybrid model: the Rust-first v2 manifest carries `vectorStrokes`
+  // as an OBJECT ({nextVecNum, strokes, order, history}); older v1 files use a
+  // plain array. Accept both so inactive pages' vector strokes survive export.
+  let list: unknown[];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).strokes)) {
+    list = (raw as { strokes: unknown[] }).strokes;
+  } else {
+    return [];
+  }
   const out: VectorStroke[] = [];
-  for (const item of raw) {
+  for (const item of list) {
     const stroke = sanitizeManifestStroke(item);
     if (stroke) out.push(stroke);
   }
@@ -282,13 +347,28 @@ function sanitizeManifestStroke(raw: unknown): VectorStroke | null {
     if (!k || typeof k !== 'object') continue;
     const kk = k as Record<string, unknown>;
     if (!Number.isFinite(kk.x) || !Number.isFinite(kk.y)) continue;
-    knots.push({
+    const knot: VectorKnot = {
       x: kk.x as number,
       y: kk.y as number,
       pressure: Number.isFinite(kk.pressure) ? (kk.pressure as number) : 1,
       width: Number.isFinite(kk.width) ? (kk.width as number) : 0,
       timestamp: Number.isFinite(kk.timestamp) ? (kk.timestamp as number) : 0,
-    });
+    };
+    // Preserve Bézier handles so tessellated export geometry matches the
+    // persisted curve (audit #15: handleIn/handleOut/handleType were stripped).
+    const hi = kk.handleIn;
+    if (hi && typeof hi === 'object' && Number.isFinite((hi as Record<string, unknown>).x) && Number.isFinite((hi as Record<string, unknown>).y)) {
+      knot.handleIn = { x: (hi as Record<string, unknown>).x as number, y: (hi as Record<string, unknown>).y as number };
+    }
+    const ho = kk.handleOut;
+    if (ho && typeof ho === 'object' && Number.isFinite((ho as Record<string, unknown>).x) && Number.isFinite((ho as Record<string, unknown>).y)) {
+      knot.handleOut = { x: (ho as Record<string, unknown>).x as number, y: (ho as Record<string, unknown>).y as number };
+    }
+    const ht = kk.handleType;
+    if (ht === 'corner' || ht === 'smooth' || ht === 'symmetric') {
+      knot.handleType = ht;
+    }
+    knots.push(knot);
   }
   if (knots.length === 0) return null;
   const toolRaw = typeof s.tool === 'string' ? s.tool : '';
@@ -297,22 +377,33 @@ function sanitizeManifestStroke(raw: unknown): VectorStroke | null {
       ? toolRaw
       : 'pen';
   return {
-    id: typeof s.id === 'string' ? s.id : 'manifest-stroke',
+    vecNum: Number.isFinite(s.vecNum) ? (s.vecNum as number) : 0,
     layerId: typeof s.layerId === 'string' ? s.layerId : '',
+    visible: s.visible !== false,
+    locked: s.locked === true,
     tool,
     curveType:
-      s.curveType === 'bezier' || s.curveType === 'catmull-rom' ? s.curveType : undefined,
-    closed: typeof s.closed === 'boolean' ? s.closed : undefined,
-    fillColor: typeof s.fillColor === 'string' ? s.fillColor : null,
+      s.curveType === 'bezier' || s.curveType === 'catmull-rom' ? s.curveType : 'catmull-rom',
+    closed: s.closed === true,
+    fillColor: typeof s.fillColor === 'string' ? s.fillColor : undefined,
     knots,
     color: typeof s.color === 'string' ? s.color : '#000000',
     baseWidth: Number.isFinite(s.baseWidth) ? (s.baseWidth as number) : 0,
     opacity: Number.isFinite(s.opacity) ? (s.opacity as number) : 1,
+    capStyle:
+      s.capStyle === 'round' || s.capStyle === 'butt' || s.capStyle === 'square'
+        ? s.capStyle
+        : 'round',
+    joinStyle: s.joinStyle === 'round' || s.joinStyle === 'miter' ? s.joinStyle : 'round',
+    transform:
+      Array.isArray(s.transform) && s.transform.length === 6
+        ? (s.transform as VectorStroke['transform'])
+        : [1, 0, 0, 1, 0, 0],
     bounds:
       s.bounds && typeof s.bounds === 'object'
         ? (s.bounds as VectorStroke['bounds'])
         : { minX: 0, minY: 0, maxX: 0, maxY: 0 },
-    deleted: s.deleted === true,
+    rev: Number.isFinite(s.rev) ? (s.rev as number) : 0,
   };
 }
 
@@ -332,12 +423,21 @@ interface LayerPresenceMeta {
  * layer (visible itself AND every ancestor folder visible). Vector-only pages
  * return false so `capturePageInkRaster` can bail out with zero capture work
  * (keeps vector-only notebooks at 0 embedded PNGs).
+ *
+ * The locked Background PAPER layer (id `layer-bg` / `layer-bg-*` — the same
+ * convention as Rust `is_background_layer_id`) is never raster INK: it is the
+ * page's paper backdrop, present on every page. Counting it would warn "raster
+ * ink skipped" on every vector-only notebook.
  */
 export function pageHasRasterInk(layers: ReadonlyArray<LayerPresenceMeta>): boolean {
   const byId = new Map<string, LayerPresenceMeta>();
   for (const l of layers) {
     if (typeof l.id === 'string') byId.set(l.id, l);
   }
+  const isBackgroundPaper = (layer: LayerPresenceMeta): boolean => {
+    const id = layer.id;
+    return typeof id === 'string' && (id === 'layer-bg' || id.startsWith('layer-bg-'));
+  };
   const effectivelyVisible = (layer: LayerPresenceMeta): boolean => {
     let cur: LayerPresenceMeta | undefined = layer;
     let depth = 0;
@@ -350,7 +450,9 @@ export function pageHasRasterInk(layers: ReadonlyArray<LayerPresenceMeta>): bool
     }
     return true; // depth guard tripped — treat as visible (safe direction)
   };
-  return layers.some((l) => l.type === 'raster' && effectivelyVisible(l));
+  return layers.some(
+    (l) => l.type === 'raster' && !isBackgroundPaper(l) && effectivelyVisible(l)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -556,9 +658,28 @@ export function createNotebookInkCapture(deps: NotebookInkCaptureDeps): Notebook
       return [];
     }
     if (!inkBytes || inkBytes.byteLength === 0) return [];
+    const manifestLayers = parseInkManifestLayers(inkBytes);
+    // Ancestor folder visibility (audit #15: parentId was ignored — strokes
+    // inside a hidden folder leaked into the export).
+    const byId = new Map<string, InkManifestLayer>();
+    for (const l of manifestLayers) {
+      if (typeof l.id === 'string') byId.set(l.id, l);
+    }
+    const effectivelyVisible = (layer: InkManifestLayer): boolean => {
+      let cur: InkManifestLayer | undefined = layer;
+      let depth = 0;
+      while (cur && depth <= 32) {
+        if (cur.visible === false) return false;
+        const parentId = cur.parentId;
+        if (typeof parentId !== 'string' || !parentId) return true;
+        cur = byId.get(parentId);
+        depth++;
+      }
+      return true; // depth guard tripped — treat as visible (safe direction)
+    };
     const out: StrokeOverlaySource[] = [];
-    for (const mLayer of parseInkManifestLayers(inkBytes)) {
-      if (mLayer.visible === false) continue;
+    for (const mLayer of manifestLayers) {
+      if (!effectivelyVisible(mLayer)) continue;
       for (const stroke of sanitizeManifestStrokes(mLayer.vectorStrokes)) {
         out.push({ stroke, layerBlendMode: mLayer.blendMode });
       }

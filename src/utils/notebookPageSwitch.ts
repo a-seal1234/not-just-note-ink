@@ -36,6 +36,7 @@ import {
   fromNativeLayerNodeMeta,
   openNativeDocumentBytes,
   setNativeActiveLayer,
+  syncNativeLayers,
   type NativeDocumentMetaSnapshot,
   type NativeOpenDocumentResult,
 } from './nativeEngineBridge';
@@ -299,6 +300,16 @@ export async function switchNotebookPage(
       );
       dimensions = targetDims;
       activeLayerId = `layer-1-${docId}`;
+      // Bug #14: the engine creates the top working layer as RASTER, but
+      // notebook pages default to VECTOR. Sync the JS layer type into Rust so
+      // `.ink` serialization preserves it — otherwise round-tripping through
+      // `.ink` reverts the vector layer to raster. Best-effort: the JS layer
+      // state stays authoritative for the UI if the bridge is unavailable.
+      try {
+        await syncNativeLayers(docId, layers);
+      } catch {
+        // Ignore transient sync failures (JS state remains valid).
+      }
     } catch (err) {
       return fail(
         notebook,

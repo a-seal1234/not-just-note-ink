@@ -382,9 +382,17 @@ export function sanitizeWireLayerPatch(raw: unknown): Partial<WireLayerItem> {
     const safeStyles = cloneSafeJson<LayerStyles>(src.styles);
     if (safeStyles) out.styles = safeStyles;
   }
+  // BUG #8: the server v2 wire format carries `vectorStrokes` as an OBJECT
+  // ({nextVecNum, strokes, order, history}); late joiners / resync peers must
+  // not drop it just because it isn't an array. Accept both forms.
   if (Array.isArray(src.vectorStrokes) && src.vectorStrokes.length <= MAX_SYNC_VECTOR_STROKES) {
     const safeStrokes = cloneSafeJson<VectorStroke[]>(src.vectorStrokes);
     if (safeStrokes) out.vectorStrokes = safeStrokes;
+  } else if (src.vectorStrokes && typeof src.vectorStrokes === 'object') {
+    const safeVecState = cloneSafeJson<unknown>(src.vectorStrokes);
+    if (safeVecState) {
+      (out as Record<string, unknown>).vectorStrokes = safeVecState;
+    }
   }
   if (Array.isArray(src.comicFrames) && src.comicFrames.length <= MAX_SYNC_COMIC_FRAMES) {
     const safeFrames = cloneSafeJson<ComicFrame[]>(src.comicFrames);
@@ -654,8 +662,10 @@ function isVectorStrokeEqualFast(
   if (sa === sb) return true;
   if (!sa || !sb) return false;
   if (
-    sa.id !== sb.id ||
-    Boolean(sa.deleted) !== Boolean(sb.deleted) ||
+    sa.vecNum !== sb.vecNum ||
+    sa.visible !== sb.visible ||
+    sa.locked !== sb.locked ||
+    sa.rev !== sb.rev ||
     sa.color !== sb.color ||
     sa.baseWidth !== sb.baseWidth ||
     sa.opacity !== sb.opacity ||

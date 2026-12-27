@@ -220,8 +220,8 @@ describe('resolveKnotWidth', () => {
 
 describe('resolveStrokeCapStyle / resolveStrokeJoinStyle', () => {
   it('defaults unset strokes to round cap / miter join (pre-parity files)', () => {
-    expect(resolveStrokeCapStyle({})).toBe('round');
-    expect(resolveStrokeJoinStyle({})).toBe('miter');
+    expect(resolveStrokeCapStyle({} as Parameters<typeof resolveStrokeCapStyle>[0])).toBe('round');
+    expect(resolveStrokeJoinStyle({} as Parameters<typeof resolveStrokeJoinStyle>[0])).toBe('miter');
   });
 
   it('passes explicit styles through', () => {

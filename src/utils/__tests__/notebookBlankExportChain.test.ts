@@ -44,9 +44,17 @@ function makeBlankNotebook(): NotebookDocumentMeta {
 /** Stroke shape exactly as useVectorDrawing.commitVectorStrokeOrErase stamps it. */
 function makeCommittedStroke(): VectorStroke {
   return {
-    id: 'vec-1',
+    vecNum: 1,
     layerId: 'L1',
+    visible: true,
+    locked: false,
     tool: 'brush',
+    curveType: 'catmull-rom',
+    closed: false,
+    capStyle: 'round',
+    joinStyle: 'round',
+    transform: [1, 0, 0, 1, 0, 0],
+    rev: 0,
     knots: [
       { x: 600, y: 1500, pressure: 0.8, width: 8, timestamp: 1 },
       { x: 900, y: 1700, pressure: 0.6, width: 6, timestamp: 2 },
@@ -224,7 +232,7 @@ describe('blank-notebook export chain (BLOCKER regression)', () => {
     ).toBeNull();
     expect(
       convertVectorStrokesToOverlay(
-        [{ stroke: { ...stroke, deleted: true } }],
+        [{ stroke: { ...stroke, visible: false } }],
         mapping
       )
     ).toBeNull();

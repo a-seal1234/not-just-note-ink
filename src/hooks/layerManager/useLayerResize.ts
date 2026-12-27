@@ -146,7 +146,7 @@ function transformVectorStrokesForResize(
         ...k,
         x: p.x,
         y: p.y,
-        width: scaleContent ? Math.max(0.25, k.width * avgScale) : k.width,
+        width: scaleContent ? Math.max(0.25, (k.width ?? 1) * avgScale) : k.width,
         handleIn,
         handleOut,
       };

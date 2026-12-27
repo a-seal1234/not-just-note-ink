@@ -25,6 +25,8 @@ export interface VectorLivePreviewState {
   joinStyle: 'round' | 'miter';
   /** Whether a stroke is actively in flight. */
   active: boolean;
+  /** Stroke opacity (0–1). */
+  opacity: number;
 }
 
 const state: VectorLivePreviewState = {
@@ -36,6 +38,7 @@ const state: VectorLivePreviewState = {
   capStyle: 'round',
   joinStyle: 'round',
   active: false,
+  opacity: 1.0,
 };
 
 /** Reset the preview state (call on pointerdown for a new stroke). */
@@ -58,6 +61,7 @@ export function setVectorLiveBrushSettings(settings: {
   minSizeFactor: number;
   capStyle?: 'round' | 'square' | 'butt';
   joinStyle?: 'round' | 'miter';
+  opacity?: number;
 }): void {
   state.color = settings.color;
   state.baseWidth = settings.baseWidth;
@@ -65,6 +69,7 @@ export function setVectorLiveBrushSettings(settings: {
   state.minSizeFactor = settings.minSizeFactor;
   if (settings.capStyle) state.capStyle = settings.capStyle;
   if (settings.joinStyle) state.joinStyle = settings.joinStyle;
+  if (settings.opacity !== undefined) state.opacity = settings.opacity;
 }
 
 /** Clear the preview (call on pointerup after commit). */

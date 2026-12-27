@@ -46,6 +46,11 @@ export interface NotebookWorldClamp {
   arrangement?: NotebookLayoutMode;
   /** Slot rects for the arm-aware clamp (cross mode). */
   slots?: LayoutSlot[];
+  /** Current camera flip state — BUG #19: the pan clamp must mirror its
+   *  offset computation under flipX/flipY or the bounds snap to the wrong
+   *  side when the view is reflected. */
+  flipX?: boolean;
+  flipY?: boolean;
 }
 
 /** Structural subset of `CameraTransformState` (useCanvasNavigation). */
@@ -327,7 +332,9 @@ export function clampPanToWorldBounds(
   activePageRect: PageWorldRect,
   viewportW: number,
   viewportH: number,
-  minVisibleMarginPx: number = WORLD_MIN_VISIBLE_MARGIN_PX
+  minVisibleMarginPx: number = WORLD_MIN_VISIBLE_MARGIN_PX,
+  flipX: boolean = false,
+  flipY: boolean = false
 ): { x: number; y: number } {
   const hasViewport =
     Number.isFinite(viewportW) &&
@@ -360,13 +367,17 @@ export function clampPanToWorldBounds(
   const sin = Math.sin(rad);
 
   // Screen-space offset of the World bounds' center relative to `pan`.
+  // BUG #19: mirror the doc-space delta under flipX/flipY so the clamp
+  // tracks the reflected view instead of snapping to the un-flipped side.
+  const fx = flipX ? -1 : 1;
+  const fy = flipY ? -1 : 1;
   const aCenter = pageWorldCenter(activePageRect);
   const wCenter = {
     x: worldBounds.x + worldBounds.width / 2,
     y: worldBounds.y + worldBounds.height / 2,
   };
-  const ox = (wCenter.x - aCenter.x) * safeZoom;
-  const oy = (wCenter.y - aCenter.y) * safeZoom;
+  const ox = (wCenter.x - aCenter.x) * safeZoom * fx;
+  const oy = (wCenter.y - aCenter.y) * safeZoom * fy;
   const offX = ox * cos - oy * sin;
   const offY = ox * sin + oy * cos;
 
@@ -465,8 +476,11 @@ export function clampPanToWorldClamp(
     clamp?.arrangement === 'cross' && Array.isArray(clamp.slots) && clamp.slots.length > 0
       ? clamp.slots
       : null;
+  // BUG #19: thread the camera flip state through both clamp paths.
+  const flipX = clamp?.flipX ?? false;
+  const flipY = clamp?.flipY ?? false;
   if (!armAwareSlots) {
-    // Phase 1 behavior, byte-for-byte.
+    // Phase 1 behavior, byte-for-byte (plus flip awareness).
     return clampPanToWorldBounds(
       pan,
       zoom,
@@ -475,7 +489,9 @@ export function clampPanToWorldClamp(
       clamp.activeRect,
       viewportW,
       viewportH,
-      minVisibleMarginPx
+      minVisibleMarginPx,
+      flipX,
+      flipY
     );
   }
 
@@ -513,7 +529,9 @@ export function clampPanToWorldClamp(
       clamp.activeRect,
       viewportW,
       viewportH,
-      minVisibleMarginPx
+      minVisibleMarginPx,
+      flipX,
+      flipY
     );
   }
 
@@ -521,6 +539,8 @@ export function clampPanToWorldClamp(
     pan: { x: pan.x, y: pan.y },
     zoom: safeZoom,
     rotation: safeRot,
+    flipX,
+    flipY,
   };
   const worldRect = computeViewportWorldRect(camera, clamp.activeRect, viewportW, viewportH);
 

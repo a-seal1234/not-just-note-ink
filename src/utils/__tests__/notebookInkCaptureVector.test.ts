@@ -28,9 +28,17 @@ function makeKnot(x: number, y: number, extra?: Partial<VectorKnot>): VectorKnot
 
 function makeStroke(overrides: Partial<VectorStroke> & { knots: VectorKnot[] }): VectorStroke {
   return {
-    id: 's1',
+    vecNum: 1,
     layerId: 'L1',
+    visible: true,
+    locked: false,
     tool: 'brush',
+    curveType: 'catmull-rom',
+    closed: false,
+    capStyle: 'round',
+    joinStyle: 'round',
+    transform: [1, 0, 0, 1, 0, 0],
+    rev: 0,
     color: '#123456',
     baseWidth: 10,
     opacity: 0.8,
@@ -58,14 +66,14 @@ describe('convertVectorStrokesToOverlay — cap/join parity', () => {
     expect(overlay!.paths[0].joinStyle).toBe('round');
   });
 
-  it('omits cap/join for strokes persisted before the style fields (backward compat)', () => {
+  it('forwards v2 default cap/join styles onto the PDF stroke path', () => {
     const overlay = convertVectorStrokesToOverlay(
       [{ stroke: makeStroke({ knots: [makeKnot(0, 0), makeKnot(10, 0)] }) }],
       identityMapping
     );
     expect(overlay).not.toBeNull();
-    expect('capStyle' in overlay!.paths[0]).toBe(false);
-    expect('joinStyle' in overlay!.paths[0]).toBe(false);
+    expect(overlay!.paths[0].capStyle).toBe('round');
+    expect(overlay!.paths[0].joinStyle).toBe('round');
   });
 });
 
@@ -118,7 +126,7 @@ describe('convertVectorStrokesToOverlay — skip rules & normalization', () => {
     const overlay = convertVectorStrokesToOverlay(
       [
         { stroke: makeStroke({ tool: 'eraser', knots: [makeKnot(0, 0)] }) },
-        { stroke: makeStroke({ deleted: true, knots: [makeKnot(0, 0)] }) },
+        { stroke: makeStroke({ visible: false, knots: [makeKnot(0, 0)] }) },
         { stroke: makeStroke({ knots: [] }) },
       ],
       identityMapping
@@ -180,8 +188,8 @@ describe('convertVectorStrokesToOverlay — skip rules & normalization', () => {
 
   it('reports overlay dimensions and maps multiple strokes in order', () => {
     const sources: StrokeOverlaySource[] = [
-      { stroke: makeStroke({ id: 'a', knots: [makeKnot(0, 0), makeKnot(5, 0)] }) },
-      { stroke: makeStroke({ id: 'b', knots: [makeKnot(10, 10), makeKnot(20, 10)] }) },
+      { stroke: makeStroke({ vecNum: 1, knots: [makeKnot(0, 0), makeKnot(5, 0)] }) },
+      { stroke: makeStroke({ vecNum: 2, knots: [makeKnot(10, 10), makeKnot(20, 10)] }) },
     ];
     const overlay = convertVectorStrokesToOverlay(sources, identityMapping);
     expect(overlay!.width).toBe(800);

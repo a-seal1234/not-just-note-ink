@@ -571,6 +571,28 @@ export class OpfsDocumentStore {
     });
   }
 
+  /**
+   * BUG #12: close any cached sync access handle for the given relative paths
+   * before `removeEntry` — a still-open handle makes OPFS throw
+   * NoModificationAllowedError, which the old `catch {}` swallowed, leaking
+   * full multi-MB snapshots and OS file descriptors every checkpoint.
+   */
+  private closeCachedHandles(docId: string, relPaths: string[]): void {
+    const session = this.sessions.get(docId);
+    if (!session) return;
+    for (const relPath of relPaths) {
+      const handle = session.handles.get(relPath);
+      if (handle) {
+        try {
+          handle.close();
+        } catch {
+          // already closed / invalid — nothing to do
+        }
+        session.handles.delete(relPath);
+      }
+    }
+  }
+
   private async deleteSupersededManifests(
     docId: string,
     keepFile: string
@@ -583,6 +605,8 @@ export class OpfsDocumentStore {
           doomed.push(name);
         }
       }
+      if (doomed.length === 0) return;
+      this.closeCachedHandles(docId, doomed);
       for (const name of doomed) {
         try {
           await dir.removeEntry(name);
@@ -620,6 +644,8 @@ export class OpfsDocumentStore {
           doomed.push(name);
         }
       }
+      if (doomed.length === 0) return;
+      this.closeCachedHandles(docId, doomed);
       for (const name of doomed) {
         try {
           await dir.removeEntry(name);

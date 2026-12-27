@@ -69,8 +69,10 @@ import { getPdfLinkedMeta } from '../types/editor';
 import {
   buildStrokeOutline,
   catmullRomResample,
+  computeStrokeSides,
   round2,
   sanitizeStrokePoints,
+  type VectorOutlinePoint,
 } from '../utils/vectorStrokeGeometry';
 
 /** US Letter in PDF points — default page size when none is given. */
@@ -112,7 +114,7 @@ export interface HybridPdfStrokePoint {
  */
 export interface HybridPdfStrokePath {
   points: ReadonlyArray<HybridPdfStrokePoint>;
-  /** '#rrggbb' */
+  /** '#rrggbb' or 'none' (no outline — fill-only shapes). */
   color: string;
   /** 0..1 (default 1). */
   opacity?: number;
@@ -126,6 +128,16 @@ export interface HybridPdfStrokePath {
   capStyle?: VectorCapStyle;
   /** Corner join style (default 'miter' = sharp offset, historical shape). */
   joinStyle?: VectorJoinStyle;
+  /**
+   * Closed loop (audit #15): the centerline is a ring — the exporter emits
+   * a capless closed outline instead of an open stroke with end caps.
+   */
+  closed?: boolean;
+  /**
+   * Interior fill color for closed shapes ('#rrggbb'; audit #15: was
+   * dropped, so filled SVG-import shapes exported as outline-only).
+   */
+  fillColor?: string;
 }
 
 /** Vector stroke overlay for one page (already computed by the engine). */
@@ -356,6 +368,10 @@ function getInkExtGStateKey(
 /**
  * Emit one ink stroke as a filled variable-width vector outline:
  * q [gs] rg m l… h f Q (q/Q + gs only when opacity < 1 or multiply).
+ *
+ * Closed loops (`path.closed`) emit a capless closed ring: the offset sides
+ * are joined directly instead of being capped at both ends. `fillColor`
+ * fills the interior polygon first; `color: 'none'` skips the outline.
  */
 function pushStrokePathOperators(
   page: PDFPage,
@@ -368,11 +384,44 @@ function pushStrokePathOperators(
   if (!path || !path.points || path.points.length === 0) return;
   const center = sanitizeStrokePoints(path.points, overlayHeight);
   if (center.length === 0) return;
-  const smoothed = center.length >= 3 ? catmullRomResample(center) : center;
-  const outline = buildStrokeOutline(smoothed, {
-    capStyle: path.capStyle,
-    joinStyle: path.joinStyle,
-  });
+
+  const hasOutline = path.color !== 'none';
+  const hasFill = typeof path.fillColor === 'string' && path.fillColor !== 'none';
+  if (!hasOutline && !hasFill) return;
+
+  // Interior fill for closed shapes (parity with the web bake).
+  if (hasFill && path.closed === true && center.length >= 3) {
+    const { r, g, b } = normalizeHexColor(path.fillColor as string);
+    page.pushOperators(setFillingRgbColor(r, g, b));
+    page.pushOperators(moveTo(round2(center[0].x), round2(center[0].y)));
+    for (let k = 1; k < center.length; k++) {
+      page.pushOperators(lineTo(round2(center[k].x), round2(center[k].y)));
+    }
+    page.pushOperators(closePath(), fill());
+  }
+
+  if (!hasOutline) return;
+
+  let outline: VectorOutlinePoint[] | null;
+  if (path.closed === true && center.length >= 3) {
+    // Capless closed ring: offset sides joined directly. Close the seam by
+    // repeating the first centerline point when the loop is not already
+    // geometrically closed.
+    let ring = center;
+    const first = ring[0];
+    const last = ring[ring.length - 1];
+    if (Math.abs(first.x - last.x) > 1e-9 || Math.abs(first.y - last.y) > 1e-9) {
+      ring = [...ring, first];
+    }
+    const sides = computeStrokeSides(ring, path.joinStyle);
+    outline = sides ? [...sides.left, ...[...sides.right].reverse()] : null;
+  } else {
+    const smoothed = center.length >= 3 ? catmullRomResample(center) : center;
+    outline = buildStrokeOutline(smoothed, {
+      capStyle: path.capStyle,
+      joinStyle: path.joinStyle,
+    });
+  }
   if (!outline || outline.length < 3) return;
 
   const { r, g, b } = normalizeHexColor(path.color);
@@ -406,7 +455,6 @@ function pushStrokePathOperators(
 
   page.pushOperators(...ops);
 }
-
 /**
  * Resolve the page's stroke paths. The INK-NB-VEC contract uses `paths`
  * (variable width per point); the pre-INK-NB-VEC `polylines` shape
@@ -644,6 +692,21 @@ export async function buildNotebookHybridPdfInput(
   deps: NotebookHybridPdfDeps = {}
 ): Promise<HybridPdfExportInput> {
   const pages: HybridPdfPageInput[] = [];
+  // Audit #15: resolve each source PDF's bytes ONCE per sourceId. Without
+  // this cache every page re-reads (and re-parses) the same multi-page PDF:
+  // `getSourceBytes` allocates a fresh Uint8Array each call, so the
+  // reference-keyed `sourceDocCache` in exportHybridPdf never hits.
+  const sourceBytesCache = new Map<string, Promise<Uint8Array | null>>();
+  const getSourceBytesCached = (sourceId: string): Promise<Uint8Array | null> => {
+    let cached = sourceBytesCache.get(sourceId);
+    if (!cached) {
+      cached = deps.sourceProvider
+        ? deps.sourceProvider.getSourceBytes(sourceId)
+        : Promise.resolve(null);
+      sourceBytesCache.set(sourceId, cached);
+    }
+    return cached;
+  };
 
   for (let i = 0; i < notebook.pages.length; i++) {
     const pageMeta = notebook.pages[i];
@@ -658,9 +721,7 @@ export async function buildNotebookHybridPdfInput(
       const meta: PdfLinkedMeta | null = getPdfLinkedMeta(layer);
       if (!meta) continue;
       if (meta.renderBg !== 'opaque' || meta.cropRect != null) continue;
-      const bytes = deps.sourceProvider
-        ? await deps.sourceProvider.getSourceBytes(meta.sourceId)
-        : null;
+      const bytes = await getSourceBytesCached(meta.sourceId);
       if (bytes && bytes.byteLength > 0) {
         sourceRef = { bytes, pageIndex: meta.pageIndex };
         break;

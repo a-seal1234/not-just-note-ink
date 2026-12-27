@@ -640,18 +640,27 @@ export function getVisiblePages(
   });
 }
 
+/** Signed distance from `coord` to the page's interval along ONE axis (0 inside). */
+function axisIntervalDistanceForAxis(
+  rect: PageWorldRect,
+  axis: 'x' | 'y',
+  coord: number
+): number {
+  const min = axis === 'x' ? rect.x : rect.y;
+  const extent = axis === 'x' ? rect.width : rect.height;
+  const max = min + extent;
+  if (coord < min) return min - coord;
+  if (coord > max) return coord - max;
+  return 0;
+}
+
 /** Signed distance from `coord` to the page's interval along the layout axis (0 inside). */
 function axisIntervalDistance(
   rect: PageWorldRect,
   direction: NotebookLayoutDirection,
   coord: number
 ): number {
-  const min = direction === 'vertical' ? rect.y : rect.x;
-  const extent = direction === 'vertical' ? rect.height : rect.width;
-  const max = min + extent;
-  if (coord < min) return min - coord;
-  if (coord > max) return coord - max;
-  return 0;
+  return axisIntervalDistanceForAxis(rect, direction === 'vertical' ? 'y' : 'x', coord);
 }
 
 /** The page rect nearest to `coord` along the layout axis (ties → earlier index). */
@@ -711,14 +720,18 @@ export function resolveAnchorPage(
   const candidate = hit ?? nearestPageOnAxis(layout, direction, coord);
   if (!candidate || candidate.index === current.index) return current.pageId;
 
-  // Boundary deadzone: require the center to leave the current page's axis
-  // interval by hysteresisRatio × its extent before the anchor may switch.
-  // A ratio of 0 is valid and means "no deadzone" (switch on any crossing).
+  // Boundary deadzone: require the center to leave the current page's rect
+  // by hysteresisRatio × its extent before the anchor may switch. A ratio of
+  // 0 is valid and means "no deadzone" (switch on any crossing).
+  // BUG #19: the overshoot check is 2D — both axes must be checked, or
+  // horizontal anchor updates in `spread`/`grid`/`cross` layouts never fire
+  // (the old code only measured along the 1D `direction` axis).
   const ratio = Number.isFinite(hysteresisRatio) && hysteresisRatio >= 0 ? hysteresisRatio : 0.12;
-  const currentExtent = direction === 'vertical' ? current.height : current.width;
-  const deadzone = ratio * currentExtent;
-  const overshoot = axisIntervalDistance(current, direction, coord);
-  return overshoot >= deadzone ? candidate.pageId : current.pageId;
+  const deadzoneX = ratio * current.width;
+  const deadzoneY = ratio * current.height;
+  const overshootX = axisIntervalDistanceForAxis(current, 'x', viewportCenterWorld.x);
+  const overshootY = axisIntervalDistanceForAxis(current, 'y', viewportCenterWorld.y);
+  return overshootX >= deadzoneX || overshootY >= deadzoneY ? candidate.pageId : current.pageId;
 }
 
 /** Convenience: the World Space bounds of a notebook (zero-sized when empty). */

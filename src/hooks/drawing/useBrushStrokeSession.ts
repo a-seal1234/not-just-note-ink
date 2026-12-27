@@ -20,7 +20,8 @@ import {
   setVectorLiveBrushSettings,
   clearVectorLivePreview,
 } from '../../utils/vectorLivePreview';
-import { syncVectorMesh } from '../../utils/vectorMeshSync';
+import { VectorInputBatcher } from '../../utils/vectorInputBatcher';
+import type { ActiveVectorToolStyle } from '../../utils/nativeEngineBridge';
 import { documentStore } from '../../utils/documentStore';
 import { recoveryService } from '../../services/recoveryService';
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
@@ -262,6 +263,24 @@ export function useBrushStrokeSession(
    */
   const liveStartedStrokeIdsRef = useRef<Map<string, { layerId: string; last: Point }>>(new Map());
 
+  /** Rust-first vector runtime: streams raw canvas-local CSS px pointer samples to
+   *  `native_engine_vector_*` so vello_gpu can render the live stroke. */
+  const vectorBatcherRef = useRef<VectorInputBatcher>(new VectorInputBatcher());
+
+  const buildVectorStyle = useCallback(
+    (bs: BrushSettings, isEraser: boolean): ActiveVectorToolStyle => ({
+      tool: isEraser ? 'eraser' : 'brush',
+      curveType: 'catmull-rom',
+      color: bs.color,
+      baseWidth: bs.size || 10,
+      opacity: bs.opacity ?? 1.0,
+      capStyle: bs.vectorCapStyle ?? 'round',
+      joinStyle: bs.vectorJoinStyle ?? 'round',
+      stabilization: bs.stabilization ?? 0,
+    }),
+    []
+  );
+
   const getTool = useCallback(
     (): ToolType => toolOverrideRef.current ?? useToolStore.getState().tool,
     [toolOverrideRef]
@@ -349,6 +368,8 @@ export function useBrushStrokeSession(
 
   const abortActiveStroke = useCallback(() => {
     const s = vectorStateRef.current;
+    // Rust-first vector runtime: discard any in-engine stroke.
+    vectorBatcherRef.current.cancel();
     if (s.liveAnnounced && s.strokeId && s.liveLayerId) {
       // Peers already show this vector stroke live: tell them to drop it.
       const last = s.points[s.points.length - 1];
@@ -573,15 +594,18 @@ export function useBrushStrokeSession(
       // Live vector preview: reset state and configure brush for the overlay
       const bsDown = getBrushSettings();
       resetVectorLivePreview();
-      setVectorLiveBrushSettings({
-        color: bsDown.color,
-        baseWidth: bsDown.size || 10,
-        usePressure: bsDown.usePressure !== false,
-        minSizeFactor: bsDown.minSizeFactor ?? 0.1,
-        capStyle: bsDown.vectorCapStyle,
-        joinStyle: bsDown.vectorJoinStyle,
-      });
-      pushVectorLivePoint(pt);
+      if (tool !== 'eraser') {
+        setVectorLiveBrushSettings({
+          color: bsDown.color,
+          baseWidth: bsDown.size || 10,
+          usePressure: bsDown.usePressure !== false,
+          minSizeFactor: bsDown.minSizeFactor ?? 0.1,
+          capStyle: bsDown.vectorCapStyle,
+          joinStyle: bsDown.vectorJoinStyle,
+          opacity: bsDown.opacity ?? 1.0,
+        });
+        pushVectorLivePoint(pt);
+      }
       recoveryService.setDrawingActive(true);
       uiStoreActions.setIsDrawing(true);
 
@@ -602,8 +626,22 @@ export function useBrushStrokeSession(
       } catch {
         // Ignore pointer capture errors
       }
+
+      // Rust-first vector runtime: stream the raw first sample to the engine so
+      // vello_gpu can render the live stroke from the very first contact.
+      const docId = documentStore.getActiveDocumentId();
+      if (docId && s.cachedRect && s.strokeId) {
+        void vectorBatcherRef.current.begin(
+          docId,
+          activeLayer.id,
+          s.strokeId,
+          buildVectorStyle(bsDown, tool === 'eraser'),
+          e.nativeEvent,
+          s.cachedRect
+        );
+      }
     },
-    [getBrushSettings, getCanvasPoint, getTool, interactionRef, isDrawingRef, viewportRef]
+    [getBrushSettings, getCanvasPoint, getTool, interactionRef, isDrawingRef, viewportRef, buildVectorStyle]
   );
 
   const handlePointerMove = useCallback(
@@ -633,6 +671,10 @@ export function useBrushStrokeSession(
         // Live vector preview: push to the shared mutable state (no React re-render)
         pushVectorLivePoint(sample);
       }
+      // Rust-first vector runtime: stream coalesced raw samples to the engine.
+      if (s.cachedRect) {
+        vectorBatcherRef.current.pushEvent(e.nativeEvent, s.cachedRect);
+      }
       if (s.liveAnnounced && s.strokeId) {
         for (const sample of samples) s.livePending.push(sample);
         const now = performance.now();
@@ -648,7 +690,7 @@ export function useBrushStrokeSession(
   );
 
   const handlePointerUp = useCallback(
-    (e: React.PointerEvent<HTMLElement>) => {
+    async (e: React.PointerEvent<HTMLElement>) => {
       const p = paramsRef.current;
       const s = vectorStateRef.current;
       if (!isDrawingRef.current || e.pointerId !== s.activePointerId) return;
@@ -661,6 +703,10 @@ export function useBrushStrokeSession(
           // Ignore release errors
         }
       }
+
+      // Rust-first vector runtime: flush remaining raw samples and end the engine
+      // stroke BEFORE the JS-side hybrid commit reads the final state.
+      await vectorBatcherRef.current.end();
 
       const activeLayer = p.layersRef.current?.find((l) => l.id === p.activeLayerIdRef.current);
       const bs = getBrushSettings();
@@ -696,12 +742,8 @@ export function useBrushStrokeSession(
           });
           // Clear the live preview overlay after commit
           clearVectorLivePreview();
-          // Phase 2: sync the GPU vector mesh after commit
-          void syncVectorMesh(
-            documentStore.getActiveDocumentId() || '',
-            p.activeLayerIdRef.current,
-            activeLayer.vectorStrokes
-          );
+          // Rust-first: the batcher already committed the stroke to the engine
+          // (native_engine_vector_end); no JS→Rust mesh sync needed for new strokes.
           artworkTimeTracker.recordArtworkAction();
           p.onUpdateLayerThumbnail(p.activeLayerIdRef.current);
           const last = s.points[s.points.length - 1];
@@ -761,6 +803,27 @@ export function useBrushStrokeSession(
       const s = vectorStateRef.current;
       if (!isDrawingRef.current || e.pointerId !== s.activePointerId) return;
 
+      // Clear the live preview overlay
+      clearVectorLivePreview();
+
+      // Rust-first vector runtime: discard the in-engine stroke.
+      vectorBatcherRef.current.cancel();
+
+      // Cancel collab live stroke if announced
+      if (s.liveAnnounced && s.strokeId && s.liveLayerId) {
+        const last = s.points[s.points.length - 1];
+        if (last) {
+          paramsRef.current.onCollabStrokeFinishRef.current?.(
+            s.strokeId,
+            s.liveLayerId,
+            last,
+            undefined,
+            undefined,
+            { expectedTileCount: 0, cancelled: true }
+          );
+        }
+      }
+
       // Release pointer capture and reset state (same as pointerup, but without committing the stroke)
       try {
         if (interactionRef.current?.hasPointerCapture?.(e.pointerId)) {
@@ -770,6 +833,9 @@ export function useBrushStrokeSession(
         // Ignore release errors
       }
 
+      s.liveAnnounced = false;
+      s.liveLayerId = null;
+      s.livePending = [];
       s.activePointerId = null;
       s.strokeId = null;
       s.points = [];

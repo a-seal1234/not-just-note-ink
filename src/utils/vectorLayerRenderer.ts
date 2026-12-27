@@ -220,7 +220,7 @@ function drawImportedStrokes(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   for (const s of strokes) {
-    if (s.deleted || s.knots.length < 2) continue;
+    if (s.visible === false || s.knots.length < 2) continue;
     ctx.beginPath();
     ctx.moveTo(s.knots[0].x, s.knots[0].y);
     for (let i = 1; i < s.knots.length; i++) {
@@ -263,7 +263,7 @@ export function syncImportedStrokesToGrid(
   let maxY = -Infinity;
   let maxHalf = 0;
   for (const s of strokes) {
-    if (s.deleted) continue;
+    if (s.visible === false) continue;
     for (const k of s.knots) {
       if (k.x < minX) minX = k.x;
       if (k.y < minY) minY = k.y;
@@ -483,7 +483,7 @@ export function bakeVectorStrokeRegionToGrid(
   // Strokes intersecting the dirty region (fresh bounds — cached bounds may
   // be stale after eraser splits).
   const relevant = strokes.filter((s) => {
-    if (!s || s.deleted) return false;
+    if (!s || s.visible === false) return false;
     const b = strokePixelBounds(s);
     if (!b) return false;
     return b.maxX >= rx && b.minX <= rx + rw && b.maxY >= ry && b.minY <= ry + rh;

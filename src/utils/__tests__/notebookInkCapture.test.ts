@@ -26,9 +26,17 @@ import type { LayerItem, NotebookDocumentMeta, VectorStroke } from '../../types/
 
 function makeStroke(overrides: Partial<VectorStroke> = {}): VectorStroke {
   return {
-    id: 'stroke-1',
+    vecNum: 1,
     layerId: 'layer-1',
+    visible: true,
+    locked: false,
     tool: 'pen',
+    curveType: 'catmull-rom',
+    closed: false,
+    capStyle: 'round',
+    joinStyle: 'round',
+    transform: [1, 0, 0, 1, 0, 0],
+    rev: 0,
     knots: [
       { x: 10, y: 10, pressure: 1, width: 4, timestamp: 0 },
       { x: 20, y: 20, pressure: 1, width: 4, timestamp: 1 },
@@ -244,12 +252,12 @@ describe('convertVectorStrokesToOverlay', () => {
   it('skips deleted, eraser, empty-knot, and zero-width strokes', () => {
     const overlay = convertVectorStrokesToOverlay(
       [
-        { stroke: makeStroke({ id: 'd', deleted: true }), layerBlendMode: 'normal' },
-        { stroke: makeStroke({ id: 'e', tool: 'eraser' }), layerBlendMode: 'normal' },
-        { stroke: makeStroke({ id: 'k', knots: [] }), layerBlendMode: 'normal' },
+        { stroke: makeStroke({ vecNum: 1, visible: false }), layerBlendMode: 'normal' },
+        { stroke: makeStroke({ vecNum: 2, tool: 'eraser' }), layerBlendMode: 'normal' },
+        { stroke: makeStroke({ vecNum: 3, knots: [] }), layerBlendMode: 'normal' },
         {
           stroke: makeStroke({
-            id: 'z',
+            vecNum: 4,
             baseWidth: 0,
             knots: [{ x: 0, y: 0, pressure: 1, width: 0, timestamp: 0 }],
           }),
@@ -264,8 +272,8 @@ describe('convertVectorStrokesToOverlay', () => {
   it('keeps valid strokes alongside skipped ones', () => {
     const overlay = convertVectorStrokesToOverlay(
       [
-        { stroke: makeStroke({ id: 'e', tool: 'eraser' }), layerBlendMode: 'normal' },
-        { stroke: makeStroke({ id: 'v', color: '#00aa00' }), layerBlendMode: 'normal' },
+        { stroke: makeStroke({ vecNum: 1, tool: 'eraser' }), layerBlendMode: 'normal' },
+        { stroke: makeStroke({ vecNum: 2, color: '#00aa00' }), layerBlendMode: 'normal' },
       ],
       identity
     );

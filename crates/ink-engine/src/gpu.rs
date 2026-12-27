@@ -495,6 +495,8 @@ pub struct GpuRenderer {
     device_error_flag: Arc<AtomicBool>,
     /// First fatal (non-validation) wgpu error / device-lost message reported for this device.
     last_fatal_error: Arc<Mutex<Option<String>>>,
+    /// Active in-flight vector stroke preview (transient, rendered via `vello_gpu`).
+    in_flight_vector_stroke: Option<crate::vector::InFlightVectorStroke>,
     /// Profiling: CPU nanoseconds spent encoding the last document frame's compositor passes.
     pub last_composite_encode_ns: u64,
     /// Linux: reply for a requested viewport frame readback (`request_viewport_capture`).
@@ -862,6 +864,7 @@ impl GpuRenderer {
             device,
             device_error_flag: Arc::clone(&env.device_error_flag),
             last_fatal_error: Arc::new(Mutex::new(None)),
+            in_flight_vector_stroke: None,
             last_composite_encode_ns: 0,
             #[cfg(target_os = "linux")]
             pending_viewport_capture: None,
@@ -1839,6 +1842,7 @@ impl GpuRenderer {
             device,
             device_error_flag,
             last_fatal_error,
+            in_flight_vector_stroke: None,
             last_composite_encode_ns: 0,
             #[cfg(target_os = "linux")]
             pending_viewport_capture: None,
@@ -2425,6 +2429,19 @@ impl GpuRenderer {
 
     pub fn compositor_vram_bytes(&self) -> u64 {
         self.compositor.total_compositor_vram_bytes()
+    }
+
+    /// Updates the transient in-flight vector stroke rendered by `vello_gpu`.
+    pub fn set_in_flight_vector_stroke(
+        &mut self,
+        stroke: Option<crate::vector::InFlightVectorStroke>,
+    ) {
+        self.in_flight_vector_stroke = stroke;
+    }
+
+    /// Evicts a specific `(doc_id, layer_id)` cached vector texture from the compositor.
+    pub fn clear_vector_layer(&mut self, doc_id: &str, layer_id: &str) {
+        self.compositor.clear_vector_layer(doc_id, layer_id);
     }
 
     /// Phase 2: Forward vector mesh update to the compositor.
@@ -5864,6 +5881,7 @@ impl GpuRenderer {
             // Always handed over: the compositor also needs to see a draft disappear
             // (revision change) to refresh its stack caches.
             remote_drafts: Some(&mut self.remote_drafts),
+            in_flight_vector_stroke: self.in_flight_vector_stroke.as_ref(),
         };
 
         let t_encode = Instant::now();

@@ -638,6 +638,16 @@ export interface CrossPageHandoffDeps {
   /** The post-handoff world frame (camera + active rect + viewport origin). */
   getWorldFrame: () => HandoffWorldFrame | null;
   /**
+   * BUG #17: the PRE-handoff world frame, captured before `beginHandoff`
+   * jumps the camera. In `cross` layouts the re-center effect moves the
+   * camera between buffering and replay, so buffered client points must be
+   * re-projected through the OLD frame first, then mapped onto the NEW
+   * active rect (same relative position on the destination page). Optional —
+   * when absent, the post-handoff frame is used for both projections
+   * (the historical 0-px-freeze behavior).
+   */
+  getPreHandoffFrame?: () => HandoffWorldFrame | null;
+  /**
    * Push the clip-commit batch (in-page prefix + exit phase-2 + phase-3) and
    * resolve `true` when the engine accepted it. MUST complete under the OLD
    * camera (before the handoff re-expresses it).
@@ -734,62 +744,84 @@ export async function runCrossPageStrokeHandoff(
     deps.buffer.clear();
     return 'aborted';
   }
+  // BUG #17: in `cross` layouts the camera is re-centered by the handoff, so
+  // buffered client points (captured under the OLD camera) must be
+  // re-projected through the PRE-handoff frame first, then mapped onto the
+  // NEW active rect at the same relative position. Without the pre-frame the
+  // replay would filter/project against a stale destRect and land the stroke
+  // on the wrong page region.
+  const preFrame = deps.getPreHandoffFrame?.() ?? frame;
+  const mapToNewFrame = (client: WorldPoint): WorldPoint => {
+    const oldWorld = worldPointFromScreenPoint(
+      { x: client.x - preFrame.viewportLeft, y: client.y - preFrame.viewportTop },
+      preFrame.camera,
+      preFrame.activeRect
+    );
+    // Preserve the point's relative position on the destination page:
+    // same offset from the old dest rect, applied to the new active rect.
+    return {
+      x: frame.activeRect.x + (oldWorld.x - deps.destRect.x),
+      y: frame.activeRect.y + (oldWorld.y - deps.destRect.y),
+    };
+  };
   const drained = deps.buffer.drain();
   const kept: BufferedPenPoint[] = [];
+  const keptWorld: WorldPoint[] = [];
   for (let i = 0; i < drained.length; i++) {
     const p = drained[i];
-    const w = worldPointFromScreenPoint(
-      { x: p.clientX - frame.viewportLeft, y: p.clientY - frame.viewportTop },
-      frame.camera,
-      frame.activeRect
-    );
-    if (isWorldPointInsideRect(w.x, w.y, deps.destRect)) kept.push(p);
+    const w = mapToNewFrame({ x: p.clientX, y: p.clientY });
+    if (isWorldPointInsideRect(w.x, w.y, frame.activeRect)) {
+      kept.push(p);
+      keptWorld.push(w);
+    }
   }
   // The stroke never reached the destination page — nothing to replay (the
   // origin stroke stays committed at the boundary; no destination stroke).
   if (kept.length === 0) return 'replayed';
 
-  const entryWorld = worldPointFromScreenPoint(
-    { x: deps.entryClient.x - frame.viewportLeft, y: deps.entryClient.y - frame.viewportTop },
-    frame.camera,
-    frame.activeRect
-  );
-  const first = kept[0];
-  const firstWorld = worldPointFromScreenPoint(
-    { x: first.clientX - frame.viewportLeft, y: first.clientY - frame.viewportTop },
-    frame.camera,
-    frame.activeRect
-  );
+  const entryWorld = mapToNewFrame({ x: deps.entryClient.x, y: deps.entryClient.y });
   const entryState = interpolatePenState(
     deps.exitPenState,
-    first,
-    computeEntryBlendT(deps.exitWorld, entryWorld, firstWorld)
+    kept[0],
+    computeEntryBlendT(deps.exitWorld, entryWorld, keptWorld[0])
   );
+  // BUG #17: re-express every kept point in the POST-handoff client frame.
+  // In `cross` layouts the camera re-centers during the handoff, so the raw
+  // buffered client coords would land on the wrong world position; the
+  // round-trip world → screen through the new frame re-anchors the stroke.
+  // In frozen (non-cross) handoffs this is the identity.
+  const toClientFrame = (w: WorldPoint): WorldPoint => {
+    const s = screenPointFromWorldPoint(w, frame.camera, frame.activeRect);
+    return { x: s.x + frame.viewportLeft, y: s.y + frame.viewportTop };
+  };
+  const entryClientNew = toClientFrame(entryWorld);
   const points: ReplayPenPoint[] = [
     {
-      clientX: deps.entryClient.x,
-      clientY: deps.entryClient.y,
+      clientX: entryClientNew.x,
+      clientY: entryClientNew.y,
       pressure: entryState.pressure,
       tiltX: entryState.tiltX,
       tiltY: entryState.tiltY,
       twist: entryState.twist,
-      timestampMs: first.timestampMs,
+      timestampMs: kept[0].timestampMs,
       phase: 1,
     },
   ];
   for (let i = 0; i < kept.length; i++) {
-    points.push({ ...kept[i], phase: 2 });
+    const clientNew = toClientFrame(keptWorld[i]);
+    points.push({ ...kept[i], clientX: clientNew.x, clientY: clientNew.y, phase: 2 });
   }
   if (deps.isPenUpPending()) {
-    const last = kept[kept.length - 1];
+    const lastIdx = kept.length - 1;
+    const lastClientNew = toClientFrame(keptWorld[lastIdx]);
     points.push({
-      clientX: last.clientX,
-      clientY: last.clientY,
-      pressure: last.pressure,
-      tiltX: last.tiltX,
-      tiltY: last.tiltY,
-      twist: last.twist,
-      timestampMs: last.timestampMs,
+      clientX: lastClientNew.x,
+      clientY: lastClientNew.y,
+      pressure: kept[lastIdx].pressure,
+      tiltX: kept[lastIdx].tiltX,
+      tiltY: kept[lastIdx].tiltY,
+      twist: kept[lastIdx].twist,
+      timestampMs: kept[lastIdx].timestampMs,
       phase: 3,
     });
   }

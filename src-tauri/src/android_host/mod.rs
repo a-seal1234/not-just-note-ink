@@ -1269,6 +1269,68 @@ pub fn remote_drafts_clear() {
     send(EngineCommand::RemoteDraftsClear);
 }
 
+/// Phase 2 Hard Cutover: raw-pointer vector stroke forwarders (engine owns in-flight state
+/// and uses its live camera for canvas→doc conversion).
+pub fn vector_stroke_begin(
+    doc_id: String,
+    layer_id: String,
+    temp_id: String,
+    style: ink_engine::vector::ActiveVectorToolStyle,
+    sample: ink_engine::vector::RawPointerSample,
+) {
+    send(EngineCommand::VectorStrokeBegin {
+        doc_id,
+        layer_id,
+        temp_id,
+        style,
+        sample,
+    });
+}
+
+pub fn vector_stroke_push_points(
+    doc_id: String,
+    layer_id: String,
+    temp_id: String,
+    samples: Vec<ink_engine::vector::RawPointerSample>,
+) {
+    send(EngineCommand::VectorStrokePushPoints {
+        doc_id,
+        layer_id,
+        temp_id,
+        samples,
+    });
+}
+
+pub fn vector_stroke_end(
+    doc_id: String,
+    layer_id: String,
+    temp_id: String,
+    defer_to_host: bool,
+) -> Option<ink_engine::vector::VectorStrokeEndResult> {
+    let rx = {
+        let guard = RUNTIME.lock().ok()?;
+        let rt = guard.as_ref()?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        rt.engine.send_command(EngineCommand::VectorStrokeEnd {
+            doc_id,
+            layer_id,
+            temp_id,
+            defer_to_host,
+            reply: Some(tx),
+        });
+        rx
+    };
+    rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()
+}
+
+pub fn vector_stroke_cancel(doc_id: String, layer_id: String, temp_id: String) {
+    send(EngineCommand::VectorStrokeCancel {
+        doc_id,
+        layer_id,
+        temp_id,
+    });
+}
+
 // ---------------------------------------------------------------------------------------
 // JNI entry points used by cpp/native-lib.cpp (the TASK-196 overlay bridge).
 // Kept as free C ABI symbols so the bridge needs no engine-specific code.

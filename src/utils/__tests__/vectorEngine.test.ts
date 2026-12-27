@@ -44,9 +44,17 @@ describe('Vector Inking Engine & Vector Eraser', () => {
     const grid = new VectorSpatialGrid(128);
 
     const stroke1: VectorStroke = {
-      id: 'stroke-1',
+      vecNum: 1,
       layerId: 'vector-1',
+      visible: true,
+      locked: false,
       tool: 'brush',
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       knots: [
         { x: 0, y: 50, pressure: 0.5, width: 4, timestamp: 0 },
         { x: 200, y: 50, pressure: 0.5, width: 4, timestamp: 10 },
@@ -62,7 +70,7 @@ describe('Vector Inking Engine & Vector Eraser', () => {
     // Query box overlapping the segment
     const hits = grid.queryBox(40, 40, 60, 60);
     expect(hits.length).toBe(1);
-    expect(hits[0].strokeId).toBe('stroke-1');
+    expect(hits[0].strokeId).toBe('1');
 
     // Query box away from the segment
     const misses = grid.queryBox(300, 300, 400, 400);
@@ -75,9 +83,17 @@ describe('Vector Inking Engine & Vector Eraser', () => {
     // Stroke B: vertical line from (50, 0) to (50, 100)
     // They intersect at (50, 50).
     const strokeA: VectorStroke = {
-      id: 'stroke-A',
+      vecNum: 1,
       layerId: 'v1',
+      visible: true,
+      locked: false,
       tool: 'brush',
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       knots: [
         { x: 0, y: 50, pressure: 0.5, width: 4, timestamp: 0 },
         { x: 25, y: 50, pressure: 0.5, width: 4, timestamp: 5 },
@@ -92,9 +108,17 @@ describe('Vector Inking Engine & Vector Eraser', () => {
     };
 
     const strokeB: VectorStroke = {
-      id: 'stroke-B',
+      vecNum: 2,
       layerId: 'v1',
+      visible: true,
+      locked: false,
       tool: 'brush',
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       knots: [
         { x: 50, y: 0, pressure: 0.5, width: 4, timestamp: 0 },
         { x: 50, y: 25, pressure: 0.5, width: 4, timestamp: 5 },
@@ -114,8 +138,8 @@ describe('Vector Inking Engine & Vector Eraser', () => {
     const eraserKnots = [{ x: 80, y: 50 }];
     const res = applyVectorEraser(eraserKnots, 5, strokes, 'intersection');
 
-    expect(res.deletedIds).toContain('stroke-A');
-    expect(res.deletedIds).not.toContain('stroke-B');
+    expect(res.deletedIds).toContain('1');
+    expect(res.deletedIds).not.toContain('2');
 
     // The left portion (0 to 50) before the intersection should remain!
     expect(res.createdStrokes.length).toBeGreaterThanOrEqual(1);
@@ -126,9 +150,17 @@ describe('Vector Inking Engine & Vector Eraser', () => {
 
   it('splitStrokeAtIntersection prunes branch up to crossing intersection point', () => {
     const strokeA: VectorStroke = {
-      id: 'stroke-A',
+      vecNum: 1,
       layerId: 'v1',
+      visible: true,
+      locked: false,
       tool: 'brush',
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       knots: [
         { x: 0, y: 50, pressure: 0.5, width: 4, timestamp: 0 },
         { x: 50, y: 50, pressure: 0.5, width: 4, timestamp: 10 },
@@ -141,9 +173,17 @@ describe('Vector Inking Engine & Vector Eraser', () => {
     };
 
     const strokeB: VectorStroke = {
-      id: 'stroke-B',
+      vecNum: 2,
       layerId: 'v1',
+      visible: true,
+      locked: false,
       tool: 'brush',
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       knots: [
         { x: 50, y: 0, pressure: 0.5, width: 4, timestamp: 0 },
         { x: 50, y: 100, pressure: 0.5, width: 4, timestamp: 20 },

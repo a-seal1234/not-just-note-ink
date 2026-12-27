@@ -884,6 +884,45 @@ pub enum EngineCommand {
         doc_id: String,
         layer_id: String,
     },
+    /// Phase 2 Hard Cutover: Rebuilds a Vector Layer's GPU mesh directly from Rust
+    /// `VectorLayerState` (+ optional active `in_flight_vector_stroke`) and marks dirty.
+    RebuildVectorMesh {
+        doc_id: String,
+        layer_id: String,
+    },
+    /// Begins a raw-pointer vector stroke (canvas-local CSS px).
+    VectorStrokeBegin {
+        doc_id: String,
+        layer_id: String,
+        temp_id: crate::vector::TempId,
+        style: crate::vector::ActiveVectorToolStyle,
+        sample: crate::vector::RawPointerSample,
+    },
+    /// Appends a coalesced batch of raw pointer samples to the active vector stroke.
+    VectorStrokePushPoints {
+        doc_id: String,
+        layer_id: String,
+        temp_id: crate::vector::TempId,
+        samples: Vec<crate::vector::RawPointerSample>,
+    },
+    /// Finalizes the active vector stroke.
+    /// `defer_to_host = false`: commits immediately with a fresh `vec_num` (single-user).
+    /// `defer_to_host = true`: stores in `pending_strokes` until `VectorPromotePending` (collab).
+    /// `reply` (optional): the engine sends back `Some(VectorStrokeEndResult)` once committed,
+    /// or `None` when there was no matching in-flight stroke / empty knots.
+    VectorStrokeEnd {
+        doc_id: String,
+        layer_id: String,
+        temp_id: crate::vector::TempId,
+        defer_to_host: bool,
+        reply: Option<crossbeam_channel::Sender<Option<crate::vector::VectorStrokeEndResult>>>,
+    },
+    /// Cancels and discards the active in-flight vector stroke.
+    VectorStrokeCancel {
+        doc_id: String,
+        layer_id: String,
+        temp_id: crate::vector::TempId,
+    },
     /// Requests a graceful shutdown of the engine thread.
     Shutdown,
 }

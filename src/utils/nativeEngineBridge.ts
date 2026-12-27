@@ -3362,31 +3362,205 @@ export function requestNativeThumbnails(docId: string, layerIds?: string[]): Pro
   });
 }
 
-/** Phase 2: Upload a transient vector mesh for a Vector Layer (GPU vector pass). */
-export function updateVectorMesh(
-  docId: string,
-  layerId: string,
-  vertices: number[],
-  indices: number[],
-  color: [number, number, number, number],
-  opacity: number
-): Promise<void> {
-  return invokeNative<void>('native_engine_update_vector_mesh', {
-    docId,
-    layerId,
-    vertices,
-    indices,
-    color,
-    opacity,
+// ================= Phase 2 Hard Cutover: Rust-first vector runtime =================
+
+export interface RawPointerSample {
+  /** Canvas-local CSS pixels (`clientX - canvasRect.left`). */
+  screenX: number;
+  /** Canvas-local CSS pixels (`clientY - canvasRect.top`). */
+  screenY: number;
+  pressure: number;
+  tiltX?: number;
+  tiltY?: number;
+  twist?: number;
+  timestampMs: number;
+}
+
+export interface ActiveVectorToolStyle {
+  tool: import('../types/editor').VectorTool;
+  curveType: import('../types/editor').VectorCurveType;
+  color: string;
+  fillColor?: string;
+  baseWidth: number;
+  opacity: number;
+  capStyle: import('../types/editor').VectorCapStyle;
+  joinStyle: import('../types/editor').VectorJoinStyle;
+  miterLimit?: number;
+  brushId?: string;
+  brushOverrides?: import('../types/editor').BrushOverrides;
+  seed?: number;
+  stabilization?: number;
+}
+
+export interface VectorStrokeSummaryItem {
+  vecNum: number;
+  name?: string;
+  parentId?: string;
+  visible: boolean;
+  locked: boolean;
+  tool: import('../types/editor').VectorTool;
+  color: string;
+  fillColor?: string;
+  baseWidth: number;
+  opacity: number;
+  closed: boolean;
+  bounds: import('../types/editor').VectorBounds;
+  rev: number;
+}
+
+export interface VectorLayerSummary {
+  nextVecNum: number;
+  order: number[];
+  items: VectorStrokeSummaryItem[];
+  canUndo: boolean;
+  canRedo: boolean;
+}
+
+export interface VectorStrokeEndResult {
+  tempId: string;
+  vecNum?: number;
+  pending: boolean;
+  bounds: import('../types/editor').VectorBounds;
+  rev: number;
+  erasedVecNums?: number[];
+}
+
+export function vectorStrokeBegin(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+  style: ActiveVectorToolStyle;
+  sample: RawPointerSample;
+}): Promise<void> {
+  return invokeNative<void>('native_engine_vector_begin', params);
+}
+
+export function vectorStrokePushPoints(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+  samples: RawPointerSample[];
+}): Promise<void> {
+  return invokeNative<void>('native_engine_vector_push_points', params);
+}
+
+export function vectorStrokeEnd(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+  deferToHost?: boolean;
+}): Promise<VectorStrokeEndResult | null> {
+  return invokeNative<VectorStrokeEndResult | null>('native_engine_vector_end', {
+    ...params,
+    deferToHost: params.deferToHost ?? false,
   });
 }
 
-/** Phase 2: Clear the transient vector mesh for a Vector Layer. */
-export function clearVectorMesh(docId: string, layerId: string): Promise<void> {
-  return invokeNative<void>('native_engine_clear_vector_mesh', {
-    docId,
-    layerId,
-  });
+export function vectorStrokeCancel(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+}): Promise<void> {
+  return invokeNative<void>('native_engine_vector_cancel', params);
+}
+
+export function vectorPromotePending(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+  vecNum: number;
+}): Promise<{ vecNum: number; bounds: import('../types/editor').VectorBounds; rev: number }> {
+  return invokeNative('native_engine_vector_promote_pending', params);
+}
+
+export function vectorAddStrokes(params: {
+  docId: string;
+  layerId: string;
+  strokes: import('../types/editor').VectorStroke[];
+}): Promise<{ vecNums: number[] }> {
+  return invokeNative('native_engine_vector_add_strokes', params);
+}
+
+export function vectorPatchStroke(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+  patch: import('../types/editor').VectorStrokePatch;
+}): Promise<{ rev: number | null }> {
+  return invokeNative('native_engine_vector_patch', params);
+}
+
+export function vectorTransformStroke(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+  transform: import('../types/editor').VectorTransform;
+}): Promise<{ rev: number | null }> {
+  return invokeNative('native_engine_vector_transform', params);
+}
+
+export function vectorUpdateGeometry(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+  knots: import('../types/editor').VectorKnot[];
+  closed: boolean;
+}): Promise<{ rev: number | null }> {
+  return invokeNative('native_engine_vector_update_geometry', params);
+}
+
+export function vectorDeleteStroke(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+}): Promise<{ deleted: boolean }> {
+  return invokeNative('native_engine_vector_delete', params);
+}
+
+export function vectorReorderStroke(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+  toIndex: number;
+}): Promise<{ moved: boolean }> {
+  return invokeNative('native_engine_vector_reorder', params);
+}
+
+export function vectorUndo(docId: string, layerId: string): Promise<{ undone: boolean }> {
+  return invokeNative('native_engine_vector_undo', { docId, layerId });
+}
+
+export function vectorRedo(docId: string, layerId: string): Promise<{ redone: boolean }> {
+  return invokeNative('native_engine_vector_redo', { docId, layerId });
+}
+
+export function vectorGetSummary(docId: string, layerId: string): Promise<VectorLayerSummary> {
+  return invokeNative('native_engine_vector_get_summary', { docId, layerId });
+}
+
+export function vectorGetStroke(
+  docId: string,
+  layerId: string,
+  vecNum: number
+): Promise<import('../types/editor').VectorStroke | null> {
+  return invokeNative('native_engine_vector_get_stroke', { docId, layerId, vecNum });
+}
+
+export function vectorHitTest(params: {
+  docId: string;
+  layerId: string;
+  docX: number;
+  docY: number;
+  tolerance?: number;
+}): Promise<number | null> {
+  return invokeNative('native_engine_vector_hit_test', params);
+}
+
+export function vectorExportLayer(
+  docId: string,
+  layerId: string
+): Promise<import('../types/editor').VectorLayerState> {
+  return invokeNative('native_engine_vector_export_layer', { docId, layerId });
 }
 
 export async function captureNativeTimelapseFrame(params: {

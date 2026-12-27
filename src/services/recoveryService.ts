@@ -943,10 +943,22 @@ class RecoveryService {
     }
 
     // Derive strokes.json from the manifest layers (vector strokes per layer).
+    // Hybrid model: `vectorStrokes` may be a v1 array or a v2 object
+    // ({nextVecNum, strokes, order, history}); extract the stroke list either way.
     const strokesByLayer: Record<string, VectorStroke[]> = {};
     for (const layer of safeManifest.layers) {
-      if (layer.vectorStrokes && layer.vectorStrokes.length > 0) {
-        strokesByLayer[layer.id] = layer.vectorStrokes;
+      const vs = layer.vectorStrokes;
+      const list: VectorStroke[] | undefined = Array.isArray(vs)
+        ? vs.length > 0
+          ? vs
+          : undefined
+        : vs && typeof vs === 'object' && Array.isArray((vs as { strokes?: unknown }).strokes)
+          ? ((vs as { strokes: VectorStroke[] }).strokes.length > 0
+              ? (vs as { strokes: VectorStroke[] }).strokes
+              : undefined)
+          : undefined;
+      if (list) {
+        strokesByLayer[layer.id] = list;
       }
     }
 

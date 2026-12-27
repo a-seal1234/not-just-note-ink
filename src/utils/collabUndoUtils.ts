@@ -326,20 +326,15 @@ export interface SelectiveVectorApplyResult {
 }
 
 /**
- * Marks a single vector stroke as tombstoned (`deleted: true`) without affecting
- * any other peer's strokes on the same vector layer.
+ * Hard-deletes a single vector stroke by `vecNum` (or stringified `vecNum`)
+ * without affecting any other peer's strokes on the same vector layer.
  */
 export function markVectorStrokeDeleted(
   currentStrokes: VectorStroke[],
   strokeId: string
 ): { nextStrokes: VectorStroke[]; changed: boolean } {
-  let changed = false;
-  const nextStrokes = currentStrokes.map((st) => {
-    if (st.id !== strokeId) return st;
-    if (st.deleted) return st;
-    changed = true;
-    return { ...st, deleted: true };
-  });
+  const nextStrokes = currentStrokes.filter((st) => String(st.vecNum) !== strokeId);
+  const changed = nextStrokes.length !== currentStrokes.length;
   return { nextStrokes: changed ? nextStrokes : currentStrokes, changed };
 }
 
@@ -355,14 +350,15 @@ export function applySelectiveVectorStep(
 ): SelectiveVectorApplyResult {
   const beforeById = new Map<string, VectorStroke>();
   for (let i = 0; i < delta.before.length; i++) {
-    beforeById.set(delta.before[i].id, delta.before[i]);
+    beforeById.set(String(delta.before[i].vecNum), delta.before[i]);
   }
   const afterById = new Map<string, VectorStroke>();
   const addedStrokes: VectorStroke[] = [];
   for (let i = 0; i < delta.after.length; i++) {
     const st = delta.after[i];
-    afterById.set(st.id, st);
-    if (!beforeById.has(st.id)) {
+    const sid = String(st.vecNum);
+    afterById.set(sid, st);
+    if (!beforeById.has(sid)) {
       addedStrokes.push(st);
     }
   }
@@ -371,11 +367,11 @@ export function applySelectiveVectorStep(
   let modifiedOrRemovedBefore = false;
   for (let i = 0; i < delta.before.length; i++) {
     const b = delta.before[i];
-    const a = afterById.get(b.id);
+    const a = afterById.get(String(b.vecNum));
     if (!a || a !== b) {
       if (
         !a ||
-        Boolean(a.deleted) !== Boolean(b.deleted) ||
+        a.visible !== b.visible ||
         a.knots.length !== b.knots.length ||
         a.color !== b.color ||
         a.baseWidth !== b.baseWidth ||
@@ -388,18 +384,13 @@ export function applySelectiveVectorStep(
   }
 
   if (!modifiedOrRemovedBefore && addedStrokes.length > 0) {
-    const addedIds = new Set(addedStrokes.map((s) => s.id));
+    const addedIds = new Set(addedStrokes.map((s) => String(s.vecNum)));
     if (direction === 'undo') {
-      let changed = false;
-      const nextStrokes = currentStrokes.map((st) => {
-        if (!addedIds.has(st.id)) return st;
-        if (st.deleted) return st;
-        changed = true;
-        return { ...st, deleted: true };
-      });
+      const nextStrokes = currentStrokes.filter((st) => !addedIds.has(String(st.vecNum)));
+      const changed = nextStrokes.length !== currentStrokes.length;
       const singleId =
         addedStrokes.length === 1
-          ? addedStrokes[0].id
+          ? String(addedStrokes[0].vecNum)
           : targetStrokeId && addedIds.has(targetStrokeId)
             ? targetStrokeId
             : undefined;
@@ -415,22 +406,14 @@ export function applySelectiveVectorStep(
       };
     }
 
-    // Redo of stroke addition: un-tombstone existing entries or re-append missing ones
-    const existingIds = new Set<string>();
+    // Redo of stroke addition: re-append missing strokes
+    const existingIds = new Set<string>(currentStrokes.map((st) => String(st.vecNum)));
     let changed = false;
-    const nextStrokes = currentStrokes.map((st) => {
-      existingIds.add(st.id);
-      if (!addedIds.has(st.id)) return st;
-      if (!st.deleted) return st;
-      changed = true;
-      const { deleted: _deleted, ...rest } = st;
-      return rest as VectorStroke;
-    });
+    const nextStrokes = [...currentStrokes];
     for (let i = 0; i < addedStrokes.length; i++) {
       const added = addedStrokes[i];
-      if (!existingIds.has(added.id)) {
-        const { deleted: _deleted, ...rest } = added;
-        nextStrokes.push(rest as VectorStroke);
+      if (!existingIds.has(String(added.vecNum))) {
+        nextStrokes.push(added);
         changed = true;
       }
     }
@@ -442,7 +425,11 @@ export function applySelectiveVectorStep(
   }
 
   // Fallback for targeted strokeId when delta was non-additive or simplified
-  if (direction === 'undo' && targetStrokeId && currentStrokes.some((s) => s.id === targetStrokeId)) {
+  if (
+    direction === 'undo' &&
+    targetStrokeId &&
+    currentStrokes.some((s) => String(s.vecNum) === targetStrokeId)
+  ) {
     const res = markVectorStrokeDeleted(currentStrokes, targetStrokeId);
     if (res.changed) {
       return {
@@ -456,7 +443,7 @@ export function applySelectiveVectorStep(
 
   // Non-additive vector edit (e.g. vector eraser, pinch, width edit): preserve any strokes added concurrently by peers
   const knownIds = new Set<string>([...beforeById.keys(), ...afterById.keys()]);
-  const concurrentPeerStrokes = currentStrokes.filter((st) => !knownIds.has(st.id));
+  const concurrentPeerStrokes = currentStrokes.filter((st) => !knownIds.has(String(st.vecNum)));
   const baseTarget = direction === 'undo' ? delta.before : delta.after;
   const nextStrokes =
     concurrentPeerStrokes.length > 0

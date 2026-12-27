@@ -1466,7 +1466,21 @@ impl RoomState {
             .find(|l| layer_id_of(l) == Some(layer_id))
         {
             if layer.get("type").and_then(|v| v.as_str()) == Some("vector") {
-                layer.insert("vectorStrokes".to_string(), serde_json::Value::Array(Vec::new()));
+                let next_vec_num = layer
+                    .get("vectorStrokes")
+                    .and_then(|v| v.get("nextVecNum"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .max(1);
+                layer.insert(
+                    "vectorStrokes".to_string(),
+                    serde_json::json!({
+                        "nextVecNum": next_vec_num,
+                        "strokes": {},
+                        "order": [],
+                        "history": []
+                    }),
+                );
             }
         }
         if !is_background_layer_id(layer_id) {
@@ -2710,11 +2724,30 @@ impl RoomState {
                 layer_id,
                 vector_stroke,
             } => {
-                if let (Some(lid), Some(vs)) = (layer_id.as_deref(), vector_stroke) {
-                    self.apply_vector_stroke_finish(lid, vs);
+                // BUG #8: the server assigns an authoritative vecNum; rewrite the
+                // broadcast packet so peers never see `vecNum: 0` / a colliding id.
+                let mut out_pkt = Arc::clone(&pkt);
+                if let (Some(lid), Some(mut vs)) = (layer_id.as_deref(), vector_stroke) {
+                    if let Some(assigned_num) = self.apply_vector_stroke_finish(lid, vs.clone()) {
+                        if let Some(st_obj) = vs.as_object_mut() {
+                            st_obj.insert("vecNum".to_string(), serde_json::json!(assigned_num));
+                        }
+                        if let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&pkt[BINARY_HEADER_BYTES..]) {
+                            if let Some(obj) = root.as_object_mut() {
+                                obj.insert("vectorStroke".to_string(), vs);
+                                if let Ok(new_payload) = serde_json::to_vec(&root) {
+                                    let mut rewritten = Vec::with_capacity(BINARY_HEADER_BYTES + new_payload.len());
+                                    rewritten.extend_from_slice(&pkt[..BINARY_HEADER_BYTES]);
+                                    rewritten[7..11].copy_from_slice(&(new_payload.len() as u32).to_le_bytes());
+                                    rewritten.extend_from_slice(&new_payload);
+                                    out_pkt = Arc::new(rewritten);
+                                }
+                            }
+                        }
+                    }
                 }
-                self.push_op_log(seq, Some(client_id), None, OpPayload::Binary(Arc::clone(&pkt)));
-                self.broadcast_live(Some(client_id), OutboundFrame::Binary(pkt), false);
+                self.push_op_log(seq, Some(client_id), None, OpPayload::Binary(Arc::clone(&out_pkt)));
+                self.broadcast_live(Some(client_id), OutboundFrame::Binary(out_pkt), false);
             }
             ParsedBinaryKind::SelectiveUndo { stroke_id } => {
                 if let Some(sid) = stroke_id.as_deref() {
@@ -2756,7 +2789,50 @@ impl RoomState {
         }
     }
 
-    fn apply_vector_stroke_finish(&mut self, layer_id: &str, vector_stroke: serde_json::Value) {
+    /// Migrate a legacy array-form `vectorStrokes` (host-seeded v1 wire) into the
+    /// v2 object format, assigning sequential `vecNum`s so no seeded stroke is lost.
+    fn migrate_array_vector_strokes(
+        arr: &[serde_json::Value],
+    ) -> serde_json::Value {
+        let mut strokes = serde_json::Map::new();
+        let mut order = Vec::new();
+        let mut next_num = 1u64;
+        for stroke in arr.iter().take(MAX_SYNC_VECTOR_STROKES) {
+            let mut s = stroke.clone();
+            if let Some(s_obj) = s.as_object_mut() {
+                if s_obj.get("vecNum").and_then(|v| v.as_u64()).is_none() {
+                    s_obj.insert("vecNum".to_string(), serde_json::json!(next_num));
+                }
+                let num = s_obj
+                    .get("vecNum")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(next_num)
+                    .max(1);
+                next_num = next_num.max(num.saturating_add(1));
+                let key = num.to_string();
+                if !strokes.contains_key(&key) {
+                    order.push(serde_json::json!(num));
+                }
+                strokes.insert(key, s);
+            }
+        }
+        serde_json::json!({
+            "nextVecNum": next_num.max(1),
+            "strokes": strokes,
+            "order": order,
+            "history": []
+        })
+    }
+
+    /// Apply a committed vector stroke to the server document. Returns the
+    /// authoritative `vecNum` assigned by the server (or `None` when the stroke
+    /// was dropped — non-vector layer, over-capacity, or missing layer).
+    fn apply_vector_stroke_finish(
+        &mut self,
+        layer_id: &str,
+        vector_stroke: serde_json::Value,
+    ) -> Option<u64> {
+        let mut assigned: Option<u64> = None;
         if let Some(layer) = self
             .doc
             .layers
@@ -2764,32 +2840,128 @@ impl RoomState {
             .find(|l| layer_id_of(l) == Some(layer_id))
         {
             if layer.get("type").and_then(|v| v.as_str()) == Some("vector") {
-                let strokes = layer
+                let state = layer
                     .entry("vectorStrokes".to_string())
-                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-                if let Some(arr) = strokes.as_array_mut() {
-                    if arr.len() < MAX_SYNC_VECTOR_STROKES {
-                        arr.push(vector_stroke);
+                    .or_insert_with(|| {
+                        serde_json::json!({
+                            "nextVecNum": 1,
+                            "strokes": {},
+                            "order": [],
+                            "history": []
+                        })
+                    });
+                // BUG #8: the host seeds DOC_SYNC_RESPONSE with an ARRAY of
+                // vectorStrokes; migrate it to the v2 object format instead of
+                // wiping every pre-existing seeded stroke.
+                if let serde_json::Value::Array(ref arr) = state.clone() {
+                    *state = Self::migrate_array_vector_strokes(&arr);
+                }
+                if !state.is_object() {
+                    *state = serde_json::json!({
+                        "nextVecNum": 1,
+                        "strokes": {},
+                        "order": [],
+                        "history": []
+                    });
+                }
+                if let Some(state_obj) = state.as_object_mut() {
+                    let current_count = state_obj
+                        .get("strokes")
+                        .and_then(|v| v.as_object())
+                        .map_or(0, |m| m.len());
+                    if current_count < MAX_SYNC_VECTOR_STROKES {
+                        let next_num = state_obj
+                            .get("nextVecNum")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1)
+                            .max(1);
+                        let requested = vector_stroke
+                            .get("vecNum")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n > 0);
+                        let vec_num = requested.unwrap_or(next_num);
+                        let mut stored = vector_stroke;
+                        if let Some(st_obj) = stored.as_object_mut() {
+                            st_obj.insert("vecNum".to_string(), serde_json::json!(vec_num));
+                            st_obj.remove("deleted");
+                        }
+                        let new_next = next_num.max(vec_num.saturating_add(1));
+                        state_obj.insert("nextVecNum".to_string(), serde_json::json!(new_next));
+                        let key = vec_num.to_string();
+                        if let Some(strokes_map) = state_obj
+                            .entry("strokes".to_string())
+                            .or_insert_with(|| serde_json::json!({}))
+                            .as_object_mut()
+                        {
+                            strokes_map.insert(key, stored);
+                        }
+                        if let Some(order_arr) = state_obj
+                            .entry("order".to_string())
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut()
+                        {
+                            if !order_arr.iter().any(|v| v.as_u64() == Some(vec_num)) {
+                                order_arr.push(serde_json::json!(vec_num));
+                            }
+                        }
+                        assigned = Some(vec_num);
                     }
                 }
             }
         }
+        assigned
     }
 
     fn apply_vector_selective_undo(&mut self, stroke_id: &str) {
+        let target_vec_num = stroke_id.parse::<u64>().ok();
+        // BUG #8: vecNum restarts at 1 per layer, so a bare numeric strokeId can
+        // collide across layers. Delete from the FIRST matching layer only.
         for layer in &mut self.doc.layers {
-            if let Some(arr) = layer
+            let Some(state_obj) = layer
                 .get_mut("vectorStrokes")
-                .and_then(|v| v.as_array_mut())
+                .and_then(|v| v.as_object_mut())
+            else {
+                continue;
+            };
+            let mut removed_nums: Vec<u64> = Vec::new();
+            if let Some(strokes_map) = state_obj
+                .get_mut("strokes")
+                .and_then(|v| v.as_object_mut())
             {
-                for st in arr.iter_mut() {
-                    if st.get("id").and_then(|v| v.as_str()) == Some(stroke_id) {
-                        if let Some(obj) = st.as_object_mut() {
-                            obj.insert("deleted".to_string(), serde_json::Value::Bool(true));
+                let to_remove: Vec<String> = strokes_map
+                    .iter()
+                    .filter_map(|(k, st)| {
+                        let match_num = target_vec_num.is_some()
+                            && k.parse::<u64>().ok() == target_vec_num;
+                        let match_id = st.get("id").and_then(|v| v.as_str()) == Some(stroke_id);
+                        if match_num || match_id {
+                            Some(k.clone())
+                        } else {
+                            None
                         }
+                    })
+                    .collect();
+                if to_remove.is_empty() {
+                    continue;
+                }
+                for k in to_remove {
+                    if let Ok(n) = k.parse::<u64>() {
+                        removed_nums.push(n);
                     }
+                    strokes_map.remove(&k);
                 }
             }
+            if !removed_nums.is_empty() {
+                if let Some(order_arr) = state_obj
+                    .get_mut("order")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    order_arr.retain(|v| {
+                        !v.as_u64().is_some_and(|n| removed_nums.contains(&n))
+                    });
+                }
+            }
+            break; // first matching layer only — no cross-layer deletion
         }
     }
 
@@ -7697,11 +7869,12 @@ mod tests {
         let parsed_finish = parse_incoming_binary_frame(finish_pkt).expect("valid stroke finish");
         room.apply_binary_frame(1, parsed_finish);
 
-        let strokes = room.doc.layers[0]["vectorStrokes"].as_array().unwrap();
-        assert_eq!(strokes.len(), 1);
-        assert_eq!(strokes[0]["id"], "vs-1");
+        let state = &room.doc.layers[0]["vectorStrokes"];
+        assert_eq!(state["nextVecNum"].as_u64(), Some(2));
+        assert_eq!(state["order"].as_array().unwrap().len(), 1);
+        assert_eq!(state["strokes"]["1"]["id"], "vs-1");
 
-        // CODE_SELECTIVE_UNDO parsed outside lock marks vector stroke deleted
+        // CODE_SELECTIVE_UNDO hard-deletes from strokes + order without reusing nextVecNum
         let undo_json = serde_json::json!({
             "strokeId": "vs-1",
             "peerId": "host-1",
@@ -7712,10 +7885,10 @@ mod tests {
         let parsed_undo = parse_incoming_binary_frame(undo_pkt).expect("valid selective undo");
         room.apply_binary_frame(1, parsed_undo);
 
-        assert_eq!(
-            room.doc.layers[0]["vectorStrokes"][0]["deleted"].as_bool(),
-            Some(true)
-        );
+        let state_after = &room.doc.layers[0]["vectorStrokes"];
+        assert!(state_after["strokes"].as_object().unwrap().is_empty());
+        assert!(state_after["order"].as_array().unwrap().is_empty());
+        assert_eq!(state_after["nextVecNum"].as_u64(), Some(2));
     }
 
     /// Phase 3 parity: STROKE_START carrying a `symmetryRuler` is relayed byte-for-byte (the
@@ -7812,7 +7985,11 @@ mod tests {
             .iter()
             .find(|l| l["id"] == "vec-1")
             .expect("vector layer");
-        let stored = vec_layer.get("vectorStrokes").and_then(|v| v.as_array()).map_or(0, |a| a.len());
+        let stored = vec_layer
+            .get("vectorStrokes")
+            .and_then(|v| v.get("strokes"))
+            .and_then(|v| v.as_object())
+            .map_or(0, |m| m.len());
         assert_eq!(stored, 0, "cancelled stroke must not be stored");
 
         // 3. The same stroke NOT cancelled is stored (control).
@@ -7825,7 +8002,14 @@ mod tests {
         .to_string();
         room.handle_binary_frame(2, make_simple_binary_packet(CODE_STROKE_FINISH, ok_json.as_bytes()));
         let vec_layer = room.doc.layers.iter().find(|l| l.get("id").and_then(|v| v.as_str()) == Some("vec-1")).unwrap();
-        assert_eq!(vec_layer.get("vectorStrokes").and_then(|v| v.as_array()).map_or(0, |a| a.len()), 1);
+        assert_eq!(
+            vec_layer
+                .get("vectorStrokes")
+                .and_then(|v| v.get("strokes"))
+                .and_then(|v| v.as_object())
+                .map_or(0, |m| m.len()),
+            1
+        );
     }
 
     #[tokio::test]

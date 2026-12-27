@@ -2882,6 +2882,7 @@ pub struct InStackOverlays<'a> {
     pub transform_engine: Option<&'a mut crate::tools::GpuTransformEngine>,
     pub tool_preview: Option<&'a crate::tools::GpuToolPreviewOverlay>,
     pub remote_drafts: Option<&'a mut crate::collab::RemotePeerDraftManager>,
+    pub in_flight_vector_stroke: Option<&'a crate::vector::InFlightVectorStroke>,
 }
 
 impl<'a> InStackOverlays<'a> {
@@ -3690,12 +3691,10 @@ pub struct WgpuCompositor {
     canvas_tex_cache: CanvasTextureGpuCache,
     tone_map_cache: ToneMapGpuCache,
     quad_cache: LayerQuadGpuCache,
-    /// Phase 2: Transient vector mesh textures (viewport-sized, per-layer).
+    /// Per-`(doc_id, layer_id)` premultiplied `Rgba8Unorm` vector layer texture cache.
     vector_texture_cache: super::vector_gpu::VectorTextureCache,
-    /// Phase 2: Lazy GPU pipeline for vector mesh flat-color fill.
-    vector_mesh_pipeline: Option<super::vector_gpu::VectorMeshPipeline>,
-    /// Phase 2: Per-layer mesh data (transient, never persisted).
-    vector_mesh_data: std::collections::HashMap<String, crate::vector_mesh::VectorMeshData>,
+    /// Lazy `vello_gpu` sparse-strip vector rendering pass (multiple layers per encoder).
+    vello_vector_pass: Option<super::vector_gpu::VelloVectorPass>,
     /// Continuous-Scroll neighbor ghost page GPU textures (keyed by `(doc_id, page_id)`).
     ghost_cache: NeighborGhostGpuCache,
     stack_tracker: LayerStackCacheTracker,
@@ -3829,8 +3828,7 @@ impl WgpuCompositor {
             tone_map_cache: ToneMapGpuCache::new(device, queue),
             quad_cache: LayerQuadGpuCache::new(device, queue),
             vector_texture_cache: super::vector_gpu::VectorTextureCache::new(),
-            vector_mesh_pipeline: None,
-            vector_mesh_data: std::collections::HashMap::new(),
+            vello_vector_pass: None,
             ghost_cache: NeighborGhostGpuCache::new(device, queue),
             stack_tracker: LayerStackCacheTracker::new(),
             live_stroke: LiveStrokeSession::default(),
@@ -3957,6 +3955,8 @@ impl WgpuCompositor {
         self.export_doc_mask_cache.clear();
         self.canvas_tex_cache.clear();
         self.tone_map_cache.clear();
+        self.vector_texture_cache.clear();
+        self.vello_vector_pass = None;
         self.lut_cache.clear();
         self.arenas.lod_summary_cache.clear();
         self.bg_cache.clear();
@@ -3979,6 +3979,7 @@ impl WgpuCompositor {
         let evicted_styled = self.styled_cache.invalidate_document_tracked(doc_id);
         self.quad_cache.invalidate_document(doc_id);
         self.ghost_cache.invalidate_document(doc_id);
+        self.vector_texture_cache.evict_document(doc_id);
         for view_id in evicted_masks {
             self.bg_cache.invalidate_doc_mask_view_id(view_id);
         }
@@ -4007,122 +4008,144 @@ impl WgpuCompositor {
         }
     }
 
-    /// Phase 2: Update the transient vector mesh for a layer.
-    /// Called from the engine's `UpdateVectorMesh` command handler.
+    /// Invalidates cached vector scene state for a layer (actual rendering now reads directly
+    /// from `Document`'s `VectorLayerState` via `vello_gpu` in [`Self::render_vector_layers`]).
     pub fn update_vector_mesh(
         &mut self,
-        layer_id: &str,
-        vertices: Vec<f64>,
-        indices: Vec<u32>,
-        color: [f32; 4],
-        opacity: f32,
+        _layer_id: &str,
+        _vertices: Vec<f64>,
+        _indices: Vec<u32>,
+        _color: [f32; 4],
+        _opacity: f32,
     ) {
-        vec_log(&format!("[update_vector_mesh] storing mesh for layer {} ({} verts, {} tris)",
-            layer_id, vertices.len() / 2, indices.len() / 3));
-        self.vector_mesh_data.insert(
-            layer_id.to_string(),
-            crate::vector_mesh::VectorMeshData {
-                vertices,
-                indices,
-                color,
-                opacity,
-            },
-        );
+        self.last_final_scene_sig = None;
     }
 
-    /// Phase 2: Clear the transient vector mesh for a layer.
+    /// Evicts a layer's cached vector texture across documents (or for a specific document via
+    /// [`Self::clear_vector_layer`]).
     pub fn clear_vector_mesh(&mut self, layer_id: &str) {
-        self.vector_mesh_data.remove(layer_id);
+        if let Some(doc_id) = self.last_rendered_doc_id.clone() {
+            self.vector_texture_cache.evict_layer(&doc_id, layer_id);
+        }
+        self.last_final_scene_sig = None;
     }
 
-    /// Phase 2: Render all vector meshes to viewport-sized textures.
-    /// Called at the start of each frame, before the layer compositing pass.
-    /// Applies the camera transform in f64 (worldPos → screenPos → NDC) before
-    /// casting to f32 for the GPU vertex buffer — avoids jitter at extreme zoom.
-    /// Mirrors the canonical `layer_quad.rs` projection: CSS-pixel screen coords
-    /// are multiplied by DPR to get physical pixels, then mapped to NDC [-1, 1].
-    pub fn render_vector_meshes(
+    /// Evicts a specific `(doc_id, layer_id)` cached vector texture and invalidates final scene sig.
+    pub fn clear_vector_layer(&mut self, doc_id: &str, layer_id: &str) {
+        self.vector_texture_cache.evict_layer(doc_id, layer_id);
+        self.last_final_scene_sig = None;
+    }
+
+    /// Renders all visible `LayerType::Vector` layers in `doc` via `vello_gpu` into
+    /// per-`(doc_id, layer_id)` premultiplied `Rgba8Unorm` textures on `encoder`.
+    /// Static layers whose `(vp_w, vp_h, camera_sig, layer_version, in_flight_sig)` signature
+    /// matches their cached texture are skipped (0 GPU work per frame).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_vector_layers(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        doc: &Document,
+        in_flight: Option<&crate::vector::InFlightVectorStroke>,
         vp_w: u32,
         vp_h: u32,
         camera: &crate::types::CameraState,
-        doc_w: f64,
-        doc_h: f64,
         dpr: f64,
     ) {
-        if self.vector_mesh_data.is_empty() {
-            vec_log("[render_vector_meshes] vector_mesh_data is empty — skipping");
-            return;
-        }
-        vec_log(&format!("[render_vector_meshes] rendering {} layers", self.vector_mesh_data.len()));
-        // Lazily create the pipeline
-        if self.vector_mesh_pipeline.is_none() {
-            self.vector_mesh_pipeline = Some(super::vector_gpu::VectorMeshPipeline::new(device));
-        }
-        let pipeline = self.vector_mesh_pipeline.as_mut().unwrap();
+        // Prune cached textures for deleted layers of this document.
+        self.vector_texture_cache.retain_doc_layers(&doc.id, |lid| {
+            doc.layers
+                .iter()
+                .any(|l| l.meta.id == lid && l.meta.layer_type == LayerType::Vector)
+        });
 
-        // f64 camera transform: screenPos = pan + zoom * (worldPos - docCenter)
-        let cx = doc_w / 2.0;
-        let cy = doc_h / 2.0;
-        let pan_x = camera.pan_x as f64;
-        let pan_y = camera.pan_y as f64;
-        let zoom = camera.zoom as f64;
-        // `camera.rotation` is in DEGREES (mirrors `formatArtboardTransform`'s
-        // `rotate(${rotation}deg)` and every other consumer: `FrameRenderView`
-        // `rot_rad`, `gpu.rs` cursor/ants, `gpu_ants.rs`). `doc_to_ndc` expects
-        // RADIANS — convert here or rotated canvases land off-position.
-        let rotation_rad = (camera.rotation as f64).to_radians();
-        let flip_x = if camera.flip_x { -1.0 } else { 1.0 };
-        let flip_y = if camera.flip_y { -1.0 } else { 1.0 };
+        let doc_w = doc.dimensions.width.max(1) as f64;
+        let doc_h = doc.dimensions.height.max(1) as f64;
+        let mut began_encoder = false;
 
-        for (layer_id, mesh) in &self.vector_mesh_data {
-            // Ensure texture exists
-            self.vector_texture_cache.ensure_texture(device, layer_id, vp_w, vp_h);
-            let Some(target_view) = self.vector_texture_cache.get_view(layer_id) else {
+        for layer in &doc.layers {
+            if layer.meta.layer_type != LayerType::Vector {
+                continue;
+            }
+            if !doc.is_layer_effectively_visible(&layer.meta.id) {
+                continue;
+            }
+            let active_in_flight = in_flight
+                .filter(|s| s.doc_id == doc.id && s.layer_id == layer.meta.id);
+            let vstate = layer.meta.vector_strokes.as_ref();
+            if !crate::vector::has_drawable_vector_geometry(vstate, active_in_flight) {
+                // Ensure cleared / erased-empty layers never leave ghost textures behind.
+                self.vector_texture_cache.evict_layer(&doc.id, &layer.meta.id);
+                continue;
+            }
+
+            let sig = super::vector_gpu::compute_vector_layer_render_sig(
+                vp_w,
+                vp_h,
+                camera,
+                dpr,
+                layer.grid.layer_version,
+                active_in_flight,
+            );
+            let cache_hit = self
+                .vector_texture_cache
+                .get_sig(&doc.id, &layer.meta.id)
+                == Some(sig);
+            self.vector_texture_cache
+                .ensure_texture(device, &doc.id, &layer.meta.id, vp_w, vp_h);
+            // `ensure_texture` may clear the cache on viewport resize — re-check hit.
+            if cache_hit
+                && self
+                    .vector_texture_cache
+                    .get_sig(&doc.id, &layer.meta.id)
+                    == Some(sig)
+            {
+                continue;
+            }
+            let Some(target_view) = self
+                .vector_texture_cache
+                .get_view(&doc.id, &layer.meta.id)
+            else {
                 continue;
             };
 
-            // Convert f64 document-space vertices to f32 NDC [-1, 1] via camera transform.
-            // Canonical layer_quad.rs pattern: CSS-pixel screen coords × DPR → physical px,
-            // then (phys / viewportSize) * 2 - 1 with Y flip (screen Y-down → NDC Y-up).
-            let vp_w_f = vp_w as f64;
-            let vp_h_f = vp_h as f64;
-            let vertices_3f: Vec<[f32; 2]> = mesh
-                .vertices
-                .chunks(2)
-                .map(|pair| {
-                    crate::vector_mesh::doc_to_ndc(
-                        pair[0], pair[1], cx, cy, pan_x, pan_y, zoom,
-                        rotation_rad, flip_x, flip_y, dpr, vp_w_f, vp_h_f,
-                    )
-                })
-                .collect();
-
-            pipeline.render_to_texture(
+            let pass = self
+                .vello_vector_pass
+                .get_or_insert_with(super::vector_gpu::VelloVectorPass::new);
+            if !began_encoder {
+                pass.begin_encoder();
+                began_encoder = true;
+            }
+            let empty_state = crate::vector::VectorLayerState::default();
+            let state_ref = vstate.unwrap_or(&empty_state);
+            pass.render_layer(
                 device,
                 queue,
                 encoder,
                 target_view,
-                &vertices_3f,
-                &mesh.indices,
-                &mesh.color,
+                state_ref,
+                active_in_flight,
+                camera,
+                doc_w,
+                doc_h,
+                dpr,
                 vp_w,
                 vp_h,
             );
+            self.vector_texture_cache
+                .set_sig(&doc.id, &layer.meta.id, sig);
         }
     }
 
-    /// Phase 2: Get the vector texture view for a layer (None if not cached).
-    pub fn get_vector_texture_view(&self, layer_id: &str) -> Option<&wgpu::TextureView> {
-        self.vector_texture_cache.get_view(layer_id)
+    /// Get the cached vector texture view for `(doc_id, layer_id)`.
+    pub fn get_vector_texture_view(&self, doc_id: &str, layer_id: &str) -> Option<&wgpu::TextureView> {
+        self.vector_texture_cache.get_view(doc_id, layer_id)
     }
 
-    /// Phase 2: Check if a layer has a cached vector texture.
-    pub fn has_vector_texture(&self, layer_id: &str) -> bool {
-        self.vector_texture_cache.get_view(layer_id).is_some()
+    /// Check if `(doc_id, layer_id)` has a cached vector texture.
+    pub fn has_vector_texture(&self, doc_id: &str, layer_id: &str) -> bool {
+        self.vector_texture_cache.get_view(doc_id, layer_id).is_some()
     }
 
     pub fn targets_allocated_vram_bytes(&self) -> u64 {
@@ -4429,9 +4452,22 @@ impl WgpuCompositor {
         tile_pool.unpin_all_pinned();
         self.styled_cache.begin_frame();
 
-        // Phase 2: Render vector meshes to viewport-sized textures before compositing.
-        self.render_vector_meshes(device, queue, encoder, vp_w, vp_h, camera, doc.dimensions.width as f64, doc.dimensions.height as f64, comp_dpr as f64);
+        // Render visible Vector Layers via `vello_gpu` into per-(doc_id, layer_id) textures.
+        self.render_vector_layers(
+            device,
+            queue,
+            encoder,
+            doc,
+            in_stack_overlays.in_flight_vector_stroke,
+            vp_w,
+            vp_h,
+            camera,
+            comp_dpr as f64,
+        );
 
+        let vector_in_flight_active = in_stack_overlays
+            .in_flight_vector_stroke
+            .is_some_and(|s| s.doc_id == doc.id && s.style.tool != crate::vector::VectorTool::Eraser && !s.knots.is_empty());
         let liquify_active = liquify_engine.is_some_and(|l| l.is_active());
         let transform_or_tool_active = in_stack_overlays
             .transform_engine
@@ -4553,7 +4589,7 @@ impl WgpuCompositor {
             let partition = &eval.partition;
 
             // Fast Path A: Pure hover cursor move or marching-ants tick with unchanged FinalScene
-            let final_scene_sig = if !is_live_stroke && !remote_drafts_active {
+            let final_scene_sig = if !is_live_stroke && !remote_drafts_active && !vector_in_flight_active {
                 Some(compute_final_scene_sig(&eval, doc, display))
             } else {
                 None
@@ -6135,6 +6171,58 @@ impl WgpuCompositor {
                     SurfaceId::FinalScene,
                     full_scissor,
                 );
+                // Render visible Vector Layers into a LOCAL chunk-scoped cache (never the viewport cache!)
+                let mut chunk_vector_cache = super::vector_gpu::VectorTextureCache::new();
+                {
+                    let mut began_chunk_vec = false;
+                    for layer in &doc.layers {
+                        if layer.meta.layer_type != LayerType::Vector {
+                            continue;
+                        }
+                        if !is_node_visible(layer, &options.cel_visibility_overrides) {
+                            continue;
+                        }
+                        let Some(vstate) = layer.meta.vector_strokes.as_ref() else {
+                            continue;
+                        };
+                        if !crate::vector::has_drawable_vector_geometry(Some(vstate), None) {
+                            continue;
+                        }
+                        chunk_vector_cache.ensure_texture(
+                            device,
+                            &doc.id,
+                            &layer.meta.id,
+                            chunk_w,
+                            chunk_h,
+                        );
+                        let Some(target_view) =
+                            chunk_vector_cache.get_view(&doc.id, &layer.meta.id)
+                        else {
+                            continue;
+                        };
+                        let pass = self
+                            .vello_vector_pass
+                            .get_or_insert_with(super::vector_gpu::VelloVectorPass::new);
+                        if !began_chunk_vec {
+                            pass.begin_encoder();
+                            began_chunk_vec = true;
+                        }
+                        pass.render_layer(
+                            device,
+                            queue,
+                            &mut encoder,
+                            target_view,
+                            vstate,
+                            None,
+                            &cam,
+                            doc_w as f64,
+                            doc_h as f64,
+                            1.0,
+                            chunk_w,
+                            chunk_h,
+                        );
+                    }
+                }
                 {
                     let mut ctx = PassCtx {
                         device,
@@ -6148,8 +6236,8 @@ impl WgpuCompositor {
                         doc_mask_cache: &self.export_doc_mask_cache,
                         styled_cache: &mut self.styled_cache,
                         tone_maps: &mut self.tone_map_cache,
-                quad_cache: &mut self.quad_cache,
-                        vector_texture_cache: &self.vector_texture_cache,
+                        quad_cache: &mut self.quad_cache,
+                        vector_texture_cache: &chunk_vector_cache,
                         doc,
                         scratch,
                         cel_overrides: &options.cel_visibility_overrides,
@@ -6405,6 +6493,43 @@ impl WgpuCompositor {
             SurfaceId::FinalScene,
             full_scissor,
         );
+        // Render vector layer into a LOCAL thumbnail-scoped cache (never the viewport cache!)
+        let mut thumb_vector_cache = super::vector_gpu::VectorTextureCache::new();
+        if layer.meta.layer_type == LayerType::Vector {
+            if let Some(vstate) = layer.meta.vector_strokes.as_ref() {
+                if crate::vector::has_drawable_vector_geometry(Some(vstate), None) {
+                    thumb_vector_cache.ensure_texture(
+                        device,
+                        &doc.id,
+                        &layer.meta.id,
+                        out_w,
+                        out_h,
+                    );
+                    if let Some(target_view) =
+                        thumb_vector_cache.get_view(&doc.id, &layer.meta.id)
+                    {
+                        let pass = self
+                            .vello_vector_pass
+                            .get_or_insert_with(super::vector_gpu::VelloVectorPass::new);
+                        pass.begin_encoder();
+                        pass.render_layer(
+                            device,
+                            queue,
+                            &mut encoder,
+                            target_view,
+                            vstate,
+                            None,
+                            &cam,
+                            doc_w as f64,
+                            doc_h as f64,
+                            1.0,
+                            out_w,
+                            out_h,
+                        );
+                    }
+                }
+            }
+        }
         {
             let empty_overrides = HashMap::new();
             let mut ctx = PassCtx {
@@ -6420,7 +6545,7 @@ impl WgpuCompositor {
                 styled_cache: &mut self.styled_cache,
                 tone_maps: &mut self.tone_map_cache,
                 quad_cache: &mut self.quad_cache,
-                vector_texture_cache: &self.vector_texture_cache,
+                vector_texture_cache: &thumb_vector_cache,
                 doc,
                 scratch,
                 cel_overrides: &empty_overrides,
@@ -6434,6 +6559,23 @@ impl WgpuCompositor {
             };
             if layer.meta.layer_type == LayerType::PdfLinked {
                 render_layer_quad(
+                    &mut ctx,
+                    &mut encoder,
+                    layer,
+                    SurfaceId::FinalScene,
+                    BlendMode::Normal,
+                    1.0,
+                    None,
+                    false,
+                    full_scissor,
+                );
+            } else if layer.meta.layer_type == LayerType::Vector
+                && ctx
+                    .vector_texture_cache
+                    .get_view(&ctx.doc.id, &layer.meta.id)
+                    .is_some()
+            {
+                render_vector_layer_texture(
                     &mut ctx,
                     &mut encoder,
                     layer,
@@ -7823,10 +7965,13 @@ fn render_tree_node(
                     scissor,
                 );
             } else if layer.meta.layer_type == LayerType::Vector
-                && ctx.vector_texture_cache.get_view(&layer.meta.id).is_some()
+                && ctx
+                    .vector_texture_cache
+                    .get_view(&ctx.doc.id, &layer.meta.id)
+                    .is_some()
             {
                 vec_log(&format!("[compositing] Vector branch hit for layer {}", layer.meta.id));
-                // Phase 2: Vector Layer with GPU-rendered texture — draw in z-order slot.
+                // Vector Layer rendered via `vello_gpu` — draw in z-order slot.
                 render_vector_layer_texture(
                     ctx,
                     encoder,
@@ -11237,7 +11382,10 @@ fn render_vector_layer_texture(
         vec_log(&format!("[render_vector_layer_texture] skipped: opacity={} scissor={}", eff_opacity, scissor.is_empty()));
         return;
     }
-    let Some(src_view) = ctx.vector_texture_cache.get_view(&layer.meta.id) else {
+    let Some(src_view) = ctx
+        .vector_texture_cache
+        .get_view(&ctx.doc.id, &layer.meta.id)
+    else {
         return;
     };
     let needs_backdrop = blend_mode_needs_backdrop(blend);

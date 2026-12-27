@@ -622,14 +622,14 @@ export function useCollabSync({
           );
 
           const nativePaths: NativeVectorStrokePath[] = afterStrokes
-            .filter((s) => !s.deleted && s.knots && s.knots.length > 0)
+            .filter((s) => s.visible !== false && s.knots && s.knots.length > 0)
             .map((s) => ({
-              id: s.id,
+              id: String(s.vecNum),
               points: s.knots.map((k) => ({
                 x: k.x,
                 y: k.y,
                 pressure: k.pressure ?? 0.5,
-                width: k.width,
+                width: k.width ?? 1,
               })),
               color: s.color || '#000000',
               size: s.baseWidth || 4,

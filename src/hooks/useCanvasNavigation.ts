@@ -2337,13 +2337,13 @@ export function useCanvasNavigation({
         } else {
           const dx = (width - prevWidth) / 2;
           const dy = (height - prevHeight) / 2;
-          const nextPan = clampPanToViewport(
+          // BUG #19: use the shared `clampPan` (World-aware in notebook mode)
+          // instead of `clampPanToViewport`, which would snap the pan back to
+          // single-page bounds and fight the continuous-scroll clamp.
+          const nextPan = clampPan(
             { x: panRef.current.x + dx, y: panRef.current.y + dy },
             zoomRef.current,
-            rotationRef.current,
-            dimensionsRef.current,
-            width,
-            height
+            rotationRef.current
           );
           if (nextPan.x !== panRef.current.x || nextPan.y !== panRef.current.y) {
             panRef.current = nextPan;
@@ -2359,7 +2359,7 @@ export function useCanvasNavigation({
 
     ro.observe(viewport);
     return () => ro.disconnect();
-  }, [centerCanvas, scheduleCameraBroadcast, scheduleNavStateCommit, activeDocumentId, appView]);
+  }, [centerCanvas, clampPan, scheduleCameraBroadcast, scheduleNavStateCommit, activeDocumentId, appView]);
 
   // Mouse wheel smooth exponential zoom + 100% soft detent + trackpad pinch & two-finger pan (#5.7, #5.17)
   useEffect(() => {
@@ -2574,7 +2574,11 @@ export function useCanvasNavigation({
       // Discrete mouse wheel zoom: rAF-driven smooth exponential interpolation + 100% soft detent
       const anim = wheelZoomAnimRef.current;
       const baseRaw = anim.active ? anim.rawZoomTarget : zoomRef.current;
-      const nextRaw = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, baseRaw * Math.exp(-deltaY * gesture.gain)));
+      // Bug #16: clamp the wheel target to the DYNAMIC floor (world minZoom in
+      // notebook mode), not the global MIN_ZOOM — otherwise `cur` (clamped to
+      // zoomFloor in stepSmoothWheelZoom) never reaches `target` and the rAF
+      // loop spins forever.
+      const nextRaw = Math.min(MAX_ZOOM, Math.max(zoomFloor(), baseRaw * Math.exp(-deltaY * gesture.gain)));
       const detent = applyZoomSoftDetent(baseRaw, nextRaw);
       const targetZoom = detent.zoom;
 

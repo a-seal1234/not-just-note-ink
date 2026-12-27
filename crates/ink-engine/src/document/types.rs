@@ -5,10 +5,52 @@
 
 use crate::history::HistoryStateSnapshot;
 use crate::tiles::TileFormat;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 
 pub type DocumentId = String;
 pub type LayerId = String;
+
+/// Custom deserializer for `vector_strokes` that handles both v1 (array) and v2 (object) forms.
+/// v1: `VectorStroke[]` → converts to `VectorLayerState` with auto-assigned `vec_num`s.
+/// v2: `VectorLayerState` object → deserializes directly.
+fn deserialize_vector_strokes<'de, D>(deserializer: D) -> Result<Option<crate::vector::VectorLayerState>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde_json::Value;
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Array(arr) => {
+            // v1 format: array of VectorStroke objects
+            let mut state = crate::vector::VectorLayerState::new();
+            let mut order = Vec::new();
+            let mut strokes = BTreeMap::new();
+            for (idx, stroke_val) in arr.into_iter().enumerate() {
+                if let Ok(stroke) = serde_json::from_value::<crate::vector::VectorStroke>(stroke_val) {
+                    let vec_num = state.allocate_vec_num();
+                    let mut stroke = stroke;
+                    stroke.vec_num = vec_num;
+                    order.push(vec_num);
+                    strokes.insert(vec_num, std::sync::Arc::new(stroke));
+                }
+            }
+            // Rebuild the state with the migrated strokes
+            let next_vec_num = state.next_vec_num;
+            Ok(Some(crate::vector::VectorLayerState {
+                next_vec_num,
+                strokes,
+                order,
+                ..Default::default()
+            }))
+        }
+        Value::Null => Ok(None),
+        _ => {
+            // v2 format: VectorLayerState object
+            serde_json::from_value(value).map(Some).map_err(serde::de::Error::custom)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -492,8 +534,8 @@ pub struct LayerNodeMeta {
     pub adjustment_data: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub styles: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vector_strokes: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_vector_strokes", skip_serializing_if = "Option::is_none")]
+    pub vector_strokes: Option<crate::vector::VectorLayerState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comic_frames: Option<Vec<ComicFrame>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,7 +736,7 @@ pub struct LayerPropsPatch {
     pub styles: Option<serde_json::Value>,
     pub comic_frames: Option<Vec<ComicFrame>>,
     pub text_data: Option<serde_json::Value>,
-    pub vector_strokes: Option<serde_json::Value>,
+    pub vector_strokes: Option<crate::vector::VectorLayerState>,
     pub impasto_light: Option<ImpastoLayerLight>,
     /// Optional coalesce key for slider drags (`opacity:layer-1`, `tone-freq:layer-1`, etc.).
     pub coalesce_key: Option<String>,

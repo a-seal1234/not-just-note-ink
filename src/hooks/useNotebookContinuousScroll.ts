@@ -414,18 +414,23 @@ export function useNotebookContinuousScroll(
     ): NotebookWorldClamp => {
       const focus = computeFocusWindowBounds(layout, anchorIndex ?? active.index);
       const vp = getViewportSize();
+      // BUG #19 (cold start): always compute the dynamic minZoom — even on a
+      // 0×0 viewport (computeDynamicMinZoom degrades to DYNAMIC_MIN_ZOOM_FLOOR),
+      // so worldClampRef.current.minZoom is never `undefined` and zoomFloor()
+      // never falls back to the global 0.001 MIN_ZOOM in notebook mode.
+      const camera = navigation.getCameraState();
       return {
         bounds: layout.bounds,
         activeRect: active,
-        minZoom:
-          vp.width > 0 && vp.height > 0
-            ? computeDynamicMinZoom(focus.width, focus.height, vp.width, vp.height)
-            : undefined,
+        minZoom: computeDynamicMinZoom(focus.width, focus.height, vp.width, vp.height),
         arrangement: layout.arrangement,
         slots: layout.slots,
+        // BUG #19: carry the camera flip so the pan clamp mirrors correctly.
+        flipX: camera.flipX ?? false,
+        flipY: camera.flipY ?? false,
       };
     },
-    [getViewportSize]
+    [getViewportSize, navigation]
   );
 
   // ------------------------------------------------------ world clamp sync

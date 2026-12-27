@@ -123,7 +123,7 @@ export const VectorLivePreview: React.FC<VectorLivePreviewProps> = ({
     }
     ctx.closePath();
     ctx.fillStyle = state.color;
-    ctx.globalAlpha = 1.0;
+    ctx.globalAlpha = state.opacity ?? 1.0;
     ctx.fill();
 
     rafRef.current = requestAnimationFrame(render);

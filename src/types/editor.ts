@@ -1119,44 +1119,142 @@ export interface DirtyRect {
 
 export type BezierHandleType = 'corner' | 'smooth' | 'symmetric';
 
-export interface VectorKnot {
-  x: number;
-  y: number;
-  pressure: number;
-  width: number;
-  angle?: number;
-  timestamp: number;
-  handleIn?: Point2D | null;
-  handleOut?: Point2D | null;
-  handleType?: BezierHandleType;
-}
-
 /** Stroke end cap style (shared: web bake + Hybrid PDF outline parity). */
 export type VectorCapStyle = 'round' | 'butt' | 'square';
 /** Stroke corner join style (shared: web bake + Hybrid PDF outline parity). */
 export type VectorJoinStyle = 'round' | 'miter';
 
+// ============================================================================
+// Schema v2 — 1:1 mirror of `crates/ink-engine/src/vector/` (Rust SoT)
+// ============================================================================
+
+/** Monotonic, never-reused stroke identifier assigned by the Host (`u64` in Rust). */
+export type VecNum = number;
+/** Transient client-side id while waiting for Host-assigned `VecNum`. */
+export type TempId = string;
+/** Identifier for grouping / hierarchy (`parentId`). */
+export type VectorNodeId = string;
+
+export type VectorTool = 'brush' | 'pencil' | 'eraser' | 'pen';
+export type VectorCurveType = 'catmull-rom' | 'bezier';
+
+/** 2D affine matrix `[a, b, c, d, tx, ty]`. */
+export type VectorTransform = [number, number, number, number, number, number];
+
+/** World-space axis-aligned bounding box (always stored AFTER applying `transform`). */
+export interface VectorBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+/** Per-stroke overrides on top of the referenced `brushId` preset. */
+export interface BrushOverrides {
+  hardness?: number;
+  spacing?: number;
+  taperStart?: number;
+  taperEnd?: number;
+  pressureMin?: number;
+  pressureMax?: number;
+  stabilization?: number;
+  extra?: unknown;
+}
+
+/** Single control/sample point along a vector stroke (`velocity` intentionally omitted). */
+export interface VectorKnot {
+  x: number;
+  y: number;
+  pressure?: number;
+  width?: number;
+  timestamp?: number;
+  angle?: number;
+  handleIn?: Point2D;
+  handleOut?: Point2D;
+  handleType?: BezierHandleType;
+  tiltX?: number;
+  tiltY?: number;
+  twist?: number;
+}
+
+/** Schema v2 typed vector stroke (hard-delete via `VectorOp.Delete` snapshot, no `deleted` flag). */
 export interface VectorStroke {
-  id: string;
+  vecNum: VecNum;
   layerId: string;
-  tool: 'brush' | 'pencil' | 'eraser' | 'pen';
-  curveType?: 'catmull-rom' | 'bezier';
-  closed?: boolean;
-  fillColor?: string | null;
-  knots: VectorKnot[];
+  parentId?: VectorNodeId;
+  name?: string;
+  visible: boolean;
+  locked: boolean;
+  tool: VectorTool;
+  curveType: VectorCurveType;
+  closed: boolean;
   color: string;
+  fillColor?: string;
   baseWidth: number;
   opacity: number;
-  bounds: { minX: number; minY: number; maxX: number; maxY: number };
-  deleted?: boolean;
-  /**
-   * End cap style stamped from the vector brush panel at commit time.
-   * Optional + defaulting to 'round' keeps pre-existing strokes (saved
-   * before this field) rendering exactly as before — shared-OPFS safe.
-   */
+  capStyle: VectorCapStyle;
+  joinStyle: VectorJoinStyle;
+  miterLimit?: number;
+  brushId?: string;
+  brushOverrides?: BrushOverrides;
+  seed?: number;
+  knots: VectorKnot[];
+  transform: VectorTransform;
+  bounds: VectorBounds;
+  rev: number;
+}
+
+/** Partial style/metadata patch (`undefined` = omitted/unchanged, `null` = explicitly cleared). */
+export interface VectorStrokePatch {
+  name?: string | null;
+  parentId?: VectorNodeId | null;
+  visible?: boolean;
+  locked?: boolean;
+  color?: string;
+  fillColor?: string | null;
+  baseWidth?: number;
+  opacity?: number;
   capStyle?: VectorCapStyle;
-  /** Corner join style; optional, default 'round'. Same compat rule as capStyle. */
   joinStyle?: VectorJoinStyle;
+  miterLimit?: number | null;
+  brushId?: string | null;
+  brushOverrides?: BrushOverrides | null;
+}
+
+export interface VectorOrderMove {
+  vecNum: VecNum;
+  fromIndex: number;
+  toIndex: number;
+}
+
+/** Append-only op-log entry matching Rust `VectorOp` (`op` kebab-case, fields camelCase). */
+export type VectorOp =
+  | { op: 'add'; vecNum: VecNum; orderIndex: number; snapshot: VectorStroke }
+  | {
+      op: 'patch';
+      vecNum: VecNum;
+      before: VectorStrokePatch;
+      after: VectorStrokePatch;
+      prevRev: number;
+      nextRev: number;
+    }
+  | {
+      op: 'transform';
+      vecNum: VecNum;
+      before: VectorTransform;
+      after: VectorTransform;
+      prevRev: number;
+      nextRev: number;
+    }
+  | { op: 'reorder'; moves: VectorOrderMove[] }
+  | { op: 'delete'; vecNum: VecNum; orderIndex: number; snapshot: VectorStroke };
+
+/** Serialized wire representation of `crates/ink-engine/src/vector::VectorLayerState`. */
+export interface VectorLayerState {
+  nextVecNum: VecNum;
+  strokes: Record<string, VectorStroke>;
+  order: VecNum[];
+  history: VectorOp[];
 }
 
 export type PenToolMode = 'draw' | 'edit';

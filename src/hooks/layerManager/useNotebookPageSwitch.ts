@@ -48,9 +48,11 @@ export function useNotebookPageSwitch(ctx: LayerManagerContext): void {
   const runSwitch = useCallback(
     async (target: number) => {
       inFlightRef.current = true;
+      // Bug #18: hoisted so the `finally` drain guard can compare sessions.
+      let docId: string | null = null;
       try {
         const { activeDocument: doc, notebook: nb } = stateRef.current;
-        const docId = activeSessionIdRef.current;
+        docId = activeSessionIdRef.current;
         if (!doc || !nb || !docId) return;
 
         const pdfSource = nb.sources.find((s) => s.kind === 'pdf');
@@ -90,6 +92,11 @@ export function useNotebookPageSwitch(ctx: LayerManagerContext): void {
           return;
         }
 
+        // Bug #18: the document may have been switched/closed while we were
+        // awaiting the engine — never apply stale results to the NEW active
+        // tab (or drain the pending queue for a dead session).
+        if (activeSessionIdRef.current !== docId) return;
+
         lastProcessedRef.current = { docId, index: target };
         // Continuous Scroll — the engine Document was just REPLACED (display-only
         // neighbor ghost slots/textures wiped); signal re-push consumers.
@@ -109,9 +116,13 @@ export function useNotebookPageSwitch(ctx: LayerManagerContext): void {
         inFlightRef.current = false;
         const pending = pendingRef.current;
         pendingRef.current = null;
-        const lastIndex = lastProcessedRef.current?.index ?? -1;
-        if (pending !== null && pending !== lastIndex && stateRef.current.notebook) {
-          void runSwitch(pending);
+        // Bug #18: never drain the pending queue when the active session
+        // changed mid-flight — the queued index belongs to the old document.
+        if (activeSessionIdRef.current === docId) {
+          const lastIndex = lastProcessedRef.current?.index ?? -1;
+          if (pending !== null && pending !== lastIndex && stateRef.current.notebook) {
+            void runSwitch(pending);
+          }
         }
       }
     },

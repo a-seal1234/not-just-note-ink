@@ -1,0 +1,31 @@
+//! Rust-first typed Vector Layer state, runtime input processing, and mesh rebuild (schema v2).
+
+pub mod input;
+pub mod layer;
+pub mod render;
+pub mod runtime;
+pub mod stroke;
+
+pub use input::{
+    ActiveVectorToolStyle, InFlightVectorStroke, RawPointerSample, VectorLayerSummary,
+    VectorStrokeEndResult, VectorStrokeSummaryItem,
+};
+pub use layer::{
+    PendingPromoteError, VectorLayerState, VectorLayerStateWire, VectorOp, VectorOpKind,
+    VectorOrderMove, VectorSpatialIndex, VectorStrokePatch, DEFAULT_MAX_VECTOR_HISTORY,
+};
+pub use render::{
+    doc_to_phys_affine, emit_vector_layer, has_drawable_vector_geometry,
+    render_vector_layer_cpu_premul, render_vector_layer_cpu_straight, to_kurbo_fill,
+    to_kurbo_stroke, unpremultiply_rgba8, VectorFillRule, VectorRenderSink, VectorStrokeParams,
+};
+pub use runtime::{
+    apply_affine, build_layer_mesh, canvas_css_to_doc, compute_world_bounds,
+    finalize_in_flight_stroke, hit_test_layer, parse_css_color_opt, parse_hex_color,
+    sample_to_knot,
+};
+pub use stroke::{
+    identity_transform, BezierHandleType, Bounds, BrushOverrides, Point2D, TempId, VecNum,
+    VectorCapStyle, VectorCurveType, VectorJoinStyle, VectorKnot, VectorNodeId, VectorStroke,
+    VectorTool,
+};

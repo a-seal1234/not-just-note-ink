@@ -29,7 +29,7 @@ export function renderVectorLayerThumbnail(
   if (!strokes || strokes.length === 0) return null;
   if (typeof document === 'undefined') return null;
 
-  const visible = strokes.filter((s) => !s.deleted && s.knots.length > 0);
+  const visible = strokes.filter((s) => s.visible !== false && s.knots.length > 0);
   if (visible.length === 0) return null;
 
   const canvas = document.createElement('canvas');

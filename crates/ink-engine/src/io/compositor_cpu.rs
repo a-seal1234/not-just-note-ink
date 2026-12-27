@@ -382,8 +382,14 @@ pub fn extract_layer_tint(layer: &LayerNode) -> Option<([u8; 4], [u8; 4])> {
     }
 }
 
+#[inline]
+fn layer_has_vector_strokes(layer: &LayerNode) -> bool {
+    layer.meta.layer_type == LayerType::Vector
+        && crate::vector::has_drawable_vector_geometry(layer.meta.vector_strokes.as_ref(), None)
+}
+
 /// Renders a downscaled RGBA8 thumbnail directly from a layer's populated sparse tiles
-/// (zero full-canvas intermediate buffer!).
+/// (or via `vello_cpu` for `LayerType::Vector` layers with strokes).
 pub fn render_layer_thumbnail_rgba(
     layer: &LayerNode,
     doc_w: u32,
@@ -392,6 +398,29 @@ pub fn render_layer_thumbnail_rgba(
     max_h: u32,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    if layer_has_vector_strokes(layer) {
+        let (tw, th) = fit_thumbnail_dims(doc_w, doc_h, max_w, max_h);
+        if let Some(vstate) = layer.meta.vector_strokes.as_ref() {
+            let sx = tw as f64 / doc_w.max(1) as f64;
+            let sy = th as f64 / doc_h.max(1) as f64;
+            let mut rgba = crate::vector::render_vector_layer_cpu_straight(
+                vstate,
+                None,
+                kurbo::Affine::scale_non_uniform(sx, sy),
+                tw,
+                th,
+            );
+            if let Some(tint) = extract_layer_tint(layer) {
+                for px in rgba.chunks_exact_mut(4) {
+                    if px[3] > 0 {
+                        let c = apply_layer_color_tint([px[0], px[1], px[2], px[3]], Some(tint));
+                        px.copy_from_slice(&c);
+                    }
+                }
+            }
+            return Ok((tw, th, rgba));
+        }
+    }
     render_layer_thumbnail_rgba_from_tiles(
         &layer.grid.tiles,
         extract_layer_tint(layer),
@@ -659,7 +688,8 @@ pub fn composite_document_downscaled_rgba(
         }
         let eff_opacity = doc.effective_opacity(&layer.meta.id);
         let quad = doc.layer_quad(&layer.meta.id).filter(|q| !q.is_empty());
-        if eff_opacity <= 0.001 || (layer.grid.tiles.is_empty() && quad.is_none()) {
+        let has_vector = layer_has_vector_strokes(layer);
+        if eff_opacity <= 0.001 || (layer.grid.tiles.is_empty() && quad.is_none() && !has_vector) {
             if !layer.meta.clipped.unwrap_or(false) {
                 last_base_alpha = Some(vec![0u8; (out_w as usize) * (out_h as usize)]);
             }
@@ -770,7 +800,8 @@ pub fn composite_document_full_rgba(
         }
         let eff_opacity = doc.effective_opacity(&layer.meta.id);
         let quad = doc.layer_quad(&layer.meta.id).filter(|q| !q.is_empty());
-        if eff_opacity <= 0.001 || (layer.grid.tiles.is_empty() && quad.is_none()) {
+        let has_vector = layer_has_vector_strokes(layer);
+        if eff_opacity <= 0.001 || (layer.grid.tiles.is_empty() && quad.is_none() && !has_vector) {
             if !layer.meta.clipped.unwrap_or(false) {
                 last_base_alpha = Some(vec![0u8; (w as usize) * (h as usize)]);
             }
@@ -790,6 +821,15 @@ pub fn composite_document_full_rgba(
                 }
             }
             buf
+        } else if has_vector {
+            let vstate = layer.meta.vector_strokes.as_ref().expect("checked");
+            crate::vector::render_vector_layer_cpu_straight(
+                vstate,
+                None,
+                kurbo::Affine::IDENTITY,
+                w,
+                h,
+            )
         } else {
             layer.grid.read_rgba8_rect(rect, false, scratch)?
         };
@@ -1131,5 +1171,113 @@ mod thumbnail_tests {
         assert_eq!(px(18, 5), [30, 30, 30, 255]);
         assert_eq!(px(29, 5), [220, 220, 220, 255]);
         assert_eq!(px(40, 5), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn vector_layer_renders_via_vello_cpu_in_thumbnail_and_full_composite() {
+        use crate::document::{CanvasColorMode, CanvasDimensions};
+        use crate::vector::{
+            compute_world_bounds, identity_transform, VectorCapStyle, VectorCurveType,
+            VectorJoinStyle, VectorKnot, VectorLayerState, VectorStroke, VectorTool,
+        };
+
+        let dims = CanvasDimensions {
+            width: 128,
+            height: 128,
+            dpi: 300,
+        };
+        let mut doc = Document::new_blank(
+            "vec-cpu-test",
+            "Vector CPU Test",
+            dims,
+            CanvasColorMode::Color,
+            "transparent",
+            60.0,
+            20,
+        );
+        let mut vec_meta = LayerNodeMeta::new_raster("vec-layer-1", "Vector 1");
+        vec_meta.layer_type = LayerType::Vector;
+        let knots = vec![
+            VectorKnot {
+                x: 20.0,
+                y: 64.0,
+                pressure: 1.0,
+                width: 16.0,
+                timestamp: 0.0,
+                angle: None,
+                handle_in: None,
+                handle_out: None,
+                handle_type: None,
+                tilt_x: None,
+                tilt_y: None,
+                twist: None,
+            },
+            VectorKnot {
+                x: 108.0,
+                y: 64.0,
+                pressure: 1.0,
+                width: 16.0,
+                timestamp: 10.0,
+                angle: None,
+                handle_in: None,
+                handle_out: None,
+                handle_type: None,
+                tilt_x: None,
+                tilt_y: None,
+                twist: None,
+            },
+        ];
+        let transform = identity_transform();
+        let bounds = compute_world_bounds(&knots, &transform, 16.0);
+        let mut vstate = VectorLayerState::new();
+        vstate.insert_stroke(VectorStroke {
+            vec_num: 0,
+            layer_id: "vec-layer-1".to_string(),
+            parent_id: None,
+            name: None,
+            visible: true,
+            locked: false,
+            tool: VectorTool::Brush,
+            curve_type: VectorCurveType::CatmullRom,
+            closed: false,
+            color: "#ff0000".to_string(),
+            fill_color: None,
+            base_width: 16.0,
+            opacity: 1.0,
+            cap_style: VectorCapStyle::Round,
+            join_style: VectorJoinStyle::Round,
+            miter_limit: None,
+            brush_id: None,
+            brush_overrides: None,
+            seed: None,
+            knots,
+            transform,
+            bounds,
+            rev: 0,
+        });
+        vec_meta.vector_strokes = Some(vstate);
+        doc.add_layer(vec_meta, None, false, false);
+
+        // Thumbnail (64x64)
+        let layer = doc.layer("vec-layer-1").unwrap();
+        let (tw, th, thumb) = render_layer_thumbnail_rgba(layer, 128, 128, 64, 64, None).unwrap();
+        assert_eq!((tw, th), (64, 64));
+        let ti = ((32 * 64 + 32) * 4) as usize;
+        assert!(
+            thumb[ti] > 200 && thumb[ti + 1] < 30 && thumb[ti + 3] > 200,
+            "expected red center in vector thumbnail, got {:?}",
+            &thumb[ti..ti + 4]
+        );
+
+        // Full composite (128x128)
+        let full = composite_document_full_rgba(&doc, None).unwrap();
+        let fi = ((64 * 128 + 64) * 4) as usize;
+        assert!(
+            full[fi] > 200 && full[fi + 1] < 30 && full[fi + 3] > 200,
+            "expected red center in full CPU composite, got {:?}",
+            &full[fi..fi + 4]
+        );
+        // Outside stroke should remain transparent
+        assert_eq!(full[((10 * 128 + 10) * 4 + 3) as usize], 0);
     }
 }

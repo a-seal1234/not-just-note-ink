@@ -65,9 +65,17 @@ describe('vectorLivePreview geometry parity', () => {
 
 describe('renderVectorLayerThumbnail', () => {
   const makeStroke = (id: string): VectorStroke => ({
-    id,
+    vecNum: Number(id.replace(/\D/g, '')) || 1,
     layerId: 'layer-1',
+    visible: true,
+    locked: false,
     tool: 'brush',
+    curveType: 'catmull-rom',
+    closed: false,
+    capStyle: 'round',
+    joinStyle: 'round',
+    transform: [1, 0, 0, 1, 0, 0],
+    rev: 0,
     knots: [
       { x: 50, y: 50, pressure: 1, width: 4, timestamp: 0 },
       { x: 150, y: 100, pressure: 0.8, width: 6, timestamp: 1 },
@@ -107,7 +115,15 @@ describe('Phase 2: vector mesh triangulator', () => {
   it('generates valid triangles from a multi-point stroke', async () => {
     const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
     const stroke: VectorStroke = {
-      id: 'test-1',
+      vecNum: 1,
+      visible: true,
+      locked: false,
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       layerId: 'layer-1',
       tool: 'brush',
       knots: [
@@ -138,7 +154,15 @@ describe('Phase 2: vector mesh triangulator', () => {
   it('handles a single-point stroke (dot)', async () => {
     const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
     const stroke: VectorStroke = {
-      id: 'test-2',
+      vecNum: 2,
+      visible: true,
+      locked: false,
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       layerId: 'layer-1',
       tool: 'brush',
       knots: [{ x: 100, y: 100, pressure: 1, width: 8, timestamp: 0 }],
@@ -161,7 +185,15 @@ describe('Phase 2: vector mesh triangulator', () => {
   it('skips deleted strokes', async () => {
     const { generateVectorLayerMesh } = await import('../vectorMeshGenerator');
     const stroke: VectorStroke = {
-      id: 'test-3',
+      vecNum: 3,
+      visible: false,
+      locked: false,
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       layerId: 'layer-1',
       tool: 'brush',
       knots: [
@@ -172,7 +204,6 @@ describe('Phase 2: vector mesh triangulator', () => {
       baseWidth: 4,
       opacity: 1.0,
       bounds: { minX: 0, minY: 0, maxX: 100, maxY: 100 },
-      deleted: true,
     };
     expect(generateVectorLayerMesh([stroke])).toBeNull();
   });
@@ -183,7 +214,15 @@ describe('Phase 2: vector mesh triangulator', () => {
     // (Size: 0.5px, Real G-Pen, mouse pointerType). Each knot width = 0.5.
     const w = 0.5;
     const stroke: VectorStroke = {
-      id: 'test-straight',
+      vecNum: 4,
+      visible: true,
+      locked: false,
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       layerId: 'layer-1',
       tool: 'brush',
       knots: [
@@ -236,7 +275,15 @@ describe('Phase 2: vector mesh triangulator', () => {
     const w = 0.5;
     // L-shape: horizontal then vertical (concave corner)
     const stroke: VectorStroke = {
-      id: 'test-l',
+      vecNum: 5,
+      visible: true,
+      locked: false,
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       layerId: 'layer-1',
       tool: 'brush',
       knots: [
@@ -314,7 +361,15 @@ describe('Phase 2: vector mesh triangulator', () => {
       });
     }
     const stroke: VectorStroke = {
-      id: 'test-c',
+      vecNum: 6,
+      visible: true,
+      locked: false,
+      curveType: 'catmull-rom',
+      closed: false,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
+      rev: 0,
       layerId: 'layer-1',
       tool: 'brush',
       knots,

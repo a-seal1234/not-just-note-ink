@@ -158,22 +158,26 @@ export class NotebookRingCache {
     for (const cost of costByPageId.values()) total += cost;
 
     // LRU eviction: farthest-from-anchor page first, until within budget.
-    // Ties on distance break deterministically by pageId.
+    // BUG #19: group by pageId and use the MINIMUM distance across all slots
+    // of that page — a cross-mode anchor/core page repeated in multiple slots
+    // must not be evicted ahead of a single outer-ring page just because one
+    // of its arm slots happens to be far. Ties break deterministically by pageId.
     const evictedPageIds: string[] = [];
     if (total > budget) {
-      const byDistance = [...assignments].sort((a, b) => {
-        if (a.distanceFromAnchor !== b.distanceFromAnchor) {
-          return b.distanceFromAnchor - a.distanceFromAnchor;
+      const minDistByPageId = new Map<string, number>();
+      for (const assignment of assignments) {
+        const cur = minDistByPageId.get(assignment.pageId);
+        if (cur === undefined || assignment.distanceFromAnchor < cur) {
+          minDistByPageId.set(assignment.pageId, assignment.distanceFromAnchor);
         }
-        return a.pageId < b.pageId ? -1 : a.pageId > b.pageId ? 1 : 0;
+      }
+      const pagesByDistance = [...minDistByPageId.entries()].sort((a, b) => {
+        if (a[1] !== b[1]) return b[1] - a[1];
+        return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
       });
-      const evicted = new Set<string>();
-      for (const assignment of byDistance) {
+      for (const [pageId] of pagesByDistance) {
         if (total <= budget) break;
-        const pageId = assignment.pageId;
-        if (evicted.has(pageId)) continue;
         const cost = costByPageId.get(pageId) ?? 0;
-        evicted.add(pageId);
         evictedPageIds.push(pageId);
         total -= cost;
       }

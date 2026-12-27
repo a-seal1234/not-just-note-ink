@@ -144,11 +144,12 @@ export function applyMatrix(m: SvgMatrix, p: SvgPoint): SvgPoint {
 }
 
 function parseNumberList(raw: string): number[] {
-  return raw
-    .split(/[\s,]+/)
-    .filter((s) => s.length > 0)
-    .map((s) => Number(s))
-    .filter((n) => Number.isFinite(n));
+  // Extract every signed number — handles compact negatives like
+  // `translate(10-20)` (the `-` starts the next negative operand) instead of
+  // splitting on whitespace/commas only.
+  const matches = raw.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g);
+  if (!matches) return [];
+  return matches.map((s) => Number(s)).filter((n) => Number.isFinite(n));
 }
 
 /**
@@ -296,20 +297,44 @@ export function normalizeColor(raw: string): string {
 }
 
 /**
+ * Read one CSS property from an inline `style` attribute with an EXEXACT
+ * property-name match (a plain substring regex would let `opacity` match
+ * `fill-opacity` / `stroke-opacity`). Returns null when absent.
+ */
+function readStyleProperty(style: string | null, prop: string): string | null {
+  if (!style) return null;
+  const target = prop.toLowerCase();
+  for (const decl of style.split(';')) {
+    const idx = decl.indexOf(':');
+    if (idx < 0) continue;
+    const name = decl.slice(0, idx).trim().toLowerCase();
+    if (name === target) {
+      const value = decl.slice(idx + 1).trim();
+      if (value !== '') return value;
+    }
+  }
+  return null;
+}
+
+/**
  * Resolve a presentation attribute (stroke/fill/stroke-width/stroke-opacity)
- * with SVG inheritance: element attribute → nearest ancestor with the
- * attribute → default. The walk STOPS at the SVG root: presentation
- * inheritance never crosses into the host document (the sampler attaches the
- * parsed root inside a hidden host div whose styles must not leak in).
+ * with SVG inheritance: inline `style` → element attribute → nearest ancestor
+ * → default. The inline style wins over the presentation attribute (CSS
+ * cascade); `"inherit"` never stops the walk — it defers to the ancestor
+ * chain (a bare `Number('inherit')` would otherwise collapse opacity to 0).
+ * The walk STOPS at the SVG root: presentation inheritance never crosses into
+ * the host document (the sampler attaches the parsed root inside a hidden host
+ * div whose styles must not leak in).
  */
 function inheritAttr(el: Element, attr: string, root: Element): string | null {
   let cur: Element | null = el;
   while (cur) {
+    // Inline style takes precedence over presentation attributes.
+    const styleValue = readStyleProperty(cur.getAttribute('style'), attr);
+    if (styleValue !== null && styleValue !== 'inherit') return styleValue;
     const v = cur.getAttribute(attr);
-    if (v !== null && v.trim() !== '') return v.trim();
-    // style="stroke:..." also counts (presentation via CSS in attribute).
-    const styleMatch = (cur.getAttribute('style') || '').match(new RegExp(`${attr}\\s*:\\s*([^;]+)`, 'i'));
-    if (styleMatch) return styleMatch[1].trim();
+    if (v !== null && v.trim() !== '' && v.trim() !== 'inherit') return v.trim();
+    // `inherit` (either source) → keep walking up the chain.
     if (cur === root) break;
     cur = cur.parentElement;
   }
@@ -374,6 +399,40 @@ function pathIsClosed(el: Element): boolean {
   return false;
 }
 
+/**
+ * Containers whose children are DEFINITIONS / clips / masks — never rendered
+ * directly. Shapes inside them (defs, clipPath, mask, symbol, pattern, marker)
+ * must NOT be imported as visible ink (they would land as solid black fills).
+ */
+const NON_RENDERING_CONTAINERS = new Set([
+  'defs',
+  'clippath',
+  'mask',
+  'symbol',
+  'pattern',
+  'marker',
+]);
+
+function isInsideNonRenderingContainer(el: Element): boolean {
+  let cur: Element | null = el.parentElement;
+  while (cur) {
+    if (NON_RENDERING_CONTAINERS.has(cur.tagName.toLowerCase())) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+/**
+ * Uniform scale factor of a 2D linear map: sqrt(|det|) — the geometric mean of
+ * the singular values. Used to scale stroke widths and sampling steps from
+ * local user units into root (viewBox) user units. Degenerate matrices → 1.
+ */
+function matrixAvgScale(m: SvgMatrix): number {
+  const det = m.a * m.d - m.b * m.c;
+  const s = Math.sqrt(Math.abs(det));
+  return Number.isFinite(s) && s > 0 ? s : 1;
+}
+
 export function parseSvgToVectorStrokes(svgText: string, opts: ParseSvgOptions = {}): SvgImportParseResult {
   const sampleStep = opts.sampleStep ?? 2;
   const maxKnotsPerStroke = opts.maxKnotsPerStroke ?? 1200;
@@ -395,8 +454,8 @@ export function parseSvgToVectorStrokes(svgText: string, opts: ParseSvgOptions =
     height = viewBox ? viewBox.height : 150;
   }
 
-  const shapes = Array.from(root.querySelectorAll('*')).filter((el) =>
-    SHAPE_TAGS.has(el.tagName.toLowerCase())
+  const shapes = Array.from(root.querySelectorAll('*')).filter(
+    (el) => SHAPE_TAGS.has(el.tagName.toLowerCase()) && !isInsideNonRenderingContainer(el)
   );
 
   const strokes: ParsedSvgStroke[] = [];
@@ -428,13 +487,23 @@ export function parseSvgToVectorStrokes(svgText: string, opts: ParseSvgOptions =
         continue;
       }
 
+      const matrix = cumulativeTransform(el, root);
+      // Root-user-space scale of the accumulated transform: stroke widths and
+      // the sampling step are specified in LOCAL user units but the artwork
+      // lands in ROOT (viewBox) space — both must scale with it.
+      const avgScale = matrixAvgScale(matrix);
+
       const total = sampler.getTotalLength(el);
       if (!Number.isFinite(total) || total <= 0) {
         skipped++;
         continue;
       }
 
-      const steps = Math.max(1, Math.ceil(total / Math.max(sampleStep, total / maxKnotsPerStroke)));
+      // Sampling step is a ROOT-space target (user units); convert it to the
+      // local step by dividing by the transform scale so post-transform
+      // spacing stays ~sampleStep regardless of zoom.
+      const localStep = Math.max(sampleStep / avgScale, total / maxKnotsPerStroke);
+      const steps = Math.max(1, Math.ceil(total / localStep));
       const localPoints: SvgPoint[] = [];
       for (let i = 0; i <= steps; i++) {
         const d = (total * i) / steps;
@@ -450,11 +519,10 @@ export function parseSvgToVectorStrokes(svgText: string, opts: ParseSvgOptions =
         continue;
       }
 
-      const matrix = cumulativeTransform(el, root);
       const points = localPoints.map((p) => applyMatrix(matrix, p));
 
       const strokeWidthRaw = inheritAttr(el, 'stroke-width', root);
-      const strokeWidth = strokeWidthRaw ? parseSvgLength(strokeWidthRaw, 1) : 1;
+      const strokeWidth = (strokeWidthRaw ? parseSvgLength(strokeWidthRaw, 1) : 1) * avgScale;
       const opacityRaw = inheritAttr(el, 'stroke-opacity', root) ?? inheritAttr(el, 'opacity', root);
       const opacity = opacityRaw !== null && opacityRaw !== undefined ? Math.max(0, Math.min(1, Number(opacityRaw) || 0)) : 1;
 
@@ -552,15 +620,22 @@ export function mappedStrokeToVectorStroke(
     if (k.y > maxY) maxY = k.y;
   }
   return {
-    id: `svg-vec-${now.toString(36)}-${index}-${Math.random().toString(36).substring(2, 7)}`,
+    vecNum: 0,
     layerId,
+    visible: true,
+    locked: false,
     tool: 'brush',
-    closed: s.closed,
-    fillColor: s.fillColor,
+    curveType: 'catmull-rom',
+    closed: s.closed ?? false,
+    fillColor: s.fillColor ?? undefined,
     knots,
     color: s.color,
     baseWidth: s.width,
     opacity: s.opacity,
+    capStyle: 'round',
+    joinStyle: 'round',
+    transform: [1, 0, 0, 1, 0, 0],
     bounds: { minX, minY, maxX, maxY },
+    rev: 0,
   };
 }

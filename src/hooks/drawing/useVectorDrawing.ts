@@ -27,14 +27,14 @@ import { PushHistoryStepFn } from './types';
 
 export function toNativeVectorStrokes(strokes: VectorStroke[]): NativeVectorStrokePath[] {
   return strokes
-    .filter((s) => !s.deleted && s.knots.length > 0)
+    .filter((s) => s.visible !== false && s.knots.length > 0)
     .map((s) => ({
-      id: s.id,
+      id: String(s.vecNum),
       points: s.knots.map((k) => ({
         x: k.x,
         y: k.y,
         pressure: k.pressure ?? 1.0,
-        width: k.width,
+        width: k.width ?? 1.0,
       })),
       color: s.color === 'none' ? '#000000' : s.color,
       size: s.baseWidth || 4,
@@ -158,18 +158,22 @@ export function commitVectorStrokeOrErase({
   const taperedKnots = applyTaperToKnots(strokeKnots, bs.taper);
   const bounds = computeStrokeBounds(taperedKnots);
   const newStroke: VectorStroke = {
-    id: strokeId || `vec-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+    vecNum: 0,
     layerId: currentLayerId,
+    visible: true,
+    locked: false,
     tool: isPencil ? 'pencil' : 'brush',
+    curveType: 'catmull-rom',
+    closed: false,
     knots: taperedKnots,
     color: strokeColor,
     baseWidth: bs.size || 10,
     opacity: bs.opacity ?? 1.0,
+    capStyle: bs.vectorCapStyle ?? 'round',
+    joinStyle: bs.vectorJoinStyle ?? 'round',
+    transform: [1, 0, 0, 1, 0, 0],
     bounds,
-    // Cap/join stamped from the vector brush panel; omitted when unset so
-    // persisted JSON stays lean and pre-existing strokes keep their defaults.
-    ...(bs.vectorCapStyle ? { capStyle: bs.vectorCapStyle } : {}),
-    ...(bs.vectorJoinStyle ? { joinStyle: bs.vectorJoinStyle } : {}),
+    rev: 0,
   };
 
   const updatedStrokes = [...prevStrokes, newStroke];
@@ -203,7 +207,7 @@ export function commitVectorStrokeOrErase({
     undefined,
     { before: prevStrokes, after: updatedStrokes },
     undefined,
-    newStroke.id
+    strokeId || String(newStroke.vecNum)
   );
 
   return newStroke;

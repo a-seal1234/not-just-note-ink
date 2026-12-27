@@ -560,7 +560,7 @@ export function applyTaperToKnots(
         factor *= outRatio + (1 - outRatio) * (dEnd / outLength);
       }
     }
-    out[i] = factor === 1 ? knots[i] : { ...knots[i], width: Math.max(0, knots[i].width * factor) };
+    out[i] = factor === 1 ? knots[i] : { ...knots[i], width: Math.max(0, (knots[i].width ?? 0) * factor) };
   }
   return out;
 }

@@ -368,6 +368,7 @@ describe('mappedStrokeToVectorStroke', () => {
     expect(stroke.knots).toHaveLength(3);
     expect(stroke.knots.every((k) => k.pressure === 1 && k.width === 4)).toBe(true);
     expect(stroke.bounds).toEqual({ minX: 0, minY: 0, maxX: 10, maxY: 20 });
-    expect(stroke.id).toMatch(/^svg-vec-/);
+    expect(stroke.vecNum).toBe(0);
+    expect(stroke.visible).toBe(true);
   });
 });

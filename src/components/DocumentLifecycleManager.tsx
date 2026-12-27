@@ -158,6 +158,9 @@ function replayWebWalEntries(
   let layers = baseLayers;
   let activeLayerId = '';
   const decoder = new TextDecoder();
+  // BUG #12: track the latest full vector-stroke snapshot per layer so
+  // WAL_ENTRY_LAYER_MUTATION (which strips vectorStrokes) never wipes them.
+  const vecSnapshot = new Map<string, unknown[]>();
   for (const entry of walEntries) {
     let data: Record<string, unknown>;
     try {
@@ -166,20 +169,28 @@ function replayWebWalEntries(
         : entry.payload;
       data = JSON.parse(decoder.decode(bytes)) as Record<string, unknown>;
     } catch {
-      continue; // corrupted entry → skip, keep replaying the rest
+      continue; // corrupted entry -> skip, keep replaying the rest
     }
     if (entry.entry_type === WAL_ENTRY_LAYER_MUTATION) {
-      if (Array.isArray(data.layers)) layers = data.layers as Array<Record<string, unknown>>;
+      if (Array.isArray(data.layers)) {
+        // Preserve vector strokes across the mutation: re-attach the latest
+        // per-layer snapshot so a rename/visibility/add-layer never wipes ink.
+        layers = (data.layers as Array<Record<string, unknown>>).map((l) => {
+          const id = typeof l.id === 'string' ? l.id : '';
+          const snap = vecSnapshot.get(id);
+          return snap ? { ...l, vectorStrokes: snap } : l;
+        });
+      }
       if (typeof data.activeLayerId === 'string') activeLayerId = data.activeLayerId;
     } else if (entry.entry_type === WAL_ENTRY_VECTOR_STROKE) {
       const layerId = typeof data.layerId === 'string' ? data.layerId : '';
       const strokes = Array.isArray(data.strokes) ? data.strokes : [];
+      // BUG #12: `strokes` is the FULL after-state of the layer (not a delta),
+      // so REPLACE - appending caused O(N^2) duplication and never applied erases.
+      vecSnapshot.set(layerId, strokes);
       const layer = layers.find((l) => l.id === layerId);
       if (layer) {
-        const existing = Array.isArray(layer.vectorStrokes)
-          ? (layer.vectorStrokes as unknown[])
-          : [];
-        layer.vectorStrokes = [...existing, ...strokes];
+        layer.vectorStrokes = strokes;
       }
     }
   }

@@ -98,23 +98,34 @@ export function evaluateCatmullRom(
   const c = 3.0 * invT * t2;
   const d = t3;
 
-  const minP = Math.min(p1.pressure, p2.pressure);
-  const maxP = Math.max(p1.pressure, p2.pressure);
-  const c1p = Math.max(minP, Math.min(maxP, p1.pressure + (p2.pressure - p0.pressure) / 6));
-  const c2p = Math.max(minP, Math.min(maxP, p2.pressure - (p3.pressure - p1.pressure) / 6));
+  const p0p = p0.pressure ?? 1;
+  const p1p = p1.pressure ?? 1;
+  const p2p = p2.pressure ?? 1;
+  const p3p = p3.pressure ?? 1;
+  const p0w = p0.width ?? 1;
+  const p1w = p1.width ?? 1;
+  const p2w = p2.width ?? 1;
+  const p3w = p3.width ?? 1;
+  const p1t = p1.timestamp ?? 0;
+  const p2t = p2.timestamp ?? 0;
 
-  const minW = Math.min(p1.width, p2.width);
-  const maxW = Math.max(p1.width, p2.width);
-  const c1w = Math.max(minW, Math.min(maxW, p1.width + (p2.width - p0.width) / 6));
-  const c2w = Math.max(minW, Math.min(maxW, p2.width - (p3.width - p1.width) / 6));
+  const minP = Math.min(p1p, p2p);
+  const maxP = Math.max(p1p, p2p);
+  const c1p = Math.max(minP, Math.min(maxP, p1p + (p2p - p0p) / 6));
+  const c2p = Math.max(minP, Math.min(maxP, p2p - (p3p - p1p) / 6));
+
+  const minW = Math.min(p1w, p2w);
+  const maxW = Math.max(p1w, p2w);
+  const c1w = Math.max(minW, Math.min(maxW, p1w + (p2w - p0w) / 6));
+  const c2w = Math.max(minW, Math.min(maxW, p2w - (p3w - p1w) / 6));
 
   return {
     x: a * p1.x + b * c1x + c * c2x + d * p2.x,
     y: a * p1.y + b * c1y + c * c2y + d * p2.y,
-    pressure: Math.max(0, Math.min(1, a * p1.pressure + b * c1p + c * c2p + d * p2.pressure)),
-    width: Math.max(0.5, a * p1.width + b * c1w + c * c2w + d * p2.width),
+    pressure: Math.max(0, Math.min(1, a * p1p + b * c1p + c * c2p + d * p2p)),
+    width: Math.max(0.5, a * p1w + b * c1w + c * c2w + d * p2w),
     angle: p1.angle,
-    timestamp: p1.timestamp + (p2.timestamp - p1.timestamp) * t,
+    timestamp: p1t + (p2t - p1t) * t,
   };
 }
 
@@ -250,12 +261,12 @@ export class VectorSpatialGrid {
   }
 
   public insertStroke(stroke: VectorStroke): void {
-    if (stroke.deleted || stroke.knots.length < 2) return;
+    if (stroke.visible === false || stroke.knots.length < 2) return;
 
     for (let i = 0; i < stroke.knots.length - 1; i++) {
       const p1 = stroke.knots[i];
       const p2 = stroke.knots[i + 1];
-      const r = Math.max(p1.width, p2.width) * 0.5;
+      const r = Math.max(p1.width ?? 1, p2.width ?? 1) * 0.5;
 
       const minX = Math.min(p1.x, p2.x) - r;
       const minY = Math.min(p1.y, p2.y) - r;
@@ -263,7 +274,7 @@ export class VectorSpatialGrid {
       const maxY = Math.max(p1.y, p2.y) + r;
 
       const segRef: SegmentRef = {
-        strokeId: stroke.id,
+        strokeId: String(stroke.vecNum),
         segIndex: i,
         p1,
         p2,
@@ -336,7 +347,9 @@ export function findStrokeIntersections(
   const tKnots = targetStroke.knots;
   if (tKnots.length < 2) return intersections;
 
-  const otherStrokes = allStrokes.filter((s) => s.id !== targetStroke.id && !s.deleted);
+  const otherStrokes = allStrokes.filter(
+    (s) => s.vecNum !== targetStroke.vecNum && s.visible !== false
+  );
   if (otherStrokes.length === 0) return intersections;
 
   const grid = new VectorSpatialGrid(128);
@@ -360,7 +373,7 @@ export function findStrokeIntersections(
       if (hit) {
         intersections.push({
           point: hit.point,
-          strokeIdA: targetStroke.id,
+          strokeIdA: String(targetStroke.vecNum),
           segIndexA: i,
           tA: hit.tA,
           strokeIdB: cand.strokeId,
@@ -453,9 +466,9 @@ export function splitStrokeAtIntersection(
     return {
       x: kA.x + (kB.x - kA.x) * frac,
       y: kA.y + (kB.y - kA.y) * frac,
-      pressure: kA.pressure + (kB.pressure - kA.pressure) * frac,
-      width: kA.width + (kB.width - kA.width) * frac,
-      timestamp: Math.round(kA.timestamp + (kB.timestamp - kA.timestamp) * frac),
+      pressure: (kA.pressure ?? 1) + ((kB.pressure ?? 1) - (kA.pressure ?? 1)) * frac,
+      width: (kA.width ?? 1) + ((kB.width ?? 1) - (kA.width ?? 1)) * frac,
+      timestamp: Math.round((kA.timestamp ?? 0) + ((kB.timestamp ?? 0) - (kA.timestamp ?? 0)) * frac),
     };
   };
 
@@ -468,13 +481,9 @@ export function splitStrokeAtIntersection(
     }
     if (subKnots.length >= 2) {
       remainingStrokes.push({
-        id: `vstroke-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        layerId: targetStroke.layerId,
-        tool: targetStroke.tool,
+        ...targetStroke,
+        vecNum: 0,
         knots: subKnots,
-        color: targetStroke.color,
-        baseWidth: targetStroke.baseWidth,
-        opacity: targetStroke.opacity,
         bounds: computeStrokeBounds(subKnots),
       });
     }
@@ -489,19 +498,15 @@ export function splitStrokeAtIntersection(
     }
     if (subKnots.length >= 2) {
       remainingStrokes.push({
-        id: `vstroke-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        layerId: targetStroke.layerId,
-        tool: targetStroke.tool,
+        ...targetStroke,
+        vecNum: 0,
         knots: subKnots,
-        color: targetStroke.color,
-        baseWidth: targetStroke.baseWidth,
-        opacity: targetStroke.opacity,
         bounds: computeStrokeBounds(subKnots),
       });
     }
   }
 
-  return { remainingStrokes, deletedStrokeId: targetStroke.id };
+  return { remainingStrokes, deletedStrokeId: String(targetStroke.vecNum) };
 }
 
 /**
@@ -526,8 +531,13 @@ export function applyVectorEraser(
   const createdStrokes: VectorStroke[] = [];
 
   for (const stroke of strokes) {
-    if (stroke.deleted || stroke.knots.length < 2) {
-      if (!stroke.deleted) resultStrokes.push(stroke);
+    if (stroke.knots.length < 2) {
+      resultStrokes.push(stroke);
+      continue;
+    }
+    // Hidden strokes are preserved but not erasable
+    if (stroke.visible === false) {
+      resultStrokes.push(stroke);
       continue;
     }
 
@@ -541,7 +551,7 @@ export function applyVectorEraser(
 
       for (const ePt of eraserKnots) {
         const { distance, t } = pointToSegmentDistance(ePt.x, ePt.y, p1.x, p1.y, p2.x, p2.y);
-        const strokeRadius = (p1.width * (1 - t) + p2.width * t) * 0.5;
+        const strokeRadius = ((p1.width ?? 1) * (1 - t) + (p2.width ?? 1) * t) * 0.5;
         if (distance <= eraserRadius + strokeRadius) {
           hitSegIndex = i;
           hitParam = t;
@@ -559,7 +569,7 @@ export function applyVectorEraser(
 
     // Touched!
     if (mode === 'touch') {
-      deletedIds.push(stroke.id);
+      deletedIds.push(String(stroke.vecNum));
       continue;
     }
 
@@ -576,18 +586,14 @@ export function applyVectorEraser(
       }
     } else {
       // Portion mode: delete touched slice
-      deletedIds.push(stroke.id);
+      deletedIds.push(String(stroke.vecNum));
       // Cut stroke at hitSegIndex
       if (hitSegIndex >= 2) {
         const leftKnots = stroke.knots.slice(0, hitSegIndex);
         const newStroke: VectorStroke = {
-          id: `vstroke-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          layerId: stroke.layerId,
-          tool: stroke.tool,
+          ...stroke,
+          vecNum: 0,
           knots: leftKnots,
-          color: stroke.color,
-          baseWidth: stroke.baseWidth,
-          opacity: stroke.opacity,
           bounds: computeStrokeBounds(leftKnots),
         };
         createdStrokes.push(newStroke);
@@ -596,13 +602,9 @@ export function applyVectorEraser(
       if (hitSegIndex + 2 < stroke.knots.length) {
         const rightKnots = stroke.knots.slice(hitSegIndex + 2);
         const newStroke: VectorStroke = {
-          id: `vstroke-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          layerId: stroke.layerId,
-          tool: stroke.tool,
+          ...stroke,
+          vecNum: 0,
           knots: rightKnots,
-          color: stroke.color,
-          baseWidth: stroke.baseWidth,
-          opacity: stroke.opacity,
           bounds: computeStrokeBounds(rightKnots),
         };
         createdStrokes.push(newStroke);
@@ -623,7 +625,7 @@ export function renderVectorStroke(
   ctx: CanvasRenderingContext2D,
   stroke: VectorStroke
 ): void {
-  if (stroke.deleted || stroke.knots.length < 2) return;
+  if (stroke.visible === false || stroke.knots.length < 2) return;
 
   ctx.save();
   ctx.lineCap = 'round';
@@ -651,7 +653,7 @@ export function renderVectorStroke(
       for (let i = 0; i < tessellated.length - 1; i++) {
         const k1 = tessellated[i];
         const k2 = tessellated[i + 1];
-        ctx.lineWidth = Math.max(0.5, (k1.width + k2.width) * 0.5);
+        ctx.lineWidth = Math.max(0.5, ((k1.width ?? 1) + (k2.width ?? 1)) * 0.5);
         ctx.beginPath();
         ctx.moveTo(k1.x, k1.y);
         ctx.lineTo(k2.x, k2.y);
@@ -675,7 +677,7 @@ export function renderVectorStroke(
   for (let i = 0; i < tessellated.length - 1; i++) {
     const k1 = tessellated[i];
     const k2 = tessellated[i + 1];
-    const w = (k1.width + k2.width) * 0.5;
+    const w = ((k1.width ?? 1) + (k2.width ?? 1)) * 0.5;
 
     ctx.lineWidth = Math.max(0.5, w);
     ctx.beginPath();
@@ -696,7 +698,7 @@ export function renderVectorLayer(
   viewportBounds?: { minX: number; minY: number; maxX: number; maxY: number }
 ): void {
   for (const stroke of strokes) {
-    if (stroke.deleted) continue;
+    if (stroke.visible === false) continue;
     // Frustum culling for vector strokes
     if (viewportBounds) {
       if (
@@ -739,16 +741,16 @@ export function simplifyPathPoints(knots: VectorKnot[], tolerance = 1.0): Vector
       if (lenSq < 1e-9) {
         const dX = p.x - p1.x;
         const dY = p.y - p1.y;
-        const dW = (p.width - p1.width) * 0.5;
+        const dW = ((p.width ?? 1) - (p1.width ?? 1)) * 0.5;
         sqDist = dX * dX + dY * dY + dW * dW;
       } else {
         const t = Math.max(0, Math.min(1, ((p.x - p1.x) * dx + (p.y - p1.y) * dy) / lenSq));
         const projX = p1.x + t * dx;
         const projY = p1.y + t * dy;
-        const projW = p1.width + t * (p2.width - p1.width);
+        const projW = (p1.width ?? 1) + t * ((p2.width ?? 1) - (p1.width ?? 1));
         const dX = p.x - projX;
         const dY = p.y - projY;
-        const dW = (p.width - projW) * 0.5;
+        const dW = ((p.width ?? 1) - projW) * 0.5;
         sqDist = dX * dX + dY * dY + dW * dW;
       }
 
@@ -782,7 +784,7 @@ export function findNearestVectorStroke(
   let minDist = maxDist;
 
   for (const stroke of strokes) {
-    if (stroke.deleted) continue;
+    if (stroke.visible === false) continue;
     // Bounding box pre-check
     if (
       point.x < stroke.bounds.minX - minDist ||

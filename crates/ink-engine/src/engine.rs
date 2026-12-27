@@ -210,7 +210,7 @@ impl EngineHandle {
     /// channel back from the render thread.
     #[cfg(target_arch = "wasm32")]
     #[inline]
-    fn wasm_drain_one(&self) {
+    pub fn wasm_drain_one(&self) {
         if let Some(core) = self.core.borrow_mut().as_mut() {
             let _ = core.step();
         }
@@ -1574,6 +1574,8 @@ pub struct EngineCore {
     deferred_readback_cmds: VecDeque<EngineCommand>,
     /// Phase 2: Transient vector meshes per (doc_id, layer_id) — runtime-only, never persisted.
     vector_meshes: std::collections::HashMap<(String, String), crate::vector_mesh::VectorMeshData>,
+    /// Phase 2 Hard Cutover: Active raw-pointer vector stroke between Begin and End/Cancel.
+    in_flight_vector_stroke: Option<crate::vector::InFlightVectorStroke>,
     /// Ephemeral brush tip/paper CPU cache snapshot extracted from `TipTextureCache` ONLY while
     /// a lost DX12 device is being dropped and rebuilt (`None` during normal operation — zero
     /// duplicate RAM vs `TipTextureCache`'s single bounded LRU CPU store!).
@@ -1780,6 +1782,7 @@ impl EngineCore {
             collab_live: None,
             deferred_readback_cmds: VecDeque::new(),
             vector_meshes: std::collections::HashMap::new(),
+            in_flight_vector_stroke: None,
             pending_recovery_brush_cache: None,
             viewport: ViewportRect::default(),
             visible: false,
@@ -1888,6 +1891,42 @@ impl EngineCore {
         if let Some(ref tx) = self.memory_pager_tx {
             let _ = tx.try_send(());
         }
+    }
+
+    /// Marks `(doc_id, layer_id)` dirty after `VectorLayerState` or `in_flight_vector_stroke`
+    /// changes (`vello_gpu` renders directly from `Document` inside `WgpuCompositor`).
+    fn rebuild_vector_layer_mesh(&mut self, doc_id: &str, layer_id: &str) {
+        let has_content = {
+            let mut docs = self.documents.write();
+            if let Some(doc) = docs.get_document_mut(doc_id) {
+                if let Some(layer) = doc.layer_mut(layer_id) {
+                    layer.grid.bump_version();
+                    let in_flight = self
+                        .in_flight_vector_stroke
+                        .as_ref()
+                        .filter(|s| s.doc_id == doc_id && s.layer_id == layer_id);
+                    crate::vector::has_drawable_vector_geometry(
+                        layer.meta.vector_strokes.as_ref(),
+                        in_flight,
+                    )
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if let Some(r) = self.renderer.0.as_mut() {
+            r.set_in_flight_vector_stroke(self.in_flight_vector_stroke.clone());
+            if !has_content {
+                r.clear_vector_layer(doc_id, layer_id);
+            }
+        }
+        if !has_content {
+            self.vector_meshes
+                .remove(&(doc_id.to_string(), layer_id.to_string()));
+        }
+        self.dirty = true;
     }
 
     #[inline]
@@ -5119,10 +5158,220 @@ impl EngineCore {
                 }
                 EngineCommand::ClearVectorMesh { doc_id, layer_id } => {
                     if let Some(r) = self.renderer.0.as_mut() {
-                        r.clear_vector_mesh(&layer_id);
+                        r.clear_vector_layer(&doc_id, &layer_id);
                     }
                     self.vector_meshes.remove(&(doc_id, layer_id));
                     self.dirty = true;
+                }
+                EngineCommand::RebuildVectorMesh { doc_id, layer_id } => {
+                    self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
+                }
+                EngineCommand::VectorStrokeBegin {
+                    doc_id,
+                    layer_id,
+                    temp_id,
+                    style,
+                    sample,
+                } => {
+                    let (doc_w, doc_h) = {
+                        let docs = self.documents.read();
+                        docs.get_document(&doc_id)
+                            .map(|d| (d.dimensions.width as f64, d.dimensions.height as f64))
+                            .unwrap_or((0.0, 0.0))
+                    };
+                    if doc_w > 0.0 && doc_h > 0.0 {
+                        let (dx, dy) = crate::vector::canvas_css_to_doc(
+                            &self.camera,
+                            doc_w,
+                            doc_h,
+                            sample.screen_x,
+                            sample.screen_y,
+                        );
+                        let mut in_flight = crate::vector::InFlightVectorStroke {
+                            doc_id: doc_id.clone(),
+                            layer_id: layer_id.clone(),
+                            temp_id,
+                            style: style.clone(),
+                            knots: Vec::with_capacity(64),
+                            erased_vec_nums: Vec::new(),
+                        };
+                        if style.tool == crate::vector::VectorTool::Eraser {
+                            let tol = (style.base_width.max(4.0) as f64) * 0.5;
+                            let mut docs = self.documents.write();
+                            if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                if let Some(layer) = doc.layer_mut(&layer_id) {
+                                    if let Some(state) = layer.meta.vector_strokes.as_mut() {
+                                        if let Some(hit) =
+                                            crate::vector::hit_test_layer(state, dx, dy, tol)
+                                        {
+                                            if state.delete_stroke(hit).is_some() {
+                                                layer.grid.bump_version();
+                                                in_flight.erased_vec_nums.push(hit);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let knot = crate::vector::sample_to_knot(dx, dy, &sample, &style, None);
+                            in_flight.knots.push(knot);
+                        }
+                        self.in_flight_vector_stroke = Some(in_flight);
+                        self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
+                    }
+                }
+                EngineCommand::VectorStrokePushPoints {
+                    doc_id,
+                    layer_id,
+                    temp_id,
+                    samples,
+                } => {
+                    let matches = self
+                        .in_flight_vector_stroke
+                        .as_ref()
+                        .is_some_and(|s| s.doc_id == doc_id && s.layer_id == layer_id && s.temp_id == temp_id);
+                    if matches {
+                        let (doc_w, doc_h) = {
+                            let docs = self.documents.read();
+                            docs.get_document(&doc_id)
+                                .map(|d| (d.dimensions.width as f64, d.dimensions.height as f64))
+                                .unwrap_or((0.0, 0.0))
+                        };
+                        if doc_w > 0.0 && doc_h > 0.0 {
+                            let cam = self.camera;
+                            if let Some(in_flight) = self.in_flight_vector_stroke.as_mut() {
+                                if in_flight.style.tool == crate::vector::VectorTool::Eraser {
+                                    let tol = (in_flight.style.base_width.max(4.0) as f64) * 0.5;
+                                    let mut docs = self.documents.write();
+                                    if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                        if let Some(layer) = doc.layer_mut(&layer_id) {
+                                            if let Some(state) = layer.meta.vector_strokes.as_mut()
+                                            {
+                                                for sample in samples {
+                                                    let (dx, dy) = crate::vector::canvas_css_to_doc(
+                                                        &cam,
+                                                        doc_w,
+                                                        doc_h,
+                                                        sample.screen_x,
+                                                        sample.screen_y,
+                                                    );
+                                                    if let Some(hit) =
+                                                        crate::vector::hit_test_layer(
+                                                            state, dx, dy, tol,
+                                                        )
+                                                    {
+                                                        if state.delete_stroke(hit).is_some() {
+                                                            layer.grid.bump_version();
+                                                            in_flight.erased_vec_nums.push(hit);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for sample in samples {
+                                        let (dx, dy) = crate::vector::canvas_css_to_doc(
+                                            &cam,
+                                            doc_w,
+                                            doc_h,
+                                            sample.screen_x,
+                                            sample.screen_y,
+                                        );
+                                        let knot = crate::vector::sample_to_knot(
+                                            dx,
+                                            dy,
+                                            &sample,
+                                            &in_flight.style,
+                                            in_flight.knots.last(),
+                                        );
+                                        in_flight.knots.push(knot);
+                                    }
+                                }
+                            }
+                            self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
+                        }
+                    }
+                }
+                EngineCommand::VectorStrokeEnd {
+                    doc_id,
+                    layer_id,
+                    temp_id,
+                    defer_to_host,
+                    reply,
+                } => {
+                    let result = {
+                        let matches = self
+                            .in_flight_vector_stroke
+                            .as_ref()
+                            .is_some_and(|s| s.doc_id == doc_id && s.layer_id == layer_id && s.temp_id == temp_id);
+                        if !matches {
+                            None
+                        } else if let Some(in_flight) = self.in_flight_vector_stroke.take() {
+                            if in_flight.style.tool == crate::vector::VectorTool::Eraser {
+                                Some(crate::vector::VectorStrokeEndResult {
+                                    temp_id: in_flight.temp_id,
+                                    vec_num: None,
+                                    pending: false,
+                                    bounds: crate::vector::Bounds::default(),
+                                    rev: 0,
+                                    erased_vec_nums: in_flight.erased_vec_nums,
+                                })
+                            } else if in_flight.knots.is_empty() {
+                                None
+                            } else {
+                                let stroke = crate::vector::finalize_in_flight_stroke(&in_flight);
+                                let bounds = stroke.bounds;
+                                let mut docs = self.documents.write();
+                                let vec_num = if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                    if let Some(layer) = doc.layer_mut(&layer_id) {
+                                        let state = layer
+                                            .meta
+                                            .vector_strokes
+                                            .get_or_insert_with(crate::vector::VectorLayerState::new);
+                                        if defer_to_host {
+                                            state.add_pending(temp_id.clone(), stroke);
+                                            None
+                                        } else {
+                                            Some(state.insert_stroke(stroke))
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                Some(crate::vector::VectorStrokeEndResult {
+                                    temp_id,
+                                    vec_num,
+                                    pending: defer_to_host,
+                                    bounds,
+                                    rev: 0,
+                                    erased_vec_nums: Vec::new(),
+                                })
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    }
+                    self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
+                }
+                EngineCommand::VectorStrokeCancel {
+                    doc_id,
+                    layer_id,
+                    temp_id,
+                } => {
+                    let matches = self
+                        .in_flight_vector_stroke
+                        .as_ref()
+                        .is_some_and(|s| s.doc_id == doc_id && s.layer_id == layer_id && s.temp_id == temp_id);
+                    if matches {
+                        self.in_flight_vector_stroke = None;
+                        self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
+                    }
                 }
                 cmd @ EngineCommand::RenderDocumentFlattened { .. }
                 | cmd @ EngineCommand::RenderLayerThumbnail { .. } => {

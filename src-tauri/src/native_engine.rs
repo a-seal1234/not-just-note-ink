@@ -3213,6 +3213,84 @@ mod win_host {
             }
         }
     }
+
+    /// Phase 2 Hard Cutover: raw-pointer vector stroke forwarders. The engine owns the
+    /// in-flight stroke state and uses its live `CameraState` for canvas→doc conversion.
+    pub fn vector_stroke_begin(
+        doc_id: String,
+        layer_id: String,
+        temp_id: String,
+        style: ink_engine::vector::ActiveVectorToolStyle,
+        sample: ink_engine::vector::RawPointerSample,
+    ) {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine.send_command(EngineCommand::VectorStrokeBegin {
+                    doc_id,
+                    layer_id,
+                    temp_id,
+                    style,
+                    sample,
+                });
+            }
+        }
+    }
+
+    pub fn vector_stroke_push_points(
+        doc_id: String,
+        layer_id: String,
+        temp_id: String,
+        samples: Vec<ink_engine::vector::RawPointerSample>,
+    ) {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine.send_command(EngineCommand::VectorStrokePushPoints {
+                    doc_id,
+                    layer_id,
+                    temp_id,
+                    samples,
+                });
+            }
+        }
+    }
+
+    pub fn vector_stroke_end(
+        doc_id: String,
+        layer_id: String,
+        temp_id: String,
+        defer_to_host: bool,
+    ) -> Option<ink_engine::vector::VectorStrokeEndResult> {
+        let rx = {
+            let guard = RUNTIME.lock().ok()?;
+            let rt = guard.as_ref()?;
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            rt.engine.send_command(EngineCommand::VectorStrokeEnd {
+                doc_id,
+                layer_id,
+                temp_id,
+                defer_to_host,
+                reply: Some(tx),
+            });
+            rx
+        };
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()
+        }
+
+    pub fn vector_stroke_cancel(
+        doc_id: String,
+        layer_id: String,
+        temp_id: String,
+    ) {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine.send_command(EngineCommand::VectorStrokeCancel {
+                    doc_id,
+                    layer_id,
+                    temp_id,
+                });
+            }
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
@@ -3378,6 +3456,35 @@ mod win_host {
     pub fn remote_strokes_handoff(_strokes: Vec<(String, String)>) {}
     pub fn remote_layer_dispose(_layer_id: String) {}
     pub fn remote_drafts_clear() {}
+    pub fn vector_stroke_begin(
+        _doc_id: String,
+        _layer_id: String,
+        _temp_id: String,
+        _style: ink_engine::vector::ActiveVectorToolStyle,
+        _sample: ink_engine::vector::RawPointerSample,
+    ) {
+    }
+    pub fn vector_stroke_push_points(
+        _doc_id: String,
+        _layer_id: String,
+        _temp_id: String,
+        _samples: Vec<ink_engine::vector::RawPointerSample>,
+    ) {
+    }
+    pub fn vector_stroke_end(
+        _doc_id: String,
+        _layer_id: String,
+        _temp_id: String,
+        _defer_to_host: bool,
+    ) -> Option<ink_engine::vector::VectorStrokeEndResult> {
+        None
+    }
+    pub fn vector_stroke_cancel(
+        _doc_id: String,
+        _layer_id: String,
+        _temp_id: String,
+    ) {
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -3397,7 +3504,8 @@ pub use win_host::{
     set_policy, set_pressure_curve, set_rulers, set_stabilizer_mode, set_symmetry_ruler,
     set_tool_preview_rgba8, set_viewport, set_vram_budget, shutdown, sync_active_document,
     transform_begin, transform_cancel, transform_commit, transform_switch_mode, transform_update,
-    upload_brush_texture,
+    upload_brush_texture, vector_stroke_begin, vector_stroke_cancel, vector_stroke_end,
+    vector_stroke_push_points,
 };
 
 #[cfg(target_os = "linux")]
@@ -3432,7 +3540,8 @@ pub use linux_host::{
     set_policy, set_pressure_curve, set_rulers, set_stabilizer_mode, set_symmetry_ruler,
     set_tool_preview_rgba8, set_viewport, set_vram_budget, shutdown, sync_active_document,
     transform_begin, transform_cancel, transform_commit, transform_switch_mode, transform_update,
-    upload_brush_texture,
+    upload_brush_texture, vector_stroke_begin, vector_stroke_cancel, vector_stroke_end,
+    vector_stroke_push_points,
 };
 
 #[cfg(target_os = "android")]
@@ -3458,7 +3567,8 @@ pub use android_host::{
     set_tool_preview_rgba8, set_stylus_only, set_viewport, set_vram_budget, shutdown,
     sync_active_document,
     transform_begin, transform_cancel, transform_commit, transform_switch_mode, transform_update,
-    upload_brush_texture,
+    upload_brush_texture, vector_stroke_begin, vector_stroke_cancel, vector_stroke_end,
+    vector_stroke_push_points,
 };
 
 /// `tauri.linux.conf.json` is merged over `tauri.conf.json` as an RFC 7396 merge patch, which

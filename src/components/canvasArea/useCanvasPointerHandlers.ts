@@ -1062,18 +1062,30 @@ export function useCanvasPointerHandlers({
     const el = viewportRef.current;
     if (!layout || !active || !camera || !el) return;
     const { sample, world, target, lastInside } = crossing;
+    // BUG #17: `screenPointFromWorldPoint` returns VIEWPORT-LOCAL coords, but
+    // `buildNativeWebviewPenSample` expects WINDOW client coords (and the
+    // replay subtracts the viewport origin again). Add the viewport offset.
+    const vpRect = el.getBoundingClientRect();
     // Origin exit boundary: the segment last-inside → crossing point, clipped
     // at the active page's rect edge (the clip-commit anchor).
     const from = lastInside ?? world;
     const exitRaw = segmentRectExitPoint(from, world, active) ?? world;
     const exitWorld = closestPointOnRect(active, exitRaw);
     const exitClient = screenPointFromWorldPoint(exitWorld, camera, active);
+    exitClient.x += vpRect.left;
+    exitClient.y += vpRect.top;
     // Destination entry boundary: the ray from the exit point along the
     // stroke direction ∩ the destination slot rect (fallback: nearest
     // boundary point). The replay starts HERE — never at the raw exit point.
     const dirWorld = { x: world.x - exitWorld.x, y: world.y - exitWorld.y };
     const entryWorld = computeSlotEntryBoundaryPoint(exitWorld, dirWorld, target.rect);
     const entryClient = screenPointFromWorldPoint(entryWorld, camera, active);
+    entryClient.x += vpRect.left;
+    entryClient.y += vpRect.top;
+    // BUG #17: capture the PRE-handoff world frame (camera + active rect +
+    // viewport origin) BEFORE `beginHandoff` re-centers the camera in `cross`
+    // layouts, so the replay can re-project buffered points correctly.
+    const preFrame: HandoffWorldFrame = { camera, activeRect: active, viewportLeft: vpRect.left, viewportTop: vpRect.top };
 
     const state: CrossPageStrokeRuntime = {
       pointerId,
@@ -1122,6 +1134,7 @@ export function useCanvasPointerHandlers({
       entryClient,
       destRect: target.rect,
       getWorldFrame: getHandoffWorldFrame,
+      getPreHandoffFrame: () => preFrame,
       pushClipCommit: async () => {
         await waitForPenBridgeIdle(500);
         if (state.cancelled) return false;

@@ -30,9 +30,17 @@ import { runNotebookHybridPdfExport } from '../notebookHybridExportRunner';
 
 function makeStroke(overrides: Partial<VectorStroke> = {}): VectorStroke {
   return {
-    id: 'stroke-1',
+    vecNum: 1,
     layerId: 'layer-1',
+    visible: true,
+    locked: false,
     tool: 'pen',
+    curveType: 'catmull-rom',
+    closed: false,
+    capStyle: 'round',
+    joinStyle: 'round',
+    transform: [1, 0, 0, 1, 0, 0],
+    rev: 0,
     knots: [
       { x: 10, y: 10, pressure: 1, width: 4, timestamp: 0 },
       { x: 20, y: 20, pressure: 1, width: 4, timestamp: 1 },

@@ -951,6 +951,7 @@ impl Document {
         }
         if let Some(v) = patch.vector_strokes {
             node.meta.vector_strokes = Some(v);
+            node.grid.bump_version();
             visual_changed = true;
         }
         if let Some(light) = patch.impasto_light {
@@ -1095,6 +1096,17 @@ impl Document {
             node.meta.background_color = Some("#ffffff".to_string());
         } else {
             node.grid.clear_raster();
+            if node.meta.layer_type == LayerType::Vector {
+                if let Some(vstate) = node.meta.vector_strokes.as_mut() {
+                    vstate.strokes.clear();
+                    vstate.order.clear();
+                    vstate.pending_strokes.clear();
+                    vstate.pending_order.clear();
+                    vstate.mesh_dirty = true;
+                    vstate.spatial_index.dirty = true;
+                    node.grid.bump_version();
+                }
+            }
         }
         let mut deltas = node
             .grid

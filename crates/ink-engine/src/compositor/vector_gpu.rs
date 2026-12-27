@@ -1,29 +1,45 @@
-//! Phase 2: GPU vector mesh offscreen render pass.
+//! GPU vector layer rendering powered by `vello_gpu` (sparse-strip wgpu backend).
 //!
-//! Renders triangulated vector stroke outlines to a viewport-sized texture
-//! using a flat-color fill shader. The resulting texture is drawn in the
-//! Vector Layer's z-order slot (same compositing path as `PdfLinked`),
-//! inheriting blend modes, opacity, clipping masks, and folder hierarchy.
+//! Renders vector strokes into per-`(doc_id, layer_id)` premultiplied `Rgba8Unorm` textures
+//! matching `compositor/shaders/blit.rs` (`src_premul`). Encodes directly onto the caller's
+//! `&mut wgpu::CommandEncoder` with zero extra `queue.submit()` calls.
 //!
-//! Vertex precision: the CPU pre-transforms document-space vertices to
-//! screen space using f64 camera math (`(worldPos - camOrigin) * zoom`),
-//! then casts to f32 for the GPU vertex buffer. This avoids jitter at
-//! extreme zoom (25,600%) where f32 world-space precision is insufficient.
+//! Because each `vello_gpu::Renderer` owns single-frame shared GPU staging/alpha/strip buffers
+//! that must not be overwritten before `queue.submit()`, [`VelloVectorPass`] maintains a small
+//! reusable pool of `(Renderer, Resources)` slots — one slot per vector layer rendered within
+//! the same `CommandEncoder`. Static layers whose `(vp_w, vp_h, camera_sig, layer_version,
+//! in_flight_sig)` signature is unchanged skip re-rendering entirely (0 GPU work per frame).
 
+use crate::types::CameraState;
+use crate::vector::{
+    doc_to_phys_affine, emit_vector_layer, to_kurbo_fill, to_kurbo_stroke, InFlightVectorStroke,
+    VectorFillRule, VectorLayerState, VectorRenderSink, VectorStrokeParams,
+};
+use kurbo::{Affine, BezPath};
 use std::collections::HashMap;
-use wgpu::util::DeviceExt;
+use vello_gpu::color::{AlphaColor, Srgb};
+use vello_gpu::{
+    AtlasConfig, ClearSettings, LayersConfig, MemorySettings, RenderOptions, RenderSettings,
+    RenderTarget, RenderTargetConfig, Renderer, Resources, Scene, TargetInit, TextureBindings,
+};
 
-/// Per-layer transient vector texture cache.
-/// Textures are viewport-sized RGBA8, recreated on viewport resize.
+/// Per-`(doc_id, layer_id)` transient premultiplied `Rgba8Unorm` vector layer texture cache.
 pub struct VectorTextureCache {
-    textures: HashMap<String, VectorLayerTexture>,
+    textures: HashMap<(String, String), VectorLayerTexture>,
     viewport_w: u32,
     viewport_h: u32,
 }
 
 struct VectorLayerTexture {
-    texture: wgpu::Texture,
+    _texture: wgpu::Texture,
     view: wgpu::TextureView,
+    sig: u64,
+}
+
+impl Default for VectorTextureCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VectorTextureCache {
@@ -35,277 +51,304 @@ impl VectorTextureCache {
         }
     }
 
-    /// Ensure a texture exists for the given layer at the current viewport size.
-    /// Recreates if the viewport changed.
+    /// Ensures a premultiplied `Rgba8Unorm` texture exists for `(doc_id, layer_id)` at `(vp_w, vp_h)`.
+    /// Recreates all cached textures if the viewport size changed.
     pub fn ensure_texture(
         &mut self,
         device: &wgpu::Device,
+        doc_id: &str,
         layer_id: &str,
         vp_w: u32,
         vp_h: u32,
     ) {
-        if self.viewport_w != vp_w || self.viewport_h != vp_h {
-            // Viewport changed — invalidate all textures
+        let w = vp_w.max(1);
+        let h = vp_h.max(1);
+        if self.viewport_w != w || self.viewport_h != h {
             self.textures.clear();
-            self.viewport_w = vp_w;
-            self.viewport_h = vp_h;
+            self.viewport_w = w;
+            self.viewport_h = h;
         }
 
-        self.textures
-            .entry(layer_id.to_string())
-            .or_insert_with(|| {
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("ink-vector-layer-texture"),
-                    size: wgpu::Extent3d {
-                        width: vp_w.max(1),
-                        height: vp_h.max(1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1, // MSAA disabled for WebGPU compatibility
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                });
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                VectorLayerTexture { texture, view }
+        let key = (doc_id.to_string(), layer_id.to_string());
+        self.textures.entry(key).or_insert_with(|| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ink-vector-layer-texture"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
             });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            VectorLayerTexture {
+                _texture: texture,
+                view,
+                sig: 0,
+            }
+        });
     }
 
-    /// Get the texture view for a layer (None if not cached).
-    pub fn get_view(&self, layer_id: &str) -> Option<&wgpu::TextureView> {
-        self.textures.get(layer_id).map(|t| &t.view)
+    #[inline]
+    pub fn get_view(&self, doc_id: &str, layer_id: &str) -> Option<&wgpu::TextureView> {
+        self.textures
+            .get(&(doc_id.to_string(), layer_id.to_string()))
+            .map(|t| &t.view)
     }
 
-    /// Clear all cached textures (e.g., on document close).
+    #[inline]
+    pub fn get_sig(&self, doc_id: &str, layer_id: &str) -> Option<u64> {
+        self.textures
+            .get(&(doc_id.to_string(), layer_id.to_string()))
+            .map(|t| t.sig)
+    }
+
+    #[inline]
+    pub fn set_sig(&mut self, doc_id: &str, layer_id: &str, sig: u64) {
+        if let Some(entry) = self
+            .textures
+            .get_mut(&(doc_id.to_string(), layer_id.to_string()))
+        {
+            entry.sig = sig;
+        }
+    }
+
+    /// Evicts a single layer's cached texture (e.g. when cleared/erased empty or deleted).
+    pub fn evict_layer(&mut self, doc_id: &str, layer_id: &str) {
+        self.textures
+            .remove(&(doc_id.to_string(), layer_id.to_string()));
+    }
+
+    /// Evicts all cached textures belonging to `doc_id` (fixes cross-document bleed/leaks).
+    pub fn evict_document(&mut self, doc_id: &str) {
+        self.textures.retain(|(d, _), _| d != doc_id);
+    }
+
+    /// Retains only layers in `keep_layer_ids` for `doc_id` (prunes deleted layers).
+    pub fn retain_doc_layers(&mut self, doc_id: &str, mut keep: impl FnMut(&str) -> bool) {
+        self.textures.retain(|(d, l), _| d != doc_id || keep(l));
+    }
+
+    /// Clears all cached textures (e.g. on closing all documents / Home screen).
     pub fn clear(&mut self) {
         self.textures.clear();
+        self.viewport_w = 0;
+        self.viewport_h = 0;
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.textures.is_empty()
     }
 }
 
-/// Uniform data for the vector mesh fill shader.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct VectorMeshUniforms {
-    /// Fill color [r, g, b, a] (0–1 range).
-    pub color: [f32; 4],
+/// Thin [`VectorRenderSink`] adapter over `vello_gpu::Scene`.
+struct VelloGpuSink<'a> {
+    scene: &'a mut Scene,
 }
 
-/// GPU resources for the vector mesh offscreen render pass.
-pub struct VectorMeshPipeline {
-    pub pipeline: wgpu::RenderPipeline,
-    pub bind_group_layout: wgpu::BindGroupLayout,
-    pub uniform_buffer: wgpu::Buffer,
-    pub vertex_buffer: wgpu::Buffer,
-    pub index_buffer: wgpu::Buffer,
-    pub vertex_capacity: usize,
-    pub index_capacity: usize,
+impl VectorRenderSink for VelloGpuSink<'_> {
+    fn fill_path(&mut self, path: &BezPath, fill_rule: VectorFillRule, rgba: [f32; 4]) {
+        self.scene.set_transform(Affine::IDENTITY);
+        self.scene.set_fill_rule(to_kurbo_fill(fill_rule));
+        self.scene.set_paint(AlphaColor::<Srgb>::new(rgba));
+        self.scene.fill_path(path);
+    }
+
+    fn stroke_path(&mut self, path: &BezPath, style: &VectorStrokeParams, rgba: [f32; 4]) {
+        self.scene.set_transform(Affine::IDENTITY);
+        self.scene.set_stroke(to_kurbo_stroke(style));
+        self.scene.set_paint(AlphaColor::<Srgb>::new(rgba));
+        self.scene.stroke_path(path);
+    }
 }
 
-impl VectorMeshPipeline {
-    pub fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-vector-mesh-shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                crate::compositor::shaders::vector_mesh::build_vector_mesh_shader_wgsl().into(),
-            ),
-        });
+struct RendererSlot {
+    renderer: Renderer,
+    resources: Resources,
+    config_w: u16,
+    config_h: u16,
+}
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ink-vector-mesh-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
+/// Lazy-initialized `vello_gpu` vector pass supporting multiple dirty layers inside a single
+/// `wgpu::CommandEncoder` without overwriting shared GPU staging/strip buffers.
+pub struct VelloVectorPass {
+    slots: Vec<RendererSlot>,
+    next_slot: usize,
+    empty_bindings: TextureBindings,
+}
 
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-vector-mesh-uniform"),
-            size: std::mem::size_of::<VectorMeshUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+impl Default for VelloVectorPass {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-        let initial_vertex_cap = 1024 * std::mem::size_of::<[f32; 2]>();
-        let initial_index_cap = 1024 * std::mem::size_of::<u32>();
-
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-vector-mesh-vertices"),
-            size: initial_vertex_cap as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-vector-mesh-indices"),
-            size: initial_index_cap as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-vector-mesh-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-vector-mesh-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<[f32; 2]>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x2,
-                        offset: 0,
-                        shader_location: 0,
-                    }],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
+impl VelloVectorPass {
+    pub fn new() -> Self {
         Self {
-            pipeline,
-            bind_group_layout,
-            uniform_buffer,
-            vertex_buffer,
-            index_buffer,
-            vertex_capacity: initial_vertex_cap,
-            index_capacity: initial_index_cap,
+            slots: Vec::new(),
+            next_slot: 0,
+            empty_bindings: TextureBindings::new(),
         }
     }
 
-    /// Upload mesh data and render to the given texture view.
-    pub fn render_to_texture(
+    /// Resets the per-encoder slot cursor. Call once before rendering vector layers for a new
+    /// `wgpu::CommandEncoder` (viewport frame, export chunk, or thumbnail).
+    #[inline]
+    pub fn begin_encoder(&mut self) {
+        self.next_slot = 0;
+    }
+
+    #[inline(never)]
+    fn acquire_slot_index(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u16,
+        h: u16,
+    ) -> usize {
+        let idx = self.next_slot;
+        self.next_slot += 1;
+        if idx >= self.slots.len() {
+            let config = RenderTargetConfig {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                width: w.max(1),
+                height: h.max(1),
+            };
+            // Vector layers contain pure paths (no glyphs/images), so disable eager glyph atlas allocation.
+            let settings = RenderSettings::default().with_memory_settings(MemorySettings {
+                glyph_atlas_config: AtlasConfig {
+                    initial_atlas_count: 0,
+                    ..AtlasConfig::default()
+                },
+                layers_config: LayersConfig::default(),
+            });
+            let (renderer, resources) = Renderer::new_with(device, queue, &config, settings);
+            self.slots.push(RendererSlot {
+                renderer,
+                resources,
+                config_w: config.width,
+                config_h: config.height,
+            });
+        } else {
+            let slot = &mut self.slots[idx];
+            if slot.config_w < w || slot.config_h < h {
+                slot.config_w = slot.config_w.max(w);
+                slot.config_h = slot.config_h.max(h);
+            }
+        }
+        idx
+    }
+
+    /// Renders a single vector layer into `target_view` (premultiplied `Rgba8Unorm`) on `encoder`.
+    /// Clears to transparent before drawing. Uses `f64` camera math & AABB culling via
+    /// [`emit_vector_layer`] so `vello_gpu` always receives viewport-range coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_layer(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
-        vertices: &[[f32; 2]],
-        indices: &[u32],
-        color: &[f32; 4],
+        state: &VectorLayerState,
+        in_flight: Option<&InFlightVectorStroke>,
+        camera: &CameraState,
+        doc_w: f64,
+        doc_h: f64,
+        dpr: f64,
         vp_w: u32,
         vp_h: u32,
     ) {
-        if vertices.is_empty() || indices.is_empty() {
-            // Just clear the texture to transparent
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ink-vector-mesh-clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            drop(pass);
-            return;
-        }
+        let w = vp_w.clamp(1, u16::MAX as u32) as u16;
+        let h = vp_h.clamp(1, u16::MAX as u32) as u16;
 
-        // Resize buffers if needed
-        let vertex_bytes = vertices.len() * std::mem::size_of::<[f32; 2]>();
-        let index_bytes = indices.len() * std::mem::size_of::<u32>();
-        if vertex_bytes > self.vertex_capacity {
-            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-vector-mesh-vertices"),
-                size: (vertex_bytes * 2) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.vertex_capacity = vertex_bytes * 2;
-        }
-        if index_bytes > self.index_capacity {
-            self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-vector-mesh-indices"),
-                size: (index_bytes * 2) as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.index_capacity = index_bytes * 2;
-        }
+        let mut scene = Scene::new(w, h);
+        let cam_affine = doc_to_phys_affine(camera, doc_w, doc_h, dpr);
+        let mut sink = VelloGpuSink { scene: &mut scene };
+        emit_vector_layer(state, in_flight, cam_affine, w as f64, h as f64, &mut sink);
 
-        // Upload data
-        let vertex_bytes_slice: &[u8] = bytemuck::cast_slice(vertices);
-        queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes_slice);
-        let index_bytes_slice: &[u8] = bytemuck::cast_slice(indices);
-        queue.write_buffer(&self.index_buffer, 0, index_bytes_slice);
-
-        // Upload uniform
-        let uniforms = VectorMeshUniforms { color: *color };
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-
-        // Create bind group
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ink-vector-mesh-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: self.uniform_buffer.as_entire_binding(),
-            }],
+        let slot_idx = self.acquire_slot_index(device, queue, w, h);
+        let mut options = RenderOptions::default();
+        options.target_init = TargetInit::Clear(ClearSettings::Viewport {
+            color: AlphaColor::TRANSPARENT,
         });
+        options.offset = (0, 0);
 
-        // Render pass
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ink-vector-mesh-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        pass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        let target = RenderTarget {
+            view: target_view,
+            depth_view: None,
+        };
+        let slot = &mut self.slots[slot_idx];
+        if let Err(err) = slot.renderer.render(
+            &scene,
+            &mut slot.resources,
+            encoder,
+            target,
+            &self.empty_bindings,
+            options,
+        ) {
+            #[cfg(target_arch = "wasm32")]
+            web_sys::console::warn_1(&format!("[vello_gpu] vector render error: {err:?}").into());
+            #[cfg(not(target_arch = "wasm32"))]
+            eprintln!("[vello_gpu] vector render error: {err:?}");
+        }
     }
+}
+
+/// Computes a deterministic signature for a vector layer's rendered texture so unchanged
+/// layers skip re-rendering on subsequent frames.
+pub fn compute_vector_layer_render_sig(
+    vp_w: u32,
+    vp_h: u32,
+    camera: &CameraState,
+    dpr: f64,
+    layer_version: u64,
+    in_flight: Option<&InFlightVectorStroke>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // Simple FNV-1a hasher (matches renderer.rs).
+    struct Fnv(u64);
+    impl Hasher for Fnv {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+    }
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    vp_w.hash(&mut h);
+    vp_h.hash(&mut h);
+    camera.pan_x.to_bits().hash(&mut h);
+    camera.pan_y.to_bits().hash(&mut h);
+    camera.zoom.to_bits().hash(&mut h);
+    camera.rotation.to_bits().hash(&mut h);
+    camera.flip_x.hash(&mut h);
+    camera.flip_y.hash(&mut h);
+    dpr.to_bits().hash(&mut h);
+    layer_version.hash(&mut h);
+    if let Some(active) = in_flight {
+        1u8.hash(&mut h);
+        active.temp_id.hash(&mut h);
+        active.knots.len().hash(&mut h);
+        if let Some(last) = active.knots.last() {
+            last.x.to_bits().hash(&mut h);
+            last.y.to_bits().hash(&mut h);
+            last.width.to_bits().hash(&mut h);
+        }
+    } else {
+        0u8.hash(&mut h);
+    }
+    h.finish()
 }

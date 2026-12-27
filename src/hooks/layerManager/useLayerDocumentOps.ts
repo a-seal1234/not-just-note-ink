@@ -320,6 +320,12 @@ export function useLayerDocumentOps(
               prev.map((l) => (l.id === bgId ? { ...l, thumbnailUrl: bgMeta.thumbnailUrl! } : l))
             );
           }
+          // Bug #14: the engine creates the top working layer as RASTER; sync
+          // the notebook's VECTOR type into Rust so `.ink` serialization
+          // preserves it (otherwise a save/reload reverts the layer to raster).
+          if (workingLayerType === 'vector') {
+            void syncNativeLayers(docId, initialLayers).catch(() => {});
+          }
         })
         .catch(() => {
           // Ignore transient native bridge creation failures; JS layer state remains valid
