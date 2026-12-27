@@ -3,8 +3,9 @@
 
 use super::stroke::{
     Bounds, BrushOverrides, TempId, VecNum, VectorCapStyle, VectorCurveType, VectorJoinStyle,
-    VectorKnot, VectorTool,
+    VectorKnot, VectorStroke, VectorTool,
 };
+use crate::stroke::{CspTaperSettings, StabilizerMode};
 use serde::{Deserialize, Serialize};
 
 /// Single raw pointer sample sent from JS/Android to Rust.
@@ -58,6 +59,39 @@ pub struct ActiveVectorToolStyle {
     pub seed: Option<u64>,
     #[serde(default)]
     pub stabilization: f32,
+    // --- NativeStrokePipeline configuration (all optional for backward compat) ---
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_pressure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_curve_gamma: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_smoothing: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_input_min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_input_max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_global_pressure_curve: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoothing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharp_corners: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_correction: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilizer_mode: Option<StabilizerMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_string_radius: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_flick_taper: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub natural_pressure_tips: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taper: Option<CspTaperSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify_tolerance: Option<f64>,
 }
 
 const fn default_one() -> f32 {
@@ -122,4 +156,8 @@ pub struct VectorStrokeEndResult {
     pub rev: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub erased_vec_nums: Vec<VecNum>,
+    /// Finalized geometry (Rust single source of truth): attached on pen-up when a
+    /// stroke was actually committed/pending. `None` while dragging or for taps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<VectorStroke>,
 }

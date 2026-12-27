@@ -124,6 +124,8 @@ describe('vectorInputBatcher', () => {
     expect(mocks.push).not.toHaveBeenCalled();
 
     rafQueue.shift()?.();
+    // The chained pushPoints runs in a microtask after the rAF flush.
+    await Promise.resolve();
     expect(mocks.push).toHaveBeenCalledTimes(1);
     expect(mocks.push.mock.calls[0][0].samples).toHaveLength(3);
 
@@ -153,11 +155,51 @@ describe('vectorInputBatcher', () => {
     await batcher.begin('doc-1', 'vec-1', 'tmp-3', style, fakePointerEvent(), rect);
     batcher.pushEvent(fakePointerEvent({ clientX: 290, clientY: 114 }), rect);
     batcher.cancel();
+    // The chained cancel runs in a microtask after any in-flight pushes.
+    await Promise.resolve();
     expect(mocks.push).not.toHaveBeenCalled();
     expect(mocks.cancel).toHaveBeenCalledWith({
       docId: 'doc-1',
       layerId: 'vec-1',
       tempId: 'tmp-3',
     });
+  });
+
+  it('orders begin → pushPoints → end even when begin resolves late (FIFO)', async () => {
+    let resolveBegin!: () => void;
+    const beginGate = new Promise<void>((res) => {
+      resolveBegin = res;
+    });
+    mocks.begin.mockImplementationOnce(() => beginGate);
+
+    const batcher = new VectorInputBatcher();
+    const beginPromise = batcher.begin('doc-1', 'vec-1', 'tmp-4', style, fakePointerEvent(), rect);
+    batcher.pushEvent(fakePointerEvent({ clientX: 250, clientY: 74 }), rect);
+    rafQueue.shift()?.();
+    const endPromise = batcher.end(false);
+
+    resolveBegin();
+    await beginPromise;
+    await endPromise;
+
+    expect(mocks.begin).toHaveBeenCalledTimes(1);
+    expect(mocks.push).toHaveBeenCalledTimes(1);
+    expect(mocks.end).toHaveBeenCalledTimes(1);
+    // Rust must see begin → pushPoints → end in strict call order.
+    const order = [
+      mocks.begin.mock.invocationCallOrder[0],
+      mocks.push.mock.invocationCallOrder[0],
+      mocks.end.mock.invocationCallOrder[0],
+    ];
+    expect(order[0]).toBeLessThan(order[1]);
+    expect(order[1]).toBeLessThan(order[2]);
+  });
+
+  it('gaps mouse pointer at fixed 0.8 pressure', () => {
+    const sample = pointerEventToRawSample(
+      fakePointerEvent({ pointerType: 'mouse', pressure: 0 }),
+      rect
+    );
+    expect(sample.pressure).toBe(0.8);
   });
 });

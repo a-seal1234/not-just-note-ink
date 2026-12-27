@@ -3390,6 +3390,23 @@ export interface ActiveVectorToolStyle {
   brushOverrides?: import('../types/editor').BrushOverrides;
   seed?: number;
   stabilization?: number;
+  // --- NativeStrokePipeline configuration (mirrors Rust ActiveVectorToolStyle) ---
+  usePressure?: boolean;
+  minSizeFactor?: number;
+  pressureCurveGamma?: number;
+  pressureSmoothing?: number;
+  pressureInputMin?: number;
+  pressureInputMax?: number;
+  ignoreGlobalPressureCurve?: boolean;
+  smoothing?: boolean;
+  sharpCorners?: boolean;
+  postCorrection?: number;
+  stabilizerMode?: 'weighted-ema' | 'pull-string';
+  pullStringRadius?: number;
+  enableFlickTaper?: boolean;
+  naturalPressureTips?: boolean;
+  taper?: import('../types/editor').CspTaperSettings;
+  simplifyTolerance?: number;
 }
 
 export interface VectorStrokeSummaryItem {
@@ -3423,6 +3440,8 @@ export interface VectorStrokeEndResult {
   bounds: import('../types/editor').VectorBounds;
   rev: number;
   erasedVecNums?: number[];
+  /** Finalized geometry from Rust (single source of truth) — attached on pen-up. */
+  stroke?: import('../types/editor').VectorStroke;
 }
 
 export function vectorStrokeBegin(params: {

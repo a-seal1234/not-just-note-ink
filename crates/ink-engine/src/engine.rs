@@ -1576,6 +1576,11 @@ pub struct EngineCore {
     vector_meshes: std::collections::HashMap<(String, String), crate::vector_mesh::VectorMeshData>,
     /// Phase 2 Hard Cutover: Active raw-pointer vector stroke between Begin and End/Cancel.
     in_flight_vector_stroke: Option<crate::vector::InFlightVectorStroke>,
+    /// Vector freehand input runs on the SAME `NativeStrokePipeline` as raster strokes:
+    /// stabilization, pressure calibration, corner snapping, catch-up & post-correction
+    /// are shared. Kept OUT of `InFlightVectorStroke` (which is `.clone()`d per mesh
+    /// rebuild) — it lives here on `EngineCore` only.
+    vector_stroke_pipeline: NativeStrokePipeline,
     /// Ephemeral brush tip/paper CPU cache snapshot extracted from `TipTextureCache` ONLY while
     /// a lost DX12 device is being dropped and rebuilt (`None` during normal operation — zero
     /// duplicate RAM vs `TipTextureCache`'s single bounded LRU CPU store!).
@@ -1783,6 +1788,7 @@ impl EngineCore {
             deferred_readback_cmds: VecDeque::new(),
             vector_meshes: std::collections::HashMap::new(),
             in_flight_vector_stroke: None,
+            vector_stroke_pipeline: NativeStrokePipeline::new(),
             pending_recovery_brush_cache: None,
             viewport: ViewportRect::default(),
             visible: false,
@@ -1890,6 +1896,80 @@ impl EngineCore {
     fn trigger_memory_pager(&self) {
         if let Some(ref tx) = self.memory_pager_tx {
             let _ = tx.try_send(());
+        }
+    }
+
+    /// Builds a `StrokePipelineConfig` for vector freehand input from the per-stroke
+    /// `ActiveVectorToolStyle`, falling back to the engine's full brush config.
+    fn build_vector_pipeline_config(
+        &self,
+        style: &crate::vector::ActiveVectorToolStyle,
+    ) -> (StrokePipelineConfig, StabilizerMode, f32) {
+        let brush = &self.full_brush;
+        let cfg = StrokePipelineConfig {
+            base_size: style.base_width.max(0.1),
+            min_size_factor: style.min_size_factor.unwrap_or(brush.min_size_factor),
+            use_pressure: style.use_pressure.unwrap_or(brush.use_pressure),
+            pressure_curve_gamma: style.pressure_curve_gamma.unwrap_or(brush.pressure_curve_gamma),
+            brush_pressure_lut: self.brush_pressure_lut.clone(),
+            pressure_smoothing: style.pressure_smoothing.unwrap_or(brush.pressure_smoothing),
+            pressure_input_min: style.pressure_input_min.unwrap_or(brush.pressure_input_min),
+            pressure_input_max: style.pressure_input_max.unwrap_or(brush.pressure_input_max),
+            ignore_global_pressure_curve: style
+                .ignore_global_pressure_curve
+                .unwrap_or(brush.ignore_global_pressure_curve),
+            global_pressure_curve: self.global_pressure_curve.clone(),
+            global_pressure_lut: self.global_pressure_lut.clone(),
+            stabilization: style.stabilization.clamp(0.0, 50.0),
+            sharp_corners: style.sharp_corners.unwrap_or(brush.sharp_corners),
+            post_correction: style.post_correction.unwrap_or(brush.post_correction),
+            smoothing: style.smoothing.unwrap_or(brush.smoothing),
+            enable_flick_taper: style.enable_flick_taper.unwrap_or(brush.enable_flick_taper),
+            natural_pressure_tips: style
+                .natural_pressure_tips
+                .unwrap_or_else(|| brush.natural_pressure_tips()),
+            zoom: (self.camera.zoom as f64).max(0.05),
+            straight_ruler: self.straight_ruler.clone(),
+            perspective_ruler: self.perspective_ruler.clone(),
+        };
+        let stab_mode = style.stabilizer_mode.unwrap_or(brush.stabilizer_mode);
+        let pull_r = style.pull_string_radius.unwrap_or(brush.pull_string_radius);
+        (cfg, stab_mode, pull_r)
+    }
+
+    /// Incrementally syncs `in_flight.knots` from the pipeline's committed points.
+    /// The pipeline is the single source of truth for live vector geometry (vello_gpu
+    /// renders these knots at the layer's correct z-order). Taking the pipeline as an
+    /// explicit reference keeps disjoint-field borrows legal at the call site.
+    fn sync_in_flight_vector_knots_from_pipeline(
+        pipeline: &NativeStrokePipeline,
+        in_flight: &mut crate::vector::InFlightVectorStroke,
+    ) {
+        let pts = pipeline.committed_points();
+        if pts.is_empty() {
+            return;
+        }
+        if in_flight.knots.len() == pts.len() {
+            // Same length: update the last knot in place (press-and-swell / stationary pressure).
+            let last = crate::vector::stroke_point_to_vector_knot(pts.last().unwrap());
+            if let Some(existing) = in_flight.knots.last_mut() {
+                *existing = last;
+            }
+        } else if in_flight.knots.len() < pts.len() {
+            let start = in_flight.knots.len();
+            if start > 0 {
+                let prev = crate::vector::stroke_point_to_vector_knot(&pts[start - 1]);
+                in_flight.knots[start - 1] = prev;
+            }
+            in_flight
+                .knots
+                .extend(pts[start..].iter().map(crate::vector::stroke_point_to_vector_knot));
+        } else {
+            // Rare shrink (e.g. post-correction rewrote the list): full rebuild.
+            in_flight.knots = pts
+                .iter()
+                .map(crate::vector::stroke_point_to_vector_knot)
+                .collect();
         }
     }
 
@@ -5196,6 +5276,7 @@ impl EngineCore {
                             erased_vec_nums: Vec::new(),
                         };
                         if style.tool == crate::vector::VectorTool::Eraser {
+                            self.vector_stroke_pipeline.reset();
                             let tol = (style.base_width.max(4.0) as f64) * 0.5;
                             let mut docs = self.documents.write();
                             if let Some(doc) = docs.get_document_mut(&doc_id) {
@@ -5213,8 +5294,36 @@ impl EngineCore {
                                 }
                             }
                         } else {
-                            let knot = crate::vector::sample_to_knot(dx, dy, &sample, &style, None);
-                            in_flight.knots.push(knot);
+                            let (doc_tx, doc_ty, doc_tw) =
+                                transform_screen_tilt_twist_to_doc(
+                                    sample.tilt_x.unwrap_or(0.0),
+                                    sample.tilt_y.unwrap_or(0.0),
+                                    sample.twist.unwrap_or(0.0),
+                                    self.camera.rotation,
+                                    self.camera.flip_x,
+                                    self.camera.flip_y,
+                                    sample.twist.unwrap_or(0.0).abs() > 1e-4,
+                                );
+                            let (pipe_cfg, stab_mode, pull_r) =
+                                self.build_vector_pipeline_config(&style);
+                            self.vector_stroke_pipeline
+                                .set_stabilizer_mode(stab_mode, pull_r);
+                            self.vector_stroke_pipeline.begin(
+                                dx,
+                                dy,
+                                sample.pressure,
+                                doc_tx,
+                                doc_ty,
+                                doc_tw,
+                                sample.timestamp_ms,
+                                false,
+                                None,
+                                pipe_cfg,
+                            );
+                            Self::sync_in_flight_vector_knots_from_pipeline(
+                                &self.vector_stroke_pipeline,
+                                &mut in_flight,
+                            );
                         }
                         self.in_flight_vector_stroke = Some(in_flight);
                         self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
@@ -5278,15 +5387,31 @@ impl EngineCore {
                                             sample.screen_x,
                                             sample.screen_y,
                                         );
-                                        let knot = crate::vector::sample_to_knot(
+                                        let (doc_tx, doc_ty, doc_tw) =
+                                            transform_screen_tilt_twist_to_doc(
+                                                sample.tilt_x.unwrap_or(0.0),
+                                                sample.tilt_y.unwrap_or(0.0),
+                                                sample.twist.unwrap_or(0.0),
+                                                cam.rotation,
+                                                cam.flip_x,
+                                                cam.flip_y,
+                                                sample.twist.unwrap_or(0.0).abs() > 1e-4,
+                                            );
+                                        self.vector_stroke_pipeline.push_move(
                                             dx,
                                             dy,
-                                            &sample,
-                                            &in_flight.style,
-                                            in_flight.knots.last(),
+                                            sample.pressure,
+                                            doc_tx,
+                                            doc_ty,
+                                            doc_tw,
+                                            sample.timestamp_ms,
+                                            false,
                                         );
-                                        in_flight.knots.push(knot);
                                     }
+                                    Self::sync_in_flight_vector_knots_from_pipeline(
+                                        &self.vector_stroke_pipeline,
+                                        in_flight,
+                                    );
                                 }
                             }
                             self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
@@ -5309,6 +5434,7 @@ impl EngineCore {
                             None
                         } else if let Some(in_flight) = self.in_flight_vector_stroke.take() {
                             if in_flight.style.tool == crate::vector::VectorTool::Eraser {
+                                self.vector_stroke_pipeline.reset();
                                 Some(crate::vector::VectorStrokeEndResult {
                                     temp_id: in_flight.temp_id,
                                     vec_num: None,
@@ -5316,39 +5442,87 @@ impl EngineCore {
                                     bounds: crate::vector::Bounds::default(),
                                     rev: 0,
                                     erased_vec_nums: in_flight.erased_vec_nums,
+                                    stroke: None,
                                 })
-                            } else if in_flight.knots.is_empty() {
-                                None
                             } else {
-                                let stroke = crate::vector::finalize_in_flight_stroke(&in_flight);
-                                let bounds = stroke.bounds;
-                                let mut docs = self.documents.write();
-                                let vec_num = if let Some(doc) = docs.get_document_mut(&doc_id) {
-                                    if let Some(layer) = doc.layer_mut(&layer_id) {
-                                        let state = layer
-                                            .meta
-                                            .vector_strokes
-                                            .get_or_insert_with(crate::vector::VectorLayerState::new);
-                                        if defer_to_host {
-                                            state.add_pending(temp_id.clone(), stroke);
-                                            None
+                                let lift_ts = self.vector_stroke_pipeline.stabilizer().last_timestamp_ms();
+                                let step = self.vector_stroke_pipeline.end(lift_ts);
+                                let mut finalized_pts = step
+                                    .finalized_points
+                                    .unwrap_or_else(|| self.vector_stroke_pipeline.committed_points().to_vec());
+                                if finalized_pts.is_empty() {
+                                    // Tap with no pipeline output: fall back to the live knots.
+                                    finalized_pts = in_flight
+                                        .knots
+                                        .iter()
+                                        .map(|k| StrokePoint {
+                                            x: k.x,
+                                            y: k.y,
+                                            pressure: k.pressure,
+                                            width: k.width,
+                                            tilt_x: k.tilt_x.unwrap_or(0.0),
+                                            tilt_y: k.tilt_y.unwrap_or(0.0),
+                                            twist: k.twist.unwrap_or(0.0),
+                                            velocity: 0.0,
+                                            timestamp_ms: k.timestamp,
+                                            is_corner: k.handle_type
+                                                == Some(crate::vector::BezierHandleType::Corner),
+                                        })
+                                        .collect();
+                                }
+                                if finalized_pts.is_empty() {
+                                    None
+                                } else {
+                                    let taper = in_flight
+                                        .style
+                                        .taper
+                                        .as_ref()
+                                        .or(self.full_brush.taper.as_ref());
+                                    let tol = in_flight.style.simplify_tolerance.unwrap_or(0.5);
+                                    let mut stroke = crate::vector::finalize_vector_stroke_from_points(
+                                        &in_flight,
+                                        &finalized_pts,
+                                        taper,
+                                        tol,
+                                    );
+                                    self.last_stroke_end_point = finalized_pts.last().copied();
+                                    let bounds = stroke.bounds;
+                                    let mut docs = self.documents.write();
+                                    let vec_num = if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                        if let Some(layer) = doc.layer_mut(&layer_id) {
+                                            let state = layer
+                                                .meta
+                                                .vector_strokes
+                                                .get_or_insert_with(crate::vector::VectorLayerState::new);
+                                            let assigned = if defer_to_host {
+                                                state.add_pending(temp_id.clone(), stroke.clone());
+                                                None
+                                            } else {
+                                                Some(state.insert_stroke(stroke.clone()))
+                                            };
+                                            if assigned.is_some() {
+                                                layer.grid.bump_version();
+                                            }
+                                            assigned
                                         } else {
-                                            Some(state.insert_stroke(stroke))
+                                            None
                                         }
                                     } else {
                                         None
+                                    };
+                                    if let Some(vnum) = vec_num {
+                                        stroke.vec_num = vnum;
                                     }
-                                } else {
-                                    None
-                                };
-                                Some(crate::vector::VectorStrokeEndResult {
-                                    temp_id,
-                                    vec_num,
-                                    pending: defer_to_host,
-                                    bounds,
-                                    rev: 0,
-                                    erased_vec_nums: Vec::new(),
-                                })
+                                    Some(crate::vector::VectorStrokeEndResult {
+                                        temp_id,
+                                        vec_num,
+                                        pending: defer_to_host,
+                                        bounds,
+                                        rev: 0,
+                                        erased_vec_nums: Vec::new(),
+                                        stroke: Some(stroke),
+                                    })
+                                }
                             }
                         } else {
                             None
@@ -5369,6 +5543,7 @@ impl EngineCore {
                         .as_ref()
                         .is_some_and(|s| s.doc_id == doc_id && s.layer_id == layer_id && s.temp_id == temp_id);
                     if matches {
+                        self.vector_stroke_pipeline.reset();
                         self.in_flight_vector_stroke = None;
                         self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
                     }

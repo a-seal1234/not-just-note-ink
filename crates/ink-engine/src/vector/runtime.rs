@@ -4,8 +4,10 @@
 use super::input::{ActiveVectorToolStyle, InFlightVectorStroke, RawPointerSample};
 use super::layer::VectorLayerState;
 use super::stroke::{
-    identity_transform, Bounds, VecNum, VectorCapStyle, VectorKnot, VectorStroke, VectorTool,
+    identity_transform, BezierHandleType, Bounds, VecNum, VectorCapStyle, VectorKnot, VectorStroke,
+    VectorTool,
 };
+use crate::stroke::{evaluate_csp_taper_factors, CspTaperSettings, StrokePoint};
 use crate::types::CameraState;
 use crate::vector_mesh::VectorMeshData;
 
@@ -142,6 +144,206 @@ pub fn finalize_in_flight_stroke(in_flight: &InFlightVectorStroke) -> VectorStro
         brush_overrides: in_flight.style.brush_overrides.clone(),
         seed: in_flight.style.seed,
         knots: in_flight.knots.clone(),
+        transform,
+        bounds,
+        rev: 0,
+    }
+}
+
+/// Converts a stabilized `StrokePoint` from the native pipeline into a `VectorKnot`.
+/// Corner flags and stylus telemetry survive; near-zero tilt/twist is omitted to save space.
+pub fn stroke_point_to_vector_knot(pt: &StrokePoint) -> VectorKnot {
+    VectorKnot {
+        x: pt.x,
+        y: pt.y,
+        pressure: pt.pressure,
+        width: pt.width,
+        timestamp: pt.timestamp_ms,
+        angle: None,
+        handle_in: None,
+        handle_out: None,
+        handle_type: if pt.is_corner {
+            Some(BezierHandleType::Corner)
+        } else {
+            None
+        },
+        tilt_x: if pt.tilt_x.abs() > 1e-4 {
+            Some(pt.tilt_x)
+        } else {
+            None
+        },
+        tilt_y: if pt.tilt_y.abs() > 1e-4 {
+            Some(pt.tilt_y)
+        } else {
+            None
+        },
+        twist: if pt.twist.abs() > 1e-4 {
+            Some(pt.twist)
+        } else {
+            None
+        },
+    }
+}
+
+/// Applies CSP Starting/Ending taper (`CspTaperSettings`) to knot widths by cumulative arc length.
+/// Runs BEFORE RDP simplification so the width metric keeps the taper's curvature at the tips.
+pub fn apply_csp_taper_to_vector_knots(
+    knots: &mut [VectorKnot],
+    taper: &CspTaperSettings,
+    exit_velocity: f64,
+) {
+    if !taper.is_active() || !taper.affect_size || knots.len() < 2 {
+        return;
+    }
+    let mut cum = Vec::with_capacity(knots.len());
+    let mut s = 0.0f64;
+    cum.push(0.0f64);
+    for i in 1..knots.len() {
+        s += (knots[i].x - knots[i - 1].x).hypot(knots[i].y - knots[i - 1].y);
+        cum.push(s);
+    }
+    let total_len = cum[knots.len() - 1];
+    if total_len <= 1e-9 {
+        return;
+    }
+    for (i, k) in knots.iter_mut().enumerate() {
+        let factors = evaluate_csp_taper_factors(taper, cum[i], Some(total_len), exit_velocity);
+        k.width = (k.width * factors.size).max(0.0);
+    }
+}
+
+/// Width-aware Ramer douglas-Peucker simplification (parity with `simplifyPathPoints` in
+/// `vectorEngine.ts`): preserves corner anchors (`handle_type == Corner`) and sharp width
+/// changes so tapered tips and stabilizer corners never get removed.
+pub fn simplify_vector_knots(knots: &[VectorKnot], tolerance: f64) -> Vec<VectorKnot> {
+    if knots.len() <= 2 || tolerance <= 0.0 {
+        return knots.to_vec();
+    }
+    let sq_tolerance = tolerance * tolerance;
+
+    // Corner anchors split the stroke into fixed sub-ranges: RDP never crosses them.
+    let mut boundaries: Vec<usize> = vec![0];
+    for (i, k) in knots.iter().enumerate() {
+        if i > 0 && i < knots.len() - 1 && k.handle_type == Some(BezierHandleType::Corner) {
+            boundaries.push(i);
+        }
+    }
+    let end = knots.len() - 1;
+    if *boundaries.last().unwrap() != end {
+        boundaries.push(end);
+    }
+
+    let mut result: Vec<VectorKnot> = Vec::with_capacity(knots.len());
+    for pair in boundaries.windows(2) {
+        let section = rdp_section(knots, pair[0], pair[1], sq_tolerance);
+        if result.is_empty() {
+            result.extend(section);
+        } else {
+            // Drop the duplicated junction anchor between sub-ranges.
+            result.extend(section.into_iter().skip(1));
+        }
+    }
+    if result.len() < 2 {
+        return knots.to_vec();
+    }
+    result
+}
+
+/// Iterative RDP over `[start, end]` with a width-aware distance metric.
+fn rdp_section(
+    knots: &[VectorKnot],
+    start: usize,
+    end: usize,
+    sq_tolerance: f64,
+) -> Vec<VectorKnot> {
+    let mut keep = vec![false; knots.len()];
+    keep[start] = true;
+    keep[end] = true;
+    let mut stack: Vec<(usize, usize)> = vec![(start, end)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let p1 = knots[a];
+        let p2 = knots[b];
+        let dx = p2.x - p1.x;
+        let dy = p2.y - p1.y;
+        let len_sq = dx * dx + dy * dy;
+        let mut max_sq_dist = 0.0f64;
+        let mut index = a;
+        for i in (a + 1)..b {
+            let p = knots[i];
+            let sq_dist = if len_sq < 1e-9 {
+                let d_x = p.x - p1.x;
+                let d_y = p.y - p1.y;
+                let d_w = ((p.width - p1.width) as f64) * 0.5;
+                d_x * d_x + d_y * d_y + d_w * d_w
+            } else {
+                let t = (((p.x - p1.x) * dx + (p.y - p1.y) * dy) / len_sq).clamp(0.0, 1.0);
+                let proj_x = p1.x + t * dx;
+                let proj_y = p1.y + t * dy;
+                let proj_w = p1.width + (t as f32) * (p2.width - p1.width);
+                let d_x = p.x - proj_x;
+                let d_y = p.y - proj_y;
+                let d_w = ((p.width - proj_w) as f64) * 0.5;
+                d_x * d_x + d_y * d_y + d_w * d_w
+            };
+            if sq_dist > max_sq_dist {
+                max_sq_dist = sq_dist;
+                index = i;
+            }
+        }
+        if max_sq_dist > sq_tolerance {
+            keep[index] = true;
+            stack.push((a, index));
+            stack.push((index, b));
+        }
+    }
+    (start..=end).filter(|&i| keep[i]).map(|i| knots[i]).collect()
+}
+
+/// Builds the finalized `VectorStroke` from pipeline output for all/P2R: converts stabilized
+/// points to knots, applies CSP taper, runs width-aware RDP, and computes world bounds.
+pub fn finalize_vector_stroke_from_points(
+    in_flight: &InFlightVectorStroke,
+    finalized_points: &[StrokePoint],
+    taper: Option<&CspTaperSettings>,
+    simplify_tolerance: f64,
+) -> VectorStroke {
+    let mut knots: Vec<VectorKnot> = finalized_points
+        .iter()
+        .map(stroke_point_to_vector_knot)
+        .collect();
+    if let Some(t) = taper {
+        let exit_vel = finalized_points.last().map(|p| p.velocity).unwrap_or(0.0);
+        apply_csp_taper_to_vector_knots(&mut knots, t, exit_vel);
+    }
+    if simplify_tolerance > 0.0 && knots.len() > 2 {
+        knots = simplify_vector_knots(&knots, simplify_tolerance);
+    }
+    let transform = identity_transform();
+    let bounds = compute_world_bounds(&knots, &transform, in_flight.style.base_width);
+    VectorStroke {
+        vec_num: 0,
+        layer_id: in_flight.layer_id.clone(),
+        parent_id: None,
+        name: None,
+        visible: true,
+        locked: false,
+        tool: in_flight.style.tool,
+        curve_type: in_flight.style.curve_type,
+        closed: false,
+        color: in_flight.style.color.clone(),
+        fill_color: in_flight.style.fill_color.clone(),
+        base_width: in_flight.style.base_width,
+        opacity: in_flight.style.opacity,
+        cap_style: in_flight.style.cap_style,
+        join_style: in_flight.style.join_style,
+        miter_limit: in_flight.style.miter_limit,
+        brush_id: in_flight.style.brush_id.clone(),
+        brush_overrides: in_flight.style.brush_overrides.clone(),
+        seed: in_flight.style.seed,
+        knots,
         transform,
         bounds,
         rev: 0,
@@ -637,6 +839,22 @@ mod tests {
             brush_overrides: None,
             seed: None,
             stabilization: 0.0,
+            use_pressure: None,
+            min_size_factor: None,
+            pressure_curve_gamma: None,
+            pressure_smoothing: None,
+            pressure_input_min: None,
+            pressure_input_max: None,
+            ignore_global_pressure_curve: None,
+            smoothing: None,
+            sharp_corners: None,
+            post_correction: None,
+            stabilizer_mode: None,
+            pull_string_radius: None,
+            enable_flick_taper: None,
+            natural_pressure_tips: None,
+            taper: None,
+            simplify_tolerance: None,
         }
     }
 
@@ -754,5 +972,227 @@ mod tests {
         let mesh = build_layer_mesh(&state, None).expect("mesh should be generated");
         assert!(!mesh.vertices.is_empty());
         assert!(!mesh.indices.is_empty());
+    }
+
+    #[test]
+    fn stroke_point_to_vector_knot_preserves_corner_and_stylus() {
+        let pt = StrokePoint {
+            x: 10.0,
+            y: 20.0,
+            pressure: 0.5,
+            width: 3.0,
+            tilt_x: 15.0,
+            tilt_y: -8.0,
+            twist: 45.0,
+            velocity: 1.2,
+            timestamp_ms: 123.0,
+            is_corner: true,
+        };
+        let k = stroke_point_to_vector_knot(&pt);
+        assert_eq!(k.handle_type, Some(BezierHandleType::Corner));
+        assert_eq!(k.tilt_x, Some(15.0));
+        assert_eq!(k.tilt_y, Some(-8.0));
+        assert_eq!(k.twist, Some(45.0));
+        assert!((k.x - 10.0).abs() < 1e-9);
+        assert!((k.timestamp - 123.0).abs() < 1e-9);
+
+        let zero = StrokePoint {
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            is_corner: false,
+            ..pt
+        };
+        let kz = stroke_point_to_vector_knot(&zero);
+        assert_eq!(kz.handle_type, None);
+        assert_eq!(kz.tilt_x, None);
+        assert_eq!(kz.tilt_y, None);
+        assert_eq!(kz.twist, None);
+    }
+
+    #[test]
+    fn simplify_vector_knots_preserves_corners_and_width_changes() {
+        // A mostly-straight path with one sharp corner in the middle: RDP may
+        // remove collinear interior points, but the corner and width spike survive.
+        let mut knots: Vec<VectorKnot> = (0..10)
+            .map(|i| VectorKnot {
+                x: i as f64 * 10.0,
+                y: if i < 5 { 0.0 } else { 100.0 },
+                pressure: 1.0,
+                width: 2.0,
+                timestamp: i as f64,
+                angle: None,
+                handle_in: None,
+                handle_out: None,
+                handle_type: if i == 5 {
+                    Some(BezierHandleType::Corner)
+                } else {
+                    None
+                },
+                tilt_x: None,
+                tilt_y: None,
+                twist: None,
+            })
+            .collect();
+        knots[3].width = 8.0; // sharp width change must not be simplified away
+        let simplified = simplify_vector_knots(&knots, 0.5);
+        assert!(
+            simplified.len() < knots.len(),
+            "collinear segments should simplify"
+        );
+        assert!(
+            simplified
+                .iter()
+                .any(|k| k.handle_type == Some(BezierHandleType::Corner)),
+            "corner anchor must survive RDP"
+        );
+        assert!(
+            simplified.iter().any(|k| (k.width - 8.0).abs() < 1e-6),
+            "sharp width change must survive RDP"
+        );
+    }
+
+    #[test]
+    fn apply_csp_taper_to_vector_knots_scales_head_and_tail() {
+        let mut knots: Vec<VectorKnot> = (0..20)
+            .map(|i| VectorKnot {
+                x: i as f64 * 10.0,
+                y: 0.0,
+                pressure: 1.0,
+                width: 10.0,
+                timestamp: i as f64,
+                angle: None,
+                handle_in: None,
+                handle_out: None,
+                handle_type: None,
+                tilt_x: None,
+                tilt_y: None,
+                twist: None,
+            })
+            .collect();
+        let taper = CspTaperSettings {
+            use_in: true,
+            in_length: 50.0,
+            use_out: true,
+            out_length: 50.0,
+            ..Default::default()
+        };
+        apply_csp_taper_to_vector_knots(&mut knots, &taper, 0.0);
+        assert!(knots[0].width < 5.0, "head should taper");
+        assert!(knots[19].width < 5.0, "tail should taper");
+        assert!(knots[10].width > 8.0, "middle keeps full width");
+    }
+
+    #[test]
+    fn native_pipeline_finalize_produces_valid_stroke() {
+        use crate::stroke::{NativeStrokePipeline, StrokePipelineConfig};
+        let mut pipe = NativeStrokePipeline::new();
+        let cfg = StrokePipelineConfig {
+            base_size: 8.0,
+            stabilization: 18.0,
+            sharp_corners: true,
+            post_correction: 2,
+            ..Default::default()
+        };
+        pipe.set_stabilizer_mode(crate::stroke::StabilizerMode::WeightedEma, 0.0);
+        pipe.begin(10.0, 10.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, cfg);
+        for i in 1..=20 {
+            pipe.push_move(
+                10.0 + i as f64 * 5.0,
+                10.0 + (i % 3) as f64 * 2.0,
+                0.8,
+                0.0,
+                0.0,
+                0.0,
+                i as f64 * 16.0,
+                false,
+            );
+        }
+        let step = pipe.end(21.0 * 16.0);
+        let finalized = step.finalized_points.expect("pipeline should finalize points");
+        assert!(!finalized.is_empty());
+        // The catch-up tail extends well past the last move sample.
+        let last = finalized.last().unwrap();
+        assert!(last.x > 60.0, "catch-up tail should extend past the last move");
+
+        let in_flight = InFlightVectorStroke {
+            doc_id: "d".to_string(),
+            layer_id: "l".to_string(),
+            temp_id: "t1".to_string(),
+            style: test_style(VectorTool::Brush),
+            knots: vec![],
+            erased_vec_nums: vec![],
+        };
+        let stroke = finalize_vector_stroke_from_points(&in_flight, &finalized, None, 0.5);
+        assert!(!stroke.knots.is_empty());
+        assert!(stroke.bounds.max_x > stroke.bounds.min_x);
+        assert!(stroke.bounds.max_y >= stroke.bounds.min_y);
+    }
+
+    #[test]
+    fn pipeline_output_is_sample_rate_invariant() {
+        use crate::stroke::{NativeStrokePipeline, StrokePipelineConfig};
+        fn run(rate_hz: f64) -> Bounds {
+            let mut pipe = NativeStrokePipeline::new();
+            let cfg = StrokePipelineConfig {
+                base_size: 8.0,
+                stabilization: 18.0,
+                ..Default::default()
+            };
+            pipe.begin(10.0, 10.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, cfg);
+            let dt = 1000.0 / rate_hz;
+            let steps = (rate_hz as usize) * 2; // 2 seconds of drawing
+            for i in 1..=steps {
+                let frac = i as f64 / steps as f64;
+                pipe.push_move(
+                    10.0 + frac * 200.0,
+                    10.0 + (frac * std::f64::consts::PI).sin() * 30.0,
+                    0.8,
+                    0.0,
+                    0.0,
+                    0.0,
+                    i as f64 * dt,
+                    false,
+                );
+            }
+            let step = pipe.end(steps as f64 * dt);
+            let finalized = step.finalized_points.unwrap();
+            let in_flight = InFlightVectorStroke {
+                doc_id: "d".into(),
+                layer_id: "l".into(),
+                temp_id: "t".into(),
+                style: test_style(VectorTool::Brush),
+                knots: vec![],
+                erased_vec_nums: vec![],
+            };
+            let stroke = finalize_vector_stroke_from_points(&in_flight, &finalized, None, 0.5);
+            stroke.bounds
+        }
+        let b60 = run(60.0);
+        let b240 = run(240.0);
+        // Both rates describe the same path: bounds must roughly agree.
+        assert!((b60.min_x - b240.min_x).abs() < 30.0, "min_x diverged: {} vs {}", b60.min_x, b240.min_x);
+        assert!((b60.max_x - b240.max_x).abs() < 30.0, "max_x diverged: {} vs {}", b60.max_x, b240.max_x);
+        assert!((b60.min_y - b240.min_y).abs() < 30.0, "min_y diverged: {} vs {}", b60.min_y, b240.min_y);
+        assert!((b60.max_y - b240.max_y).abs() < 30.0, "max_y diverged: {} vs {}", b60.max_y, b240.max_y);
+    }
+
+    #[test]
+    fn pipeline_reset_allows_clean_restart() {
+        use crate::stroke::{NativeStrokePipeline, StrokePipelineConfig};
+        let mut pipe = NativeStrokePipeline::new();
+        let cfg = StrokePipelineConfig::default();
+        pipe.begin(0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, false, None, cfg.clone());
+        pipe.push_move(10.0, 10.0, 1.0, 0.0, 0.0, 0.0, 16.0, false);
+        pipe.reset();
+        assert!(!pipe.is_active());
+        assert!(pipe.committed_points().is_empty());
+        // A fresh stroke starts clean at the new touchdown point.
+        pipe.begin(100.0, 100.0, 1.0, 0.0, 0.0, 0.0, 32.0, false, None, cfg);
+        assert!(pipe.is_active());
+        assert_eq!(pipe.committed_points().len(), 1);
+        let pt = pipe.committed_points()[0];
+        assert!((pt.x - 100.0).abs() < 1e-6);
+        assert!((pt.y - 100.0).abs() < 1e-6);
     }
 }

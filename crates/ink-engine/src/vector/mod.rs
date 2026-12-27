@@ -20,9 +20,10 @@ pub use render::{
     to_kurbo_stroke, unpremultiply_rgba8, VectorFillRule, VectorRenderSink, VectorStrokeParams,
 };
 pub use runtime::{
-    apply_affine, build_layer_mesh, canvas_css_to_doc, compute_world_bounds,
-    finalize_in_flight_stroke, hit_test_layer, parse_css_color_opt, parse_hex_color,
-    sample_to_knot,
+    apply_affine, apply_csp_taper_to_vector_knots, build_layer_mesh, canvas_css_to_doc,
+    compute_world_bounds, finalize_in_flight_stroke, finalize_vector_stroke_from_points,
+    hit_test_layer, parse_css_color_opt, parse_hex_color, sample_to_knot,
+    simplify_vector_knots, stroke_point_to_vector_knot,
 };
 pub use stroke::{
     identity_transform, BezierHandleType, Bounds, BrushOverrides, Point2D, TempId, VecNum,

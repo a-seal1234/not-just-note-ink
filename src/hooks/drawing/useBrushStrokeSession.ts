@@ -40,6 +40,7 @@ import {
   subscribeNativeStrokeCommitted,
 } from '../../utils/nativeEngineBridge';
 import { commitVectorStrokeOrErase } from './useVectorDrawing';
+import { t, td } from '../../i18n';
 import {
   CollabStrokeFinishOptions,
   CollabStrokeStartExtras,
@@ -268,16 +269,43 @@ export function useBrushStrokeSession(
   const vectorBatcherRef = useRef<VectorInputBatcher>(new VectorInputBatcher());
 
   const buildVectorStyle = useCallback(
-    (bs: BrushSettings, isEraser: boolean): ActiveVectorToolStyle => ({
-      tool: isEraser ? 'eraser' : 'brush',
-      curveType: 'catmull-rom',
-      color: bs.color,
-      baseWidth: bs.size || 10,
-      opacity: bs.opacity ?? 1.0,
-      capStyle: bs.vectorCapStyle ?? 'round',
-      joinStyle: bs.vectorJoinStyle ?? 'round',
-      stabilization: bs.stabilization ?? 0,
-    }),
+    (bs: BrushSettings, isEraser: boolean): ActiveVectorToolStyle => {
+      // Match the layer/canvas color mode exactly like the raster commit path.
+      const p = paramsRef.current;
+      const activeLayer = p.layersRef.current?.find((l) => l.id === p.activeLayerIdRef.current);
+      const isMonochrome =
+        p.colorModeRef.current === 'monochrome' ||
+        activeLayer?.expressionColor === 'monochrome';
+      const color = enforceColorMode(
+        bs.color,
+        isMonochrome ? 'monochrome' : p.colorModeRef.current
+      );
+      return {
+        tool: isEraser ? 'eraser' : bs.preset?.startsWith('pencil') ? 'pencil' : 'brush',
+        curveType: 'catmull-rom',
+        color,
+        baseWidth: bs.size || 10,
+        opacity: bs.opacity ?? 1.0,
+        capStyle: bs.vectorCapStyle ?? 'round',
+        joinStyle: bs.vectorJoinStyle ?? 'round',
+        // CSP 0..50 stabilization scale — the native pipeline clamps internally.
+        stabilization: bs.stabilization ?? 0,
+        // Full brush pipeline config: Rust falls back to the engine's full brush
+        // for any field left undefined here.
+        usePressure: bs.usePressure !== false,
+        minSizeFactor: bs.minSizeFactor ?? 0.1,
+        pressureCurveGamma: bs.pressureCurveGamma,
+        pressureSmoothing: bs.pressureSmoothing,
+        pressureInputMin: bs.pressureInputMin,
+        pressureInputMax: bs.pressureInputMax,
+        ignoreGlobalPressureCurve: bs.ignoreGlobalPressureCurve,
+        smoothing: bs.smoothing !== false,
+        sharpCorners: bs.sharpCorners,
+        postCorrection: bs.postCorrection,
+        taper: bs.taper,
+        simplifyTolerance: 0.5,
+      };
+    },
     []
   );
 
@@ -591,9 +619,14 @@ export function useBrushStrokeSession(
       s.maxY = pt.y + pt.width;
       isDrawingRef.current = true;
 
-      // Live vector preview: reset state and configure brush for the overlay
+      // Live vector preview: reset state and configure brush for the overlay.
+      // When the Rust batcher is active (docId + cachedRect), vello_gpu draws the
+      // stabilized in-flight stroke in the layer's z-order — skip the Canvas2D
+      // raw-point overlay so the user never sees a twin unstabilized line.
       const bsDown = getBrushSettings();
       resetVectorLivePreview();
+      const docId = documentStore.getActiveDocumentId();
+      const rustBatcherActive = Boolean(docId && s.cachedRect);
       if (tool !== 'eraser') {
         setVectorLiveBrushSettings({
           color: bsDown.color,
@@ -604,7 +637,9 @@ export function useBrushStrokeSession(
           joinStyle: bsDown.vectorJoinStyle,
           opacity: bsDown.opacity ?? 1.0,
         });
-        pushVectorLivePoint(pt);
+        if (!rustBatcherActive) {
+          pushVectorLivePoint(pt);
+        }
       }
       recoveryService.setDrawingActive(true);
       uiStoreActions.setIsDrawing(true);
@@ -629,7 +664,6 @@ export function useBrushStrokeSession(
 
       // Rust-first vector runtime: stream the raw first sample to the engine so
       // vello_gpu can render the live stroke from the very first contact.
-      const docId = documentStore.getActiveDocumentId();
       if (docId && s.cachedRect && s.strokeId) {
         void vectorBatcherRef.current.begin(
           docId,
@@ -668,8 +702,12 @@ export function useBrushStrokeSession(
         s.minY = Math.min(s.minY, sample.y - sample.width);
         s.maxX = Math.max(s.maxX, sample.x + sample.width);
         s.maxY = Math.max(s.maxY, sample.y + sample.width);
-        // Live vector preview: push to the shared mutable state (no React re-render)
-        pushVectorLivePoint(sample);
+        // Live vector preview: push to the shared mutable state (no React re-render).
+        // Skipped when the Rust batcher owns the live stroke (vello_gpu renders the
+        // stabilized in-flight geometry) — no twin raw + stabilized lines.
+        if (!(documentStore.getActiveDocumentId() && s.cachedRect)) {
+          pushVectorLivePoint(sample);
+        }
       }
       // Rust-first vector runtime: stream coalesced raw samples to the engine.
       if (s.cachedRect) {
@@ -706,12 +744,13 @@ export function useBrushStrokeSession(
 
       // Rust-first vector runtime: flush remaining raw samples and end the engine
       // stroke BEFORE the JS-side hybrid commit reads the final state.
-      await vectorBatcherRef.current.end();
+      const endResult = await vectorBatcherRef.current.end();
 
       const activeLayer = p.layersRef.current?.find((l) => l.id === p.activeLayerIdRef.current);
       const bs = getBrushSettings();
       const tool = getTool();
       const isEraser = tool === 'eraser';
+      const isPencil = Boolean(!isEraser && bs.preset?.startsWith('pencil'));
       const isMonochrome =
         p.colorModeRef.current === 'monochrome' || activeLayer?.expressionColor === 'monochrome';
       const strokeColor = enforceColorMode(
@@ -721,25 +760,60 @@ export function useBrushStrokeSession(
 
       try {
         if (activeLayer && activeLayer.type === 'vector' && s.points.length > 0) {
-          const vecStroke = commitVectorStrokeOrErase({
-            activeLayer,
-            currentLayerId: p.activeLayerIdRef.current,
-            allPoints: s.points,
-            bs,
-            isEraser,
-            isPencil: Boolean(!isEraser && bs.preset?.startsWith('pencil')),
-            isMonochrome,
-            strokeColor,
-            dims: p.dimensionsRef.current,
-            mergedDirty: {
-              minX: s.minX,
-              minY: s.minY,
-              maxX: s.maxX,
-              maxY: s.maxY,
-            },
-            strokeId: s.strokeId,
-            pushHistoryStep: p.pushHistoryStep,
-          });
+          let vecStroke: VectorStroke | undefined;
+          if (!isEraser && endResult?.stroke) {
+            // Rust single source of truth: the engine already finalized the
+            // geometry (NativeStrokePipeline stabilization + CSP taper +
+            // width-aware RDP). Mirror it into the layer state for PDF export /
+            // collab / recovery / thumbnail — NO JS re-stabilization or
+            // re-simplification.
+            vecStroke = endResult.stroke;
+            const prevStrokes = [...(activeLayer.vectorStrokes || [])];
+            const updatedStrokes = [...prevStrokes, vecStroke];
+            activeLayer.vectorStrokes = updatedStrokes;
+            const b = vecStroke.bounds;
+            const dims = p.dimensionsRef.current;
+            const vPad = Math.ceil(Math.max(16, bs.size || 10));
+            const vx = Math.max(0, Math.floor(b.minX - vPad));
+            const vy = Math.max(0, Math.floor(b.minY - vPad));
+            const vw = Math.max(0, Math.min(dims.width, Math.ceil(b.maxX + vPad)) - vx);
+            const vh = Math.max(0, Math.min(dims.height, Math.ceil(b.maxY + vPad)) - vy);
+            p.pushHistoryStep(
+              isPencil ? 'pencil' : 'brush',
+              bs.brushName ? td(bs.brushName) : isPencil ? t('Vector Pencil') : t('Vector Pen'),
+              null,
+              null,
+              p.activeLayerIdRef.current,
+              vw > 0 && vh > 0
+                ? { x: vx, y: vy, width: vw, height: vh }
+                : { x: 0, y: 0, width: dims.width, height: dims.height },
+              undefined,
+              { before: prevStrokes, after: updatedStrokes },
+              undefined,
+              s.strokeId || String(vecStroke.vecNum)
+            );
+          } else {
+            // Fallback (e.g. unit tests without the native engine): JS-side commit.
+            vecStroke = commitVectorStrokeOrErase({
+              activeLayer,
+              currentLayerId: p.activeLayerIdRef.current,
+              allPoints: s.points,
+              bs,
+              isEraser,
+              isPencil,
+              isMonochrome,
+              strokeColor,
+              dims: p.dimensionsRef.current,
+              mergedDirty: {
+                minX: s.minX,
+                minY: s.minY,
+                maxX: s.maxX,
+                maxY: s.maxY,
+              },
+              strokeId: s.strokeId,
+              pushHistoryStep: p.pushHistoryStep,
+            });
+          }
           // Clear the live preview overlay after commit
           clearVectorLivePreview();
           // Rust-first: the batcher already committed the stroke to the engine
