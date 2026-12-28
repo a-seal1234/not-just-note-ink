@@ -1385,8 +1385,6 @@ pub fn resize_canvas(
             scale_content,
             bg_hex,
             record_history,
-            document_state_delta,
-            contents,
             Some(scratch.as_ref()),
         )?;
         let _ = mgr.enforce_memory_budget();
@@ -1502,7 +1500,7 @@ pub fn commit_text_layer(
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
         let only = [layer_id.clone()];
         let probe = crate::native_tools::collab_probe(doc, Some(&only));
-        doc.commit_text_layer(&layer_id, name, text_data, &rects, Some(scratch.as_ref()))?;
+        doc.commit_text_layer(&layer_id, name, &text_data, &rects, Some(scratch.as_ref()))?;
         let collab = crate::native_tools::collab_finish(&doc_id, doc, probe, None);
         let snap = doc.snapshot_meta();
         let _ = mgr.enforce_memory_budget();
@@ -1522,7 +1520,7 @@ pub fn rasterize_layer(doc_id: &str, layer_id: &str) -> Result<DocumentMetaSnaps
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-        doc.rasterize_layer(layer_id, Some(scratch.as_ref()))?;
+        doc.rasterize_layer(layer_id, true)?;
         doc.snapshot_meta()
     };
     native_engine::sync_active_document();
