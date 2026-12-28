@@ -5337,4 +5337,3 @@ export const vectorDeleteStroke = async (..._args: any[]): Promise<any> => null;
 export const setNativeLayerQuad = async (..._args: any[]): Promise<any> => null;
 export const clearNativeLayerQuad = async (..._args: any[]): Promise<void> => {};
 // [NJN] Re-export helpers
-export { ActiveVectorToolStyle, bytesToBase64, isAndroidTauriRuntime, wrapRawBodyForAndroid } from '../njn/bridgeHelpers';
