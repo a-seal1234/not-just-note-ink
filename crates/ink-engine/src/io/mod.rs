@@ -23,3 +23,4 @@ pub use wal::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use ink_format::write_ink_document_to_file;
 pub use png_codec::{decode_png_rgba8, encode_rgba8_to_png, png_bytes_to_data_url, to_base64};
+pub mod noteink_njn;
