@@ -339,6 +339,63 @@ pub fn composite_pigment_over_pixel(
     [mixed[0], mixed[1], mixed[2], out_a]
 }
 
+/// Merges an ordinary (stamp or ribbon) stroke pixel into the layer like paint: same coverage as
+/// the plain merge, but the colours mix as pigments. `combine` is a `CspBrushCombineMode` code
+/// accepted by `NativeBrushConfig::stroke_pigment_strength`. CPU twin of `PIGMENT_STROKE_WGSL`.
+pub fn merge_pigment_stroke_pixel(
+    dst_rgb: [f32; 3],
+    dst_a: f32,
+    src_rgb: [f32; 3],
+    stroke_a: f32,
+    combine: u32,
+    alpha_locked: bool,
+    strength: f32,
+) -> [f32; 4] {
+    let over_a = stroke_a + dst_a * (1.0 - stroke_a);
+    let (t, out_a) = match (combine, alpha_locked) {
+        (29, true) => (0.0, dst_a),
+        (29, false) => (stroke_a * (1.0 - dst_a) / over_a.max(1e-5), over_a),
+        (_, true) => (stroke_a, dst_a),
+        (31, false) => (stroke_a / over_a.max(1e-5), dst_a.max(stroke_a)),
+        _ => (stroke_a / over_a.max(1e-5), over_a),
+    };
+    let rgb = mix_pigments_srgb(dst_rgb, src_rgb, t, strength);
+    [rgb[0], rgb[1], rgb[2], out_a.clamp(0.0, 1.0)]
+}
+
+/// WGSL twin of [`merge_pigment_stroke_pixel`]; needs [`PIGMENT_WGSL`].
+pub const PIGMENT_STROKE_WGSL: &str = r#"
+// Combine modes that lay paint on paint: Normal, Behind, Compare Density.
+fn merges_as_pigment(mode: u32, dst_a: f32, strength: f32) -> bool {
+    return strength > 0.005 && dst_a > 0.0005
+        && (mode == 0u || mode == 29u || mode == 31u);
+}
+
+fn merge_pigment_stroke(
+    dst_rgb: vec3<f32>,
+    dst_a: f32,
+    src_rgb: vec3<f32>,
+    stroke_a: f32,
+    mode: u32,
+    alpha_locked: bool,
+    strength: f32,
+) -> vec4<f32> {
+    let over_a = stroke_a + dst_a * (1.0 - stroke_a);
+    var t = stroke_a / max(1e-5, over_a);
+    var out_a = over_a;
+    if (mode == 29u) {
+        t = t * (1.0 - dst_a);
+    } else if (mode == 31u) {
+        out_a = max(dst_a, stroke_a);
+    }
+    if (alpha_locked) {
+        t = select(stroke_a, 0.0, mode == 29u);
+        out_a = dst_a;
+    }
+    return vec4<f32>(mix_pigments_srgb(dst_rgb, src_rgb, t, strength), clamp(out_a, 0.0, 1.0));
+}
+"#;
+
 // ============================================================================
 // Reusable WGSL Spectral Kubelka-Munk + OKLab Library (Included in Compute Shaders)
 // ============================================================================

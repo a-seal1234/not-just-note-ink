@@ -1,12 +1,38 @@
-import { zipSync } from 'fflate';
-import { AnimationTimeline, OnionSkinSettings, LayerItem } from '../types/editor';
+import { Zip, ZipPassThrough } from 'fflate';
+import {
+  AnimationExportFormat,
+  AnimationTimeline,
+  OnionSkinSettings,
+  LayerItem,
+} from '../types/editor';
+import { getFolderDescendantIds, isBackgroundLayerId } from '../hooks/layerManager/layerTreeOps';
+import { t } from '../i18n';
 import { saveFileWithDialog, SaveFileDialogResult } from './fileSaveDialog';
 import {
   exportNativeDocumentImage,
   flattenNativeDocument,
+  getNativeLayerContentBounds,
+  NativeFlattenOptions,
+  NativeRectI32,
+  renderNativeProResFrame,
 } from './nativeEngineBridge';
+import {
+  encodeVideo,
+  evenVideoSize,
+  getProResSize,
+  VideoContainer,
+  writeMov,
+} from './videoEncoder';
+import { PcmAudio, writeWav } from './audioEncoder';
+import { GifWriter } from './gifEncoder';
+import { sanitizeAudioClips } from './animationAudioClips';
+import { getActiveCamera, getCameraFlattenView, sanitizeAnimationCamera } from './animationCamera';
+import { getLayerPoses, sanitizeLayerMotions } from './layerMotion';
+import { getDrawingVisibility, sanitizeLayerSymbols } from './layerSymbols';
+import { getMotionBlurMoments } from './motionBlur';
 
-export const MAX_ANIMATION_FRAMES = 240;
+/** Every drawing is a layer, so memory runs out long before a higher limit would be useful. */
+export const MAX_ANIMATION_FRAMES = 3600;
 
 export interface OnionSkinFrameInfo {
   frame: number;
@@ -66,7 +92,7 @@ function isBackgroundAnimationLayer(layer: LayerItem): boolean {
 }
 
 const CEL_LAYER_NAME_FRAME_RE = /^(?:cel\s+frame|celda\s+del\s+cuadro|セル)\s+(\d+)$/i;
-const NATIVE_CEL_LAYER_ID_FRAME_RE = /^layer-cel-(\d{1,3})-\d{10,}-\d+$/;
+const NATIVE_CEL_LAYER_ID_FRAME_RE = /^layer-cel-(\d{1,5})-\d{10,}-\d+$/;
 
 function parseExplicitCelFrameIndex(layer: LayerItem): number | null {
   const nameMatch = layer.name.trim().match(CEL_LAYER_NAME_FRAME_RE);
@@ -84,6 +110,26 @@ function parseExplicitCelFrameIndex(layer: LayerItem): number | null {
     }
   }
   return null;
+}
+
+/** Whether the layer still has the name it got when its cel was created. */
+export function hasDefaultCelName(name: string): boolean {
+  return CEL_LAYER_NAME_FRAME_RE.test(name.trim());
+}
+
+/** Largest value in [low, high] that fits, or null. Everything below a fitting value must fit too. */
+function largestFitting(low: number, high: number, fits: (value: number) => boolean): number | null {
+  let best: number | null = null;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    if (fits(mid)) {
+      best = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
 }
 
 export function isExplicitCelLayer(layer: LayerItem): boolean {
@@ -112,10 +158,17 @@ function createDefaultOnionSkin(): OnionSkinSettings {
  * timeline is off. It keeps a valid (empty) timeline shape so older app versions that do not know
  * the `disabled` flag still open the file without errors.
  */
-export type DisabledAnimationTimelineMarker = AnimationTimeline & { disabled: true };
+export type DisabledAnimationTimelineMarker = AnimationTimeline & {
+  disabled: true;
+  /** What to bring back when the timeline is turned on again */
+  parked?: AnimationTimeline;
+};
 
-export function createDisabledAnimationTimelineMarker(): DisabledAnimationTimelineMarker {
+export function createDisabledAnimationTimelineMarker(
+  parked?: AnimationTimeline | null
+): DisabledAnimationTimelineMarker {
   return {
+    ...(parked ? { parked: { ...parked, isPlaying: false } } : {}),
     fps: 12,
     totalFrames: 24,
     currentFrame: 0,
@@ -133,6 +186,47 @@ export function isDisabledAnimationTimelineMarker(raw: unknown): boolean {
     typeof raw === 'object' &&
     (raw as { disabled?: unknown }).disabled === true
   );
+}
+
+/** Timelines that were turned off, by document, with their cel lengths and sounds. */
+const parkedTimelines = new Map<string, AnimationTimeline>();
+
+export function parkAnimationTimeline(docId: string, timeline: AnimationTimeline): void {
+  parkedTimelines.set(docId, timeline);
+}
+
+export function getParkedAnimationTimeline(docId: string): AnimationTimeline | null {
+  return parkedTimelines.get(docId) ?? null;
+}
+
+/** Remembers the timeline of a just opened document that was saved with the timeline off. */
+export function parkLoadedAnimationTimeline(docId: string, raw: unknown): void {
+  if (!isDisabledAnimationTimelineMarker(raw)) return;
+  const parked = sanitizeLoadedAnimationTimeline((raw as DisabledAnimationTimelineMarker).parked);
+  if (parked) parkAnimationTimeline(docId, parked);
+}
+
+/**
+ * Turns the timeline back on as it was. `fallback` is the one rebuilt from the layers; it is used
+ * when nothing was remembered, and for drawings added or removed in the meantime.
+ */
+export function restoreParkedAnimationTimeline(
+  docId: string | null,
+  fallback: AnimationTimeline,
+  layers: ReadonlyArray<{ id: string }>
+): AnimationTimeline {
+  const parked = docId ? parkedTimelines.get(docId) : undefined;
+  if (!parked) return fallback;
+  const layerIds = new Set(layers.map((l) => l.id));
+  const cels: Record<number, string> = {};
+  for (const [frame, layerId] of Object.entries(parked.cels)) {
+    if (layerIds.has(layerId)) cels[Number(frame)] = layerId;
+  }
+  return {
+    ...parked,
+    cels: Object.keys(cels).length > 0 ? cels : fallback.cels,
+    isPlaying: false,
+  };
 }
 
 /**
@@ -181,11 +275,19 @@ export function sanitizeLoadedAnimationTimeline(
         }
       : baseOnion;
 
+  const audioClips = sanitizeAudioClips(raw.audioClips);
+  const camera = sanitizeAnimationCamera(raw.camera);
+  const motions = sanitizeLayerMotions(raw.motions);
+  const symbols = sanitizeLayerSymbols(raw.symbols);
   return {
     fps,
     totalFrames,
     currentFrame,
     cels,
+    ...(audioClips ? { audioClips } : {}),
+    ...(camera ? { camera } : {}),
+    ...(motions ? { motions } : {}),
+    ...(symbols ? { symbols } : {}),
     onionSkin,
     isPlaying: false,
     loop: raw.loop !== false,
@@ -460,15 +562,13 @@ export function setCelSpanDuration(
     return { placed, maxEnd: cursor };
   };
 
-  let validDuration = clamped;
-  let result = placeAfter(target.startFrame + validDuration);
-  while (result.maxEnd > MAX_ANIMATION_FRAMES && validDuration > target.duration) {
-    validDuration -= 1;
-    result = placeAfter(target.startFrame + validDuration);
-  }
-  if (validDuration === target.duration || result.maxEnd > MAX_ANIMATION_FRAMES) {
-    return timeline;
-  }
+  const validDuration = largestFitting(
+    target.duration + 1,
+    clamped,
+    (d) => placeAfter(target.startFrame + d).maxEnd <= MAX_ANIMATION_FRAMES
+  );
+  if (validDuration === null) return timeline;
+  const result = placeAfter(target.startFrame + validDuration);
 
   const updatedSpans = [
     ...before,
@@ -1008,16 +1108,15 @@ export function adjustCelSpansDuration(
 
   if (step > 0) {
     // Try full positive delta first, clamping down if hitting MAX_ANIMATION_FRAMES
-    for (let d = step; d >= 1; d--) {
-      const durations = spans.map((s, idx) =>
-        selectedIndexSet.has(idx) ? s.duration + d : s.duration
+    const layoutWith = (d: number) =>
+      layoutBatchSpans(
+        spans,
+        spans.map((s, idx) => (selectedIndexSet.has(idx) ? s.duration + d : s.duration))
       );
-      const { placed, maxEnd } = layoutBatchSpans(spans, durations);
-      if (maxEnd <= MAX_ANIMATION_FRAMES) {
-        return finalizeBatchDurationResult(timeline, spans, selectedIndices, placed, maxEnd);
-      }
-    }
-    return { timeline, selectedStartFrames: normalizedSelection };
+    const added = largestFitting(1, step, (d) => layoutWith(d).maxEnd <= MAX_ANIMATION_FRAMES);
+    if (added === null) return { timeline, selectedStartFrames: normalizedSelection };
+    const { placed, maxEnd } = layoutWith(added);
+    return finalizeBatchDurationResult(timeline, spans, selectedIndices, placed, maxEnd);
   }
 
   // Negative delta (shrink selected cels down to min 1 frame each)
@@ -1078,18 +1177,18 @@ export function setCelSpansDuration(
 
   // Exact target overflowed MAX_ANIMATION_FRAMES: clamp down without shrinking any selected cel
   const minSafeCandidate = Math.max(...selectedIndices.map((idx) => spans[idx].duration));
-  for (let candidate = clampedTarget - 1; candidate >= minSafeCandidate; candidate--) {
-    const durations = spans.map((s, idx) => (selectedIndexSet.has(idx) ? candidate : s.duration));
-    if (!durations.some((d, idx) => d !== spans[idx].duration)) {
-      return { timeline, selectedStartFrames: normalizedSelection };
-    }
-    const { placed, maxEnd } = layoutBatchSpans(spans, durations);
-    if (maxEnd <= MAX_ANIMATION_FRAMES) {
-      return finalizeBatchDurationResult(timeline, spans, selectedIndices, placed, maxEnd);
-    }
+  const durationsFor = (candidate: number) =>
+    spans.map((s, idx) => (selectedIndexSet.has(idx) ? candidate : s.duration));
+  const candidate = largestFitting(
+    minSafeCandidate,
+    clampedTarget - 1,
+    (value) => layoutBatchSpans(spans, durationsFor(value)).maxEnd <= MAX_ANIMATION_FRAMES
+  );
+  if (candidate === null || durationsFor(candidate).every((d, idx) => d === spans[idx].duration)) {
+    return { timeline, selectedStartFrames: normalizedSelection };
   }
-
-  return { timeline, selectedStartFrames: normalizedSelection };
+  const { placed, maxEnd } = layoutBatchSpans(spans, durationsFor(candidate));
+  return finalizeBatchDurationResult(timeline, spans, selectedIndices, placed, maxEnd);
 }
 
 /**
@@ -1180,6 +1279,20 @@ export function getOnionSkinFrames(
 }
 
 /**
+ * Whether a stroke on the current frame would be lost: the frame has no cel and the active layer
+ * is a drawing from another frame, which is hidden here.
+ */
+export function isActiveLayerHiddenOnEmptyFrame(
+  timeline: AnimationTimeline,
+  activeLayerId: string | undefined,
+  layers: ReadonlyArray<{ id: string }>
+): boolean {
+  const celId = timeline.cels[timeline.currentFrame];
+  if (!activeLayerId || (celId && layers.some((l) => l.id === celId))) return false;
+  return Object.values(timeline.cels).includes(activeLayerId);
+}
+
+/**
  * Builds per-layer visibility overrides so only the active frame's cel is visible during render/export.
  */
 export function buildCelVisibilityOverrides(
@@ -1210,11 +1323,13 @@ export async function saveAnimationBlob(
         ? 'Animated PNG (APNG)'
         : ext === '.mp4'
           ? 'MP4 Video'
-          : ext === '.webm'
-            ? 'WebM Video'
-            : ext === '.zip'
-              ? 'PNG Sequence Archive'
-              : 'Animation File';
+          : ext === '.mov'
+            ? 'QuickTime Video'
+            : ext === '.webm'
+              ? 'WebM Video'
+              : ext === '.zip'
+                ? 'PNG Sequence Archive'
+                : 'Animation File';
 
   return saveFileWithDialog({
     data: blob,
@@ -1238,325 +1353,270 @@ export function downloadBlob(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+/** Longest side of a frame, where the format or its players have a limit */
+const MAX_DIM = { gif: 1280, webm: 1920, mp4: 1920, mov: 4096 } as const;
+/** Plain ZIP archives can't be larger than 4 GB. */
+const ZIP_MAX_BYTES = 0xffffffff;
+
+function frameRenderError(): Error {
+  return new Error(t('Could not render a frame of the animation'));
+}
+
+export interface AnimationExportOptions {
+  docId?: string | null;
+  /** Sound as long as the animation */
+  audio?: PcmAudio | null;
+  /** Blurs what moves, see `SHUTTER_ANGLES` */
+  shutterAngle?: number;
+  /** Leaves the paper out, so that empty areas stay transparent */
+  hideBackground?: boolean;
+  onProgress?: (current: number, total: number) => void;
+}
+
+const isVideoFormat = (format: AnimationExportFormat) =>
+  format === 'webm' || format === 'mp4' || format === 'mov';
+
+const getVideoFps = (timeline: AnimationTimeline) => Math.max(1, Math.round(timeline.fps) || 12);
+
+/** GIF and video are scaled down to fit their size limit. */
+function getFrameSize(
+  format: AnimationExportFormat,
+  { width, height }: { width: number; height: number }
+): { width: number; height: number } {
+  const maxDim = format in MAX_DIM ? MAX_DIM[format as keyof typeof MAX_DIM] : Infinity;
+  const scale = Math.min(1, maxDim / Math.max(1, width, height));
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+/** Pixel size of the exported file. With a camera it shows the camera picture, not the canvas. */
+export function getAnimationExportSize(
+  format: AnimationExportFormat,
+  timeline: Pick<AnimationTimeline, 'camera'>,
+  dimensions: { width: number; height: number }
+): { width: number; height: number } {
+  const size = getFrameSize(format, getActiveCamera(timeline) ?? dimensions);
+  return isVideoFormat(format) ? evenVideoSize(size.width, size.height) : size;
+}
+
+/** What is drawn on each layer that moves, folders with everything in them. */
+async function loadMotionBounds(
+  timeline: AnimationTimeline,
+  layers: LayerItem[],
+  docId: string | null | undefined
+): Promise<Map<string, NativeRectI32>> {
+  const found = new Map<string, NativeRectI32>();
+  await Promise.all(
+    (timeline.motions ?? []).map(async ({ layerId }) => {
+      const layerIds = [layerId, ...getFolderDescendantIds(layers, layerId)];
+      const bounds = await getNativeLayerContentBounds(layerIds, docId).catch(() => null);
+      if (bounds) found.set(layerId, bounds);
+    })
+  );
+  return found;
+}
+
+/** Renders frames through `render`, reusing the last result while nothing changes. */
+function createFrameSource<T>(
+  format: AnimationExportFormat,
+  timeline: AnimationTimeline,
+  layers: LayerItem[],
+  dimensions: { width: number; height: number },
+  { docId, shutterAngle = 0, hideBackground = false }: AnimationExportOptions,
+  render: (options: NativeFlattenOptions) => Promise<T | null>
+): (frame: number) => Promise<T> {
+  const camera = getActiveCamera(timeline);
+  const pictureSize = getFrameSize(format, camera ?? dimensions);
+  const hiddenPaper = Object.fromEntries(
+    layers.filter((l) => hideBackground && isBackgroundLayerId(l.id)).map((l) => [l.id, false])
+  );
+  const shot = { timeline, layers, canvas: dimensions, picture: pictureSize, shutterAngle };
+  let bounds: ReadonlyMap<string, NativeRectI32> | null = null;
+  let last: { key: string; result: T } | null = null;
+  return async (frame) => {
+    if (shutterAngle > 0) bounds ??= await loadMotionBounds(timeline, layers, docId);
+    const view = camera
+      ? getCameraFlattenView(camera, frame, dimensions, pictureSize)
+      : undefined;
+    const layerPoses = getLayerPoses(timeline.motions, frame);
+    const celVisibilityOverrides = {
+      ...buildCelVisibilityOverrides(timeline, frame),
+      ...getDrawingVisibility(timeline, layers, frame),
+      ...hiddenPaper,
+    };
+    const moments = getMotionBlurMoments(
+      { ...shot, ...(bounds ? { bounds } : {}) },
+      frame,
+      (layerId) => celVisibilityOverrides[layerId] === false
+    );
+    const visible = Object.keys(celVisibilityOverrides).filter((id) => celVisibilityOverrides[id]);
+    const key = JSON.stringify([visible, view, layerPoses, moments]);
+    if (!last || last.key !== key) {
+      const result = await render({
+        ...(view ? { view } : {}),
+        celVisibilityOverrides,
+        layerPoses,
+        ...(moments.length > 0 ? { moments } : {}),
+      });
+      if (!result) throw frameRenderError();
+      last = { key, result };
+    }
+    return last.result;
+  };
+}
+
 /**
- * Zero-canvas Export Pipeline: renders each frame directly via Rust DX12 compositor into PNG bytes and zips them.
+ * PNG sequence as an uncompressed ZIP. Finished files are handed over to Blobs right away, so a
+ * long sequence doesn't have to fit into one array.
  */
 export async function exportAnimationToPngZip(
   timeline: AnimationTimeline,
-  _layers: LayerItem[],
-  _dimensions: { width: number; height: number },
-  onProgress?: (current: number, total: number) => void,
-  docId?: string | null
+  layers: LayerItem[],
+  dimensions: { width: number; height: number },
+  options: AnimationExportOptions = {}
 ): Promise<Blob> {
-  const files: Record<string, Uint8Array> = {};
+  const { docId, audio, onProgress } = options;
   const total = timeline.totalFrames;
+  const parts: Blob[] = [];
+  let size = 0;
+  let zipError: Error | null = null;
+  const zip = new Zip((err, chunk) => {
+    if (err) {
+      zipError = err;
+      return;
+    }
+    size += chunk.length;
+    parts.push(new Blob([chunk as BlobPart]));
+  });
+  const getFrame = createFrameSource(
+    'png-zip',
+    timeline,
+    layers,
+    dimensions,
+    options,
+    (frame) => exportNativeDocumentImage({ docId: docId ?? null, format: 'png', options: frame })
+  );
+
+  const addFile = (name: string, bytes: Uint8Array) => {
+    const file = new ZipPassThrough(name);
+    zip.add(file);
+    file.push(bytes, true);
+    if (zipError) throw zipError;
+    if (size > ZIP_MAX_BYTES) {
+      throw new Error(t('The PNG sequence is larger than 4 GB. Export fewer frames at a time.'));
+    }
+  };
 
   for (let f = 0; f < total; f++) {
     onProgress?.(f + 1, total);
-    const pngBytes = await exportNativeDocumentImage({
-      docId: docId ?? null,
-      format: 'png',
-      options: {
-        celVisibilityOverrides: buildCelVisibilityOverrides(timeline, f),
-      },
-    });
-    if (!pngBytes) {
-      throw new Error('Native animation export requires the Windows desktop Rust engine.');
-    }
-    const pad = String(f + 1).padStart(4, '0');
-    files[`frame_${pad}.png`] = pngBytes;
+    addFile(`frame_${String(f + 1).padStart(4, '0')}.png`, await getFrame(f));
   }
+  if (audio) addFile('audio.wav', writeWav(audio));
+  zip.end();
+  if (zipError) throw zipError;
 
-  const zipped = zipSync(files, { level: 0 });
-  return new Blob([zipped as BlobPart], { type: 'application/zip' });
+  return new Blob(parts, { type: 'application/zip' });
 }
 
 /**
- * Export Pipeline: renders downscaled animation frames on Rust DX12 and encodes WebM/MP4 via MediaRecorder.
+ * WebM / MP4 video. WebM keeps transparency; MP4 can't, so empty areas are filled with white.
  */
 export async function exportAnimationToVideo(
   timeline: AnimationTimeline,
-  _layers: LayerItem[],
+  layers: LayerItem[],
   dimensions: { width: number; height: number },
-  onProgress?: (current: number, total: number) => void,
-  docId?: string | null
+  container: VideoContainer,
+  options: AnimationExportOptions = {}
 ): Promise<Blob> {
-  const { fps, totalFrames } = timeline;
-  const safeFps = Math.max(1, Number.isFinite(fps) ? fps : 12);
-  const safeTotalFrames = Math.max(0, Number.isFinite(totalFrames) ? Math.floor(totalFrames) : 0);
-  const maxDim = Math.min(1920, Math.max(1, dimensions.width, dimensions.height));
-  const scale = Math.min(1, maxDim / Math.max(1, dimensions.width, dimensions.height));
-  const targetW = Math.max(2, Math.round(dimensions.width * scale));
-  const targetH = Math.max(2, Math.round(dimensions.height * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = targetW;
-  canvas.height = targetH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    canvas.width = 0;
-    canvas.height = 0;
-    throw new Error('Failed to create 2D context for animation video export.');
-  }
-  const stream = canvas.captureStream(safeFps);
-
-  const preferredTypes = [
-    'video/webm;codecs=vp9',
-    'video/webm;codecs=vp8',
-    'video/webm',
-    'video/mp4',
-  ];
-  const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || 'video/webm';
-
-  const recorder = new MediaRecorder(stream, {
-    mimeType,
-    videoBitsPerSecond: 8000000,
-  });
-
-  const chunks: Blob[] = [];
-  recorder.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) chunks.push(e.data);
-  };
-
-  const delayMs = 1000 / safeFps;
-
-  return new Promise<Blob>((resolve, reject) => {
-    let settled = false;
-    let frameTimer: ReturnType<typeof setTimeout> | null = null;
-    const cleanupResources = () => {
-      if (frameTimer !== null) {
-        clearTimeout(frameTimer);
-        frameTimer = null;
-      }
-      stream.getTracks().forEach((t) => {
-        try {
-          t.stop();
-        } catch {
-          // Ignore track stop errors
-        }
-      });
-      canvas.width = 0;
-      canvas.height = 0;
-    };
-
-    recorder.onstop = () => {
-      cleanupResources();
-      if (!settled) {
-        settled = true;
-        resolve(new Blob(chunks, { type: mimeType }));
-      }
-    };
-    recorder.onerror = (e) => {
-      cleanupResources();
-      if (!settled) {
-        settled = true;
-        reject(e);
-      }
-    };
-
-    recorder.start();
-
-    let frame = 0;
-    const renderNext = async () => {
-      frameTimer = null;
-      if (settled) return;
-      try {
-        if (frame >= safeTotalFrames) {
-          if (recorder.state !== 'inactive') {
-            recorder.stop();
-          }
-          return;
-        }
-
-        onProgress?.(frame + 1, safeTotalFrames);
-        const flat = await flattenNativeDocument(docId ?? null, {
-          maxDim,
-          celVisibilityOverrides: buildCelVisibilityOverrides(timeline, frame),
-        });
-        if (settled) return;
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        if (flat) {
-          if (canvas.width !== flat.width) canvas.width = flat.width;
-          if (canvas.height !== flat.height) canvas.height = flat.height;
-          ctx.putImageData(new ImageData(flat.rgba, flat.width, flat.height), 0, 0);
-        }
-
-        frame++;
-        if (!settled) {
-          frameTimer = setTimeout(() => void renderNext(), delayMs);
-        }
-      } catch (err) {
-        try {
-          if (recorder.state !== 'inactive') {
-            recorder.stop();
-          }
-        } catch {
-          // Ignore stop errors after failure
-        }
-        cleanupResources();
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
-      }
-    };
-
-    void renderNext();
+  const { docId, audio, onProgress } = options;
+  return encodeVideo({
+    container,
+    audio,
+    fps: getVideoFps(timeline),
+    frameCount: timeline.totalFrames,
+    onProgress,
+    getFrame: createFrameSource(
+      container,
+      timeline,
+      layers,
+      dimensions,
+      options,
+      (frame) =>
+        flattenNativeDocument(docId ?? null, {
+          maxDim: MAX_DIM[container],
+          fillWhiteBackground: container === 'mp4',
+          ...frame,
+        })
+    ),
   });
 }
 
 /**
- * Streaming zero-canvas Animated GIF89a Encoder consuming one downscaled RGBA8 frame at a time
- * from Rust DX12 and emitting compact `Uint8Array` chunks directly (eliminating multi-GB V8 OOM
- * from buffering all RGBA frames + boxed `number[]` output).
+ * QuickTime video with ProRes 4444 frames, for video editors that don't read WebM. Keeps
+ * transparency. Finished frames are handed over to Blobs right away, they are large.
  */
+export async function exportAnimationToMov(
+  timeline: AnimationTimeline,
+  layers: LayerItem[],
+  dimensions: { width: number; height: number },
+  options: AnimationExportOptions = {}
+): Promise<Blob> {
+  const { docId, audio, onProgress } = options;
+  let size = getAnimationExportSize('mov', timeline, dimensions);
+  const getFrame = createFrameSource(
+    'mov',
+    timeline,
+    layers,
+    dimensions,
+    options,
+    async (frame) => {
+      const bytes = await renderNativeProResFrame(docId, { maxDim: MAX_DIM.mov, ...frame });
+      if (!bytes) return null;
+      size = getProResSize(bytes);
+      return new Blob([bytes]);
+    }
+  );
+  const frames: Blob[] = [];
+  for (let f = 0; f < timeline.totalFrames; f++) {
+    onProgress?.(f + 1, timeline.totalFrames);
+    frames.push(await getFrame(f));
+  }
+  const movie = writeMov({ ...size, fps: getVideoFps(timeline) }, frames, audio);
+  return new Blob(movie, { type: 'video/quicktime' });
+}
+
+/** Animated GIF, encoded frame by frame so that only two frames are in memory at a time. */
 export async function exportAnimationToGif(
   timeline: AnimationTimeline,
-  _layers: LayerItem[],
+  layers: LayerItem[],
   dimensions: { width: number; height: number },
-  onProgress?: (current: number, total: number) => void,
-  docId?: string | null
+  options: AnimationExportOptions = {}
 ): Promise<Blob> {
+  const { docId, onProgress } = options;
   const { fps, totalFrames } = timeline;
-  const safeFps = Math.max(1, Number.isFinite(fps) ? fps : 12);
-  const safeTotalFrames = Math.max(0, Number.isFinite(totalFrames) ? Math.floor(totalFrames) : 0);
-  const maxDim = Math.min(1280, Math.max(1, dimensions.width, dimensions.height));
-  const delayCentisecs = Math.max(2, Math.round(100 / safeFps));
-
-  const gifChunks: Uint8Array[] = [];
-  let headerWritten = false;
-  let canvasWidth = Math.min(1280, Math.max(1, dimensions.width));
-  let canvasHeight = Math.max(
-    1,
-    Math.round((canvasWidth / Math.max(1, dimensions.width)) * dimensions.height)
+  // Browsers slow down frames shorter than 2 hundredths of a second
+  const frameTime = Math.max(2, 100 / Math.max(1, Number.isFinite(fps) ? fps : 12));
+  const getFrame = createFrameSource(
+    'gif',
+    timeline,
+    layers,
+    dimensions,
+    options,
+    (frame) => flattenNativeDocument(docId ?? null, { maxDim: MAX_DIM.gif, ...frame })
   );
 
-  const writeHeader = (w: number, h: number) => {
-    const hdr = new Uint8Array(13 + 19);
-    // GIF89a + Logical Screen Descriptor
-    hdr[0] = 0x47; hdr[1] = 0x49; hdr[2] = 0x46; hdr[3] = 0x38; hdr[4] = 0x39; hdr[5] = 0x61;
-    hdr[6] = w & 0xff; hdr[7] = (w >> 8) & 0xff;
-    hdr[8] = h & 0xff; hdr[9] = (h >> 8) & 0xff;
-    hdr[10] = 0x70; hdr[11] = 0x00; hdr[12] = 0x00;
-    // NETSCAPE2.0 loop extension
-    hdr[13] = 0x21; hdr[14] = 0xff; hdr[15] = 0x0b;
-    hdr[16] = 0x4e; hdr[17] = 0x45; hdr[18] = 0x54; hdr[19] = 0x53; hdr[20] = 0x43;
-    hdr[21] = 0x41; hdr[22] = 0x50; hdr[23] = 0x45; hdr[24] = 0x32; hdr[25] = 0x2e; hdr[26] = 0x30;
-    hdr[27] = 0x03; hdr[28] = 0x01;
-    const loopCount = timeline.loop === false ? 1 : 0;
-    hdr[29] = loopCount & 0xff; hdr[30] = (loopCount >> 8) & 0xff;
-    hdr[31] = 0x00;
-    gifChunks.push(hdr);
-    headerWritten = true;
-  };
-
-  // Reusable per-frame scratch buffers to minimize GC churn across 240+ frames
-  let indexedPixels = new Uint8Array(0);
-  const paletteRgb = new Uint8Array(127 * 3);
-  const colorMap = new Map<number, number>();
-  const minCodeSize = 7;
-  const clearCode = 1 << minCodeSize;
-  const eoiCode = clearCode + 1;
-
-  for (let f = 0; f < safeTotalFrames; f++) {
-    onProgress?.(f + 1, safeTotalFrames);
-    const flat = await flattenNativeDocument(docId ?? null, {
-      maxDim,
-      celVisibilityOverrides: buildCelVisibilityOverrides(timeline, f),
-    });
-    if (!flat) {
-      throw new Error('Native GIF export requires the Windows desktop Rust engine.');
-    }
-
-    if (!headerWritten) {
-      canvasWidth = Math.max(1, flat.width);
-      canvasHeight = Math.max(1, flat.height);
-      writeHeader(canvasWidth, canvasHeight);
-    }
-
-    const fw = Math.max(1, flat.width);
-    const fh = Math.max(1, flat.height);
-    const pixelCount = fw * fh;
-    if (indexedPixels.length !== pixelCount) {
-      indexedPixels = new Uint8Array(pixelCount);
-    }
-    paletteRgb.fill(0);
-    colorMap.clear();
-    let paletteLen = 0;
-
-    const pixels = flat.rgba;
-    for (let i = 0; i < pixelCount; i++) {
-      const p4 = i << 2;
-      const a = pixels[p4 + 3];
-      if (a < 128) {
-        indexedPixels[i] = 0;
-        continue;
-      }
-      const r = pixels[p4] & 0xe0;
-      const g = pixels[p4 + 1] & 0xe0;
-      const b = pixels[p4 + 2] & 0xc0;
-      const key = (r << 16) | (g << 8) | b;
-      let colorIdx = colorMap.get(key);
-      if (colorIdx === undefined) {
-        if (paletteLen < 127) {
-          const p3 = paletteLen * 3;
-          paletteRgb[p3] = r;
-          paletteRgb[p3 + 1] = g;
-          paletteRgb[p3 + 2] = b;
-          paletteLen += 1;
-          colorIdx = paletteLen;
-          colorMap.set(key, colorIdx);
-        } else {
-          colorIdx = 1;
-        }
-      }
-      indexedPixels[i] = colorIdx;
-    }
-
-    // Exact frame byte size: GCE(8) + Desc(10) + LCT(384) + MinCode(1) + SubBlocks + EOI(3)
-    const numBlocks = Math.ceil(pixelCount / 125);
-    const frameBytes = new Uint8Array(8 + 10 + 384 + 1 + numBlocks * 2 + pixelCount + 3);
-    let p = 0;
-
-    // Graphic Control Extension
-    frameBytes[p++] = 0x21; frameBytes[p++] = 0xf9; frameBytes[p++] = 0x04; frameBytes[p++] = 0x09;
-    frameBytes[p++] = delayCentisecs & 0xff; frameBytes[p++] = (delayCentisecs >> 8) & 0xff;
-    frameBytes[p++] = 0x00; frameBytes[p++] = 0x00;
-
-    // Image Descriptor
-    frameBytes[p++] = 0x2c; frameBytes[p++] = 0x00; frameBytes[p++] = 0x00; frameBytes[p++] = 0x00; frameBytes[p++] = 0x00;
-    frameBytes[p++] = fw & 0xff; frameBytes[p++] = (fw >> 8) & 0xff;
-    frameBytes[p++] = fh & 0xff; frameBytes[p++] = (fh >> 8) & 0xff;
-    frameBytes[p++] = 0x86; // Local color table flag, 128 entries
-
-    // Local Color Table: index 0 transparent (0,0,0), indices 1..127 from paletteRgb
-    frameBytes[p++] = 0; frameBytes[p++] = 0; frameBytes[p++] = 0;
-    frameBytes.set(paletteRgb, p);
-    p += 127 * 3;
-
-    // Uncompressed LZW stream (clear code every <=125 symbols)
-    frameBytes[p++] = minCodeSize;
-    let offset = 0;
-    while (offset < pixelCount) {
-      const blockSize = Math.min(125, pixelCount - offset);
-      frameBytes[p++] = blockSize + 1;
-      frameBytes[p++] = clearCode;
-      frameBytes.set(indexedPixels.subarray(offset, offset + blockSize), p);
-      p += blockSize;
-      offset += blockSize;
-    }
-    frameBytes[p++] = 0x01;
-    frameBytes[p++] = eoiCode;
-    frameBytes[p++] = 0x00;
-
-    gifChunks.push(frameBytes);
+  let gif: GifWriter | null = null;
+  for (let f = 0; f < totalFrames; f++) {
+    onProgress?.(f + 1, totalFrames);
+    const { rgba, width, height } = await getFrame(f);
+    gif ??= new GifWriter(width, height, timeline.loop !== false);
+    // Rounded from the start, so that the animation keeps its length
+    gif.addFrame(rgba, Math.round((f + 1) * frameTime) - Math.round(f * frameTime));
   }
-
-  if (!headerWritten) {
-    writeHeader(canvasWidth, canvasHeight);
-  }
-  gifChunks.push(new Uint8Array([0x3b]));
-  return new Blob(gifChunks as BlobPart[], { type: 'image/gif' });
+  if (!gif) throw frameRenderError();
+  return gif.finish();
 }
 
 /**
@@ -1565,11 +1625,11 @@ export async function exportAnimationToGif(
  */
 export async function exportAnimationToApng(
   timeline: AnimationTimeline,
-  _layers: LayerItem[],
+  layers: LayerItem[],
   dimensions: { width: number; height: number },
-  onProgress?: (current: number, total: number) => void,
-  docId?: string | null
+  options: AnimationExportOptions = {}
 ): Promise<Blob> {
+  const { docId, onProgress } = options;
   const { fps, totalFrames } = timeline;
   const safeFps = Math.max(1, Number.isFinite(fps) ? fps : 12);
   const numFrames = Math.max(0, Number.isFinite(totalFrames) ? Math.floor(totalFrames) : 0);
@@ -1621,19 +1681,18 @@ export async function exportAnimationToApng(
   let seq = 0;
   let frameWidth = dimensions.width;
   let frameHeight = dimensions.height;
+  const getFrame = createFrameSource(
+    'apng',
+    timeline,
+    layers,
+    dimensions,
+    options,
+    (frame) => exportNativeDocumentImage({ docId: docId ?? null, format: 'png', options: frame })
+  );
 
   for (let f = 0; f < numFrames; f++) {
     onProgress?.(f + 1, numFrames);
-    const pngBytes = await exportNativeDocumentImage({
-      docId: docId ?? null,
-      format: 'png',
-      options: {
-        celVisibilityOverrides: buildCelVisibilityOverrides(timeline, f),
-      },
-    });
-    if (!pngBytes) {
-      throw new Error('Native APNG export requires the Windows desktop Rust engine.');
-    }
+    const pngBytes = await getFrame(f);
 
     let offset = 8;
     if (f === 0) {

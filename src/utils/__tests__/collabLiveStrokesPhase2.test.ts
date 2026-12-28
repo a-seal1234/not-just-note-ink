@@ -244,6 +244,15 @@ describe('author: live native strokes', () => {
     expect(onStart).toHaveBeenCalledTimes(1);
   });
 
+  it('starts no stroke on a vector layer that has only pixels, which a stroke would replace', () => {
+    const layers = [{ id: 'layer-v', type: 'vector' } as unknown as LayerItem];
+    const { api, onStart } = makeSession({ layers });
+    const preventDefault = vi.fn();
+    api.handlePointerDown({ button: 0, pointerId: 3, clientX: 10, clientY: 50, preventDefault } as any);
+    expect(onStart).not.toHaveBeenCalled();
+    expect(preventDefault).not.toHaveBeenCalled();
+  });
+
   it('vector layers: START on pointer-down, ~30 ms CHUNKs, cancel on abort', () => {
     const layers = [{ id: 'layer-v', type: 'vector', vectorStrokes: [] } as unknown as LayerItem];
     const { api, onStart, onChunk, onFinish } = makeSession({ layers });

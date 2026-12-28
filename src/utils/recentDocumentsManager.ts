@@ -4,6 +4,7 @@ import {
   safeLocalStorageGetItem,
   safeLocalStorageSetItem,
 } from './safeStorage';
+import { findPageIndexOfDocument, useProjectStore } from '../stores/useProjectStore';
 import { normalizePathForComparison } from './osFileOpen';
 
 function isDeduplicableDiskPath(path: string | undefined): boolean {
@@ -142,7 +143,27 @@ function getRawFallbackDocs(): RecentDocument[] {
 }
 
 function getFallbackDocs(): RecentDocument[] {
-  return getRawFallbackDocs().map(stripForLocalStorage);
+  const docs = getRawFallbackDocs();
+  const pages = findProjectPages(docs);
+  return docs.filter((d) => !pages.has(d)).map(stripForLocalStorage);
+}
+
+/**
+ * Pages of the comic projects in the list. A project keeps them in its `pages` folder and stands
+ * for them here. Starred pages stay, as the user chose them.
+ */
+function findProjectPages(docs: RecentDocument[]): Set<RecentDocument> {
+  const folders = new Set(
+    docs
+      .map((d) => normalizePathForComparison(d.path))
+      .filter((path) => /\.inkproj$/i.test(path))
+      .map((path) => path.replace(/[^/]*$/, 'pages'))
+  );
+  return new Set(
+    docs.filter(
+      (d) => !d.isStarred && folders.has(normalizePathForComparison(d.path).replace(/\/[^/]*$/, ''))
+    )
+  );
 }
 
 export async function loadRecentDocuments(): Promise<RecentDocument[]> {
@@ -182,6 +203,10 @@ export async function loadRecentDocuments(): Promise<RecentDocument[]> {
           }
         }
 
+        const pages = findProjectPages(docs);
+        pages.forEach((page) => store.delete(page.id));
+        docs = docs.filter((d) => !pages.has(d));
+
         docs.sort((a, b) => b.lastOpened - a.lastOpened);
         resolve(docs);
       };
@@ -194,6 +219,11 @@ export async function loadRecentDocuments(): Promise<RecentDocument[]> {
   }
 }
 
+/** The project stands for its pages, also when it was removed from the list while open. */
+function isPageOfOpenProject(path: string): boolean {
+  return findPageIndexOfDocument(useProjectStore.getState().project, { sourcePath: path }) >= 0;
+}
+
 export async function saveRecentDocument(
   doc: Omit<RecentDocument, 'lastOpened'> & { lastOpened?: number }
 ): Promise<void> {
@@ -201,6 +231,7 @@ export async function saveRecentDocument(
   if (doc.isSaved === false || doc.size === 524288 || doc.title?.endsWith('*')) {
     return;
   }
+  if (isPageOfOpenProject(doc.path)) return;
 
   const fullDoc: RecentDocument = {
     ...doc,

@@ -17,7 +17,10 @@ use std::sync::Arc;
 /// Makes CPU-unsupported brush kinds paint as plain stamps (same as live CPU strokes).
 pub fn simplify_brush_for_cpu(brush: &mut NativeBrushConfig) {
     brush.render_mode = crate::brush::BrushRenderMode::Stamp;
-    brush.natural_paint = None;
+    // Off, but still there: it holds the Pigment Strength used to merge the stroke.
+    if let Some(np) = brush.natural_paint.as_mut() {
+        np.enabled = false;
+    }
     brush.impasto = None;
     brush.color_mixing = false;
     brush.is_ribbon = false;

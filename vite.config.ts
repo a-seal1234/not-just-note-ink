@@ -1,4 +1,4 @@
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, type EnvironmentModuleNode, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import process from "node:process";
@@ -128,6 +128,25 @@ function excludeBuiltin3DModelsFromWeb(): Plugin {
         }
       } catch {
         // directory absent (models not bundled) — nothing to exclude
+// Replacing a store in a running window leaves parts of the app on the old one, and buttons stop
+// working. Reload the window when a change would do that. Components are still replaced in place.
+function reloadWhenStoresChange(): Plugin {
+  return {
+    name: "ink-studio-reload-when-stores-change",
+    hotUpdate({ modules, server }) {
+      if (this.environment.name !== "client") return;
+      const seen = new Set<EnvironmentModuleNode>();
+      const queue = [...modules];
+      for (const mod of queue) {
+        if (seen.has(mod)) continue;
+        seen.add(mod);
+        if (mod.file?.includes("/src/stores/")) {
+          server.config.logger.info("stores changed, reloading the window", { timestamp: true });
+          this.environment.hot.send({ type: "full-reload" });
+          return [];
+        }
+        // The update stops at a component, whatever uses it keeps running
+        if (!mod.isSelfAccepting) queue.push(...mod.importers);
       }
     },
   };
@@ -143,6 +162,7 @@ export default defineConfig(() => ({
   resolve: {
     alias: webTarget ? tauriShimAliases : [],
   },
+  plugins: [noCacheDevAssets(), reloadWhenStoresChange(), react(), tailwindcss()],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

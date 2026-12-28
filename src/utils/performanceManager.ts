@@ -334,6 +334,17 @@ function poolPresetForDedicatedVram(vramMb: number): GpuTexturePoolPreset {
   return 'low';
 }
 
+/** VRAM tile pool for a GPU that shares system RAM. */
+function poolPresetForSharedMemory(
+  gpu: GpuAdapterInfo | undefined,
+  totalRamMb: number
+): GpuTexturePoolPreset {
+  if (totalRamMb <= 8192) return 'low';
+  // The GPU of Apple Silicon can use most of the machine's fast unified memory
+  if (gpu?.vendor === 'Apple') return totalRamMb >= 24576 ? 'ultra' : 'high';
+  return 'balanced';
+}
+
 /**
  * The GPU the canvas engine renders on: the one the engine reports, otherwise the adapter a
  * high-performance request picks (dedicated first).
@@ -424,13 +435,11 @@ export function computeRecommendedSettings(
   const engineGpu = pickEngineGpu(hardwareGpus, nativeAdapter);
   const onDedicatedGpu = engineGpu?.kind === 'discrete';
 
-  // Integrated GPUs share system RAM, so their tile pool stays small; dedicated GPUs get a pool
-  // sized from their real VRAM.
+  // Integrated GPUs share system RAM, so their tile pool stays small (except on Apple Silicon);
+  // dedicated GPUs get a pool sized from their real VRAM.
   const gpuTexturePoolPreset: GpuTexturePoolPreset = onDedicatedGpu
     ? poolPresetForDedicatedVram(engineGpu?.vramMb ?? 0)
-    : totalRamMb <= 8192
-      ? 'low'
-      : 'balanced';
+    : poolPresetForSharedMemory(engineGpu, totalRamMb);
   const viewportResolutionScale: ViewportResolutionScale = onDedicatedGpu ? 'capped-2x' : '1x';
 
   let undoRamSteps = 18;
@@ -799,6 +808,7 @@ export function buildStartupPerformanceConfig(settings: AppSettings): StartupPer
 class PerformanceManager {
   private config: RuntimePerformanceConfig = extractPerformanceConfig(DEFAULT_APP_SETTINGS);
   private listeners: Set<PerfListener> = new Set();
+  private purgeListeners: Set<() => void> = new Set();
   private cachedHardwareInfo: SystemHardwareInfo | null = null;
   private compositorHooks: RegisteredCompositorHooks | null = null;
   private memoryHooks: RegisteredMemoryHooks | null = null;
@@ -854,6 +864,14 @@ class PerformanceManager {
       // Engine unavailable: keep the last known adapter.
     }
     return this.nativeAdapterHint;
+  }
+
+  /** Calls `listener` after every purge of tile or GPU caches. */
+  public subscribePurge(listener: () => void): () => void {
+    this.purgeListeners.add(listener);
+    return () => {
+      this.purgeListeners.delete(listener);
+    };
   }
 
   public registerCompositorHooks(hooks: RegisteredCompositorHooks | null): void {
@@ -1218,6 +1236,10 @@ class PerformanceManager {
       } catch (err) {
         console.warn('[PerformanceManager] Failed to purge unused scratch files:', err);
       }
+    }
+
+    if (scope === 'tiles' || scope === 'gpu' || scope === 'all') {
+      this.purgeListeners.forEach((listener) => listener());
     }
 
     return {

@@ -5,15 +5,35 @@
 pub enum DmabufPolicy {
     /// Leave WebKitGTK's default DMA-BUF hardware renderer untouched (or honour user env vars).
     Default,
-    /// Set `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` (WebKitGTK 2.44+): keeps
-    /// `AcceleratedBackingStoreDMABuf` active over shared memory so NVIDIA/Wayland avoids GPU
-    /// DMA-BUF/GBM faults without triggering the `WEBKIT_DISABLE_DMABUF_RENDERER=1` transparent
-    /// webview ghosting / uncleared-shadow / null-backing-store regressions on modern WebKitGTK
-    /// (2.46–2.54+, e.g. Arch / CachyOS).
+    /// Accelerated compositing with frames handed over in shared memory (WebKitGTK 2.44+), see
+    /// [`FORCE_SHM_ENV`]. Avoids NVIDIA's DMA-BUF/GBM faults and keeps compositing on: without
+    /// it, WebKitGTK 2.46 to 2.52.0 never erases transparent pixels (`ShareableBitmap::paint`
+    /// blends them over the old ones), so closed dialogs and dragged panels stay printed on the
+    /// canvas.
     ForceShm,
     /// Set `WEBKIT_DISABLE_DMABUF_RENDERER=1` on older WebKitGTK (< 2.44, e.g. Ubuntu 22.04)
     /// where `WEBKIT_DMABUF_RENDERER_FORCE_SHM` is not supported.
     Disable,
+}
+
+/// The variables behind [`DmabufPolicy::ForceShm`]; both are needed on NVIDIA.
+///
+/// Debian and Ubuntu patch WebKitGTK (`disable-nvidia-dmabuf.patch`) to turn accelerated
+/// compositing off when the GL vendor is NVIDIA. In several builds that check returns before
+/// `WEBKIT_DMABUF_RENDERER_FORCE_SHM` is read, so alone it does nothing there. One of them is
+/// 2.50.4-0ubuntu0.22.04.1, which our AppImage bundles and so brings to every distribution.
+/// `WEBKIT_FORCE_DMABUF_RENDERER` skips the check. It never brings the hardware transport back
+/// (`FORCE_SHM` rules that out), and WebKitGTK without the patch ignores it.
+pub const FORCE_SHM_ENV: [&str; 2] = ["WEBKIT_DMABUF_RENDERER_FORCE_SHM", "WEBKIT_FORCE_DMABUF_RENDERER"];
+
+/// Variables to set to `1` for `policy`. Those the user already set are left out.
+pub fn env_to_set(policy: DmabufPolicy, is_set: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    let names: &[&'static str] = match policy {
+        DmabufPolicy::Default => &[],
+        DmabufPolicy::ForceShm => &FORCE_SHM_ENV,
+        DmabufPolicy::Disable => &["WEBKIT_DISABLE_DMABUF_RENDERER"],
+    };
+    names.iter().copied().filter(|name| !is_set(name)).collect()
 }
 
 /// Returns `true` when the runtime WebKitGTK version supports `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`
@@ -24,23 +44,34 @@ pub fn supports_dmabuf_force_shm(version: Option<(u32, u32, u32)>) -> bool {
 
 /// Decides how to guard WebKitGTK's DMA-BUF renderer before any web view exists.
 /// The hardware DMA-BUF renderer shows blank, frozen or flickering windows on NVIDIA's proprietary
-/// driver in a Wayland session (native Wayland and XWayland alike), and after a crash at GPU start-up (the CPU fallback launch) it is not worth the
-/// risk either. `setting_disables` is the Performance setting (`webkitDmabuf: "disable"`). Any
-/// value the user set in `WEBKIT_DISABLE_DMABUF_RENDERER` or `WEBKIT_DMABUF_RENDERER_FORCE_SHM`
-/// is always kept.
+/// driver, on Wayland, XWayland and X11 alike (the distributions' patch, see [`FORCE_SHM_ENV`],
+/// does not look at the session either). After a crash at GPU start-up (the CPU fallback launch)
+/// it is not worth the risk either. `setting_disables` is the Performance setting
+/// (`webkitDmabuf: "disable"`). Any value the user set in `WEBKIT_DISABLE_DMABUF_RENDERER` or
+/// `WEBKIT_DMABUF_RENDERER_FORCE_SHM` is always kept.
+///
+/// A `FORCE_SHM` that is already on still resolves to [`DmabufPolicy::ForceShm`], so its companion
+/// variable gets set: the AppImage updates itself from 2.3.0, which set `FORCE_SHM` alone, and the
+/// relaunched process inherits that environment.
 pub fn choose_dmabuf_policy(
     user_disable_env: Option<&str>,
     user_force_shm_env: Option<&str>,
     setting_disables: bool,
     nvidia_driver: bool,
-    wayland_session: bool,
     gpu_crash_fallback: bool,
     webkit_version: Option<(u32, u32, u32)>,
 ) -> DmabufPolicy {
-    if user_disable_env.is_some() || user_force_shm_env.is_some() {
+    if user_disable_env.is_some() {
         return DmabufPolicy::Default;
     }
-    let needs_guard = setting_disables || (nvidia_driver && wayland_session) || gpu_crash_fallback;
+    if user_force_shm_env.is_some() {
+        return if is_truthy_env(user_force_shm_env) && supports_dmabuf_force_shm(webkit_version) {
+            DmabufPolicy::ForceShm
+        } else {
+            DmabufPolicy::Default
+        };
+    }
+    let needs_guard = setting_disables || nvidia_driver || gpu_crash_fallback;
     if !needs_guard {
         return DmabufPolicy::Default;
     }
@@ -49,14 +80,6 @@ pub fn choose_dmabuf_policy(
     } else {
         DmabufPolicy::Disable
     }
-}
-
-/// `WAYLAND_DISPLAY` set (or `XDG_SESSION_TYPE=wayland`): a Wayland compositor shows the window.
-/// `GDK_BACKEND` does not matter. The AppImage's GTK hook always exports `GDK_BACKEND=x11`, which
-/// only moves the window to XWayland; the same compositor and driver still present its buffers.
-pub fn is_wayland_session(wayland_display: Option<&str>, session_type: Option<&str>) -> bool {
-    wayland_display.is_some_and(|d| !d.trim().is_empty())
-        || session_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("wayland"))
 }
 
 /// Returns `true` when an environment value is truthy (`"1"`, `"true"`, etc. — any non-empty
@@ -97,35 +120,29 @@ fn runtime_webkit_version() -> Option<(u32, u32, u32)> {
     }
 }
 
+/// NVIDIA's kernel driver is loaded. Also true on hybrid laptops whose desktop runs on the
+/// integrated GPU, where the shared-memory handover only costs an extra copy.
+#[cfg(target_os = "linux")]
+fn nvidia_driver_loaded() -> bool {
+    std::path::Path::new("/proc/driver/nvidia/version").exists()
+}
+
 /// Applies the DMA-BUF decision to the process environment. Call before `tauri::Builder`
 /// (no threads, no web views yet). `webkit_dmabuf` is the persisted Performance setting.
 #[cfg(target_os = "linux")]
 pub fn prepare_environment(gpu_crash_fallback: bool, webkit_dmabuf: &str) {
     let var = |k: &str| std::env::var(k).ok();
-    let nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
-    let wayland = is_wayland_session(
-        var("WAYLAND_DISPLAY").as_deref(),
-        var("XDG_SESSION_TYPE").as_deref(),
-    );
-    let version = runtime_webkit_version();
-    match choose_dmabuf_policy(
+    let policy = choose_dmabuf_policy(
         var("WEBKIT_DISABLE_DMABUF_RENDERER").as_deref(),
         var("WEBKIT_DMABUF_RENDERER_FORCE_SHM").as_deref(),
         webkit_dmabuf == "disable",
-        nvidia,
-        wayland,
+        nvidia_driver_loaded(),
         gpu_crash_fallback,
-        version,
-    ) {
-        DmabufPolicy::ForceShm => {
-            // Main thread, before any other thread or web view exists.
-            std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
-        }
-        DmabufPolicy::Disable => {
-            // Main thread, before any other thread or web view exists.
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
-        DmabufPolicy::Default => {}
+        runtime_webkit_version(),
+    );
+    for name in env_to_set(policy, |name| std::env::var_os(name).is_some()) {
+        // Main thread, before any other thread or web view exists.
+        std::env::set_var(name, "1");
     }
 }
 
@@ -240,6 +257,8 @@ pub fn configure_webview(webview: &webkit2gtk::WebView) {
         is_truthy_env(std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok().as_deref());
     let dmabuf_force_shm =
         is_truthy_env(std::env::var("WEBKIT_DMABUF_RENDERER_FORCE_SHM").ok().as_deref());
+    let dmabuf_forced =
+        is_truthy_env(std::env::var("WEBKIT_FORCE_DMABUF_RENDERER").ok().as_deref());
     let policy = if dmabuf_disabled {
         HardwareAccelerationPolicy::OnDemand
     } else {
@@ -260,8 +279,8 @@ pub fn configure_webview(webview: &webkit2gtk::WebView) {
         None => "unknown".to_string(),
     };
     super::log_engine_line(&format!(
-        "WebKitGTK configured (version={}, dmabuf_disabled={}, dmabuf_force_shm={}, hw_accel={:?}, webrtc={}, disabled_damage_features={:?})",
-        version_str, dmabuf_disabled, dmabuf_force_shm, policy, webrtc_enabled, disabled_damage
+        "WebKitGTK configured (version={}, nvidia={}, dmabuf_disabled={}, dmabuf_force_shm={}, dmabuf_forced={}, hw_accel={:?}, webrtc={}, disabled_damage_features={:?})",
+        version_str, nvidia_driver_loaded(), dmabuf_disabled, dmabuf_force_shm, dmabuf_forced, policy, webrtc_enabled, disabled_damage
     ));
     if !cfg!(debug_assertions) {
         // `true` = handled: no native menu (the app draws its own).
@@ -290,32 +309,27 @@ mod tests {
         let legacy = Some((2, 42, 0));
 
         assert_eq!(
-            choose_dmabuf_policy(None, None, false, true, true, false, modern),
+            choose_dmabuf_policy(None, None, false, true, false, modern),
             DmabufPolicy::ForceShm,
-            "NVIDIA + Wayland on WebKitGTK 2.44+ uses SHM transport instead of disabling DMABUF"
+            "NVIDIA on WebKitGTK 2.44+ uses SHM transport, whatever the session type"
         );
         assert_eq!(
-            choose_dmabuf_policy(None, None, false, true, true, false, legacy),
+            choose_dmabuf_policy(None, None, false, true, false, legacy),
             DmabufPolicy::Disable,
-            "NVIDIA + Wayland on WebKitGTK < 2.44 falls back to WEBKIT_DISABLE_DMABUF_RENDERER"
+            "NVIDIA on WebKitGTK < 2.44 falls back to WEBKIT_DISABLE_DMABUF_RENDERER"
         );
         assert_eq!(
-            choose_dmabuf_policy(None, None, false, true, false, false, modern),
+            choose_dmabuf_policy(None, None, false, false, false, modern),
             DmabufPolicy::Default,
-            "NVIDIA on X11 is fine"
+            "Mesa is fine"
         );
         assert_eq!(
-            choose_dmabuf_policy(None, None, false, false, true, false, modern),
-            DmabufPolicy::Default,
-            "Mesa on Wayland is fine"
-        );
-        assert_eq!(
-            choose_dmabuf_policy(None, None, false, false, false, true, modern),
+            choose_dmabuf_policy(None, None, false, false, true, modern),
             DmabufPolicy::ForceShm,
             "crash fallback launch on modern WebKitGTK uses SHM"
         );
         assert_eq!(
-            choose_dmabuf_policy(None, None, false, false, false, true, None),
+            choose_dmabuf_policy(None, None, false, false, true, None),
             DmabufPolicy::Disable,
             "crash fallback with unknown WebKitGTK version falls back to Disable"
         );
@@ -325,24 +339,61 @@ mod tests {
     fn dmabuf_policy_honours_user_env_and_setting() {
         let modern = Some((2, 52, 0));
         assert_eq!(
-            choose_dmabuf_policy(None, None, true, false, false, false, modern),
+            choose_dmabuf_policy(None, None, true, false, false, modern),
             DmabufPolicy::ForceShm,
             "setting alone uses SHM on modern WebKitGTK"
         );
         assert_eq!(
-            choose_dmabuf_policy(Some("0"), None, true, true, true, true, modern),
+            choose_dmabuf_policy(Some("0"), None, true, true, true, modern),
             DmabufPolicy::Default,
             "user WEBKIT_DISABLE_DMABUF_RENDERER wins"
         );
         assert_eq!(
-            choose_dmabuf_policy(None, Some("0"), true, true, true, true, modern),
+            choose_dmabuf_policy(None, Some("0"), true, true, true, modern),
             DmabufPolicy::Default,
             "user WEBKIT_DMABUF_RENDERER_FORCE_SHM wins"
         );
         assert_eq!(
-            choose_dmabuf_policy(Some(""), None, true, true, true, true, modern),
+            choose_dmabuf_policy(Some(""), None, true, true, true, modern),
             DmabufPolicy::Default
         );
+        assert_eq!(
+            choose_dmabuf_policy(Some("1"), Some("1"), false, true, false, modern),
+            DmabufPolicy::Default,
+            "WEBKIT_DISABLE_DMABUF_RENDERER wins over FORCE_SHM"
+        );
+    }
+
+    #[test]
+    fn inherited_force_shm_gets_its_companion_variable() {
+        // First launch after the AppImage updated itself from 2.3.0.
+        let policy = choose_dmabuf_policy(None, Some("1"), false, true, false, Some((2, 50, 4)));
+        assert_eq!(policy, DmabufPolicy::ForceShm);
+        assert_eq!(
+            env_to_set(policy, |name| name == "WEBKIT_DMABUF_RENDERER_FORCE_SHM"),
+            ["WEBKIT_FORCE_DMABUF_RENDERER"]
+        );
+        assert_eq!(
+            choose_dmabuf_policy(None, Some("1"), false, true, false, Some((2, 42, 0))),
+            DmabufPolicy::Default,
+            "WebKitGTK < 2.44 ignores FORCE_SHM: forcing the renderer there would turn the hardware one on"
+        );
+    }
+
+    #[test]
+    fn force_shm_also_skips_the_distribution_nvidia_check() {
+        // FORCE_SHM alone is ignored on NVIDIA by the WebKitGTK our AppImage bundles.
+        assert_eq!(
+            env_to_set(DmabufPolicy::ForceShm, |_| false),
+            ["WEBKIT_DMABUF_RENDERER_FORCE_SHM", "WEBKIT_FORCE_DMABUF_RENDERER"]
+        );
+        assert_eq!(
+            env_to_set(DmabufPolicy::ForceShm, |name| name == "WEBKIT_FORCE_DMABUF_RENDERER"),
+            ["WEBKIT_DMABUF_RENDERER_FORCE_SHM"],
+            "a value the user set is kept"
+        );
+        assert_eq!(env_to_set(DmabufPolicy::Disable, |_| false), ["WEBKIT_DISABLE_DMABUF_RENDERER"]);
+        assert!(env_to_set(DmabufPolicy::Default, |_| false).is_empty());
     }
 
     #[test]
@@ -355,14 +406,5 @@ mod tests {
         assert!(!is_truthy_env(Some("FALSE")));
         assert!(is_truthy_env(Some("1")));
         assert!(is_truthy_env(Some("true")));
-    }
-
-    #[test]
-    fn wayland_session_detection_reads_the_compositor_session() {
-        assert!(is_wayland_session(Some("wayland-0"), None));
-        assert!(is_wayland_session(None, Some("Wayland")));
-        assert!(is_wayland_session(Some("wayland-0"), Some("x11")));
-        assert!(!is_wayland_session(Some(" "), Some("x11")));
-        assert!(!is_wayland_session(None, None));
     }
 }

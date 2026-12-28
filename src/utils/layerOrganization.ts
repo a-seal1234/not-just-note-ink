@@ -416,6 +416,15 @@ export function computeSoloToggle(
   };
 }
 
+/** True when both lists hold the same layers in the same order, shown and hidden alike. */
+export function hasSameVisibility(before?: LayerItem[], after?: LayerItem[]): boolean {
+  return (
+    before !== undefined &&
+    before.length === after?.length &&
+    before.every((l, i) => l.id === after[i].id && l.visible === after[i].visible)
+  );
+}
+
 export function computeRestoreSolo(
   layers: LayerItem[],
   currentSolo: SoloLayerState | null

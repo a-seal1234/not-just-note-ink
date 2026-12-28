@@ -8,6 +8,7 @@ import { computeMangaTextLayout, renderMangaTextToCanvas } from './mangaTextEngi
 import { releaseTemporaryCanvas } from './tauriEnv';
 import {
   clearNativeLayer,
+  commitNativeTextLayer,
   ingestNativeDirtyRect,
   requestNativeThumbnails,
 } from './nativeEngineBridge';
@@ -117,96 +118,98 @@ export function hitTestEditableVectorLayer(
   return null;
 }
 
+interface TextLayerChunk {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  bytes: Uint8Array;
+}
+
 /**
- * Re-renders a non-destructive text layer from its vector definition into
- * Rust `ink-engine` tiles via a tight bounding-box scratch canvas (capped to bounded tile chunks;
- * zero full-document backing canvas).
+ * Draws a text layer inside a tight bounding box, in chunks of at most 1024x1024, so WebView2
+ * never allocates a full-document canvas. Empty chunks are left out. `null` without a canvas.
  */
-export function syncVectorObjectLayerToGrid(
-  layer: LayerItem,
-  dimensions: CanvasDimensions,
-  explicitDocId?: string | null,
-  recordHistory: boolean = true
-): Promise<void> {
-  if (typeof document === 'undefined') return Promise.resolve();
-  if (layer.type !== 'text') return Promise.resolve();
-  if (dimensions.width <= 0 || dimensions.height <= 0) return Promise.resolve();
+function renderTextLayerChunks(
+  textData: TextLayerData | undefined,
+  dimensions: CanvasDimensions
+): TextLayerChunk[] | null {
+  if (!textData) return [];
+  const b = getTextLayerBounds(textData);
+  const pad = Math.ceil(Math.max(32, (textData.outlineWidth ?? 0) * 4 + textData.fontSize));
+  const minX = Math.max(0, Math.floor(b.x - pad));
+  const minY = Math.max(0, Math.floor(b.y - pad));
+  const maxX = Math.min(dimensions.width, Math.ceil(b.x + b.width + pad));
+  const maxY = Math.min(dimensions.height, Math.ceil(b.y + b.height + pad));
+  if (maxX <= minX || maxY <= minY) return [];
 
-  let minX = 0;
-  let minY = 0;
-  let maxX = dimensions.width;
-  let maxY = dimensions.height;
-
-  if (layer.type === 'text' && layer.textData) {
-    const b = getTextLayerBounds(layer.textData);
-    const pad = Math.ceil(Math.max(32, (layer.textData.outlineWidth ?? 0) * 4 + layer.textData.fontSize));
-    minX = Math.max(0, Math.floor(b.x - pad));
-    minY = Math.max(0, Math.floor(b.y - pad));
-    maxX = Math.min(dimensions.width, Math.ceil(b.x + b.width + pad));
-    maxY = Math.min(dimensions.height, Math.ceil(b.y + b.height + pad));
-  }
-
-  const rw = maxX - minX;
-  const rh = maxY - minY;
-  const nativeDocId = explicitDocId ?? useDocumentStore.getState().activeDocumentId;
-  if (!nativeDocId) return Promise.resolve();
-
-  if (rw <= 0 || rh <= 0) {
-    return clearNativeLayer(nativeDocId, layer.id, false).then(() => undefined);
-  }
-
-  // Render in <= 1024x1024 bounded chunks so WebView2 never allocates a full-document canvas
   const CHUNK = 1024;
-  const chunks: Array<{ x: number; y: number; w: number; h: number; bytes: Uint8Array }> = [];
+  const chunks: TextLayerChunk[] = [];
   const scratch = document.createElement('canvas');
-  scratch.width = Math.min(CHUNK, rw);
-  scratch.height = Math.min(CHUNK, rh);
+  scratch.width = Math.min(CHUNK, maxX - minX);
+  scratch.height = Math.min(CHUNK, maxY - minY);
   const ctx = scratch.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
     releaseTemporaryCanvas(scratch);
-    return Promise.resolve();
+    return null;
   }
 
-  for (let cy = minY; cy < maxY; cy += CHUNK) {
-    const ch = Math.min(CHUNK, maxY - cy);
-    for (let cx = minX; cx < maxX; cx += CHUNK) {
-      const cw = Math.min(CHUNK, maxX - cx);
-      if (scratch.width !== cw) scratch.width = cw;
-      if (scratch.height !== ch) scratch.height = ch;
-      ctx.clearRect(0, 0, cw, ch);
+  for (let y = minY; y < maxY; y += CHUNK) {
+    const height = Math.min(CHUNK, maxY - y);
+    for (let x = minX; x < maxX; x += CHUNK) {
+      const width = Math.min(CHUNK, maxX - x);
+      if (scratch.width !== width) scratch.width = width;
+      if (scratch.height !== height) scratch.height = height;
+      ctx.clearRect(0, 0, width, height);
       ctx.save();
-      ctx.translate(-cx, -cy);
-      if (layer.type === 'text' && layer.textData) {
-        renderTextLayerData(ctx, layer.textData);
-      }
+      ctx.translate(-x, -y);
+      renderTextLayerData(ctx, textData);
       ctx.restore();
-      const imgData = ctx.getImageData(0, 0, cw, ch);
-      const copy = new Uint8Array(imgData.data.byteLength);
-      copy.set(imgData.data);
-      chunks.push({ x: cx, y: cy, w: cw, h: ch, bytes: copy });
+      const { data } = ctx.getImageData(0, 0, width, height);
+      if (data.some((v) => v !== 0)) {
+        chunks.push({ x, y, width, height, bytes: new Uint8Array(data) });
+      }
     }
   }
   releaseTemporaryCanvas(scratch);
+  return chunks;
+}
 
-  return (async () => {
-    await clearNativeLayer(nativeDocId, layer.id, false);
-    for (let i = 0; i < chunks.length; i++) {
-      const c = chunks[i];
-      await ingestNativeDirtyRect({
-        docId: nativeDocId,
-        layerId: layer.id,
-        x: c.x,
-        y: c.y,
-        width: c.w,
-        height: c.h,
-        bytes: c.bytes,
-        recordHistory: recordHistory && i === chunks.length - 1,
-        actionType: layer.type,
-        label: 'Edit Text Layer',
-      });
-    }
-    await requestNativeThumbnails(nativeDocId, [layer.id]);
-  })();
+/**
+ * Re-renders a text layer from its text data into Rust `ink-engine` tiles, without an undo step.
+ * Edits of the user go through [commitTextLayer] instead.
+ */
+export async function syncVectorObjectLayerToGrid(
+  layer: LayerItem,
+  dimensions: CanvasDimensions,
+  explicitDocId?: string | null
+): Promise<void> {
+  if (typeof document === 'undefined' || layer.type !== 'text') return;
+  if (dimensions.width <= 0 || dimensions.height <= 0) return;
+  const docId = explicitDocId ?? useDocumentStore.getState().activeDocumentId;
+  if (!docId) return;
+  const chunks = renderTextLayerChunks(layer.textData, dimensions);
+  if (!chunks) return;
+
+  await clearNativeLayer(docId, layer.id, false);
+  for (const chunk of chunks) {
+    await ingestNativeDirtyRect({ docId, layerId: layer.id, ...chunk, recordHistory: false });
+  }
+  await requestNativeThumbnails(docId, [layer.id]);
+}
+
+/** Stores the text of a layer and its drawing as one undo step. */
+export async function commitTextLayer(
+  layer: LayerItem,
+  dimensions: CanvasDimensions,
+  explicitDocId?: string | null
+): Promise<void> {
+  const docId = explicitDocId ?? useDocumentStore.getState().activeDocumentId;
+  if (typeof document === 'undefined' || !docId) return;
+  const chunks = renderTextLayerChunks(layer.textData, dimensions);
+  if (!chunks) throw new Error('Text could not be drawn');
+  await commitNativeTextLayer({ docId, layer, chunks });
+  await requestNativeThumbnails(docId, [layer.id]);
 }
 
 /**

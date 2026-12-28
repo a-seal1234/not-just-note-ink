@@ -1243,6 +1243,30 @@ impl GpuTilePool {
         }
     }
 
+    /// Most mask tiles the atlas can hold at once, after growing.
+    pub fn mask_slot_limit(&self) -> usize {
+        let current = self.mask_atlas.as_ref().map_or(0, |atlas| atlas.capacity);
+        self.mask_max_capacity.max(current) as usize
+    }
+
+    /// Mask tiles that fit without overwriting a pinned one.
+    pub fn unpinned_mask_slots(&self) -> usize {
+        let pinned = self
+            .mask_atlas
+            .as_ref()
+            .map_or(0, |atlas| atlas.slots.iter().filter(|rec| rec.pin_count > 0).count());
+        self.mask_slot_limit() - pinned
+    }
+
+    /// Unpins every mask atlas slot. Draws that use them must be submitted before.
+    pub fn unpin_all_mask_slots(&mut self) {
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            for rec in &mut atlas.slots {
+                rec.pin_count = 0;
+            }
+        }
+    }
+
     /// Pins an impasto heightfield atlas slot so LRU eviction will not evict it until unpinned.
     #[inline]
     pub fn pin_impasto_slot(&mut self, slot: u32) {
@@ -1271,11 +1295,7 @@ impl GpuTilePool {
         }
         self.pinned_slots_count = 0;
         self.in_flight_gen = 0;
-        if let Some(atlas) = self.mask_atlas.as_mut() {
-            for rec in &mut atlas.slots {
-                rec.pin_count = 0;
-            }
-        }
+        self.unpin_all_mask_slots();
         if let Some(atlas) = self.impasto_atlas.as_mut() {
             for rec in &mut atlas.slots {
                 rec.pin_count = 0;
@@ -1843,7 +1863,7 @@ impl GpuTilePool {
             submission_index: Some(submission_idx),
             timeout: Some(std::time::Duration::from_millis(500)),
         });
-        old_tex.destroy();
+        // No `destroy()`: commands recorded earlier in this frame can still use the old atlas
         drop(old_tex);
         let _ = device.poll(wgpu::PollType::Poll);
         atlas.capacity = new_cap;
@@ -1905,7 +1925,7 @@ impl GpuTilePool {
             submission_index: Some(submission_idx),
             timeout: Some(std::time::Duration::from_millis(500)),
         });
-        old_tex.destroy();
+        // No `destroy()`: commands recorded earlier in this frame can still use the old atlas
         drop(old_tex);
         let _ = device.poll(wgpu::PollType::Poll);
         atlas.capacity = new_cap;
@@ -2013,14 +2033,13 @@ impl GpuTilePool {
             texture: new_tex,
             view: new_view,
         });
-        // Retire the copy submission promptly and explicitly destroy the old D3D12 atlas so
-        // VRAM / UMA private bytes are reclaimed immediately instead of stacking in flight!
+        // Retire the copy submission promptly so the old atlas is freed at once. No `destroy()`:
+        // commands recorded earlier in this frame can still use it.
         let _ = device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission_idx),
             timeout: Some(std::time::Duration::from_millis(500)),
         });
         if let Some(old) = old_atlas {
-            old.texture.destroy();
             drop(old);
             let _ = device.poll(wgpu::PollType::Poll);
         }

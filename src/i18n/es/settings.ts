@@ -530,6 +530,9 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Workspace & Bars': 'Espacio de trabajo y barras',
 
   // Look Presets & Descriptions
+  'Studio Grey': 'Gris de estudio',
+  'Medium grey panels with clear edges, visible fields and solid blue-grey selections':
+    'Paneles de gris medio con bordes claros, campos visibles y selecciones sólidas gris azulado',
   'Graphite Atelier': 'Atelier de grafito',
   'Neutral charcoal dark studio calibrated for color-accurate painting':
     'Estudio oscuro de carbón neutro calibrado para pintar con colores precisos',
@@ -835,8 +838,8 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Slim left tool rail, right Color/Brushes/Layers stack & top Options Bar':
     'Barra de herramientas estrecha a la izquierda, pila de Color/Pinceles/Capas a la derecha y barra de opciones arriba',
   'Clip Studio': 'Clip Studio',
-  'Classic CSP SubTool / Property / Size left + Navigator / Color / Layers right':
-    'Configuración clásica de CSP: Subherramienta / Propiedades / Tamaño a la izquierda y Navegador / Color / Capas a la derecha',
+  'Classic CSP SubTool / Property / Color left + Navigator / Layers right':
+    'Configuración clásica de CSP: Subherramienta / Propiedades / Color a la izquierda y Navegador / Capas a la derecha',
   'Manga Studio': 'Estudio de manga',
   'Inking-first panels with dedicated Quick Access & Brush Size stack':
     'Paneles centrados en el entintado, con Acceso rápido y Tamaño del pincel siempre visibles',
@@ -1268,9 +1271,8 @@ export const ES_SETTINGS: TranslationDictionary = {
     'Compatible con tabletas gráficas, la presión del lápiz y la sincronización en tiempo real.',
 
   // Multiplayer & Collab Sync Hook Toasts & Messages
-  'Host disconnected — the P2P room has ended. Your canvas remains open locally.':
-    'El anfitrión se desconectó y la sala P2P ha finalizado. Tu lienzo sigue abierto en local.',
-  'Unable to reconnect to collaborative session': 'No se pudo reconectar a la sesión de colaboración',
+  'Still no connection to the room. You can keep drawing: reconnection continues until you leave.':
+    'Sigue sin haber conexión con la sala. Puedes seguir dibujando: se intentará reconectar hasta que salgas.',
   'Reconnected to collaborative session': 'Reconectado a la sesión de colaboración',
   'Access denied': 'Acceso denegado',
   'Your role was changed to Viewer (read-only)': 'Tu rol ha cambiado a espectador (solo lectura)',

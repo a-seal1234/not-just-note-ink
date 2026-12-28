@@ -1,7 +1,7 @@
 {
   "name": "ink-studio",
   "private": true,
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Collaborative Drawing Studio",
   "author": "Sora",
   "license": "GPL-3.0",
@@ -12,6 +12,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "tauri": "tauri",
+    "brush-sheet": "node tools/brush-sheet/run.mjs",
     "build:wasm:web": "wasm-pack build crates/ink-wasm --target web --release && rm -rf src/wasm-pkg && cp -r crates/ink-wasm/pkg src/wasm-pkg",
     "dev:web": "npm run build:wasm:web && INK_WEB_TARGET=1 vite",
     "dev:web:https": "npm run build:wasm:web && INK_WEB_TARGET=1 INK_WEB_HTTPS=1 vite",

@@ -51,15 +51,13 @@ fn build_layer_tile_shader_wgsl_impl(include_blend_and_tone: bool) -> String {
             in.doc_coord,
             d_doc_x,
             d_doc_y,
-            u.tone_params.x,
-            u.tone_params.y,
-            u.tone_params.z,
+            u.tone_params,
             u.tone_flags.y,
-            u.tone_params.w,
             u.tone_flags.z,
             u.zoom,
             u.tone_ext,
             u.tone_ext_flags,
+            u.tone_post,
             tone_cell_map,
             tone_tex_map,
         );
@@ -135,7 +133,7 @@ struct LayerTileUniforms {{
     expr_flags: vec4<u32>,
     // Row 5: tone_flags = [tone_enabled, tone_dot_shape, tone_density_type, nearest_filter]
     tone_flags: vec4<u32>,
-    // Row 6: tone_params = [tone_frequency, tone_angle_rad, tone_dpi, tone_density]
+    // Row 6: tone_params = [cell_side_x, cell_side_y, tone_angle_rad, tone_density]
     tone_params: vec4<f32>,
     // Row 7: layer_color (rgb) + mono_threshold (w, 0..1)
     layer_color_and_mono: vec4<f32>,
@@ -143,8 +141,10 @@ struct LayerTileUniforms {{
     layer_sub_color: vec4<f32>,
     // Row 9: tone_ext = [offset_x, offset_y, texel_px, texture_mix]
     tone_ext: vec4<f32>,
-    // Row 10: tone_ext_flags = [map_mode, invert_texture, reflect_opacity, _]
+    // Row 10: tone_ext_flags = [map_mode, invert_texture, reflect_opacity, white_between_dots]
     tone_ext_flags: vec4<u32>,
+    // Rows 11-14: posterization steps, see `tone_maps::pack_posterize`
+    tone_post: mat4x4<f32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: LayerTileUniforms;

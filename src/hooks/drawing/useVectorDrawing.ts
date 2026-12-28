@@ -124,6 +124,13 @@ export function commitVectorStrokeOrErase({
       // committed strokes at viewport resolution (crisp at any zoom).
       // Desktop path is unchanged; OPFS schema is untouched.
     }
+    void nativeRasterizeVectorLayer(
+      currentLayerId,
+      toNativeVectorStrokes(updatedStrokes),
+      true,
+      docId,
+      { before: prevStrokes, after: updatedStrokes }
+    ).catch(() => {});
 
     pushHistoryStep(
       'eraser',
@@ -178,6 +185,14 @@ export function commitVectorStrokeOrErase({
 
   const updatedStrokes = [...prevStrokes, newStroke];
   activeLayer.vectorStrokes = updatedStrokes;
+
+  void nativeRasterizeVectorLayer(
+    currentLayerId,
+    toNativeVectorStrokes(updatedStrokes),
+    true,
+    docId,
+    { before: prevStrokes, after: updatedStrokes }
+  ).catch(() => {});
 
   const vPad = Math.ceil(Math.max(16, bs.size || 10));
   const vx = Math.max(0, Math.floor(bounds.minX - vPad));

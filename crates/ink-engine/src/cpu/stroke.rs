@@ -19,6 +19,7 @@ use crate::document::BlendMode;
 use crate::io::compositor_cpu::blend_channel;
 use crate::io::png_codec::decode_png_rgba8;
 use crate::memory::ScratchBackend;
+use crate::natural_paint::merge_pigment_stroke_pixel;
 use crate::selection::SparseSelectionMask;
 use crate::tiles::{TileCoord, TileData, BYTES_32BIT, TILE_SIZE};
 use rayon::prelude::*;
@@ -737,6 +738,8 @@ struct CommitCfg {
     mono_layer: bool,
     opacity: f32,
     bg: [f32; 3],
+    /// `NativeBrushConfig::stroke_pigment_strength` (0 = plain colour blend).
+    pigment: f32,
 }
 
 /// Accumulated premultiplied stroke pixels of one tile (`u16` per channel, 0..=65535).
@@ -774,8 +777,8 @@ impl CpuStroke {
         doc_w: u32,
         doc_h: u32,
     ) -> Self {
-        let aa = u32::from(brush.anti_alias.min(3));
-        let mono = mono_layer || brush.anti_alias == 0;
+        let aa = u32::from(brush.raster_anti_alias());
+        let mono = mono_layer || brush.raster_anti_alias() == 0;
         let pad = if aa == 0 || mono {
             1.0
         } else if aa >= 3 {
@@ -811,6 +814,7 @@ impl CpuStroke {
                 mono_layer: mono_layer && target == CpuStrokeTarget::Raster,
                 opacity: brush.opacity.clamp(0.0, 1.0),
                 bg: brush.bg_color,
+                pigment: if mono_layer { 0.0 } else { brush.stroke_pigment_strength() },
             },
             doc_w,
             doc_h,
@@ -1190,6 +1194,10 @@ fn commit_tile(cfg: &CommitCfg, acc: Option<&[u16]>, base: Option<&[u8]>, sel: O
                         [0.0; 4]
                     };
                 }
+            } else if cfg.pigment > 0.005 && dst_a > 0.0005 {
+                res = merge_pigment_stroke_pixel(
+                    dst_rgb, dst_a, src_rgb, stroke_a, cfg.combine, cfg.alpha_locked, cfg.pigment,
+                );
             } else if cfg.combine == 29 {
                 if !cfg.alpha_locked {
                     let inv_da = 1.0 - dst_a;
@@ -1344,6 +1352,31 @@ mod tests {
         assert_eq!(tiles[0].1[o + 3], 0, "erased center");
         let o2 = (200 * TS + 200) * 4;
         assert_eq!(&tiles[0].1[o2..o2 + 4], &[0, 0, 255, 255], "untouched pixel keeps base");
+    }
+
+    /// "Pigment" blending works for every brush here too: the CPU renderer has no Color Mixing.
+    #[test]
+    fn translucent_blue_over_yellow_is_green_with_pigment_blending_only() {
+        let paint = |pigment: bool| {
+            let mut brush = round_brush(40.0, [0.0, 0.13, 0.52]);
+            brush.opacity = 0.5;
+            brush.perceptual_mixing = pigment;
+            let mut s = CpuStroke::new(&brush, None, CpuStrokeTarget::Raster, false, false, None, 0, 256, 256);
+            let base = Arc::new(TileData::new_solid(
+                crate::tiles::TileFormat::Color32Bit,
+                crate::tiles::TileKind::Raster,
+                [252, 211, 0, 255],
+            ));
+            s.stamp(&[dab(64.0, 64.0, 20.0, [0.0, 0.13, 0.52, 1.0])]);
+            s.set_base_tile(TileCoord::new(0, 0), Some(&base), None);
+            let o = (64 * TS + 64) * 4;
+            let px = &s.take_live_tiles()[0].1[o..o + 4];
+            [px[0], px[1], px[2], px[3]]
+        };
+        let [r, g, b, a] = paint(true);
+        assert!(g > r.saturating_add(20) && g > b.saturating_add(20) && a == 255, "pigment: {r} {g} {b}");
+        let [r, g, _, _] = paint(false);
+        assert!(g <= r, "regular blending stays grey: {r} {g}");
     }
 
     #[test]

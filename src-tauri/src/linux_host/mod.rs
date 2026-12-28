@@ -919,10 +919,10 @@ fn spawn_event_bridge(
                     EngineEvent::SelectionChanged { doc_id, selection } => {
                         let _ = app_handle.emit(EVENT_SELECTION_CHANGED, NativeSelectionChangedPayload { doc_id, selection });
                     }
-                    EngineEvent::AutoCreatedCel { doc_id, frame_index, layer, insert_index } => {
+                    EngineEvent::AutoCreatedCel { doc_id, frame_index, layer, folder } => {
                         let _ = app_handle.emit(
                             EVENT_AUTO_CREATED_CEL,
-                            NativeAutoCreatedCelPayload { doc_id, frame_index, layer, insert_index },
+                            NativeAutoCreatedCelPayload { doc_id, frame_index, layer, folder },
                         );
                     }
                     EngineEvent::ViewportInvalidated => {
@@ -1265,6 +1265,11 @@ pub fn invalidate_document(doc_id: String) {
 
 pub fn render_document_flattened(doc_id: Option<String>, options: FlattenOptions) -> Result<(u32, u32, Vec<u8>), String> {
     request(30, "GPU document flatten", |reply| EngineCommand::RenderDocumentFlattened { doc_id, options, reply })
+}
+
+/// Flattens a document that is not open in the document manager.
+pub fn render_snapshot_flattened(doc: Arc<ink_engine::Document>, options: FlattenOptions) -> Result<(u32, u32, Vec<u8>), String> {
+    request(120, "GPU page flatten", |reply| EngineCommand::RenderSnapshotFlattened { doc, options, reply })
 }
 
 pub fn render_layer_thumbnail_gpu(doc_id: Option<String>, layer_id: String, max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {

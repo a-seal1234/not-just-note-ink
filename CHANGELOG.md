@@ -54,6 +54,138 @@ commit), web bake for collab-hydrated strokes, and bezier-handle fidelity in the
 outline pipeline (handles render as a smooth polyline — same as the PDF export). PNG
 export on web is still blocked on the window engine (deferred to the Parity Audit round;
 the error message now explains what works instead). The f64 Deep Zoom round follows.
+## v2.4.0
+
+### New
+- Added the `Easy Fill Brush`, next to `Fill` in the toolbar: drag it over the lineart, and every area the stroke crosses is filled up to its outline when you release. The areas light up with a contour while you are still drawing, so you see exactly what is going to be filled. It fills hatching and texture lines inside an area without leaving holes, closes small gaps in the lineart, and recolors areas that are already painted. Small details you have already painted in another color keep it when you fill around them. It can follow the reference layer, all layers, or the active layer
+- Added `Merge Selected Layers`: select several layers or folders and press `Ctrl+E`, or use the right-click menu or the `Layer` menu, to merge them into one layer at once. It takes the place of the topmost one and keeps its name. Masks, clipping, screentones, and layer styles become part of its pixels, vector and text layers turn into raster, hidden layers are left as they are, and one undo brings everything back
+- Added comic projects: `File` -> `New Comic Project...` creates a folder with one `.ink` file per page, with presets for manga, doujinshi, US comics, albums, and webtoons that set the paper size, resolution, color mode, and binding. The new `Pages` panel shows single or facing pages, where you can add, duplicate, remove, and drag pages into a new order. `Ctrl+PageUp` and `Ctrl+PageDown` open the previous and next page. Desktop app only
+- Added your own presets for comic projects: save the paper size, print guides, resolution, tone, and binding under a name in `New Comic Project`, and export or import them as a file to share with others
+- Added two-page spreads for comic projects: `Combine Facing Pages` in the `Pages` panel joins two pages into one canvas, with the layers of each page in a folder, and `Split Spread` turns them into two pages again
+- Added `Project Settings` for comic projects: change the paper size, print guides, and binding later, and the existing pages are fitted to them. The files from before are kept in the `removed` folder of the project
+- Added print guides for comic projects: bleed, trim, and inner frame are shown over the page and are never part of the artwork
+- Added `File` -> `Export Pages...` for comic projects: export all pages, the selected ones, or a range like `1-4, 7` as PNG or JPEG images in a new folder, as one CBZ, or as one PDF. Projects with print guides can be cropped to the bleed or trim size. It needs a supported graphics card, and pages with an animation can't be exported yet
+- Added `File` -> `Page Numbers...` for comic projects: choose the first number, the page it starts on, the font, size, color, outline, and position. Numbers follow the page order and the outer or inner edge of the book, and a spread gets one on each half. They are shown over the page and drawn on export, and your page files stay unchanged
+- Clip Studio Paint multi-page works (`.cmc`) now open as comic projects, with their page order, spreads, binding, paper size, and print sizes. They are converted into a new project, and the original files are only read. Page number settings are not taken over
+- `Ctrl+S` on an opened Clip Studio file (`.clip`) now saves what you drew on its raster layers back into the same file, and everything else in it stays as it was. The file from before is kept next to it as `.clip.bak`. Changes that can't be stored there, such as new layers, are refused with the reason, and you can save an `.ink` copy instead. Desktop app only
+- Added your own fonts for the `Text` tool without installing them: click the button next to the font list and add `.ttf`, `.otf`, `.ttc`, or `.otc` files. Ink Studio keeps its own copies until you remove them. They are not sent to others in a room or saved inside `.ink` files. Desktop app only
+- Added sound to the animation timeline: put audio files on it with `+ Sound`, see their waveforms, drag them to move, drag their edges to trim, and set the volume or mute each one. `Match Length` ends the animation together with the sound. Sounds are saved inside the `.ink` file, up to 32 per animation, each up to 15 minutes and 200 MB
+- Added an animation `Camera` that moves, zooms, and rotates the picture between keys. Drag its frame right on the canvas, look through it to see the final picture, and choose the size of the exported picture
+- Added `Motion` for layers and folders: move, scale, and rotate them between keys instead of redrawing every frame. You can move the point they turn around, and a folder takes everything inside along. Click a moving drawing on the canvas to select it
+- Camera and motion keys have easing: `Linear`, `Ease in`, `Ease out`, `Ease in and out`, or `Hold, then jump`. Hold `Shift` while rotating to snap to 15° steps
+- Added `Symbol`: give a layer or folder several drawings, like mouth shapes or hands, and choose which one shows from each frame on. Together with `Motion` and nested folders you can build rigs
+- Added MP4 export for animations, on systems that have an encoder for it
+- Added MOV export (ProRes 4444) with transparency and sound, for Premiere and other video editors
+- Animations now export with sound: inside WebM, MP4, and MOV, or as an `audio.wav` next to a PNG sequence
+- Added `Motion Blur` to animation export, which blurs layers and the camera while they move between keys
+- Added a `Transparent background` option to animation export
+- Added timeline zoom with a slider or `Ctrl+wheel`
+- Cels can now be renamed with a double-click or from the right-click menu
+- Added a `Keep cels in a folder` option, so cels no longer fill up the layer list. It is off by default
+- Added a `New cel when drawing on an empty frame` option, so you can turn automatic cels off
+- Added two workspace layouts for animators: `Animate Studio`, in the style of Adobe Animate, and `Toonz Studio`, in the style of OpenToonz
+- Added five new adjustment layers: `Brightness/Contrast`, `Hue/Saturation/Luminosity`, `Posterization`, `Reverse Gradient`, and `Binarization`
+- Speech balloons in Clip Studio files (`.clip`) are now imported together with their tails, line width, and colors, with the text inside. The outline of a balloon can't be edited yet
+- Clip Studio layers with a tone now open with the same dot shape, frequency, angle, and density instead of plain gray. Dot position, posterization, and tones on folders are not read yet
+- The `Density` of a tone can now follow the color of the image, its brightness, or a value you set. With color, the space between the dots is white like in Clip Studio, and with brightness the layers below show through
+- Added `Posterization` for tones, which turns shading into a few flat steps of density that you can move and change
+- Added `Move tone pattern` for tones: drag the dots right on the canvas while the drawing stays in place
+- Added `View` -> `Show Tone Area`, which highlights where tones are, for the selected tone or all of them. It is never part of the exported picture
+- Added `Combine with a tone of the same settings` to `Simple Tone Settings`: with a selection, the tone is added to a matching tone layer instead of making a new one
+- The second brush of a dual brush can now have its own paper texture and anti-aliasing, and can blend its color into the stroke. These settings come from imported Clip Studio brushes
+- Added the `Add (Glow)` and `Color Dodge` blend modes for dual brushes, and `Height (Linear)`, `Color Dodge`, and `Hard Mix` for paper textures
+- Added the `Studio Grey` look: medium grey panels with clear edges and solid blue-grey selections. `Ink Noir` stays the default
+- Added `File` -> `Import from Clip Studio...`, which brings in all your Clip Studio Paint brushes at once instead of one exported file at a time. On Windows it finds the installation by itself, and on every system you can pick a folder or a file. You choose which groups to import, and brushes you already have stay as they are unless you turn on `Replace brushes that are already there`. Clip Studio's own files are only read. Desktop app only
+- `Import from Clip Studio...` also brings in the fonts you added inside Clip Studio Paint, together with the brushes or on their own. You choose which font families to import, and fonts that Ink Studio or your computer already has are marked. Fonts on network drives have to be copied to your computer first
+- Added `Selection Mode` buttons for Marquee, Lasso, and Magic Wand, in `Tool Property` and the tool options bar: start a new selection, add to it, subtract from it, or intersect with it, without holding any keys. Shift, Alt, and Shift+Alt still switch the mode while you hold them
+- Added a 3D mannequin and separate hands. Change the gender, age, muscle, and weight of the body with sliders, then pose it by dragging the limbs, turning single joints, or bending the fingers
+- Elbows and knees of the 3D mannequin no longer bend backwards or sideways, both when you turn a joint and when you drag a hand or foot. `Mirror Pose` swaps the left and right sides of a pose, fingers included
+- Added male and female 3D heads with a fully adjustable face: over 100 sliders for the head shape, eyebrows, eyes, nose, mouth, cheeks, jaw, ears, neck, and expression. Eyes, eyebrows, cheeks, and ears can be changed on both sides or one at a time, and the neck and head can be turned by hand. The two heads made of planes are still in `3D Materials`
+- The settings of 3D figures are in tabs with icons: `Pose`, `Body`, `Face`, and `Hands`. Click a part of a 3D head to open its sliders, pick a face shape by its picture, and drag the pupil to choose where the eyes look. The main sliders come first and the rest are under `Fine-Tuning`; most sliders show what their ends mean, and a double-click resets any of them. `All Fingers` closes a hand into a fist with one slider
+- Added your own 3D presets: `Save as Preset...` in the model settings keeps a pose, a hand, a body shape, a face, an expression, or the whole model in `My Presets` of the `3D Materials` panel. Drag a preset onto a model to change it, or onto an empty spot to add a new model with it. A hand pose fits both hands
+- Added the `3D Materials` panel with bodies, hands, heads, simple shapes, and the models you import: drag one onto the canvas, or double-click it
+- The 3D stage can now hold several models at once. The new `3D Layers` panel lists them, so you can select, hide, rename, duplicate, or delete each one
+
+### Improvements
+- Animations can now be up to 3600 frames long instead of 240
+- Animation playback now keeps its real speed: when frames can't be drawn in time, they are skipped instead of slowing the animation down
+- Animated GIFs now keep their exact colors when a frame has few enough of them, and get a much closer palette when it has more. They are properly compressed too, so files are smaller
+- `Pigment` color blending now works with every brush on raster layers, not only with brushes that mix color. If you want the plain look back, switch `Color Blending` to `Regular`
+- Imported Clip Studio brushes now look much closer to the original: opacity, density, spacing, textured tips, paper textures, color changes, and dual brushes follow Clip Studio's rules. Import your brushes again to get this
+- More dual brush settings are now read from Clip Studio 5 brushes, including size, spacing, angle, density, and pen pressure
+- Marquee, Lasso, and Magic Wand now show a small badge on the cursor while you hold Shift, Alt, or Shift+Alt, so you can see whether you are adding to the selection, subtracting from it, or intersecting with it
+- Correction layers in Clip Studio files, such as tone curves, are now left out with a message that says how many are missing. Before, they came in as white layers and could cover the whole page
+- Clip Studio files larger than 20000 px per side now show a clear message instead of opening cut off and broken
+- When a Clip Studio brush can't be imported, the message now says why
+- Error messages while opening files now wait for each other instead of replacing the one you are reading
+- The CPU compatibility mode now draws folder masks, blend modes, opacity, and clipping the same way as the graphics card, and layer previews show adjustment layers
+- Macs with Apple Silicon and more than 8 GB of memory now get a larger graphics cache in the recommended settings
+- The adjustment layer window now fits on small screens, with its buttons always in reach
+- Screentones now follow Clip Studio's rules: every dot is repeated pixel for pixel, circles turn into round white holes above 50% density, and colors get the same density as there. Dots in your older files stay in place, but dark circle tones and tones on colored paint can look a little different
+- Tone settings now have a list of common frequencies and angles from 0 to 359°
+- Saved `.ink` files are now noticeably smaller, often by about a third. Saving very large pages takes a little longer, and older versions can still open the files
+- `Stabilization` is now right below `Size` and `Opacity` in `Tool Property` instead of inside a closed section. Its slider in the tool options bar now ends at 50, because higher values never had any effect
+- Deleting and exporting a brush is now only in its menu (`...` or right-click), so you can't hit the delete button by accident while picking a brush. The menu also opens beside the pointer and stays inside the window
+- File previews now show comic frames with their clipping, fill, and border
+- Thumbnails in the `Pages` panel can now be made smaller or larger with two buttons or `Ctrl+wheel`, and small ones sit side by side
+- The list of recent files now shows a comic project once instead of all its pages. Pages you starred stay in the list
+- The font list now marks a font that is not on this computer as `(missing)`, and text in such a font keeps its look when you resize the canvas
+- Shortcuts you set yourself now win over default ones with the same keys
+- Panels are easier to move: drag them by the empty part of their header with a mouse or pen, not only by the tab, and drop them in a wider area beside the docks to make a new column. Tabs can now be dragged by touch too
+- The brush list now shows more brushes at once: group tabs are in one scrolling row instead of two or three, and rows and tiles take less space. There is now a single `New Group` button, which you can also drop a brush on
+- Added `Delete Group and Brushes` to the menu of a brush group, and `Delete All Imported Brushes` to a new menu on `Imported`, both with a single confirmation. Deleting only the group still keeps its brushes, and the message now says that they move to `Imported`
+- The `Clip Studio` workspace layout now has the color panels below the brushes, like in Clip Studio Paint, so the layers get much more room. `Brush Size` is now a tab next to `Tool Property`. Choose the layout again to get the new one
+- Drawing together now keeps everyone's work when several people draw in the same place of the same layer at the same moment: the strokes are combined instead of the last one replacing the others. Everyone in the room needs this version for it
+- What you draw while the connection is down is now sent to the others after reconnecting, together with your changes to layers, layer masks, rulers, and the animation
+- Several people can now paint on the same layer mask at the same time: their changes are combined instead of the last one replacing the others
+- After a lost connection, InkStudio now keeps trying to return to the room until you leave it, instead of giving up after 12 attempts
+- A connection that stopped responding is now noticed and restored by itself
+- With the 3D tool active, `Delete` and `Backspace` now remove the selected 3D model instead of clearing the layer, and undo brings it back
+- Removed the 3D pose presets. Poses are now made by hand
+
+### Bug Fixes
+- Fixed strokes on vector layers being erased by the next stroke after saving and reopening a file, or after a crash. Files saved in older versions don't contain these strokes, so they are still affected
+- Fixed undo and `Clear Canvas` bringing old strokes back on vector layers
+- Fixed square blocks of a layer showing with the mask of another layer on large pages with many masks
+- Fixed exported pictures sometimes coming out blank on pages with many masks
+- Fixed `.sutg` brush packs from Clip Studio 5 not importing
+- Fixed paper textures of some Clip Studio brushes having no effect
+- Fixed only the first text of a Clip Studio text layer being imported, and balloon text landing in the top left corner of the page
+- Fixed panels of moved frame folders in Clip Studio files opening in the wrong place, and frame borders being too thin and always black
+- Fixed layers inside nested folders coming out empty when a comic frame is divided in two
+- Fixed the app switching to the slower CPU mode after it was closed once before the canvas appeared. It now takes two failed starts in a row
+- Improved the interface rendering on Linux with NVIDIA cards, which should fix closed dialogs and dragged panels staying printed over the canvas
+- Fixed Shift, Alt, and Shift+Alt picking a color or resizing the brush instead of changing the selection while Marquee, Lasso, or Magic Wand is active
+- Fixed not being able to stay on another layer while working on an animation, because the timeline kept switching back to the cel
+- Fixed cel lengths getting lost when the timeline was turned off, saved, and turned on again
+- Fixed the frame count of an animation changing while you are still typing it
+- Fixed exported videos running longer or shorter than the animation, and GIFs drifting from its real length
+- Fixed the `Navigator` not refreshing after clearing the graphics cache
+- Fixed the `Text` tool on Windows showing only the built-in fonts. It now lists the fonts installed on your computer, including the ones installed only for your user
+- Fixed a layer with a screentone, layer color, or gray or monochrome expression color losing that look while being transformed, so a screentone layer could turn solid black
+- Fixed changes to tone settings in the layer panel not being undoable
+- Fixed undoing a text edit removing the new drawing without bringing the old text back. Text and drawing are now one undo step
+- Fixed undoing `Rasterize Layer` not bringing the text or vector strokes of the layer back
+- Fixed a hole in the artwork when a file was saved or exported, or recovered after a crash, while a selection was being moved
+- Fixed text, vector strokes, and comic frames staying at their old place after resizing or cropping the canvas. They now move and scale together with the pixels, and one undo brings everything back
+- Fixed a saved or closed file sometimes coming back as a crashed session
+- Fixed text you were still editing getting lost when you switched to another tool, opened another text, or started a transform
+- Fixed changes to layers, such as renaming or adding one, getting lost while an image was being pasted or imported, and the new layer sometimes disappearing
+- Fixed some imported Clip Studio brushes getting a plain round tip instead of their own. Import these brushes again to get the right tip
+- Fixed the brush list staying empty after the last brush in `Imported` was deleted
+- Fixed previews of spray brushes with large particles showing as a solid gray box in the brush list
+- Fixed the `Tool Options Bar` and the `Tool Property` panel showing different ranges and options for the same setting, such as the Magic Wand tolerance, its `Ref` mode, and brush sizes. The bar now also has `Contract` for selections
+- Fixed another participant's stroke disappearing when you finished or undid your own stroke in the same place, or while you were using `Transform`, `Liquify`, or a retouch tool on that layer. Their finished strokes now stay visible over the layer while you use these tools
+- Fixed parts of the picture disappearing for a participant whose connection had fallen far behind
+- Fixed participants being disconnected from a room for drawing too fast
+- Fixed a participant sometimes being shown as gone right after reconnecting
+- Fixed a layer mask that one person deleted still hiding parts of the picture for the others
+- Fixed bits of the old picture staying along the edges of a stroke when one person moved a layer while another was drawing on it
+
+### Contributors
+- @alexrayu (30 pull requests)
+- @gui-milky (2 pull requests)
+
 ## v2.3.0
 
 ### New

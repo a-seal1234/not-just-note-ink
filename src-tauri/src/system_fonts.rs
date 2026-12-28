@@ -1,14 +1,16 @@
-//! Installed font families for the Text tool where the WebView has no Local Font Access API
-//! (`window.queryLocalFonts` is missing in WebKitGTK and WKWebView).
+//! Installed font families for the Text tool. WebKitGTK and WKWebView have no Local Font Access
+//! API, and WebView2's `window.queryLocalFonts` needs a permission the user may not have granted,
+//! so the app reads the font files itself.
 //!
 //! Linux reads the Fontconfig directories (`/etc/fonts/fonts.conf`, `/usr/share/fonts`,
 //! `~/.local/share/fonts`, ...) through `fontdb`, macOS `/System/Library/Fonts`,
-//! `/Library/Fonts` and `~/Library/Fonts`, parsing only font headers. Other platforms return an
-//! empty list: the frontend asks only when `queryLocalFonts` is unavailable.
+//! `/Library/Fonts` and `~/Library/Fonts`, Windows `%SystemRoot%\Fonts` and the per-user
+//! `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, parsing only font headers. Other platforms return
+//! an empty list.
 
 /// Sorted (case-insensitively), de-duplicated family names; hidden (`.`-prefixed) and empty
 /// names dropped.
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)), allow(dead_code))]
 pub fn normalize_families<I, S>(names: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
@@ -30,7 +32,7 @@ where
 }
 
 /// Installed font families, scanned once per launch.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub fn list_system_font_families() -> Vec<String> {
     static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     CACHE
@@ -43,7 +45,7 @@ pub fn list_system_font_families() -> Vec<String> {
         .clone()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn list_system_font_families() -> Vec<String> {
     Vec::new()
 }
@@ -64,6 +66,14 @@ mod tests {
             "dejaVu sans",
         ]);
         assert_eq!(out, vec!["Cantarell", "DejaVu Sans", "Noto Sans"]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_lists_installed_families() {
+        let families = list_system_font_families();
+        assert!(families.iter().any(|f| f == "Arial"), "{} families, no Arial", families.len());
+        eprintln!("[system_fonts] {} families", families.len());
     }
 
     #[cfg(target_os = "macos")]

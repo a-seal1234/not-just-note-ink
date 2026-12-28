@@ -16,12 +16,15 @@ import type {
   BrushAssetRefs,
   StrokeChunkMessage,
   StrokeStartMessage,
+  LayerMaskDataMessage,
+  TileVerdictMessage,
   WireSymmetryRuler,
 } from '../types/multiplayer';
 import { getBrushAssetDataUrl } from './brushAssetSync';
 import {
   NativeRemoteStrokePoint,
   NativeRemoteStrokeStartParams,
+  NativeTileBatchEntry,
   ensureNativeTextureUploaded,
   nativeCollabRemoteDraftsClear,
   nativeCollabRemoteLayerDispose,
@@ -356,7 +359,7 @@ export class RemoteDraftController {
 export const remoteDraftController = new RemoteDraftController();
 
 export type NativeTileApplyFn = (
-  batch: Array<{ layerId: string; packet: Uint8Array }>,
+  batch: NativeTileBatchEntry[],
   disposeStrokes: Array<[string, string]>
 ) => Promise<unknown>;
 
@@ -367,7 +370,7 @@ export type NativeTileApplyFn = (
  * (or in the next one when those are already in flight), never before them.
  */
 export class NativeTileApplyPipeline {
-  private tiles: Array<{ layerId: string; packet: Uint8Array }> = [];
+  private tiles: NativeTileBatchEntry[] = [];
   private handoffs: Array<[string, string]> = [];
   private inFlight = false;
 
@@ -390,8 +393,32 @@ export class NativeTileApplyPipeline {
     return this.inFlight;
   }
 
-  enqueueTile(layerId: string, packet: Uint8Array): void {
-    this.tiles.push({ layerId, packet });
+  enqueueTile(layerId: string, packet: Uint8Array, seq?: number): void {
+    this.tiles.push(seq === undefined ? { layerId, packet } : { layerId, packet, seq });
+  }
+
+  /** The room's answer to an own tile, in order with the tiles that arrived around it. */
+  enqueueVerdict(msg: TileVerdictMessage): void {
+    const packet = new Uint8Array(12);
+    const view = new DataView(packet.buffer);
+    view.setUint32(0, msg.token, true);
+    view.setInt32(4, msg.tileX, true);
+    view.setInt32(8, msg.tileY, true);
+    this.tiles.push({ layerId: msg.layerId, packet, seq: msg.version, verdict: true });
+  }
+
+  /** A layer mask of the room, for the engine to merge with the local one. */
+  enqueueMask(msg: LayerMaskDataMessage): void {
+    const solid = msg.solidFill !== undefined;
+    const pixels = solid ? new Uint8Array([msg.solidFill!]) : msg.data;
+    if (!pixels) return;
+    const packet = new Uint8Array(18 + pixels.byteLength);
+    packet[0] = msg.isFullReplace ? 1 : 0;
+    packet[1] = solid ? 1 : 0;
+    const view = new DataView(packet.buffer);
+    [msg.x, msg.y, msg.width, msg.height].forEach((v, i) => view.setUint32(2 + i * 4, v, true));
+    packet.set(pixels, 18);
+    this.tiles.push({ layerId: msg.layerId, packet, seq: msg.seq ?? 0, mask: true });
   }
 
   enqueueHandoff(peerId: string, strokeId: string): void {

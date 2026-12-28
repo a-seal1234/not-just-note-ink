@@ -549,7 +549,9 @@ function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppe
   const anchor = LOOK_PRESETS[anchorId] ?? LOOK_PRESETS['graphite-atelier'];
 
   // 1. Resolve continuous brightness & polarity (avoiding unreadable mid-grey deadband)
-  const brightnessOffset = (config.surfaceBrightness / 100) * 0.18;
+  const brightnessRange =
+    anchor.maxPanelL && config.surfaceBrightness > 0 ? anchor.maxPanelL - anchor.panelL : 0.18;
+  const brightnessOffset = (config.surfaceBrightness / 100) * brightnessRange;
   const rawPanelL = clamp(anchor.panelL + brightnessOffset, 0.08, 0.968);
 
   const colorScheme: ColorScheme =
@@ -574,6 +576,8 @@ function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppe
     oklchToRgb(l, surfaceChromaForLightness(baseChroma, l), surfaceHue);
 
   // 2. Compute strict 4-step material hierarchy (void -> panel -> control/recessed -> elevated)
+  const spreadDarker = contrast * (anchor.surfaceSpread?.darker ?? 1);
+  const spreadLighter = contrast * (anchor.surfaceSpread?.lighter ?? 1);
   let voidL: number;
   let headerL: number;
   let inputL: number;
@@ -583,17 +587,17 @@ function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppe
   let elevatedL: number;
 
   if (colorScheme === 'dark') {
-    voidL = clamp(panelL - 0.0435 * contrast, 0.03, Math.max(0.03, panelL - 0.018));
+    voidL = clamp(panelL - 0.0435 * spreadDarker, 0.03, Math.max(0.03, panelL - 0.018));
     headerL = clamp(
-      panelL - 0.022 * contrast,
+      panelL - 0.022 * spreadDarker,
       voidL + 0.006,
       Math.max(voidL + 0.006, panelL - 0.008)
     );
-    inputL = clamp(panelL - 0.034 * contrast, voidL, Math.max(voidL, panelL - 0.012));
-    controlL = clamp(panelL + 0.028 * contrast, panelL + 0.014, 0.538);
-    controlHoverL = clamp(panelL + 0.0495 * contrast, controlL + 0.01, 0.55);
-    controlActiveL = clamp(panelL + 0.07 * contrast, controlHoverL + 0.01, 0.562);
-    elevatedL = clamp(panelL + 0.042 * contrast, controlL + 0.006, 0.548);
+    inputL = clamp(panelL - 0.034 * spreadDarker, voidL, Math.max(voidL, panelL - 0.012));
+    controlL = clamp(panelL + 0.028 * spreadLighter, panelL + 0.014, 0.538);
+    controlHoverL = clamp(panelL + 0.0495 * spreadLighter, controlL + 0.01, 0.55);
+    controlActiveL = clamp(panelL + 0.07 * spreadLighter, controlHoverL + 0.01, 0.562);
+    elevatedL = clamp(panelL + 0.042 * spreadLighter, controlL + 0.006, 0.548);
   } else {
     voidL = clamp(panelL - 0.048 * contrast, 0.575, panelL - 0.022);
     headerL = clamp(panelL - 0.022 * contrast, voidL + 0.008, panelL - 0.008);
@@ -667,12 +671,36 @@ function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppe
     accentHex = oklchToHex(tone.l, tone.c, tone.h);
   }
 
+  // A solid selection carries accent colored labels and icons
+  const selection: OklchColor | null =
+    anchor.selection && colorScheme === 'dark'
+      ? { ...anchor.selection, l: panelL + anchor.selection.step }
+      : null;
+  const selectionRgb = selection && oklchToRgb(selection.l, selection.c, selection.h);
+  const selectionHoverRgb = selection && oklchToRgb(selection.l + 0.03, selection.c, selection.h);
+  if (selectionRgb && selectionHoverRgb) {
+    const lift = (backgrounds: RgbColor[], ratio: number) =>
+      enforceContrastGuardrail(
+        hexToOklch(accentHex) ?? { l: 0.922, c: 0, h: 0 },
+        backgrounds,
+        'lighter',
+        ratio
+      );
+    accentHex = lift([selectionRgb, controlRgb], 4.5);
+    accentHex = lift([selectionHoverRgb, controlActiveRgb], 3.0);
+  }
+
   let accentRgb = parseHexColor(accentHex) ?? { r: 229, g: 229, b: 229 };
   let accentContrast = pickHighContrastForeground(accentRgb, '#161616', '#f2f2f2');
   let accentSubtle = formatRgba(accentRgb, colorScheme === 'dark' ? 0.14 : 0.12);
   let accentHover = formatRgba(accentRgb, colorScheme === 'dark' ? 0.22 : 0.18);
   let accentBorder = formatRgba(accentRgb, colorScheme === 'dark' ? 0.34 : 0.36);
   let borderFocus = formatRgba(accentRgb, colorScheme === 'dark' ? 0.58 : 0.62);
+  if (selection && selectionRgb && selectionHoverRgb) {
+    accentSubtle = rgbToHex(selectionRgb);
+    accentHover = rgbToHex(selectionHoverRgb);
+    accentBorder = oklchToHex(selection.l + 0.14, selection.c, selection.h);
+  }
 
   // 6. Text & Icon hierarchy with automatic WCAG contrast guardrail
   const textDirection: 'lighter' | 'darker' = colorScheme === 'dark' ? 'lighter' : 'darker';
@@ -681,6 +709,7 @@ function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppe
   const textChroma = baseChroma * (textTint ? textTint.chromaScale : 0.32);
   const textHue = textTint ? textTint.h : surfaceHue;
 
+  let solidSelection = selectionRgb;
   const computeTextAndSemanticTokens = (
     surfPanel: RgbColor,
     surfControl: RgbColor,
@@ -691,29 +720,45 @@ function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppe
     const primarySurfaces = [surfPanel, surfControl, surfInput, surfHeader, surfElevated];
     const uiSurfaces = [surfPanel, surfControl, surfElevated];
 
-    const primaryInitL = colorScheme === 'dark' ? 0.922 : 0.225;
+    const primaryInitL = selectionRgb ? 0.96 : colorScheme === 'dark' ? 0.922 : 0.225;
     const secondaryInitL = colorScheme === 'dark' ? 0.785 : 0.365;
     const mutedInitL = colorScheme === 'dark' ? 0.635 : 0.485;
     const disabledInitL = colorScheme === 'dark' ? 0.455 : 0.64;
     const iconDefaultInitL = colorScheme === 'dark' ? 0.84 : 0.31;
     const iconMutedInitL = colorScheme === 'dark' ? 0.635 : 0.485;
 
-    const textPrimary = enforceContrastGuardrail(
-      { l: primaryInitL, c: textChroma, h: textHue },
-      primarySurfaces,
-      textDirection,
+    // On a solid selection secondary text gets 4:1, so that it stays apart from primary text
+    const onSelection = (hex: string, ratio: number): string => {
+      const color = hexToOklch(hex);
+      if (!solidSelection || !color) return hex;
+      return enforceContrastGuardrail(color, [solidSelection], textDirection, ratio);
+    };
+
+    const textPrimary = onSelection(
+      enforceContrastGuardrail(
+        { l: primaryInitL, c: textChroma, h: textHue },
+        primarySurfaces,
+        textDirection,
+        4.5
+      ),
       4.5
     );
-    const textSecondary = enforceContrastGuardrail(
-      { l: secondaryInitL, c: textChroma, h: textHue },
-      uiSurfaces,
-      textDirection,
-      4.5
+    const textSecondary = onSelection(
+      enforceContrastGuardrail(
+        { l: secondaryInitL, c: textChroma, h: textHue },
+        uiSurfaces,
+        textDirection,
+        4.5
+      ),
+      4.0
     );
-    const textMuted = enforceContrastGuardrail(
-      { l: mutedInitL, c: textChroma, h: textHue },
-      uiSurfaces,
-      textDirection,
+    const textMuted = onSelection(
+      enforceContrastGuardrail(
+        { l: mutedInitL, c: textChroma, h: textHue },
+        uiSurfaces,
+        textDirection,
+        3.0
+      ),
       3.0
     );
 
@@ -766,16 +811,24 @@ function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppe
       }
     }
 
-    const iconDefault = enforceContrastGuardrail(
-      { l: iconDefaultInitL, c: textChroma, h: textHue },
-      uiSurfaces,
-      textDirection,
-      3.0
+    textDisabled = onSelection(textDisabled, disabledFloor);
+
+    const iconDefault = onSelection(
+      enforceContrastGuardrail(
+        { l: iconDefaultInitL, c: textChroma, h: textHue },
+        uiSurfaces,
+        textDirection,
+        3.0
+      ),
+      4.0
     );
-    const iconMuted = enforceContrastGuardrail(
-      { l: iconMutedInitL, c: textChroma, h: textHue },
-      uiSurfaces,
-      textDirection,
+    const iconMuted = onSelection(
+      enforceContrastGuardrail(
+        { l: iconMutedInitL, c: textChroma, h: textHue },
+        uiSurfaces,
+        textDirection,
+        3.0
+      ),
       3.0
     );
 
@@ -786,9 +839,18 @@ function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppe
     const successInit: OklchColor =
       colorScheme === 'dark' ? { l: 0.73, c: 0.11, h: 150 } : { l: 0.49, c: 0.12, h: 150 };
 
-    const danger = enforceContrastGuardrail(dangerInit, uiSurfaces, textDirection, 3.0);
-    const warning = enforceContrastGuardrail(warningInit, uiSurfaces, textDirection, 3.0);
-    const success = enforceContrastGuardrail(successInit, uiSurfaces, textDirection, 3.0);
+    const danger = onSelection(
+      enforceContrastGuardrail(dangerInit, uiSurfaces, textDirection, 3.0),
+      3.0
+    );
+    const warning = onSelection(
+      enforceContrastGuardrail(warningInit, uiSurfaces, textDirection, 3.0),
+      3.0
+    );
+    const success = onSelection(
+      enforceContrastGuardrail(successInit, uiSurfaces, textDirection, 3.0),
+      3.0
+    );
 
     return {
       textPrimary,
@@ -923,6 +985,26 @@ function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppe
         if (!overrides['--ui-border-focus']) {
           borderFocus = formatRgba(parsedAccent, colorScheme === 'dark' ? 0.58 : 0.62);
           tokens['--ui-border-focus'] = borderFocus;
+        }
+      }
+    }
+
+    // The solid selection fits the surfaces and the accent of the look only: use a tint otherwise
+    const tintKeys = ['--ui-bg-panel', '--ui-bg-control', '--ui-bg-elevated', '--ui-accent'] as const;
+    if (solidSelection && tintKeys.some((key) => overrides[key] && tokens[key] === overrides[key])) {
+      solidSelection = null;
+      const tints = [
+        ['--ui-accent-subtle', 14],
+        ['--ui-accent-hover', 22],
+        ['--ui-accent-border', 34],
+      ] as const;
+      const accent = tokens['--ui-accent'];
+      const accentHexRgb = parseHexColor(accent);
+      for (const [key, percent] of tints) {
+        if (!overrides[key]) {
+          tokens[key] = accentHexRgb
+            ? formatRgba(accentHexRgb, percent / 100)
+            : `color-mix(in srgb, ${accent} ${percent}%, transparent)`;
         }
       }
     }

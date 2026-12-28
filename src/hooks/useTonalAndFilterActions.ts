@@ -1,5 +1,6 @@
 import React, { useCallback } from 'react';
 import {
+  AdjustmentType,
   AdjustmentLayerData,
   CanvasColorMode,
   CanvasDimensions,
@@ -12,6 +13,7 @@ import {
   TileDelta,
 } from '../types/editor';
 import { documentStore } from '../utils/documentStore';
+import { isAdjustmentType } from '../utils/adjustmentTypes';
 import { guardCollabEdit } from '../utils/collabEditGuard';
 import {
   FilmGrainParams,
@@ -33,11 +35,12 @@ import {
   clearImageOpPreview,
   requestImageOpPreview,
 } from '../utils/imageOpPreview';
-import { nativeLayerHistogram } from '../utils/nativeEngineBridge';
+import { nativeLayerHistogram, nativeSelectionFillColor } from '../utils/nativeEngineBridge';
+import { findSameToneLayer } from '../utils/toneCatalog';
 import { HalftoneDotShape } from '../utils/screentoneEngine';
 import type { ToneLayerSettings } from '../types/editor';
 import { SimpleToneSettings } from '../components/SimpleToneModal';
-import { useUiStore, uiStoreActions } from '../stores';
+import { documentStoreActions, useUiStore, uiStoreActions } from '../stores';
 import { t, tc, td } from '../i18n';
 import { PushHistoryStepFn } from './drawing';
 
@@ -84,7 +87,7 @@ export interface UseTonalAndFilterActionsParams {
     extraProps?: Partial<LayerItem>
   ) => void;
   addAdjustmentLayer: (
-    type: 'curves' | 'gradient-map' | 'levels' | 'color-balance',
+    type: AdjustmentType,
     data: AdjustmentLayerData
   ) => void;
   updateAdjustmentData: (layerId: string, data: AdjustmentLayerData) => void;
@@ -115,9 +118,11 @@ export interface UseTonalAndFilterActionsParams {
 export function useTonalAndFilterActions({
   hasOpenDocument,
   dimensions,
+  layers,
   activeLayer,
   activeLayerId,
   selection,
+  setActiveLayerId,
   updateLayerThumbnail,
   handleCommitFloatingSelection,
   pushHistoryStepRef,
@@ -135,8 +140,10 @@ export function useTonalAndFilterActions({
   const handleOpenAdjustmentModal = useCallback(
     (
       layerId?: string,
-      initialType: 'curves' | 'gradient-map' | 'levels' | 'color-balance' = 'curves'
+      initialType: AdjustmentType = 'curves'
     ) => {
+      // A layer of a newer app version can have a kind without a dialog
+      if (!isAdjustmentType(initialType)) return;
       uiStoreActions.setAdjustmentModalState({
         isOpen: true,
         layerId: layerId || undefined,
@@ -147,7 +154,7 @@ export function useTonalAndFilterActions({
   );
 
   const handleApplyAdjustment = useCallback(
-    (type: 'curves' | 'gradient-map' | 'levels' | 'color-balance', data: AdjustmentLayerData) => {
+    (type: AdjustmentType, data: AdjustmentLayerData) => {
       const targetId = useUiStore.getState().adjustmentModalState.layerId;
       if (!guardCollabEdit(targetId ? [targetId] : [])) return;
       const adjTypeLabel = tc('adjustmentType', data.type);
@@ -476,6 +483,28 @@ export function useTonalAndFilterActions({
       if (selection?.floating) {
         handleCommitFloatingSelection();
       }
+      if (settings.combine && selection) {
+        const same = findSameToneLayer(layers, {
+          ...settings.extras,
+          toneDotShape: settings.dotShape,
+          toneFrequency: settings.frequency,
+          toneAngle: settings.angle,
+          toneDensity: settings.density,
+        });
+        if (same && guardCollabEdit(same.id)) {
+          setActiveLayerId(same.id);
+          const docId = documentStore.getActiveDocumentId();
+          void nativeSelectionFillColor({ color: '#000000', layerId: same.id, docId })
+            .then((res) => {
+              if (!res?.modified) return;
+              updateLayerThumbnail(same.id, true);
+              if (docId) documentStoreActions.markDocumentDirty(docId, true);
+            })
+            .catch(() => {});
+          showToast(t('Added to "{name}"', { name: same.name }));
+          return;
+        }
+      }
       const { id, tileDeltas, layerTreeDelta } = fillScreentoneSelection(
         selection,
         settings.density,
@@ -503,7 +532,16 @@ export function useTonalAndFilterActions({
       }
       showToast(t('Created Screentone Layer ({density}%)', { density: settings.density }));
     },
-    [selection, handleCommitFloatingSelection, fillScreentoneSelection, pushHistoryStepRef, showToast]
+    [
+      layers,
+      selection,
+      setActiveLayerId,
+      updateLayerThumbnail,
+      handleCommitFloatingSelection,
+      fillScreentoneSelection,
+      pushHistoryStepRef,
+      showToast,
+    ]
   );
 
   const handleApplyExpressionColor = useCallback(

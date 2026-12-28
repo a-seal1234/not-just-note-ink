@@ -107,6 +107,8 @@ export function useLayerCrud(ctx: LayerManagerContext) {
         monoThreshold: currentActiveLayer?.monoThreshold ?? 128,
         monoExpressBlack: currentActiveLayer?.monoExpressBlack ?? true,
         monoExpressWhite: currentActiveLayer?.monoExpressWhite ?? true,
+        // Without a list the layer would count as pixel-only, see isPixelOnlyVectorLayer
+        ...(type === 'vector' ? { vectorStrokes: [] } : {}),
       };
 
       let nextLayers = beforeLayers;
@@ -180,7 +182,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
 
       // Folder subtree clone: O(1) Rust CoW duplication for every child layer
       const clonedItems: LayerItem[] = [];
-      const dupPairs: Array<{ srcId: string; dstId: string }> = [];
+      const duplicates: Array<[string, string]> = [];
       const cloneSubtree = (
         folder: LayerItem,
         targetParentId: string | null,
@@ -203,7 +205,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
             cloneSubtree(child, folderCopy.id, false);
           } else {
             const childNewId = `${child.type}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-            dupPairs.push({ srcId: child.id, dstId: childNewId });
+            duplicates.push([child.id, childNewId]);
             clonedItems.push({
               ...child,
               id: childNewId,
@@ -230,12 +232,10 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       setLayers(nextLayers);
       setActiveLayerId(nextActiveId);
       if (docId) {
-        void (async () => {
-          for (const pair of dupPairs) {
-            await duplicateNativeLayer(docId, pair.srcId, pair.dstId, false);
-          }
-          await syncNativeLayers(docId, nextLayers, nextActiveId);
-        })();
+        // One call, so that no other change of the layers gets in between
+        void syncNativeLayers(docId, nextLayers, nextActiveId, { duplicates }).catch((err) =>
+          console.warn('[Layers] Duplicating a folder failed:', err)
+        );
       }
       recordLayerHistory(
         t('Duplicate Layer'),

@@ -248,6 +248,8 @@ struct BakedTile {
 }
 
 pub struct CpuTransformSession {
+    /// Peers' tiles of these layers wait until the session ends.
+    _hold: crate::collab::LayerHold,
     doc_id: String,
     doc_w: u32,
     doc_h: u32,
@@ -449,6 +451,7 @@ impl CpuTransformSession {
         }
 
         Ok(Self {
+            _hold: crate::collab::LayerHold::new(&doc.id, target_ids),
             doc_id: doc.id.clone(),
             doc_w: doc.dimensions.width.max(1),
             doc_h: doc.dimensions.height.max(1),

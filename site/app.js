@@ -140,7 +140,7 @@
     if (lower.endsWith('.dmg')) {
       const isArm = lower.includes('aarch64') || lower.includes('arm64');
       const isIntel = lower.includes('x64') || lower.includes('x86_64');
-      const badge = isArm ? 'For M1 and newer.' : isIntel ? 'For older Intel Macs.' : 'For any Mac.';
+      const badge = isArm ? 'Beta. For M1 and newer, with macOS 12 or later.' : isIntel ? 'For older Intel Macs.' : 'For any Mac.';
       return {
         os: 'macos',
         priority: isArm ? 1 : 2,
@@ -302,16 +302,19 @@
     const heroMeta = document.getElementById('hero-download-meta');
     const syncStatus = document.getElementById('sync-status');
 
-    // The visitor's own system gets the solid button, the other one stays outlined.
-    const highlighted = detectVisitorOS() === 'linux' ? 'linux' : 'windows';
+    // The visitor's own system gets the solid button and the long label, the others stay outlined.
+    const highlighted = detectVisitorOS();
     let size = '';
-    for (const os of ['windows', 'linux']) {
+    const heroLabels = { windows: 'Windows', linux: 'Linux', macos: 'Mac (beta)' };
+    for (const [os, label] of Object.entries(heroLabels)) {
       const btn = document.getElementById(`hero-download-${os}`);
       if (!btn) continue;
       // Assets are sorted by priority, so the first match is the recommended file.
       const asset = latest ? latest.assets.find((a) => a.os === os) : null;
       btn.href = asset ? asset.url : RELEASES_PAGE_URL;
       btn.classList.toggle('btn-line', os !== highlighted);
+      btn.textContent = os === highlighted ? `Download for ${label}` : label;
+      btn.setAttribute('aria-label', `Download for ${label}`);
       if (asset && os === highlighted) size = formatBytes(asset.size);
     }
 
@@ -337,6 +340,25 @@
       'npm run tauri build';
     container.appendChild(pre);
     container.appendChild(el('p', 'small', 'You’ll need Node.js 22, Rust and the Tauri prerequisites.'));
+  }
+
+  function renderMacNotes(container) {
+    const notes = el('div', 'mac-notes');
+    notes.appendChild(el('h3', '', 'Opening it the first time'));
+    notes.appendChild(
+      el(
+        'p',
+        '',
+        'The Mac version is a beta and Apple hasn’t notarized it yet, so macOS blocks it at first. Drag Ink Studio into Applications, then run this once in Terminal:'
+      )
+    );
+    const pre = el('pre', 'build');
+    pre.textContent = 'xattr -cr "/Applications/Ink Studio.app"';
+    notes.appendChild(pre);
+    notes.appendChild(
+      el('p', 'small', 'Intel Macs aren’t supported. To update, download the new version from here.')
+    );
+    container.appendChild(notes);
   }
 
   function renderDownloadTab(osKey) {
@@ -386,6 +408,7 @@
       row.appendChild(btn);
       container.appendChild(row);
     }
+    if (osKey === 'macos') renderMacNotes(container);
   }
 
   function appendInlineFormattedText(parent, text) {

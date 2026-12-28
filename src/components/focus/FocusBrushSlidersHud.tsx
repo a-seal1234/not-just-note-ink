@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Eraser, Paintbrush, Redo2, Undo2 } from 'lucide-react';
-import { isPaintTool } from '../../types/editor';
+import { isPaintTool, usesFillBrush } from '../../types/editor';
 import { FocusHudPoint } from '../../types/workspace';
 import { ALL_BUILTIN_BRUSHES } from '../../utils/presetBrushes';
 import { DEFAULT_BRUSH_PRESET_ID, migrateLegacyPresetId } from '../../utils/brushPresetManager';
@@ -51,18 +51,18 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
     const isEraser = tool === 'eraser';
     const isLiquify = tool === 'liquify';
     const isRetouch = tool === 'retouch';
-    const isPaintUnfilled = tool === 'fill' && fillSettings.method === 'paint-unfilled';
+    const isFillBrush = usesFillBrush(tool, fillSettings);
     const usesStrength = isLiquify || isRetouch;
 
-    const minSize = isLiquify ? 5 : isRetouch || isPaintUnfilled ? 2 : 0.5;
-    const maxSize = isLiquify ? 500 : isRetouch || isPaintUnfilled ? 300 : 1000;
-    const defaultSize = isLiquify ? 80 : isRetouch ? 40 : isPaintUnfilled ? 24 : 12;
+    const minSize = isLiquify ? 5 : isRetouch || isFillBrush ? 2 : 0.5;
+    const maxSize = isLiquify ? 500 : isRetouch || isFillBrush ? 300 : 1000;
+    const defaultSize = isLiquify ? 80 : isRetouch ? 40 : isFillBrush ? 24 : 12;
 
     const currentSize = isLiquify
       ? (liquifySettings.size ?? 80)
       : isRetouch
         ? (retouchSettings.size ?? 40)
-        : isPaintUnfilled
+        : isFillBrush
           ? (fillSettings.brushSize ?? 24)
           : (brushSettings.size ?? 12);
 
@@ -70,7 +70,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
       ? Math.round(liquifySettings.strength ?? 50)
       : isRetouch
         ? Math.round(retouchSettings.strength ?? 50)
-        : isPaintUnfilled
+        : isFillBrush
           ? Math.round((fillSettings.opacity ?? 1) * 100)
           : Math.round((brushSettings.opacity ?? 1) * 100);
 
@@ -81,6 +81,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
     const activeLabel = useMemo(() => {
       if (isLiquify) return t('Liquify');
       if (isRetouch) return t('Retouch');
+      if (tool === 'easy-fill') return t('Easy Fill Brush');
       if (brushSettings.brushName?.trim()) return td(brushSettings.brushName.trim());
       const normalized = migrateLegacyPresetId(
         brushSettings.preset || activePresetId || DEFAULT_BRUSH_PRESET_ID
@@ -94,6 +95,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
       isEraser,
       isLiquify,
       isRetouch,
+      tool,
       t,
       td,
     ]);
@@ -103,7 +105,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
         toolStoreActions.updateLiquifySettings({ size: Math.round(nextSize) });
       } else if (isRetouch) {
         toolStoreActions.updateRetouchSettings({ size: Math.round(nextSize) });
-      } else if (isPaintUnfilled) {
+      } else if (isFillBrush) {
         toolStoreActions.updateFillSettings({ brushSize: Math.round(nextSize) });
       } else {
         toolStoreActions.updateBrushSettings({ size: nextSize });
@@ -115,7 +117,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
         toolStoreActions.updateLiquifySettings({ strength: Math.round(nextPct) });
       } else if (isRetouch) {
         toolStoreActions.updateRetouchSettings({ strength: Math.round(nextPct) });
-      } else if (isPaintUnfilled) {
+      } else if (isFillBrush) {
         toolStoreActions.updateFillSettings({ opacity: Math.round(nextPct) / 100 });
       } else {
         toolStoreActions.updateBrushSettings({ opacity: Math.round(nextPct) / 100 });
@@ -246,7 +248,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
               step={1}
               defaultValue={100}
               unit="%"
-              disabled={usesStrength || isPaintUnfilled}
+              disabled={usesStrength || isFillBrush}
               value={currentFlowPct}
               onChange={handleFlowChange}
             />

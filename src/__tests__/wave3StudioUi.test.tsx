@@ -550,6 +550,7 @@ describe('Wave 3 Studio UI Pro Controls', () => {
         layers: SAMPLE_LAYERS,
         activeLayer: SAMPLE_LAYERS[0],
         activeLayerId: SAMPLE_LAYERS[0].id,
+        selectedLayerIds: [],
         selection: null,
         canUndo: true,
         canRedo: false,

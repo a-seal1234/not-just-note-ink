@@ -1622,7 +1622,7 @@ fn test_wave2c_vector_centripetal_catmull_rom_no_overshoot_and_monotone_radius()
         hardness: 0.95,
         closed: false,
     };
-    let vres = rasterize_vector_layer(&mut doc, &lid, &[s1, s2], true, None).unwrap();
+    let vres = rasterize_vector_layer(&mut doc, &lid, &[s1, s2], None, true, None).unwrap();
     assert!(vres.modified);
     assert_eq!(read_pixel(&doc, &lid, 50, 128), [255, 0, 0, 255]);
     assert_eq!(read_pixel(&doc, &lid, 128, 50), [0, 0, 255, 255]);
@@ -1787,4 +1787,152 @@ fn test_wave2c_shape_dashed_rect_and_rounded_rect_continuous_perimeter() {
         255,
         "Dashed RoundedRect should paint smooth dash segment along curved corner arc"
     );
+}
+
+/// A screentone layer must stay dotted while it is being transformed: the live preview used to
+/// draw the layer's raw pixels, so a tone layer turned into its solid source colour.
+#[test]
+fn test_wave2c_transform_preview_keeps_screentone() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(128, 128, 128, 128) else {
+        return;
+    };
+
+    let mut doc = make_doc("xf-tone", 128, 128, "transparent");
+    let lid = doc.active_layer_id.clone().unwrap();
+    fill_layer_rect(&mut doc, &lid, 16, 16, 96, 96, [0, 0, 0, 255]);
+    if let Some(layer) = doc.layer_mut(&lid) {
+        layer.meta.tone_enabled = Some(true);
+        layer.meta.is_tone_layer = Some(true);
+        layer.meta.tone_density = Some(30.0);
+        layer.meta.tone_density_type = Some(crate::document::ToneDensityType::Specified);
+    }
+
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 128,
+        height_px: 128,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 64.0,
+        pan_y: 64.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let disp = CompositorDisplayConfig {
+        show_checkerboard: false,
+        matte_color: [1.0, 1.0, 1.0, 1.0],
+        ..Default::default()
+    };
+    let cursor = CursorConfig::default();
+    // Share of black pixels well inside the filled square.
+    let ink = |renderer: &mut GpuRenderer, doc: &Document| -> f32 {
+        renderer.render_document_frame(doc, None, &disp, &vp, &cam, &[], false, false, &cursor, None, true);
+        let (rw, _rh, frame) = renderer.readback_headless_rgba8().unwrap();
+        let mut dark = 0u32;
+        for y in 32..96usize {
+            for x in 32..96usize {
+                if frame[(y * rw as usize + x) * 4] < 128 {
+                    dark += 1;
+                }
+            }
+        }
+        dark as f32 / (64.0 * 64.0)
+    };
+
+    let committed = ink(&mut renderer, &doc);
+    assert!((0.15..0.45).contains(&committed), "tone before transform: {committed}");
+
+    // Whole-layer transform.
+    assert!(renderer
+        .transform_begin(&mut doc, TransformMode::Affine, None, None)
+        .unwrap()
+        .active);
+    let preview = ink(&mut renderer, &doc);
+    assert!((preview - committed).abs() < 0.05, "layer preview lost the tone: {committed} -> {preview}");
+    renderer.transform_cancel(Some(&mut doc));
+
+    // Selection transform (the rest of the layer stays in place).
+    crate::selection::select_rect(
+        &mut doc,
+        RectI32::new(16, 16, 96, 96),
+        crate::selection::SelectionCombineMode::Replace,
+    );
+    assert!(renderer
+        .transform_begin(&mut doc, TransformMode::Affine, None, None)
+        .unwrap()
+        .active);
+    let preview = ink(&mut renderer, &doc);
+    assert!((preview - committed).abs() < 0.05, "selection preview lost the tone: {committed} -> {preview}");
+}
+
+/// Several layers at once (a folder or a multi-selection): each keeps its own look.
+#[test]
+fn test_wave2c_transform_preview_tone_next_to_plain_layer() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(128, 128, 128, 128) else {
+        return;
+    };
+
+    let mut doc = make_doc("xf-tone-multi", 128, 128, "transparent");
+    let tone_id = doc.active_layer_id.clone().unwrap();
+    fill_layer_rect(&mut doc, &tone_id, 8, 16, 48, 96, [0, 0, 0, 255]);
+    if let Some(layer) = doc.layer_mut(&tone_id) {
+        layer.meta.tone_enabled = Some(true);
+        layer.meta.is_tone_layer = Some(true);
+        layer.meta.tone_density = Some(30.0);
+        layer.meta.tone_density_type = Some(crate::document::ToneDensityType::Specified);
+    }
+    doc.layers.push(crate::document::LayerNode {
+        meta: LayerNodeMeta::new_raster("plain", "Plain"),
+        grid: crate::tiles::SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    fill_layer_rect(&mut doc, "plain", 72, 16, 48, 96, [0, 0, 0, 255]);
+
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 128,
+        height_px: 128,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 64.0,
+        pan_y: 64.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let disp = CompositorDisplayConfig {
+        show_checkerboard: false,
+        matte_color: [1.0, 1.0, 1.0, 1.0],
+        ..Default::default()
+    };
+    let cursor = CursorConfig::default();
+    let ids = [tone_id, "plain".to_string()];
+    assert!(renderer
+        .transform_begin(&mut doc, TransformMode::Affine, Some(&ids), None)
+        .unwrap()
+        .active);
+    renderer.render_document_frame(&doc, None, &disp, &vp, &cam, &[], false, false, &cursor, None, true);
+    let (rw, _rh, frame) = renderer.readback_headless_rgba8().unwrap();
+    let ink = |x0: usize| -> f32 {
+        let mut dark = 0u32;
+        for y in 32..96usize {
+            for x in x0..x0 + 32 {
+                if frame[(y * rw as usize + x) * 4] < 128 {
+                    dark += 1;
+                }
+            }
+        }
+        dark as f32 / (32.0 * 64.0)
+    };
+    let (tone, plain) = (ink(16), ink(80));
+    assert!((0.15..0.45).contains(&tone), "tone layer in a group transform: {tone}");
+    assert!(plain > 0.99, "plain layer in a group transform: {plain}");
 }

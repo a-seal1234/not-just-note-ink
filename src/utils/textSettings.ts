@@ -1,5 +1,6 @@
 import { TateChuYokoMax, TextLayerData, TextSettings } from '../types/editor';
 import { hasTateChuYokoRun } from './mangaTextEngine';
+import { isPrivateFontName } from './privateFonts';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from './safeStorage';
 import { isTauriEnvironment } from './tauriEnv';
 
@@ -8,7 +9,7 @@ export const TEXT_SETTINGS_STORAGE_KEY = 'ink_studio_text_settings';
 export interface TextFontOption {
   value: string;
   label: string;
-  category: 'Sans' | 'Serif' | 'Manga' | 'Display' | 'Mono' | 'System';
+  category: 'Sans' | 'Serif' | 'Manga' | 'Display' | 'Mono' | 'System' | 'Added';
 }
 
 export const TEXT_FONT_PRESETS: ReadonlyArray<TextFontOption> = [
@@ -258,29 +259,38 @@ export function saveTextSettings(settings: TextSettings): void {
   );
 }
 
+const firstFamily = (fontFamily: string) =>
+  fontFamily.split(',')[0].trim().replace(/['"]/g, '').toLowerCase();
+
 /**
  * Returns font options ensuring the currently selected fontFamily (e.g. from an opened
  * .ink file or local system font) is always present in the dropdown.
  */
 export function getTextFontOptions(
   currentFontFamily?: string,
-  extraSystemFonts?: ReadonlyArray<string>
+  extraSystemFonts: ReadonlyArray<string> = [],
+  privateFonts: ReadonlyArray<string> = []
 ): TextFontOption[] {
   const options: TextFontOption[] = [...TEXT_FONT_PRESETS];
   const seenValues = new Set(options.map((o) => o.value));
-  const seenLabels = new Set(options.map((o) => o.label.toLowerCase()));
+  // Families that a preset draws first: the label of a preset can name another font
+  const seenFamilies = new Set(
+    options.filter((o) => o.label.toLowerCase() === firstFamily(o.value)).map((o) => firstFamily(o.value))
+  );
 
-  if (extraSystemFonts && extraSystemFonts.length > 0) {
-    for (const family of extraSystemFonts) {
+  const addFamilies = (families: ReadonlyArray<string>, category: TextFontOption['category']) => {
+    for (const family of families) {
       const clean = family.trim();
       if (!clean) continue;
       const value = clean.includes(',') ? clean : `'${clean.replace(/'/g, '')}', sans-serif`;
-      if (seenValues.has(value) || seenLabels.has(clean.toLowerCase())) continue;
+      if (seenValues.has(value) || seenFamilies.has(clean.toLowerCase())) continue;
       seenValues.add(value);
-      seenLabels.add(clean.toLowerCase());
-      options.push({ value, label: clean, category: 'System' });
+      seenFamilies.add(clean.toLowerCase());
+      options.push({ value, label: clean, category });
     }
-  }
+  };
+  addFamilies(privateFonts, 'Added');
+  addFamilies(extraSystemFonts, 'System');
 
   if (currentFontFamily && currentFontFamily.trim() && !seenValues.has(currentFontFamily)) {
     const primaryName =
@@ -300,32 +310,59 @@ export function getTextFontOptions(
 
 let cachedSystemFonts: string[] | null = null;
 
+const GENERIC_FAMILY = /^(serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-.*|-apple-system)$/i;
+
 /**
- * Best-effort discovery of installed system fonts using the Local Font Access API
- * when supported by the host WebView/browser.
+ * Whether the first font of a list cannot be drawn on this computer. The lists of added and
+ * installed fonts come first. They hold not every name of an installed font, so the width of a
+ * text decides about the rest. Presets come with their own substitutes and never count as missing.
+ */
+export function isFontFamilyMissing(fontFamily: string | undefined): boolean {
+  if (!fontFamily) return false;
+  const name = fontFamily.split(',')[0].trim().replace(/['"]/g, '');
+  if (!name || GENERIC_FAMILY.test(name) || TEXT_FONT_PRESETS.some((p) => p.value === fontFamily)) {
+    return false;
+  }
+  const isInstalled = cachedSystemFonts?.some((f) => f.toLowerCase() === name.toLowerCase());
+  if (isInstalled || isPrivateFontName(name) || typeof document === 'undefined') return false;
+  const ctx = document.createElement('canvas').getContext?.('2d');
+  if (!ctx?.measureText) return false;
+  const width = (family: string) => {
+    ctx.font = `72px ${family}`;
+    return ctx.measureText('mmmwwwiiilll 0123 あア漢').width;
+  };
+  return ['monospace', 'serif'].every((fallback) => width(`'${name}', ${fallback}`) === width(fallback));
+}
+
+/**
+ * Best-effort discovery of installed system fonts. The desktop app asks the Rust side, which
+ * reads the font folders and needs no permission; the Local Font Access API is the fallback
+ * (and the only way in a plain browser).
  */
 export async function queryInstalledSystemFonts(): Promise<string[]> {
   if (cachedSystemFonts) return cachedSystemFonts;
   if (typeof window === 'undefined') return [];
+  if (isTauriEnvironment()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const families = await invoke<string[]>('list_system_fonts');
+      const names = Array.isArray(families)
+        ? families.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+        : [];
+      if (names.length > 0) {
+        cachedSystemFonts = names;
+        return names;
+      }
+    } catch {
+      // Fall through to the WebView API.
+    }
+  }
   const queryLocalFonts = (
     window as unknown as {
       queryLocalFonts?: () => Promise<Array<{ family?: string }>>;
     }
   ).queryLocalFonts;
-  if (typeof queryLocalFonts !== 'function') {
-    // WebKitGTK (Linux) has no Local Font Access API: ask the Rust side (Fontconfig dirs).
-    if (!isTauriEnvironment()) return [];
-    try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      const families = await invoke<string[]>('list_system_fonts');
-      cachedSystemFonts = Array.isArray(families)
-        ? families.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
-        : [];
-      return cachedSystemFonts;
-    } catch {
-      return [];
-    }
-  }
+  if (typeof queryLocalFonts !== 'function') return [];
   try {
     const fonts = await queryLocalFonts();
     const families = new Set<string>();

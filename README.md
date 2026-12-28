@@ -72,19 +72,19 @@ On Windows and Linux, if your graphics card can't run the canvas, the app draws 
 
 **Color that mixes like paint.** Blue and yellow give you green, not gray. This works in brushes, smudge, blur and gradients. Impasto adds actual relief to thick strokes. For picking colors there's a wheel, sliders, a 3D color sphere, color sets (`.cls` from Clip Studio works too), and a history of everything you've used. `Shift+Y` flips the canvas to grayscale to check values.
 
-**Editing.** Selections, Lasso Fill and Lasso Erase, Liquify (current layer, selected layers or everything visible), Puppet Warp, Mesh and Cage transforms, retouch tools, vector layers, curves, levels, gradient maps and filters with live preview (HSV/HSL by color range, color balance, sharpen, color to alpha, halftone, oil paint and more). Fill handles gaps in lineart and can paint whatever area you missed. Rotate and flip layers, merge visible into a new layer, crop to selection, and there's a canvas grid that never ends up in your exports. Images you drop or paste in open in Free Transform, with `Fit` and `Fill` buttons. You can save your own layer tint color pairs.
+**Editing.** Selections, Lasso Fill and Lasso Erase, Liquify (current layer, selected layers or everything visible), Puppet Warp, Mesh and Cage transforms, retouch tools, vector layers, curves, levels, gradient maps and filters with live preview (HSV/HSL by color range, color balance, sharpen, color to alpha, halftone, oil paint and more). Fill handles gaps in lineart and can paint whatever area you missed, and the Easy Fill Brush fills every area you drag it across. Rotate and flip layers, merge visible into a new layer, crop to selection, and there's a canvas grid that never ends up in your exports. Images you drop or paste in open in Free Transform, with `Fit` and `Fill` buttons. You can save your own layer tint color pairs.
 
 **Comics.** Frame border folders with panels you can reshape by dragging (the gutters stay even), horizontal and vertical text (with tate-chu-yoko, 縦中横), screentones, perspective rulers (1, 2 or 3 points) with brush snapping, symmetry ruler.
 
 **3D Studio.** A separate panel for lighting and figure study. There are two built-in Asaro heads (male and female), or you can drop in your own `.glb`, `.gltf` or `.obj`. Up to 8 lights, PBR / ink / B&W shading, and the result goes straight onto a layer or into References. There's also a poseable mannequin and basic shapes for blocking out perspective.
 
-**Animation.** Frame-by-frame timeline with onion skin. Drag cels around, stretch them to hold longer, split and duplicate them at the playhead, select several at once. Exports to GIF, APNG, WebM, MP4 or a PNG sequence.
+**Animation.** Frame-by-frame timeline with onion skin. Drag cels around, stretch them to hold longer, split and duplicate them at the playhead, select several at once. Move, scale and turn a layer or a whole folder between keys with easing. Give a symbol several drawings and pick one per frame, so you can build rigs out of nested folders. Cels can stay together in one folder instead of filling up the layer list. Add sound, and a camera that moves, zooms and rotates. Exports to GIF, APNG, WebM, MP4, MOV (ProRes 4444 with transparency, for video editors) or a PNG sequence, with motion blur if you want it.
 
 **Time-lapse.** Records while you draw. You can preview it in the app before exporting, pick the capture area (just the artwork, your view, or the whole window) and add a watermark.
 
 **Drawing together.** Start a room and send the code (`INK-XXXX-XXXXXX`) or an invite link. Everyone sees each other's strokes (while they're still being drawn) and cursors live, there's a chat, roles (host / editor / viewer), layer locking, and you can grab someone else's brush to try it out.
 
-**Making it your own.** Several themes (Ink Noir, Graphite Atelier, Obsidian OLED, Studio Neutral 18%, Warm Paper Light, Daylight Crisp) with fine-tuning for brightness, contrast, warmth and accent color, plus saving your own. Workspace presets in the style of Photoshop, Clip Studio and others, panels you can undock or split, a left-handed mirror layout, and Focus Mode on `Tab`. Every shortcut can be remapped, including toggling individual panels, with ready presets for Photoshop, Clip Studio Paint and Krita keys, and there's a visual keyboard map. Quick Access holds your favorite tools, brushes, panels and menu commands. `Ctrl+F` searches all commands. Touchscreens and gestures are supported.
+**Making it your own.** Several themes (Ink Noir, Graphite Atelier, Obsidian OLED, Studio Neutral 18%, Warm Paper Light, Daylight Crisp) with fine-tuning for brightness, contrast, warmth and accent color, plus saving your own. Workspace presets in the style of Photoshop, Clip Studio, Adobe Animate, OpenToonz and others, panels you can undock or split, a left-handed mirror layout, and Focus Mode on `Tab`. Every shortcut can be remapped, including toggling individual panels, with ready presets for Photoshop, Clip Studio Paint and Krita keys, and there's a visual keyboard map. Quick Access holds your favorite tools, brushes, panels and menu commands. `Ctrl+F` searches all commands. Touchscreens and gestures are supported.
 
 Languages: English, Japanese, Spanish.
 
@@ -114,8 +114,8 @@ Languages: English, Japanese, Spanish.
 
 | | |
 | --- | --- |
-| Opens | `.ink`, `.psd`, `.psb`, `.clip`, `.csp`, `.lip`, `.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.svg` |
-| Saves | `.ink`, `.psd`, `.psb`, `.png`, `.jpg`, `.webp` |
+| Opens | `.ink`, `.psd`, `.psb`, `.clip`, `.csp`, `.lip`, `.cmc`, `.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.svg` |
+| Saves | `.ink`, `.psd`, `.psb`, `.clip` (drawing on the layers of an opened file), `.png`, `.jpg`, `.webp` |
 | Brushes | `.inkb` (import and export), `.sut` and `.sutg` (import) |
 | Palettes | `.cls`, `.png` |
 | 3D models | `.glb`, `.gltf`, `.obj` |

@@ -5,9 +5,12 @@
 //! - `levels`: input black/white point, gamma, output min/max, optional channel (`rgb`/`r`/`g`/`b`)
 //! - `gradient-map`: sorted hex color stops with `linear` or `smooth` (Hermite smoothstep) interpolation
 //! - `color-balance`: shadows/midtones/highlights shifts + `preserveLuminosity`
+//! - `brightness-contrast`, `posterization`, `reverse-gradient`, `binarization`, `hue-saturation`:
+//!   the tonal corrections of `tools::filters`, so a layer gives the same result as the menu command
 
 use crate::gpu_texture::EngineTextures;
 use crate::tiles::parse_hex_rgba8;
+use crate::tools::filters::{apply_tonal_rgba8, TonalSpec};
 use std::collections::HashMap;
 
 /// Parsed non-destructive adjustment layer payload (from `LayerNodeMeta::adjustment_data`).
@@ -37,6 +40,16 @@ pub enum ParsedAdjustment {
         highlights: [f32; 3],
         preserve_luminosity: bool,
     },
+    /// Corrections where every channel follows the same curve.
+    Uniform(TonalSpec),
+    Binarization {
+        threshold: u8,
+    },
+    HueSaturation {
+        hue: f32,
+        saturation: f32,
+        luminosity: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +64,9 @@ pub enum LevelsChannel {
 pub fn parse_adjustment_data(val: &serde_json::Value) -> Option<ParsedAdjustment> {
     let obj = val.as_object()?;
     let adj_type = obj.get("type")?.as_str()?;
+    let number = |key: &str, default: f64, min: f64, max: f64| {
+        obj.get(key).and_then(|v| v.as_f64()).unwrap_or(default).clamp(min, max) as f32
+    };
     match adj_type {
         "curves" => {
             let curves = obj.get("curves").and_then(|c| c.as_object());
@@ -149,6 +165,22 @@ pub fn parse_adjustment_data(val: &serde_json::Value) -> Option<ParsedAdjustment
                 preserve_luminosity,
             })
         }
+        "brightness-contrast" => Some(ParsedAdjustment::Uniform(TonalSpec::BrightnessContrast {
+            brightness: number("brightness", 0.0, -100.0, 100.0),
+            contrast: number("contrast", 0.0, -100.0, 100.0),
+        })),
+        "posterization" => Some(ParsedAdjustment::Uniform(TonalSpec::Posterization {
+            levels: number("levels", 4.0, 2.0, 32.0) as u8,
+        })),
+        "reverse-gradient" => Some(ParsedAdjustment::Uniform(TonalSpec::ReverseGradient)),
+        "binarization" => Some(ParsedAdjustment::Binarization {
+            threshold: number("threshold", 128.0, 0.0, 255.0) as u8,
+        }),
+        "hue-saturation" => Some(ParsedAdjustment::HueSaturation {
+            hue: number("hue", 0.0, -180.0, 180.0),
+            saturation: number("saturation", 0.0, -100.0, 100.0),
+            luminosity: number("luminosity", 0.0, -100.0, 100.0),
+        }),
         _ => None,
     }
 }
@@ -379,6 +411,8 @@ pub fn evaluate_color_balance_pixel(
 /// - `0`: per-channel LUT (`curves`, `levels`)
 /// - `1`: luminance LUT (`gradient-map`)
 /// - `2`: analytic color-balance (also populates a neutral LUT fallback)
+/// - `3`: analytic hue/saturation, `4`: threshold (both leave the LUT unused)
+/// - `5`: per-channel LUT with hard steps (`posterization`)
 pub fn build_adjustment_lut_rgba8(adj: &ParsedAdjustment) -> (u32, [u8; 1024]) {
     let mut out = [255u8; 1024];
     match adj {
@@ -451,6 +485,13 @@ pub fn build_adjustment_lut_rgba8(adj: &ParsedAdjustment) -> (u32, [u8; 1024]) {
             }
             (2, out)
         }
+        ParsedAdjustment::Uniform(spec) => {
+            let ramp: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v, 255]).collect();
+            out.copy_from_slice(&apply_tonal_rgba8(&ramp, 256, 1, spec));
+            (if matches!(spec, TonalSpec::Posterization { .. }) { 5 } else { 0 }, out)
+        }
+        ParsedAdjustment::HueSaturation { .. } => (3, out),
+        ParsedAdjustment::Binarization { .. } => (4, out),
     }
 }
 

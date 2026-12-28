@@ -759,6 +759,28 @@ pub(super) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
     (hue2rgb(h + 1.0 / 3.0), hue2rgb(h), hue2rgb(h - 1.0 / 3.0))
 }
 
+/// Black or white, by BT.601 luminance.
+pub fn binarize_pixel([r, g, b]: [u8; 3], threshold: u8) -> [u8; 3] {
+    // In thousandths, so that a gray equal to the threshold is white for every value
+    let lum = u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114;
+    [if lum >= u32::from(threshold) * 1000 { 255 } else { 0 }; 3]
+}
+
+/// HSL shift: `hue` in degrees, `saturation` and `luminosity` in -100..100.
+pub fn hue_saturation_pixel(rgb: [u8; 3], hue: f32, saturation: f32, luminosity: f32) -> [u8; 3] {
+    let ds = saturation.clamp(-100.0, 100.0) / 100.0;
+    let dl = luminosity.clamp(-100.0, 100.0) / 100.0;
+    let [r, g, b] = rgb.map(|v| v as f32 / 255.0);
+    let (h, s, l) = rgb_to_hsl(r, g, b);
+    let toward_one = |v: f32, d: f32| {
+        (if d >= 0.0 { v + (1.0 - v) * d } else { v * (1.0 + d) }).clamp(0.0, 1.0)
+    };
+    // Grays have no hue to strengthen; raising it would tint them red.
+    let s = if s <= 0.0 { 0.0 } else { toward_one(s, ds) };
+    let (r, g, b) = hsl_to_rgb((h + hue / 360.0).rem_euclid(1.0), s, toward_one(l, dl));
+    [r, g, b].map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
 pub fn apply_tonal_rgba8(src: &[u8], w: usize, h: usize, spec: &TonalSpec) -> Vec<u8> {
     let mut out = src.to_vec();
     if w == 0 || h == 0 {
@@ -787,14 +809,10 @@ pub fn apply_tonal_rgba8(src: &[u8], w: usize, h: usize, spec: &TonalSpec) -> Ve
             });
         }
         TonalSpec::Binarization { threshold } => {
-            let thr = *threshold as f32;
             out.par_chunks_mut(4).for_each(|px| {
                 if px[3] > 0 {
-                    let lum = px[0] as f32 * 0.299 + px[1] as f32 * 0.587 + px[2] as f32 * 0.114;
-                    let v = if lum >= thr { 255 } else { 0 };
-                    px[0] = v;
-                    px[1] = v;
-                    px[2] = v;
+                    let rgb = [px[0], px[1], px[2]];
+                    px[..3].copy_from_slice(&binarize_pixel(rgb, *threshold));
                 }
             });
         }
@@ -803,33 +821,10 @@ pub fn apply_tonal_rgba8(src: &[u8], w: usize, h: usize, spec: &TonalSpec) -> Ve
             saturation,
             luminosity,
         } => {
-            let dh = hue / 360.0;
-            let ds = saturation.clamp(-100.0, 100.0) / 100.0;
-            let dl = luminosity.clamp(-100.0, 100.0) / 100.0;
             out.par_chunks_mut(4).for_each(|px| {
                 if px[3] > 0 {
-                    let (mut h0, mut s0, mut l0) = rgb_to_hsl(
-                        px[0] as f32 / 255.0,
-                        px[1] as f32 / 255.0,
-                        px[2] as f32 / 255.0,
-                    );
-                    h0 = (h0 + dh).rem_euclid(1.0);
-                    s0 = if s0 <= 0.0 {
-                        0.0 // Grays have no hue to strengthen; raising it would tint them red.
-                    } else if ds >= 0.0 {
-                        (s0 + (1.0 - s0) * ds).clamp(0.0, 1.0)
-                    } else {
-                        (s0 * (1.0 + ds)).clamp(0.0, 1.0)
-                    };
-                    l0 = if dl >= 0.0 {
-                        (l0 + (1.0 - l0) * dl).clamp(0.0, 1.0)
-                    } else {
-                        (l0 * (1.0 + dl)).clamp(0.0, 1.0)
-                    };
-                    let (r, g, b) = hsl_to_rgb(h0, s0, l0);
-                    px[0] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-                    px[1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-                    px[2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let rgb = [px[0], px[1], px[2]];
+                    px[..3].copy_from_slice(&hue_saturation_pixel(rgb, *hue, *saturation, *luminosity));
                 }
             });
         }

@@ -31,6 +31,7 @@ import {
   useSubToolGroupStore,
   useToolStore,
 } from '../../stores';
+import { scaleSprayForPreview } from '../brushPreview';
 import { SHOW_DECORATION_TOOL } from '../decorationBrushes';
 import { SubToolList } from '../../components/SubToolList';
 import { ToolStrip } from '../../components/ToolStrip';
@@ -444,6 +445,14 @@ describe('Decoration tool group (CSP-style)', () => {
     for (const b of BUILTIN_BRUSHES) {
       expect(getBuiltinBrushConfig(b.id)).not.toBeNull();
     }
+  });
+
+  it('shrinks spray particles with the brush in list previews', () => {
+    const spray = { enabled: true, size: 300, particleSize: 300, density: 2, bias: 0 };
+    expect(scaleSprayForPreview(spray, 300, 20)?.particleSize).toBe(20);
+    expect(scaleSprayForPreview({ ...spray, particleSize: 3 }, 300, 20)?.particleSize).toBe(1.5);
+    expect(scaleSprayForPreview(spray, 10, 20)).toBe(spray);
+    expect(scaleSprayForPreview(undefined, 300, 20)).toBeUndefined();
   });
 
   it('remembers Brush and Decoration active presets independently when switching tools', () => {

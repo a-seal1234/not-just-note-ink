@@ -286,6 +286,11 @@ describe('useFrameEditTool', () => {
     expect(render().frameEditOverlay).toBeNull();
 
     click(300, 300);
+    // The keys belong to a text that opens
+    interactiveToolBridge.cancelTextOpening = () => {};
+    keydown('Delete');
+    interactiveToolBridge.cancelTextOpening = undefined;
+    expect(updateFrameFolders).not.toHaveBeenCalled();
     keydown('Delete');
     expect(updateFrameFolders).toHaveBeenCalledTimes(1);
   });

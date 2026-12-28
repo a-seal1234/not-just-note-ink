@@ -498,7 +498,7 @@ impl BristleRibbonSimulator {
                 velocity,
                 self.stroke_distance,
                 r,
-                !config.use_pressure,
+                config.sensors_skip_pressure(),
             )
         } else if config.use_pressure {
             self.brush_pressure_lut
@@ -731,7 +731,7 @@ impl BristleRibbonSimulator {
                 velocity,
                 self.stroke_distance,
                 r,
-                !config.use_pressure,
+                config.sensors_skip_pressure(),
             )
         } else {
             1.0

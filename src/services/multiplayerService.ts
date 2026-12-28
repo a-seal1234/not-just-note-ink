@@ -41,6 +41,7 @@ import {
   TileResyncRequestMessage,
   MaskCompactRequestMessage,
   TileStreamMessage,
+  TileVerdictMessage,
   WireLayerItem,
 } from '../types/multiplayer';
 import {
@@ -67,6 +68,8 @@ import {
   isNativeCanvasActive,
   nativeCollabEncodeMask,
   nativeCollabEncodeTiles,
+  nativeCollabShadow,
+  runSerializedNativeCollabOp,
 } from '../utils/nativeEngineBridge';
 import {
   BrushProfileDynamicOverrides,
@@ -117,6 +120,13 @@ export const CODE_BRUSH_PROFILE_REQUEST = 0x0c;
 export const CODE_STROKE_CHUNK_V2 = 0x0d;
 export const CODE_PING = 0x0e;
 export const CODE_PONG = 0x0f;
+/** See `src-tauri/src/server.rs`: a tile that names the room version it was built on. */
+export const CODE_TILE_VERSIONED = 0x10;
+/** The room's answer to it: the version the tile became, or a refusal. */
+export const CODE_TILE_VERDICT = 0x11;
+/** `CODE_TILE_VERSIONED` for `CODE_LAYER_MASK_DATA`. */
+export const CODE_MASK_VERSIONED = 0x12;
+const VERDICT_WHOLE_LAYER = -0x80000000;
 
 // Slim binary STROKE_START v2 format constants (first payload byte 0x02 != JSON '{' 0x7b)
 export const STROKE_START_BINARY_VERSION = 0x02;
@@ -155,6 +165,17 @@ const PROFILE_REQUEST_COOLDOWN_MS = 3000;
 // Lightweight RTT ping cadence
 const PING_INTERVAL_MS = 5000;
 const PING_INITIAL_DELAY_MS = 1000;
+/** Unanswered ping rounds (5 s each) after which a silent WebSocket counts as dead. */
+const DEAD_LINK_SILENT_ROUNDS = 6;
+
+/**
+ * Cursor and camera packets carry a `seq` but travel on the unordered lossy channel: they can
+ * overtake tiles that are still on their way. Counting them as "received up to seq" made a
+ * reconnect skip those tiles for good.
+ */
+export function advancesResumeCursor(type: string): boolean {
+  return type !== 'CURSOR_MOVE' && type !== 'CAMERA_SYNC' && type !== 'CANVAS_PING';
+}
 const PING_PAYLOAD_BYTES = 12; // [pingId: u32 LE, sendMs: f64 LE]
 const RGB24_HEX_RE = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/;
 
@@ -214,6 +235,8 @@ export interface OutgoingTileEntry {
   tile: WireTilePayload;
   /** Optional pre-encoded binary tile packet straight from Rust `ink-engine`. */
   encodedPacket?: Uint8Array;
+  /** `[token u32][base u32]`: sent as `CODE_TILE_VERSIONED`. */
+  versionPrefix?: Uint8Array;
 }
 
 export interface SendTileDeltasResult {
@@ -737,6 +760,7 @@ const TOOL_TYPES_LIST: ToolType[] = [
   'select-pen',
   'select-eraser',
   'fill',
+  'easy-fill',
   'text',
   'frame',
   'liquify',
@@ -1058,6 +1082,8 @@ function sanitizeRemoteBrushSettings(raw: unknown): BrushSettings | null {
       tipImage: _dImg,
       subTips: _dSubTips,
       subTipImages: _dSubImgs,
+      paperTexture: _dPaperUrl,
+      paperTextureImage: _dPaperImg,
       ...restDual
     } = rawDualCfg;
     cleanDualCfg = restDual;
@@ -1367,6 +1393,7 @@ function sanitizeIncomingJsonBody(
         perspectiveRuler,
         straightRuler,
         animationTimeline,
+        ...(msg.tileVersions === true ? { tileVersions: true } : {}),
       } as DocSyncResponseMessage;
     }
 
@@ -1700,6 +1727,11 @@ class MultiplayerService {
   private nextPingId = 1;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private initialPingTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Ping rounds since anything arrived on the WebSocket (see `isWebSocketLinkDead`). */
+  private silentPingRounds = 0;
+  private wsQueuedBytes = 0;
+  private wsFlushedAtLastRound = 0;
+  private wsBacklogAtLastRound = 0;
   private localDroppedEphemeralCount = 0;
 
   // Connection generation epoch to safely cancel in-flight async codec jobs on disconnect/reconnect
@@ -1894,6 +1926,9 @@ class MultiplayerService {
 
   private startPingLoop(): void {
     this.stopPingLoop();
+    this.silentPingRounds = 0;
+    this.wsFlushedAtLastRound = this.wsQueuedBytes;
+    this.wsBacklogAtLastRound = 0;
     const epoch = this.connectionEpoch;
     this.initialPingTimer = setTimeout(() => {
       this.initialPingTimer = null;
@@ -1905,8 +1940,46 @@ class MultiplayerService {
         this.stopPingLoop();
         return;
       }
+      if (this.isWebSocketLinkDead()) {
+        this.failWebSocketLink();
+        return;
+      }
       this.sendPingProbe();
     }, PING_INTERVAL_MS);
+  }
+
+  /**
+   * A WebSocket whose network vanished (Wi-Fi drop, sleep, NAT timeout) stays OPEN for minutes
+   * and the user would keep drawing into nothing. The relay answers every ping, so several
+   * silent rounds mean the link is gone, unless a large upload is still draining through it.
+   */
+  private isWebSocketLinkDead(): boolean {
+    if (!this.ws) return false;
+    const backlog = this.ws.bufferedAmount;
+    const flushed = this.wsQueuedBytes - backlog;
+    const uploading = this.wsBacklogAtLastRound > 0 && flushed > this.wsFlushedAtLastRound;
+    this.wsFlushedAtLastRound = flushed;
+    this.wsBacklogAtLastRound = backlog;
+    this.silentPingRounds = uploading ? 0 : this.silentPingRounds + 1;
+    return this.silentPingRounds > DEAD_LINK_SILENT_ROUNDS;
+  }
+
+  /** Drops the dead socket and reports it closed right away (its own close event may take minutes). */
+  private failWebSocketLink(): void {
+    const dead = this.ws;
+    if (!dead) return;
+    this.ws = null;
+    this.stopPingLoop();
+    dead.onopen = null;
+    dead.onmessage = null;
+    dead.onclose = null;
+    dead.onerror = null;
+    try {
+      dead.close();
+    } catch {
+      // ignore
+    }
+    this.closeHandlers.forEach((h) => h());
   }
 
   private stopPingLoop(): void {
@@ -2271,6 +2344,22 @@ class MultiplayerService {
     return this.localRole;
   }
 
+  private tileVersioning = false;
+  private clearToken = 0;
+
+  /**
+   * The engine keeps a shadow of the room and the room checks tile versions: tiles name the
+   * version they were built on, so simultaneous edits of one tile merge instead of the last
+   * one erasing the others.
+   */
+  public setTileVersioning(enabled: boolean): void {
+    this.tileVersioning = enabled;
+  }
+
+  public hasTileVersioning(): boolean {
+    return this.tileVersioning;
+  }
+
   private canSendMutation(): boolean {
     return this.localRole !== 'viewer';
   }
@@ -2500,7 +2589,7 @@ class MultiplayerService {
     if (!parsed) return;
     if (serverSeq > 0) {
       parsed.seq = serverSeq;
-      this.updateServerSeq(serverSeq);
+      if (advancesResumeCursor(parsed.type)) this.updateServerSeq(serverSeq);
     }
 
     // Profile cache-miss buffering & automatic recovery
@@ -2585,7 +2674,7 @@ class MultiplayerService {
     const raw = JSON.parse(rawText) as unknown;
     const sanitized = sanitizeIncomingJsonMessage(raw);
     if (!sanitized) return;
-    if (typeof sanitized.seq === 'number') {
+    if (typeof sanitized.seq === 'number' && advancesResumeCursor(sanitized.type)) {
       this.updateServerSeq(sanitized.seq);
     }
     const remoteLamport = (sanitized as { lamport?: unknown }).lamport;
@@ -2824,6 +2913,7 @@ class MultiplayerService {
 
         ws.onmessage = (event) => {
           if (this.ws !== ws) return;
+          this.silentPingRounds = 0;
           try {
             if (event.data instanceof ArrayBuffer) {
               this.handleIncomingBinaryPayload(event.data);
@@ -2994,6 +3084,7 @@ class MultiplayerService {
       const encoded = JSON.stringify(msg);
       this.diagnostics.recordTx(encoded.length);
       if (!isNonMutation) this.lastMutationTxAt = Date.now();
+      this.wsQueuedBytes += encoded.length;
       this.ws.send(encoded);
     }
   }
@@ -3031,6 +3122,7 @@ class MultiplayerService {
       }
       this.diagnostics.recordTx(byteLength);
       if (!isNonMutation) this.lastMutationTxAt = Date.now();
+      this.wsQueuedBytes += byteLength;
       this.ws.send(buffer as any);
     }
   }
@@ -3429,6 +3521,24 @@ class MultiplayerService {
           ...(commitSeq !== undefined ? { commitSeq } : {}),
           ...(data.cancelled === true ? { cancelled: true } : {}),
         } as StrokeFinishMessage;
+      }
+
+      case CODE_TILE_VERDICT: {
+        // Format: [token: u32, version: u32, layerIdLen: u16, layerId, tileX: i32, tileY: i32]
+        if (payloadBytes.byteLength < 18) return null;
+        const v = new DataView(payloadBytes.buffer, payloadBytes.byteOffset, payloadBytes.byteLength);
+        const idLen = v.getUint16(8, true);
+        if (idLen === 0 || idLen > 256 || 18 + idLen !== payloadBytes.byteLength) return null;
+        const tileX = v.getInt32(10 + idLen, true);
+        return {
+          type: 'TILE_VERDICT',
+          layerId: decoder.decode(payloadBytes.subarray(10, 10 + idLen)),
+          token: v.getUint32(0, true),
+          version: v.getUint32(4, true),
+          tileX,
+          tileY: v.getInt32(14 + idLen, true),
+          wholeLayer: tileX === VERDICT_WHOLE_LAYER,
+        } as TileVerdictMessage;
       }
 
       case CODE_TILE_DELTA: {
@@ -4346,7 +4456,8 @@ class MultiplayerService {
     tile: WireTilePayload | null,
     tileBytes: Uint8Array,
     targetPeerId?: string | number,
-    skipVersionRecord: boolean = false
+    skipVersionRecord: boolean = false,
+    versionPrefix?: Uint8Array
   ): void {
     if (!this.isConnected() || !this.canSendMutation()) return;
     if (tile && targetPeerId === undefined && !skipVersionRecord) {
@@ -4354,17 +4465,19 @@ class MultiplayerService {
     }
 
     const layerIdBytes = sharedTextEncoder.encode(layerId);
-    const payloadSize = 2 + layerIdBytes.length + tileBytes.length;
+    const prefixSize = versionPrefix?.length ?? 0;
+    const payloadSize = prefixSize + 2 + layerIdBytes.length + tileBytes.length;
     const packet = new Uint8Array(11 + payloadSize);
     const view = new DataView(packet.buffer);
 
     view.setUint8(0, BINARY_MAGIC_0);
     view.setUint8(1, BINARY_MAGIC_1);
-    view.setUint8(2, CODE_TILE_DELTA);
+    view.setUint8(2, versionPrefix ? CODE_TILE_VERSIONED : CODE_TILE_DELTA);
     view.setUint32(3, this.getNextLamport(), true);
     view.setUint32(7, payloadSize, true);
 
-    let offset = 11;
+    if (versionPrefix) packet.set(versionPrefix, 11);
+    let offset = 11 + prefixSize;
     view.setUint16(offset, layerIdBytes.length, true);
     offset += 2;
     packet.set(layerIdBytes, offset);
@@ -4431,7 +4544,14 @@ class MultiplayerService {
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
         const tileBytes = entry.encodedPacket ?? serializeWireTilePacket(entry.tile);
-        this.sendSerializedTilePacket(entry.layerId, entry.tile, tileBytes, targetPeerId, true);
+        this.sendSerializedTilePacket(
+          entry.layerId,
+          entry.tile,
+          tileBytes,
+          targetPeerId,
+          true,
+          entry.versionPrefix
+        );
       }
       if (options?.strokeId) {
         this.strokeCommitMeta.set(options.strokeId, {
@@ -4450,6 +4570,7 @@ class MultiplayerService {
         layerId: entries[i].layerId,
         tile: cloneTileBufferForAsyncSend(entries[i].tile),
         ...(entries[i].encodedPacket ? { encodedPacket: entries[i].encodedPacket } : {}),
+        ...(entries[i].versionPrefix ? { versionPrefix: entries[i].versionPrefix } : {}),
       };
     }
 
@@ -4522,7 +4643,8 @@ class MultiplayerService {
             entry.tile,
             pkt,
             head.targetPeerId,
-            true
+            true,
+            entry.versionPrefix
           );
         }
 
@@ -4621,7 +4743,9 @@ class MultiplayerService {
         layerId,
         options?.coords ?? null,
         options?.docId ?? null,
-        options?.captureId ?? null
+        options?.captureId ?? null,
+        // The P2P hub unicasts a snapshot tile to one guest: that is no change of the room.
+        this.tileVersioning && (options?.targetPeerId === undefined || this.transport === null)
       )
     );
     this.nativeEncodeChain = encodeTask.then(
@@ -4645,7 +4769,8 @@ class MultiplayerService {
         }
         const entries: OutgoingTileEntry[] = [];
         for (let i = 0; i < packets.length; i++) {
-          const pkt = packets[i];
+          const versionPrefix = packets.versioned ? packets[i].subarray(0, 8) : undefined;
+          const pkt = versionPrefix ? packets[i].subarray(8) : packets[i];
           if (pkt.byteLength < TILE_PACKET_HEADER_BYTES) continue;
           const v = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
           const tileX = v.getInt32(0, true);
@@ -4664,6 +4789,7 @@ class MultiplayerService {
               data: codec === TILE_CODEC_EMPTY ? null : new Uint8Array(0),
             },
             encodedPacket: pkt,
+            ...(versionPrefix ? { versionPrefix } : {}),
           });
         }
         this.streamTileEntries(entries, options?.targetPeerId, {
@@ -4930,9 +5056,16 @@ class MultiplayerService {
   public sendLayerClear(layerId: string) {
     if (!this.isConnected() || !this.canSendMutation()) return;
     this.pruneKnownBaseTilesForLayer(layerId);
+    const token = this.tileVersioning ? ++this.clearToken : undefined;
+    if (token !== undefined) {
+      void runSerializedNativeCollabOp(() =>
+        nativeCollabShadow('clear', { layerId, version: token })
+      ).catch(() => {});
+    }
     const msg: LayerActionMessage = {
       type: 'LAYER_CLEAR',
       layerId,
+      ...(token !== undefined ? { token } : {}),
     };
     this.sendInTileOrder(() => this.sendMessage(msg));
   }
@@ -5200,15 +5333,21 @@ class MultiplayerService {
       }
     };
     const encodeTask = this.nativeEncodeChain.then(() =>
-      nativeCollabEncodeMask(layerId, docId ?? null)
+      nativeCollabEncodeMask(
+        layerId,
+        docId ?? null,
+        // As for tiles: what the P2P hub unicasts to one guest is no change of the room.
+        this.tileVersioning && (targetPeerId === undefined || this.transport === null)
+      )
     );
     this.nativeEncodeChain = encodeTask.then(
       () => undefined,
       () => undefined
     );
     void encodeTask
-      .then((packet) => {
+      .then((encoded) => {
         settleMask();
+        const packet = encoded?.packet;
         if (this.connectionEpoch !== epoch || !this.isConnected() || !packet || packet.byteLength < 10) {
           onFlushed?.();
           return;
@@ -5228,15 +5367,18 @@ class MultiplayerService {
           return;
         }
         const flags = MASK_FLAG_FULL_REPLACE | MASK_FLAG_LZ4;
-        const payloadSize = 2 + layerIdBytes.length + 1 + 16 + lz4Body.byteLength;
+        const versionPrefix = encoded?.versionPrefix;
+        const prefixSize = versionPrefix?.byteLength ?? 0;
+        const payloadSize = prefixSize + 2 + layerIdBytes.length + 1 + 16 + lz4Body.byteLength;
         const frame = new Uint8Array(11 + payloadSize);
         const view = new DataView(frame.buffer);
         view.setUint8(0, BINARY_MAGIC_0);
         view.setUint8(1, BINARY_MAGIC_1);
-        view.setUint8(2, CODE_LAYER_MASK_DATA);
+        view.setUint8(2, versionPrefix ? CODE_MASK_VERSIONED : CODE_LAYER_MASK_DATA);
         view.setUint32(3, this.getNextLamport(), true);
         view.setUint32(7, payloadSize, true);
-        let offset = 11;
+        if (versionPrefix) frame.set(versionPrefix, 11);
+        let offset = 11 + prefixSize;
         view.setUint16(offset, layerIdBytes.length, true);
         offset += 2;
         frame.set(layerIdBytes, offset);
@@ -5336,6 +5478,10 @@ class MultiplayerService {
   public sendCanvasResize(dimensions: CanvasDimensions, options: ResizeCanvasOptions) {
     if (!this.isConnected() || !this.canSendMutation()) return;
     this.knownRemoteBaseTiles.clear();
+    if (this.tileVersioning) {
+      // The room starts over from the resized canvas as well.
+      void runSerializedNativeCollabOp(() => nativeCollabShadow('reset')).catch(() => {});
+    }
     const msg: CanvasResizeMessage = {
       type: 'CANVAS_RESIZE',
       dimensions,

@@ -547,7 +547,7 @@ impl RibbonMeshBuilder {
                     vel_screen,
                     self.total_arc_len,
                     self.rng.next_f32(),
-                    !config.use_pressure,
+                    config.sensors_skip_pressure(),
                 )
             } else {
                 1.0
@@ -561,7 +561,7 @@ impl RibbonMeshBuilder {
                     vel_screen,
                     self.total_arc_len,
                     self.rng.next_f32(),
-                    !config.use_pressure,
+                    config.sensors_skip_pressure(),
                 )
             } else {
                 1.0
@@ -1577,11 +1577,11 @@ impl GpuRibbonPipeline {
         let paper_mode_u = match config.paper_texture_mode {
             CspPaperTextureMode::Multiply => 0.0,
             CspPaperTextureMode::Subtract => 1.0,
-            CspPaperTextureMode::Compare => 2.0,
+            CspPaperTextureMode::Compare | CspPaperTextureMode::HardMix => 2.0,
             CspPaperTextureMode::LinearBurn => 3.0,
-            CspPaperTextureMode::Height => 4.0,
+            CspPaperTextureMode::Height | CspPaperTextureMode::HeightLinear => 4.0,
             CspPaperTextureMode::Outline => 5.0,
-            CspPaperTextureMode::Overlay => 6.0,
+            CspPaperTextureMode::Overlay | CspPaperTextureMode::ColorDodge => 6.0,
             CspPaperTextureMode::Normal => 7.0,
             CspPaperTextureMode::ColorBurn => 8.0,
         };

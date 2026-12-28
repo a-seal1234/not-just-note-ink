@@ -17,6 +17,8 @@ export interface LayerTreeFlushOptions {
    * them but does not full-stream their tiles a second time.
    */
   skipTileStreamLayerIds?: Iterable<string>;
+  /** Peers make this change themselves: it is recorded, but not sent. */
+  isMadeByPeers?: boolean;
 }
 
 export interface LayerTreeFlushResult {

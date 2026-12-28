@@ -1,5 +1,6 @@
 export type BuiltInLookPresetId =
   | 'ink-noir'
+  | 'studio-grey'
   | 'graphite-atelier'
   | 'obsidian-oled'
   | 'studio-neutral-18'
@@ -156,6 +157,15 @@ export interface LookPresetDefinition {
    * warmth is positive; `chromaScale` multiplies the surface chroma for text/icon tones.
    */
   textTint?: { h: number; chromaScale: number };
+  /**
+   * Solid fill of selected and active items instead of a tint of the accent, `step` lighter than
+   * the panel. Text, icons and the accent are kept readable on it. For dark looks only.
+   */
+  selection?: { step: number; c: number; h: number };
+  /** Multiplies the lightness steps to the darker and to the lighter surfaces, 1 when missing. */
+  surfaceSpread?: { darker: number; lighter: number };
+  /** Panel lightness at full brightness. The brightness dial is scaled to end there. */
+  maxPanelL?: number;
 }
 
 export interface AccentPigmentDefinition {
@@ -169,6 +179,7 @@ export interface AccentPigmentDefinition {
 /** Every look the engine can render (includes retired looks so saved themes keep working). */
 export const BUILT_IN_LOOK_PRESET_IDS: readonly BuiltInLookPresetId[] = [
   'ink-noir',
+  'studio-grey',
   'graphite-atelier',
   'obsidian-oled',
   'studio-neutral-18',
@@ -183,6 +194,7 @@ export const BUILT_IN_LOOK_PRESET_IDS: readonly BuiltInLookPresetId[] = [
  */
 export const PICKER_LOOK_PRESET_IDS: readonly BuiltInLookPresetId[] = [
   'ink-noir',
+  'studio-grey',
   'graphite-atelier',
   'obsidian-oled',
   'studio-neutral-18',
@@ -206,6 +218,22 @@ export const LOOK_PRESETS: Record<BuiltInLookPresetId, LookPresetDefinition> = {
     coolHue: 250,
     // Cream text like the splash wordmark (#f1eee6)
     textTint: { h: 90, chromaScale: 0.85 },
+  },
+  'studio-grey': {
+    id: 'studio-grey',
+    label: 'Studio Grey',
+    description: 'Medium grey panels with clear edges, visible fields and solid blue-grey selections',
+    colorScheme: 'dark',
+    panelL: 0.367,
+    canvasMatteL: 0.295,
+    defaultWarmth: 0,
+    defaultContrast: 1.0,
+    defaultBorderCrispness: 80,
+    warmHue: 68,
+    coolHue: 250,
+    selection: { step: 0.125, c: 0.055, h: 264 },
+    surfaceSpread: { darker: 2, lighter: 1.4 },
+    maxPanelL: 0.42,
   },
   'graphite-atelier': {
     id: 'graphite-atelier',

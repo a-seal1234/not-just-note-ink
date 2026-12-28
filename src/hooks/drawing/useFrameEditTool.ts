@@ -188,6 +188,7 @@ export function useFrameEditTool({
       const target = ev.target as HTMLElement | null;
       if (
         !isFrameEditActive() ||
+        interactiveToolBridge.cancelTextOpening ||
         (target &&
           (target.tagName === 'INPUT' ||
             target.tagName === 'TEXTAREA' ||

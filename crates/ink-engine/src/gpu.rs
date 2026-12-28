@@ -3274,9 +3274,7 @@ impl GpuRenderer {
 
     /// Drops the drafts of strokes whose committed tiles were just applied (handoff).
     pub fn remote_strokes_handoff(&mut self, strokes: &[(String, String)]) {
-        for (peer, stroke) in strokes {
-            self.remote_drafts.dispose_stroke(peer, stroke);
-        }
+        self.remote_drafts.hand_off(strokes);
     }
 
     pub fn remote_drafts_clear_all(&mut self) {

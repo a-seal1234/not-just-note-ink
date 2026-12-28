@@ -171,12 +171,19 @@ describe('native-engine://collab-local-pixels routing', () => {
   });
 
   it('skips text and vector layers (they sync as their own data)', () => {
-    const c = ctx([layer({ id: 'T', type: 'text' }), layer({ id: 'V', type: 'vector' })]);
+    const c = ctx([layer({ id: 'T', type: 'text' }), layer({ id: 'V', type: 'vector', vectorStrokes: [] })]);
     routeCollabLocalPixels(
       ev({ changedTiles: { T: [{ tx: 0, ty: 0 }], V: [{ tx: 0, ty: 0 }] } }),
       c
     );
     expect(c.streamTiles).not.toHaveBeenCalled();
+  });
+
+  it('streams a vector layer that has only pixels, such as an imported speech balloon', () => {
+    const c = ctx([layer({ id: 'B', type: 'vector' })]);
+    const coords = [{ tx: 2, ty: 1 }];
+    routeCollabLocalPixels(ev({ changedTiles: { B: coords } }), c);
+    expect(c.streamTiles).toHaveBeenCalledWith('B', { coords, docId: 'doc-1' });
   });
 
   it('flushes the layer tree first for an unknown layer and skips it if peers still do not know it', () => {

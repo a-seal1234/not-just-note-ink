@@ -1376,16 +1376,19 @@ fn classify_tip_rgba8(rgba8: Vec<u8>) -> CpuTipPixels {
     }
 }
 
+/// Paper brightness over white: Clip Studio stores many papers as black ink on transparency, and
+/// reading only their color would turn the whole paper into one flat value.
 fn rgba8_to_paper_luma_r8(rgba8: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba8.len() / 4);
     for px in rgba8.chunks_exact(4) {
-        if px[0] == px[1] && px[1] == px[2] {
-            out.push(px[0]);
+        let luma = if px[0] == px[1] && px[1] == px[2] {
+            px[0]
         } else {
-            let luma = (px[0] as f32 * 0.299 + px[1] as f32 * 0.587 + px[2] as f32 * 0.114 + 0.5)
-                .clamp(0.0, 255.0) as u8;
-            out.push(luma);
-        }
+            (px[0] as f32 * 0.299 + px[1] as f32 * 0.587 + px[2] as f32 * 0.114 + 0.5)
+                .clamp(0.0, 255.0) as u8
+        };
+        let alpha = px[3] as u32;
+        out.push(((luma as u32 * alpha + 255 * (255 - alpha) + 127) / 255) as u8);
     }
     out
 }
@@ -1849,5 +1852,14 @@ mod tests {
         rebuilt.restore_cpu_cache(&device, &queue, snap);
         assert!(rebuilt.contains("active-stroke-tip", BrushTextureKind::Tip));
         assert!(rebuilt.contains("custom-paper-hash", BrushTextureKind::Paper));
+    }
+
+    #[test]
+    fn paper_drawn_as_ink_on_transparency_keeps_its_pattern() {
+        // Clip Studio papers: black everywhere, the pattern is only in the alpha.
+        let px = [0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 128, 90, 90, 90, 255];
+        let luma = rgba8_to_paper_luma_r8(&px);
+        assert_eq!((luma[0], luma[1], luma[3]), (0, 255, 90));
+        assert!((126..=128).contains(&luma[2]), "{}", luma[2]);
     }
 }

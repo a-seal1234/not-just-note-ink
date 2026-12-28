@@ -313,6 +313,7 @@ export interface BrushPersistentSettings {
   flow?: number;
   brushDensity?: number;
   adjustDensityByGap?: boolean;
+  cspRules?: boolean;
   blendTipsMode?: CspBlendTipsMode;
   brushCombineMode?: CspBrushCombineMode;
   spacing?: number;
@@ -422,6 +423,7 @@ export const NEUTRAL_BRUSH_DEFAULTS: Partial<BrushSettings> = {
   brushSizeSpecifiedByScreen: undefined,
   brushDensity: undefined,
   adjustDensityByGap: false,
+  cspRules: undefined,
   blendTipsMode: 'normal',
   brushCombineMode: undefined,
   useTilt: false,
@@ -738,6 +740,7 @@ const PERSISTENT_KEYS: (keyof BrushPersistentSettings)[] = [
   'flow',
   'brushDensity',
   'adjustDensityByGap',
+  'cspRules',
   'blendTipsMode',
   'brushCombineMode',
   'spacing',
@@ -1180,6 +1183,7 @@ export function getEffectiveBrushSettings(
         flow: cspMatch.flow,
         brushDensity: cspMatch.brushDensity,
         adjustDensityByGap: cspMatch.adjustDensityByGap,
+        cspRules: cspMatch.cspRules,
         blendTipsMode: cspMatch.blendTipsMode,
         brushCombineMode: cspMatch.brushCombineMode,
         opacity: cspMatch.opacity,

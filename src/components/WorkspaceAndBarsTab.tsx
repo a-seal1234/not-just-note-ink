@@ -38,6 +38,8 @@ const ARCHETYPE_SHORT_LABELS: Record<BuiltInWorkspacePresetId, string> = {
   'default-illustration': 'Atelier Default',
   'photoshop-studio': 'Photoshop Studio',
   'clip-studio': 'Clip Studio',
+  'animate-studio': 'Animate Studio',
+  'toonz-studio': 'Toonz Studio',
   'manga-studio': 'Manga Studio',
   'minimalist-tablet': 'Minimalist Tablet',
 };

@@ -333,6 +333,13 @@ export const ES_COMMON: TranslationDictionary = {
   // Documents / recovery
   'Restored "{name}"': 'Se restauró "{name}"',
   'Saving .ink project...': 'Guardando proyecto .ink...',
+  'Saving {name}...': 'Guardando {name}...',
+  '"{name}" was not changed. Save the drawing as an .ink file instead?': '«{name}» no se ha modificado. ¿Guardar el dibujo como archivo .ink?',
+  'Rulers are not stored in .clip files': 'Las reglas no se guardan en los archivos .clip',
+  'To keep the rulers, cancel and save a copy as an .ink file.': 'Para conservar las reglas, cancela y guarda una copia como archivo .ink.',
+  'An animation timeline cannot be stored in a .clip file': 'Una línea de tiempo de animación no se puede guardar en un archivo .clip',
+  'Save without rulers': 'Guardar sin reglas',
+  'Save As .ink': 'Guardar como .ink',
   'Initializing DirectX 12 graphics engine...': 'Iniciando el motor gráfico DirectX 12...',
   'Please restart Ink Studio manually to apply CPU Compatibility Mode.': 'Reinicia Ink Studio manualmente para aplicar el modo de compatibilidad por CPU.',
   'Please restart Ink Studio manually.': 'Reinicia Ink Studio manualmente.',

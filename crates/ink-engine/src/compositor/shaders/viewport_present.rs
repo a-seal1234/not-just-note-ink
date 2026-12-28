@@ -26,7 +26,8 @@ struct ViewportPresentUniforms {
     flags1: vec4<u32>,
     // canvas_tex_params = [strength (0..1), scale (0.25..4.0), reserved, reserved]
     canvas_tex_params: vec4<f32>,
-    // scene_info = [scene_w, scene_h, scene_scale (comp_dpr / output_dpr), 0.0]
+    // scene_info = [scene_w, scene_h, scene_scale (comp_dpr / output_dpr),
+    //               1.0 = export only what is on the canvas]
     scene_info: vec4<f32>,
     // ghost_flags = [ghosts_active, _pad, _pad, _pad]; Continuous-Scroll neighbor ghost pages
     // are projected OUTSIDE the active artboard rect, so the pasteboard matte must not
@@ -431,6 +432,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(apply_bayer_dither_rgb(out_rgb, px_coord), 1.0);
 }
 
+/// Share of the pixel that lies on the canvas, for exports that can see past its edges.
+fn canvas_coverage(doc_coord: vec2<f32>) -> f32 {
+    if (u.scene_info.w < 0.5) {
+        return 1.0;
+    }
+    let inside = min(doc_coord, u.doc_size - doc_coord) * u.zoom * u.dpr;
+    return clamp(min(inside.x, inside.y) + 0.5, 0.0, 1.0);
+}
+
 /// GPU Rgba16Float -> straight RGBA8 export/readback fragment entry point.
 /// Performs unpremultiplication, display color passes, and full-LSB 4x4 ordered Bayer dithering
 /// directly on the GPU so readback transfers 4 B/px (`Rgba8Unorm`) instead of 8 B/px!
@@ -443,17 +453,18 @@ fn fs_export_rgba8(in: VsOut) -> @location(0) vec4<f32> {
         max(vec2<i32>(0), vec2<i32>(u.viewport_size_phys) - vec2<i32>(1)),
     );
     let scene_premul = sample_scene(in.pos.xy, px_coord);
+    let coverage = canvas_coverage(doc_coord);
 
     // Transparent straight-alpha export (PNG with transparency, brush previews, layer thumbnails)
     if (u.flags1.w != 0u) {
         let a = clamp(scene_premul.a, 0.0, 1.0);
-        if (a <= 0.0001) {
+        if (a * coverage <= 0.0001) {
             return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
         let rgb = clamp(scene_premul.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
         let textured_rgb = apply_canvas_texture_overlay(rgb, doc_coord, 1.0);
         let out_rgb = apply_bayer_dither_rgb(apply_display_color_passes(textured_rgb), px_coord);
-        return vec4<f32>(out_rgb, a);
+        return vec4<f32>(out_rgb, a * coverage);
     }
 
     // Opaque artboard background (white paper or 16px checkerboard)
@@ -474,7 +485,8 @@ fn fs_export_rgba8(in: VsOut) -> @location(0) vec4<f32> {
     let art_rgb = clamp(scene_premul.rgb + bg_rgb * (1.0 - art_a), vec3<f32>(0.0), vec3<f32>(1.0));
     let tex_weight = select(1.0, art_a, u.flags0.x != 0u);
     let textured_rgb = apply_canvas_texture_overlay(art_rgb, doc_coord, tex_weight);
-    let out_rgb = apply_bayer_dither_rgb(apply_display_color_passes(textured_rgb), px_coord);
+    let canvas_rgb = apply_display_color_passes(textured_rgb);
+    let out_rgb = apply_bayer_dither_rgb(mix(bg_rgb, canvas_rgb, coverage), px_coord);
     return vec4<f32>(out_rgb, 1.0);
 }
 "#;

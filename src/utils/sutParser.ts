@@ -1,3 +1,4 @@
+import { fnv1a32Bytes } from './collabDiagnostics';
 import { unzlibSync, inflateSync } from 'fflate';
 import {
   BrushDynamics,
@@ -6,6 +7,7 @@ import {
   CspBrush,
   CspBrushCombineMode,
   CspDualBrushConfig,
+  CspDualBrushPaper,
   CspPaperTextureMode,
   CspSensorConfig,
   CspSpraySettings,
@@ -977,14 +979,18 @@ function mapTextureMode(val: unknown): CspPaperTextureMode {
       s === 'color-burn' ||
       s === 'linear-burn' ||
       s === 'height' ||
-      s === 'outline'
+      s === 'outline' ||
+      s === 'color-dodge' ||
+      s === 'hard-mix' ||
+      s === 'height-linear'
     ) {
       return s;
     }
   }
   const n = Number(val);
-  // CSP TextureCompositeMode: 0=Normal, 1=Multiply, 2=Subtract, 3=Compare density,
-  // 4=Overlay, 5=Color burn, 6=Linear burn, 7=Height, 8=Outline
+  // CSP's "Texture mode" list: Normal, Multiply, Subtract, Compare, Outline, Overlay, Color dodge,
+  // Hard mix, Height. The file format is not documented, so the numbers are a guess from that order;
+  // brushes with 6 paint denser than their flow and 9 comes with brushes made for Photoshop's "Height".
   switch (n) {
     case 0:
       return 'normal';
@@ -995,18 +1001,72 @@ function mapTextureMode(val: unknown): CspPaperTextureMode {
     case 3:
       return 'compare';
     case 4:
-      return 'overlay';
-    case 5:
-      return 'color-burn';
-    case 6:
-      return 'linear-burn';
-    case 7:
-      return 'height';
-    case 8:
       return 'outline';
+    case 5:
+      return 'overlay';
+    case 6:
+      return 'color-dodge';
+    case 7:
+      return 'hard-mix';
+    case 8:
+    case 9:
+      return 'height-linear';
     default:
       return 'multiply';
   }
+}
+
+/**
+ * CSP seems to invert the paper first and then change its brightness; our engine does it the other
+ * way round, so brightness flips its sign together with the paper.
+ */
+function paperBrightness(raw: number, inverted: boolean | undefined): number {
+  return Math.max(-100, Math.min(100, inverted ? -raw : raw));
+}
+
+/**
+ * CSP encrypts most paper images, so only their small thumbnail can be read. Shrinking averaged the
+ * grain into gray. This spreads the brightness out again around its average, so the paper as a whole
+ * gets neither lighter nor darker. The gain is matched by eye.
+ */
+async function restorePaperThumbnailContrast(dataUrl: string): Promise<string> {
+  const GAIN = 3;
+  if (typeof Image === 'undefined') return dataUrl;
+  const img = new Image();
+  const loaded = await new Promise<boolean>((resolve) => {
+    img.onload = () => resolve(true);
+    img.onerror = () => resolve(false);
+    img.src = dataUrl;
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d');
+  if (!loaded || !ctx || canvas.width < 3 || canvas.height < 3) return dataUrl;
+  ctx.drawImage(img, 0, 0);
+  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const data = pixels.data;
+  const { width, height } = canvas;
+  const luma = new Float32Array(width * height);
+  let sum = 0;
+  for (let i = 0; i < luma.length; i++) {
+    // The outermost pixels are half faded and would draw a line where the paper repeats.
+    const x = Math.max(1, Math.min(width - 2, i % width));
+    const y = Math.max(1, Math.min(height - 2, Math.floor(i / width)));
+    const p = (y * width + x) * 4;
+    // The papers are black ink on transparency: what is transparent is white paper.
+    const alpha = data[p + 3] / 255;
+    const l = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    luma[i] = l * alpha + 255 * (1 - alpha);
+    sum += luma[i];
+  }
+  const mean = sum / luma.length;
+  for (let i = 0; i < luma.length; i++) {
+    const v = Math.max(0, Math.min(255, Math.round(mean + (luma[i] - mean) * GAIN)));
+    data.set([v, v, v, 255], i * 4);
+  }
+  ctx.putImageData(pixels, 0, 0);
+  return canvas.toDataURL('image/png');
 }
 
 function mapTexturePosition(val: unknown): GrainMappingMode | undefined {
@@ -1395,76 +1455,48 @@ function mapDualBrushCompositeMode(val: unknown): string {
   const dm = Number(val);
   if (!Number.isFinite(dm)) return 'multiply';
   switch (dm) {
+    // The order of CSP's own list for "2-Brush shape". The file format is not documented, but brushes
+    // without a second brush store 1 (Multiply) and the colors of brushes with 2 match Add (Glow).
     case 0:
-      return 'multiply';
-    case 1:
-      return 'subtract';
-    case 2:
-      return 'darken';
-    case 3:
-      return 'lighten';
-    case 4:
-      return 'screen';
-    case 5:
-      return 'color-burn';
-    case 6:
-      return 'linear-burn';
-    case 7:
-      return 'color-dodge';
-    case 8:
-      return 'color-dodge-glow';
-    case 9:
-      return 'add';
-    case 10:
-      return 'add-glow';
-    case 11:
-      return 'overlay';
-    case 12:
-      return 'soft-light';
-    case 13:
-      return 'hard-light';
-    case 14:
-      return 'vivid-light';
-    case 15:
-      return 'linear-light';
-    case 16:
-      return 'pin-light';
-    case 17:
-      return 'hard-mix';
-    case 18:
-      return 'difference';
-    case 19:
-      return 'exclusion';
-    case 20:
-      return 'darker-color';
-    case 21:
-      return 'lighter-color';
-    case 22:
-      return 'divide';
-    case 23:
-      return 'hue';
-    case 24:
-      return 'saturation';
-    case 25:
-      return 'color';
-    case 26:
-      return 'luminosity';
-    case 27:
       return 'normal';
-    case 28:
-      return 'height';
-    case 29:
-      return 'compare-density';
+    case 1:
+      return 'multiply';
+    case 2:
+      return 'add-glow';
+    case 3:
+      return 'subtract';
+    case 4:
+      return 'darken';
+    case 5:
+      return 'lighten';
+    case 6:
+      return 'screen';
+    case 7:
+      return 'overlay';
+    case 8:
+      return 'color-dodge';
+    case 9:
+      return 'color-burn';
+    case 10:
+      return 'linear-burn';
+    case 11:
+      return 'hard-mix';
+    case 12:
+      return 'height-linear';
     default:
       return 'multiply';
   }
 }
 
+/**
+ * Spacing between dabs as a share of the tip size. `AutoIntervalType` follows the order of CSP's
+ * list (Fixed, Wide, Normal, Narrow). CSP does not publish the distances: they are matched by eye.
+ */
 function decodeAutoOrFixedSpacing(rawAutoInterval: unknown, rawSpacing: unknown): number | undefined {
   if (typeof rawAutoInterval === 'number' && rawAutoInterval > 0) {
-    if (rawAutoInterval === 1) return 0.04;
+    if (rawAutoInterval === 1) return 0.22;
     if (rawAutoInterval === 2) return 0.1;
-    if (rawAutoInterval === 3) return 0.22;
+    if (rawAutoInterval === 3) return 0.04;
   }
   if (typeof rawSpacing === 'number' && rawSpacing > 0) {
     // In CSP, BrushInterval in Fixed mode is ALWAYS a percentage (0.1%..200% -> 0.001..2.0)
@@ -1641,7 +1673,7 @@ export async function parseSutgExtractedData(
   const brushes: CspBrush[] = [];
   let skippedCount = 0;
   for (const entry of extracted.brushes) {
-    if (!hasCoreBrushParams(entry.variantValues)) {
+    if (entry.isBrush === false || !hasCoreBrushParams(entry.variantValues)) {
       skippedCount++;
       continue;
     }
@@ -1650,10 +1682,45 @@ export async function parseSutgExtractedData(
   return { groupName, brushes, skippedCount };
 }
 
-function hasCoreBrushParams(variantValues: Map<string, unknown>): boolean {
+export function hasCoreBrushParams(variantValues: Map<string, unknown>): boolean {
   return ['brushsize', 'brushdensity', 'brushinterval', 'brushhardness'].some((key) =>
     variantValues.has(key)
   );
+}
+
+/**
+ * `importSource` of a Clip Studio tool with a UUID; `null` without a usable one. The name in Clip
+ * Studio belongs to it, as tools made from the same default tool may share the UUID.
+ */
+export function importSourceOfNode(
+  uuid: string | null | undefined,
+  name: string | null | undefined
+): string | null {
+  return uuid && /[1-9a-f]/i.test(uuid) ? `uuid:${uuid.toLowerCase()}:${name ?? ''}` : null;
+}
+
+/**
+ * Identity of a Clip Studio tool: its UUID and name, or else a digest of its settings as stored in the file,
+ * which stays the same when a later version of the app reads more of them.
+ */
+function importSourceOf(extracted: NativeSutExtract, withMaterials: boolean): string {
+  const known = importSourceOfNode(extracted.nodeUuid, extracted.nodeName);
+  if (known) return known;
+  const digest = (bytes: Uint8Array) =>
+    `${bytes.length.toString(16)}-${fnv1a32Bytes(bytes).toString(16)}-${fnv1a32Bytes(bytes, 0x9e3779b9).toString(16)}`;
+  // Row numbers differ from file to file
+  const settings = (values: Map<string, unknown> | undefined) =>
+    [...(values ?? [])]
+      .filter(([key]) => key !== '_pw_id' && !key.endsWith('variantid'))
+      .map(([key, value]) => [key, value instanceof Uint8Array ? digest(value) : value])
+      .sort(([a], [b]) => (String(a) < String(b) ? -1 : 1));
+  const content = JSON.stringify([
+    extracted.nodeName,
+    settings(extracted.variantValues),
+    settings(extracted.dualVariantValues),
+    withMaterials ? extracted.materials.map((m) => digest(m.fileData)) : [],
+  ]);
+  return `content:${digest(new TextEncoder().encode(content))}`;
 }
 
 /**
@@ -1753,6 +1820,18 @@ export async function parseSutExtractedData(
   let dualAngleSensor: CspSensorConfig | undefined = undefined;
   let dualHardness: number | undefined = undefined;
   let dualDensity: number | undefined = undefined;
+  let dualRotationRandomScale: number | undefined = undefined;
+  let dualAdjustDensityByGap: boolean | undefined = undefined;
+  let dualUsePatternImage: boolean | null = null;
+  let dualBlendsColor = false;
+  let dualAntiAlias: number | undefined = undefined;
+  let dualBlendTipsMode: CspBlendTipsMode | undefined = undefined;
+  let dualPaper: CspDualBrushPaper | undefined = undefined;
+  let rawDualTextureBlob: Uint8Array | null = null;
+  let dualSizeSensor: CspSensorConfig | undefined = undefined;
+  let dualDensitySensor: CspSensorConfig | undefined = undefined;
+  let dualThicknessSensor: CspSensorConfig | undefined = undefined;
+  let dualIntervalSensor: CspSensorConfig | undefined = undefined;
   let dualSubTipOrder: CspSubTipOrder | undefined = undefined;
   let dualFlipH: CspTipFlipMode | undefined = undefined;
   let dualFlipV: CspTipFlipMode | undefined = undefined;
@@ -1866,7 +1945,7 @@ export async function parseSutExtractedData(
         useTilt = true;
       }
 
-      // Spacing / Interval (CSP BrushAutoIntervalType: 0=Fixed %, 1=Narrow, 2=Normal, 3=Wide)
+      // Spacing / Interval (CSP BrushAutoIntervalType: 0=Fixed %, 1=Wide, 2=Normal, 3=Narrow)
       const decodedSpacing = decodeAutoOrFixedSpacing(
         getVal(['BrushAutoIntervalType']),
         getVal(['BrushInterval', 'Interval', 'Spacing', 'BrushSpacing'])
@@ -2083,6 +2162,14 @@ export async function parseSutExtractedData(
           'RandomLuminanceEffector',
         ])
       );
+      // Without "Random" in its dynamics a channel moves by a fixed, signed amount (scaled by pen
+      // pressure and so on) instead of jumping around the color.
+      const isShift = (aliases: string[]): boolean => {
+        const eff = parseCspEffector(getVal(aliases));
+        return Boolean(eff && !eff.useRandom);
+      };
+      const signed01 = (raw: unknown, full: number): number =>
+        typeof raw === 'number' && Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw / full)) : 0;
       const absPercent01 = (raw: unknown): number | undefined =>
         typeof raw === 'number' && Number.isFinite(raw) ? normalizePercent01(Math.abs(raw)) : undefined;
 
@@ -2120,6 +2207,12 @@ export async function parseSutExtractedData(
         const hueJ = hueRange01(rawHueDegrees) ?? normalizePercent01(rawRandomHue) ?? 0;
         const satJ = absPercent01(rawRandomSat) ?? 0;
         const lumJ = absPercent01(rawRandomLum) ?? 0;
+        const hueShifts = isShift(['BrushHueChangeEffector']);
+        const satShifts = isShift(['BrushSaturationChangeEffector']);
+        const lumShifts = isShift(['BrushValueChangeEffector']);
+        // 1 is CSP's default and 2 is set where only the sub color changes (a guess).
+        const target = Number(getVal(['BrushChangeColorTarget']));
+        const perStrokeToo = Boolean(rawStrokeColorOn);
         const enabled =
           rawColorJitter !== null
             ? Boolean(rawColorJitter)
@@ -2131,9 +2224,25 @@ export async function parseSutExtractedData(
           colorJitterPerStroke:
             rawColorPerStroke !== null ? Boolean(rawColorPerStroke) : undefined,
           foregroundBackgroundJitter: subMix,
-          hueJitter: hueJ,
-          saturationJitter: satJ,
-          brightnessJitter: lumJ,
+          hueJitter: hueShifts ? 0 : hueJ,
+          saturationJitter: satShifts ? 0 : satJ,
+          brightnessJitter: lumShifts ? 0 : lumJ,
+          ...(hueShifts ? { hueShift: signed01(rawHueDegrees, 360) } : {}),
+          ...(satShifts ? { saturationShift: signed01(rawRandomSat, 100) } : {}),
+          ...(lumShifts ? { brightnessShift: signed01(rawRandomLum, 100) } : {}),
+          ...(target === 2
+            ? { colorChangeTarget: 'sub' as const }
+            : target === 1
+              ? { colorChangeTarget: 'both' as const }
+              : {}),
+          ...(perStrokeToo
+            ? {
+                strokeHueJitter: hueRange01(rawStrokeHue) ?? 0,
+                strokeSaturationJitter: absPercent01(rawStrokeSat) ?? 0,
+                strokeBrightnessJitter: absPercent01(rawStrokeLum) ?? 0,
+                strokeSubColorJitter: absPercent01(rawStrokeSub) ?? 0,
+              }
+            : {}),
           subColorMixSensor,
           hueJitterSensor,
           saturationJitterSensor,
@@ -2276,7 +2385,7 @@ export async function parseSutExtractedData(
       }
       const rawTexBright = getVal(['TextureBrightness']);
       if (typeof rawTexBright === 'number') {
-        paperTextureBrightness = Math.max(-100, Math.min(100, rawTexBright));
+        paperTextureBrightness = paperBrightness(rawTexBright, paperTextureInverted);
       }
       const rawTexContrast = getVal(['TextureContrast']);
       if (typeof rawTexContrast === 'number') {
@@ -2345,7 +2454,8 @@ export async function parseSutExtractedData(
     }
   }
 
-  // 3b. Complete Dual Brush configuration (merges primary Variant DualBrush* columns with extracted.dualVariantValues)
+  // 3b. Complete Dual Brush configuration (merges primary Variant Dual* columns with extracted.dualVariantValues).
+  // Clip Studio 5 files name these columns `DualSize`, `DualInterval`, `DualFlow`, ... on the brush's own row.
   if (dualBrush) {
     const dualMap = extracted.dualVariantValues;
     const getDualMerged = (dualVariantAliases: string[], primaryDualAliases: string[]): any => {
@@ -2362,10 +2472,13 @@ export async function parseSutExtractedData(
       return null;
     };
 
-    const rawDualSizeUnit = getDualMerged(['BrushSizeUnit', 'SizeUnit'], ['DualBrushSizeUnit']);
+    const rawDualSizeUnit = getDualMerged(
+      ['BrushSizeUnit', 'SizeUnit'],
+      ['DualBrushSizeUnit', 'DualSizeUnit']
+    );
     const rawDualSize = getDualMerged(
       ['BrushSize', 'Size', 'DualBrushSize'],
-      ['DualBrushSize']
+      ['DualBrushSize', 'DualSize']
     );
     if (typeof rawDualSize === 'number' && rawDualSize > 0) {
       dualSize = decodeCspBrushSize(rawDualSize, rawDualSizeUnit);
@@ -2373,17 +2486,20 @@ export async function parseSutExtractedData(
 
     const rawDualLinkSize = getDualMerged(
       ['BrushLinkSize', 'DualBrushLinkSize', 'LinkSize'],
-      ['DualBrushLinkSize']
+      ['DualBrushLinkSize', 'SyncDualBrushSize']
     );
     if (rawDualLinkSize !== null) {
       dualLinkSize = Boolean(rawDualLinkSize);
     }
 
     const decodedDualSpacing = decodeAutoOrFixedSpacing(
-      getDualMerged(['BrushAutoIntervalType', 'DualBrushAutoIntervalType'], ['DualBrushAutoIntervalType']),
+      getDualMerged(
+        ['BrushAutoIntervalType', 'DualBrushAutoIntervalType'],
+        ['DualBrushAutoIntervalType', 'DualAutoIntervalType']
+      ),
       getDualMerged(
         ['BrushInterval', 'Interval', 'Spacing', 'DualBrushInterval'],
-        ['DualBrushInterval']
+        ['DualBrushInterval', 'DualInterval']
       )
     );
     if (decodedDualSpacing !== undefined) {
@@ -2392,7 +2508,7 @@ export async function parseSutExtractedData(
 
     const rawDualThickness = getDualMerged(
       ['BrushThickness', 'Thickness', 'DualBrushThickness'],
-      ['DualBrushThickness']
+      ['DualBrushThickness', 'DualThickness']
     );
     if (typeof rawDualThickness === 'number' && rawDualThickness > 0) {
       dualThickness = Math.max(0.05, Math.min(20.0, rawDualThickness / 100));
@@ -2400,7 +2516,7 @@ export async function parseSutExtractedData(
 
     const rawDualVertThick = getDualMerged(
       ['BrushVerticalThicknes', 'BrushVerticalThickness', 'DualBrushVerticalThicknes'],
-      ['DualBrushVerticalThicknes', 'DualBrushVerticalThickness']
+      ['DualBrushVerticalThicknes', 'DualBrushVerticalThickness', 'DualVerticalThicknes']
     );
     if (rawDualVertThick !== null) {
       dualThicknessVertical = !Boolean(rawDualVertThick);
@@ -2408,7 +2524,7 @@ export async function parseSutExtractedData(
 
     const rawDualAngle = getDualMerged(
       ['BrushRotation', 'Rotation', 'BrushAngle', 'Angle', 'DualBrushRotation'],
-      ['DualBrushRotation', 'DualBrushAngle']
+      ['DualBrushRotation', 'DualBrushAngle', 'DualRotation']
     );
     if (typeof rawDualAngle === 'number') {
       dualAngle = ((rawDualAngle % 360) + 360) % 360;
@@ -2416,7 +2532,7 @@ export async function parseSutExtractedData(
 
     const rawDualRotEff = getDualMerged(
       ['BrushRotationEffector', 'RotationEffector', 'DualBrushRotationEffector'],
-      ['DualBrushRotationEffector']
+      ['DualBrushRotationEffector', 'DualRotationEffector']
     );
     if (rawDualRotEff !== null) {
       const decodedDualRot = parseRotationEffector(rawDualRotEff);
@@ -2427,10 +2543,16 @@ export async function parseSutExtractedData(
         dualAngleSensor = decodedDualRot.sensor;
       }
     }
+    // Like the main brush: the scale is stored as 100 even when random rotation is off.
+    if (dualAngleDynamics === 'random' || dualAngleDynamics === 'direction-random') {
+      dualRotationRandomScale = normalizePercent01(
+        getDualMerged(['BrushRotationRandomScale'], ['DualRotationRandomScale'])
+      );
+    }
 
     const rawDualHardness = getDualMerged(
       ['BrushHardness', 'Hardness', 'DualBrushHardness'],
-      ['DualBrushHardness']
+      ['DualBrushHardness', 'DualHardness']
     );
     if (typeof rawDualHardness === 'number' && rawDualHardness >= 0) {
       dualHardness = decodeCspHardness(rawDualHardness);
@@ -2438,15 +2560,40 @@ export async function parseSutExtractedData(
 
     const rawDualDensity = getDualMerged(
       ['BrushDensity', 'BrushFlow', 'Density', 'Flow', 'DualBrushDensity'],
-      ['DualBrushDensity', 'DualBrushFlow']
+      ['DualBrushDensity', 'DualBrushFlow', 'DualFlow']
     );
     if (typeof rawDualDensity === 'number' && rawDualDensity >= 0) {
       dualDensity = rawDualDensity > 1.0 ? Math.min(1.0, rawDualDensity / 100) : rawDualDensity;
     }
 
+    const rawDualAdjustGap = getDualMerged(
+      ['BrushAdjustFlowByInterval', 'BrushAdjustDensityByGap'],
+      ['DualAdjustFlowByInterval']
+    );
+    if (rawDualAdjustGap !== null) {
+      dualAdjustDensityByGap = Boolean(rawDualAdjustGap);
+    }
+
+    dualSizeSensor = parseEffectorSensor(
+      getDualMerged(['BrushSizeEffector'], ['DualSizeEffector']),
+      true
+    );
+    dualDensitySensor = parseEffectorSensor(
+      getDualMerged(['BrushDensityEffector', 'BrushFlowEffector'], ['DualFlowEffector']),
+      true
+    );
+    dualThicknessSensor = parseEffectorSensor(
+      getDualMerged(['BrushThicknessEffector'], ['DualThicknessEffector']),
+      true
+    );
+    dualIntervalSensor = parseEffectorSensor(
+      getDualMerged(['BrushIntervalEffector'], ['DualIntervalEffector']),
+      true
+    );
+
     const rawDualPatternOrder = getDualMerged(
       ['BrushPatternOrderType', 'BrushPatternRepeatType', 'DualBrushPatternOrderType'],
-      ['DualBrushPatternOrderType', 'DualBrushPatternRepeatType']
+      ['DualBrushPatternOrderType', 'DualBrushPatternRepeatType', 'DualPatternOrderType']
     );
     if (rawDualPatternOrder !== null) {
       dualSubTipOrder = mapPatternOrderType(rawDualPatternOrder);
@@ -2454,19 +2601,29 @@ export async function parseSutExtractedData(
 
     const rawDualFlipH = getDualMerged(
       ['BrushPatternReverseHorizontal', 'BrushFlipX', 'DualBrushFlipH'],
-      ['DualBrushFlipH', 'DualBrushPatternReverseHorizontal', 'DualBrushFlipX']
+      [
+        'DualBrushFlipH',
+        'DualBrushPatternReverseHorizontal',
+        'DualBrushFlipX',
+        'DualPatternReverseHorizontal',
+      ]
     );
     if (rawDualFlipH !== null) dualFlipH = mapFlipMode(rawDualFlipH);
 
     const rawDualFlipV = getDualMerged(
       ['BrushPatternReverseVertical', 'BrushFlipY', 'DualBrushFlipV'],
-      ['DualBrushFlipV', 'DualBrushPatternReverseVertical', 'DualBrushFlipY']
+      [
+        'DualBrushFlipV',
+        'DualBrushPatternReverseVertical',
+        'DualBrushFlipY',
+        'DualPatternReverseVertical',
+      ]
     );
     if (rawDualFlipV !== null) dualFlipV = mapFlipMode(rawDualFlipV);
 
     const rawDualRibbon = getDualMerged(
       ['BrushRibbon', 'Ribbon', 'DualBrushRibbon'],
-      ['DualBrushRibbon']
+      ['DualBrushRibbon', 'DualRibbon']
     );
     if (rawDualRibbon !== null) {
       dualIsRibbon = Boolean(rawDualRibbon);
@@ -2498,6 +2655,45 @@ export async function parseSutExtractedData(
       if (dualBlob instanceof Uint8Array) {
         rawDualPatternBlob = dualBlob;
       }
+    }
+    // "Apply RGB value": the second brush changes the color of the stroke, not its opacity.
+    dualBlendsColor = Boolean(getVal(['ChangeRGBByDual']));
+
+    const rawDualAntiAlias = getVal(['DualAntiAlias']);
+    if (typeof rawDualAntiAlias === 'number') {
+      dualAntiAlias = Math.max(0, Math.min(3, Math.round(rawDualAntiAlias)));
+    }
+    const rawDualDarken = getVal(['DualBlendPatternByDarken2', 'DualBlendPatternByDarken']);
+    if (rawDualDarken !== null) {
+      dualBlendTipsMode = rawDualDarken ? 'compare' : 'normal';
+    }
+    const rawDualTexture = getVal(['DualTextureImage']);
+    if (rawDualTexture instanceof Uint8Array) {
+      rawDualTextureBlob = rawDualTexture;
+      const num = (name: string, fallback: number): number => {
+        const v = getVal([name]);
+        return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+      };
+      dualPaper = {
+        density: clamp01(num('DualTextureDensity', 50) / 100),
+        densitySensor: parseEffectorSensor(getVal(['DualTextureDensityEffector']), true),
+        mode: mapTextureMode(getVal(['DualTextureCompositeMode'])),
+        scale: Math.max(0.01, num('DualTextureScale2', num('DualTextureScale', 100)) / 100),
+        rotate: num('DualTextureRotate', 0),
+        brightness: paperBrightness(
+          num('DualTextureBrightness', 0),
+          Boolean(getVal(['DualTextureReverseDensity']))
+        ),
+        contrast: Math.max(-100, Math.min(100, num('DualTextureContrast', 0))),
+        inverted: Boolean(getVal(['DualTextureReverseDensity'])),
+        applyEachPlot: Boolean(getVal(['DualTextureForPlot'])),
+        emphasizeDensity: Boolean(getVal(['DualTextureStressDensity'])),
+      };
+    }
+
+    const rawDualUsePattern = getDualMerged(['BrushUsePatternImage'], ['DualUsePatternImage']);
+    if (rawDualUsePattern !== null) {
+      dualUsePatternImage = Boolean(rawDualUsePattern);
     }
   }
 
@@ -2646,6 +2842,7 @@ export async function parseSutExtractedData(
         paperTexture = bytesToDataUrl(paperTextureEntry.mainPng, 'image/png');
         if (entry.thumbnailScaleComp > 1.001) {
           paperTextureScale = Math.min(20.0, paperTextureScale * entry.thumbnailScaleComp);
+          paperTexture = await restorePaperThumbnailContrast(paperTexture);
         }
         break;
       }
@@ -2661,6 +2858,27 @@ export async function parseSutExtractedData(
     textureDensity = 0;
   }
 
+  let dualPaperTexture: string | undefined = undefined;
+  let dualPaperEntry: ExtractedMaterial | undefined = undefined;
+  if (dualPaper && rawDualTextureBlob) {
+    const texIds = extractCatalogIdsFromBlob(rawDualTextureBlob);
+    dualPaperEntry = texIds.map(resolveMaterialRef).find(Boolean);
+    if (dualPaperEntry) {
+      dualPaperTexture = bytesToDataUrl(dualPaperEntry.mainPng, 'image/png');
+      dualPaper.scale = Math.min(20, (dualPaper.scale ?? 1) * dualPaperEntry.thumbnailScaleComp);
+      if (dualPaperEntry.thumbnailScaleComp > 1.001) {
+        dualPaperTexture = await restorePaperThumbnailContrast(dualPaperTexture);
+      }
+    } else {
+      if (texIds.length > 0) {
+        importWarnings.push(
+          interpolate(CSP_IMPORT_WARNINGS.missingPaperTexture, { materials: texIds[0] })
+        );
+      }
+      dualPaper = undefined;
+    }
+  }
+
   // 6. Match Brush Tip(s) — NEVER hijack a PaperTexture or ignore BrushUsePatternImage=0!
   const tipPngEntries: ExtractedMaterial[] = [];
 
@@ -2672,7 +2890,8 @@ export async function parseSutExtractedData(
       for (const pid of referencedPatternIds) {
         const entry = resolveMaterialRef(pid);
         if (entry) {
-          if (entry !== paperTextureEntry && !entry.isPaperTexture && !tipPngEntries.includes(entry)) {
+          // Named as a tip, so it is one, also when it is marked as paper
+          if (entry !== paperTextureEntry && !tipPngEntries.includes(entry)) {
             tipPngEntries.push(entry);
           }
         } else {
@@ -2747,13 +2966,17 @@ export async function parseSutExtractedData(
   let secondaryTipWidth: number | undefined = undefined;
   let secondaryTipHeight: number | undefined = undefined;
   const dualSubTips: CspSubTip[] = [];
+  const seenDualTips = new Set<ExtractedMaterial>();
 
-  if (dualBrush && rawDualPatternBlob) {
+  if (dualBrush && rawDualPatternBlob && dualUsePatternImage !== false) {
     const dualIds = extractCatalogIdsFromBlob(rawDualPatternBlob);
     const missingDualRefs: string[] = [];
     for (const did of dualIds) {
       const entry = resolveMaterialRef(did);
-      if (entry && entry !== paperTextureEntry && !entry.isPaperTexture) {
+      if (entry && entry !== paperTextureEntry) {
+        // The list names a material several times (path and UUID): add each one once.
+        if (seenDualTips.has(entry)) continue;
+        seenDualTips.add(entry);
         const u = bytesToDataUrl(entry.mainPng, 'image/png');
         const p = await processBrushTipImage(u, fallbackProc, {
           width: entry.width,
@@ -2803,6 +3026,12 @@ export async function parseSutExtractedData(
         angle: dualAngle,
         angleDynamics: dualAngleDynamics,
         angleSensor: dualAngleSensor,
+        rotationRandomScale: dualRotationRandomScale,
+        adjustDensityByGap: dualAdjustDensityByGap,
+        sizeSensor: dualSizeSensor,
+        densitySensor: dualDensitySensor,
+        thicknessSensor: dualThicknessSensor,
+        intervalSensor: dualIntervalSensor,
         flipH: dualFlipH,
         flipV: dualFlipV,
         spray: dualSpray,
@@ -2811,6 +3040,13 @@ export async function parseSutExtractedData(
         subTipOrder: dualSubTipOrder,
         isRibbon: dualIsRibbon,
         ...(dualRibbonRepeatMode ? { ribbonRepeatMode: dualRibbonRepeatMode } : {}),
+        blendColor: dualBlendsColor,
+        antiAlias: dualAntiAlias,
+        blendTipsMode: dualBlendTipsMode,
+        isColorTip: dualSubTips.some((tip) => tip.isColor),
+        // The second brush paints with the main color only, even with a two-color tip (seen in CSP).
+        isDualToneTip: false,
+        ...(dualPaper && dualPaperTexture ? { paper: dualPaper, paperTexture: dualPaperTexture } : {}),
       }
     : undefined;
 
@@ -2836,6 +3072,7 @@ export async function parseSutExtractedData(
     opacity,
     flow,
     adjustDensityByGap,
+    cspRules: true,
     blendTipsMode,
     brushCombineMode,
     spacing,
@@ -2865,7 +3102,8 @@ export async function parseSutExtractedData(
     pressureCurve,
     velocityCurve,
     colorMixing,
-    perceptualMixing,
+    // Clip Studio only has a colour space for Color Mixing: without it a brush blends plainly.
+    perceptualMixing: colorMixing && perceptualMixing,
     amountOfPaint,
     densityOfPaint,
     colorStretch,
@@ -2920,6 +3158,7 @@ export async function parseSutExtractedData(
     pressureCurveGamma: 1.0,
     importWarnings: importWarnings.length > 0 ? importWarnings : undefined,
     importedAt: Date.now(),
+    importSource: importSourceOf(extracted, !options.sharedMaterials),
   };
 
   return cspBrush;

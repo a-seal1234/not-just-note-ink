@@ -752,13 +752,6 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
           />
         )}
 
-        {variant === 'hue' && (
-          <div
-            className="absolute inset-x-0 bottom-0 h-[3px] opacity-90"
-            style={{ backgroundImage: HUE_GRADIENT }}
-          />
-        )}
-
         {variant === 'size' && (
           <div className="absolute inset-0 opacity-65">
             <ScrubberSizeRampSvg fillColor="var(--ui-border-subtle)" />
@@ -786,6 +779,14 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
                 ? 'var(--ui-accent-hover)'
                 : 'var(--ui-accent-subtle)',
             }}
+          />
+        )}
+
+        {/* Above the fill, which is solid in some looks */}
+        {variant === 'hue' && (
+          <div
+            className="absolute inset-x-0 bottom-0 h-[3px] opacity-90"
+            style={{ backgroundImage: HUE_GRADIENT }}
           />
         )}
 

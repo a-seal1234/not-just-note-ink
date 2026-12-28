@@ -1,5 +1,6 @@
 import { useCallback, useRef } from 'react';
 import {
+  AdjustmentType,
   AdjustmentLayerData,
   BlendMode,
   LayerColorLabel,
@@ -7,6 +8,7 @@ import {
   LayerStyles,
   isFolderLikeLayer,
 } from '../../types/editor';
+import { ADJUSTMENT_LABELS, sliderAdjustment } from '../../utils/adjustmentTypes';
 
 export interface SetBlendModeOptions {
   /** When true, updates the live compositor preview without recording an Undo history entry. */
@@ -462,7 +464,7 @@ export function useLayerPropertiesAndMasks(
 
   const addAdjustmentLayer = useCallback(
     (
-      type: 'curves' | 'gradient-map' | 'levels' | 'color-balance',
+      type: AdjustmentType,
       customData?: AdjustmentLayerData
     ): LayerItem => {
       const prev = layersRef.current;
@@ -518,6 +520,9 @@ export function useLayerPropertiesAndMasks(
             preserveLuminosity: true,
           };
           break;
+        default:
+          nameTemplate = `${ADJUSTMENT_LABELS[type]} {n}`;
+          defaultData = customData || sliderAdjustment(type);
       }
 
       const activeIdx = prev.findIndex((l) => l.id === beforeActiveLayerId);

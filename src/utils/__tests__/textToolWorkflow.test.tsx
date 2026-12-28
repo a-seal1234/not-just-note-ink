@@ -7,9 +7,41 @@ import {
   normalizeTextLayerForEditing,
   TEXT_SETTINGS_STORAGE_KEY,
 } from '../textSettings';
-import { toolStoreActions, useToolStore } from '../../stores/useToolStore';
+import { interactiveToolBridge, toolStoreActions, useToolStore } from '../../stores/useToolStore';
+import { FontFamilySelect } from '../../components/FontFamilySelect';
+import { FontsModal } from '../../components/FontsModal';
 import { TextEditorOverlay } from '../../components/TextEditorOverlay';
-import { TextLayerData, TextSettings } from '../../types/editor';
+import { ToolOptionsBar } from '../../components/ToolOptionsBar';
+import { ToolPropertyInspector } from '../../components/ToolPropertyInspector';
+import { selectIsAnyModalOpen, uiStoreActions, useUiStore } from '../../stores/useUiStore';
+import { useTextLayerFonts } from '../../hooks/usePrivateFonts';
+import { addPrivateFontPaths } from '../privateFonts';
+import { LayerItem, TextLayerData, TextSettings } from '../../types/editor';
+
+const rust = vi.hoisted(() => ({
+  calls: [] as string[],
+  read: async (): Promise<ArrayBuffer> => new ArrayBuffer(4),
+}));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: async (cmd: string, args?: { path?: string }) => {
+    rust.calls.push(cmd);
+    const face = { index: 0, weight: '400', italic: false };
+    const font = (id: string, family: string, installed = false) => ({
+      id,
+      size: 2048,
+      faces: [{ ...face, family, names: [family], installed, stretch: installed ? '75%' : '100%' }],
+    });
+    if (cmd === 'private_fonts_list') return [font('a', 'Letters'), font('c', 'Old', true)];
+    if (cmd === 'list_system_fonts') return ['Listed'];
+    if (cmd === 'private_fonts_read') return rust.read();
+    if (cmd === 'private_fonts_add_path') return { font: font(args!.path!, args!.path!), error: null };
+    if (cmd === 'private_fonts_add') {
+      const isFirst = rust.calls.filter((c) => c === cmd).length === 1;
+      return isFirst ? { font: font('b', 'Second'), error: null } : { font: null, error: 'installed' };
+    }
+    return null;
+  },
+}));
 
 interface MiniNode {
   nodeType: number;
@@ -482,5 +514,276 @@ describe('Text Tool Defaults, Persistence & WYSIWYG Editor', () => {
       deleteBtn!.dispatchEvent(new Event('click', { bubbles: true, cancelable: true }));
     });
     expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks a font as missing once the installed fonts are known', async () => {
+    Object.assign((globalThis as Record<string, unknown>).window as object, { __TAURI_INTERNALS__: {} });
+    // Every font is as wide as its substitute
+    vi.spyOn(MiniElement.prototype, 'getContext').mockReturnValue({
+      measureText: () => ({ width: 5 }),
+    } as never);
+    const label = () => findElements(container, (el) => el.tagName === 'OPTION')[0].textContent;
+    for (const [name, expected] of [['Listed', 'Listed'], ['Gone', 'Gone (missing)']]) {
+      act(() =>
+        root.render(<FontFamilySelect key={name} value={`${name}, serif`} onChange={vi.fn()} className="" />)
+      );
+      expect(label()).toBe(name);
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+      expect(label()).toBe(expected);
+    }
+    vi.restoreAllMocks();
+    rust.calls = [];
+  });
+
+  it('shows the added fonts in the text editor and adds and removes them in the dialog', async () => {
+    vi.stubGlobal('FontFace', class {
+      load = async () => this;
+    });
+    Object.assign((globalThis as Record<string, unknown>).window as object, { __TAURI_INTERNALS__: {} });
+    const loaded = new Set();
+    Object.assign(doc, { fonts: loaded });
+    const click = (el: MiniElement) => {
+      el.dispatchEvent(new Event('click', { bubbles: true, cancelable: true }));
+    };
+    const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+
+    const onUpdateSettings = vi.fn();
+    act(() => {
+      root.render(
+        <TextEditorOverlay
+          x={0}
+          y={0}
+          settings={{ ...DEFAULT_TEXT_SETTINGS, text: 'Hi', fontFamily: "'Letters', sans-serif" }}
+          primaryColor="#000000"
+          zoom={1}
+          onUpdateSettings={onUpdateSettings}
+          onMove={vi.fn()}
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      );
+    });
+    await settle();
+    // The font of the text is loaded without opening the list
+    expect(rust.calls).toEqual(['private_fonts_list', 'private_fonts_read']);
+    expect(loaded.size).toBe(1);
+    const labels = () => findElements(container, (el) => el.tagName === 'OPTION').map((o) => o.textContent);
+    expect(labels()).toContain('Letters');
+    expect(labels()).not.toContain('Old');
+    act(() => click(findByTestId(container, 'open-fonts-btn')!));
+    expect(useUiStore.getState().isFontsModalOpen).toBe(true);
+    expect(selectIsAnyModalOpen(useUiStore.getState())).toBe(true);
+
+    // The other two pickers of the text tool
+    toolStoreActions.setToolRaw('text');
+    for (const picker of [
+      <ToolOptionsBar key="bar" forceVisible />,
+      <ToolPropertyInspector key="panel" width={220} customBrushes={[]} setCustomBrushes={vi.fn()} />,
+    ]) {
+      act(() => root.render(picker));
+      const select = findElements(container, (el) => el.getAttribute('aria-label') === 'Font Family');
+      expect(select).toHaveLength(1);
+      expect(findByTestId(container, 'open-fonts-btn')).toBeDefined();
+    }
+
+    const onClose = vi.fn();
+    act(() => root.render(<FontsModal onClose={onClose} />));
+    const rows = () => findElements(container, (el) => el.getAttribute('data-testid') === 'private-font');
+    const old = 'OldNot used: this family is installed on this computer now400 / 75% · 2 KB';
+    expect(rows().map((r) => r.textContent)).toEqual(['Letters400 · 2 KB', old]);
+
+    const input = findByTestId(container, 'font-files-input')!;
+    const file = (name: string) => ({ name, arrayBuffer: async () => new ArrayBuffer(4) });
+    Object.assign(input, { files: [file('second.ttf'), file('arial.ttf')], value: 'second.ttf' });
+    act(() => void input.dispatchEvent(new Event('change', { bubbles: true })));
+    await settle();
+    expect(rows()).toHaveLength(3);
+    expect(findElements(container, (el) => el.getAttribute('role') === 'alert')[0].textContent).toContain(
+      'arial.ttf: This font family is installed'
+    );
+
+    const removeButton = findElements(rows()[0], (el) => el.tagName === 'BUTTON')[0];
+    act(() => click(removeButton));
+    await act(async () => uiStoreActions.resolveAppDialog(false));
+    expect(rows()).toHaveLength(3);
+    act(() => click(removeButton));
+    await act(async () => uiStoreActions.resolveAppDialog(true));
+    await settle();
+    expect(rows().map((r) => r.textContent)).toEqual([old, 'Second400 · 2 KB']);
+    expect(rust.calls).toContain('private_fonts_remove');
+    expect(loaded.size).toBe(0);
+
+    // Text layers of an open document load their fonts as well
+    const Page = () => {
+      useTextLayerFonts([{ id: 't', textData: { fontFamily: 'Arial, Second' } } as LayerItem]);
+      return null;
+    };
+    act(() => root.render(<Page />));
+    await settle();
+    expect(loaded.size).toBe(1);
+
+    act(() => root.render(<FontsModal onClose={onClose} />));
+    const escape = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Escape' });
+    act(() => void doc.defaultView!.dispatchEvent(escape));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    uiStoreActions.setFontsModalOpen(false);
+    vi.unstubAllGlobals();
+  });
+
+  it('applies an added font only when it is loaded', async () => {
+    vi.stubGlobal('FontFace', class {
+      load = async () => this;
+    });
+    Object.assign((globalThis as Record<string, unknown>).window as object, { __TAURI_INTERNALS__: {} });
+    Object.assign(doc, { fonts: new Set() });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const showToast = vi.spyOn(uiStoreActions, 'showToast').mockImplementation(() => {});
+    await addPrivateFontPaths(['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Broken']);
+    const reads: Array<{ ok: () => void; fail: () => void }> = [];
+    rust.read = () =>
+      new Promise((resolve, reject) => {
+        reads.push({ ok: () => resolve(new ArrayBuffer(4)), fail: () => reject(new Error('gone')) });
+      });
+    const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+    const onChange = vi.fn();
+    const picker = () =>
+      root.render(<FontFamilySelect value="Arial, sans-serif" onChange={onChange} className="" />);
+    const select = () => findElements(container, (el) => el.tagName === 'SELECT')[0];
+    const isBusy = () => select().getAttribute('aria-busy') === 'true';
+    const choose = async (name: string) => {
+      Object.assign(select(), { value: `'${name}', sans-serif` });
+      act(() => void select().dispatchEvent(new Event('change', { bubbles: true })));
+      await settle();
+    };
+    act(picker);
+    await settle();
+
+    await choose('One');
+    expect([isBusy(), onChange.mock.calls]).toEqual([true, []]);
+    // A newer choice drops the one before
+    await choose('Two');
+    reads[0].ok();
+    await settle();
+    expect([isBusy(), onChange.mock.calls]).toEqual([true, []]);
+    reads[1].ok();
+    await settle();
+    expect([isBusy(), onChange.mock.calls]).toEqual([false, [["'Two', sans-serif"]]]);
+    // Loaded by now: at once
+    Object.assign(select(), { value: "'One', sans-serif" });
+    act(() => void select().dispatchEvent(new Event('change', { bubbles: true })));
+    expect(onChange).toHaveBeenLastCalledWith("'One', sans-serif");
+    onChange.mockClear();
+    expect(showToast).not.toHaveBeenCalled();
+
+    // A stored text was opened
+    await choose('Three');
+    interactiveToolBridge.openText = { isNew: false };
+    reads[2].ok();
+    await settle();
+    expect([isBusy(), onChange.mock.calls]).toEqual([false, []]);
+    expect(showToast.mock.calls).toEqual([['The font was still loading and was not applied']]);
+    showToast.mockClear();
+
+    await choose('Broken');
+    reads[3].fail();
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(showToast.mock.calls).toEqual([['The app cannot draw with this font']]);
+    showToast.mockClear();
+
+    // The text was stored
+    await choose('Four');
+    interactiveToolBridge.openText = undefined;
+    act(() => root.render(null));
+    reads[4].ok();
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(showToast.mock.calls).toEqual([['The font was still loading and was not applied']]);
+    showToast.mockClear();
+
+    // The user chose another font in another picker
+    act(picker);
+    await settle();
+    await choose('Five');
+    act(() => root.render(<FontFamilySelect key="other" value="Arial" onChange={onChange} className="" />));
+    await settle();
+    await choose('One');
+    reads[5].ok();
+    await settle();
+    expect(onChange.mock.calls).toEqual([["'One', sans-serif"]]);
+    expect(showToast).not.toHaveBeenCalled();
+    onChange.mockClear();
+
+    // Another style of the same text was changed
+    await choose('Six');
+    act(() => toolStoreActions.updateTextSettings({ bold: true }));
+    reads[6].ok();
+    await settle();
+    expect(onChange.mock.calls).toEqual([["'Six', sans-serif"]]);
+    expect(showToast).not.toHaveBeenCalled();
+    onChange.mockClear();
+
+    // A font chosen without an open text is for the new text started since, but not for the one after it
+    await choose('Seven');
+    interactiveToolBridge.openText = { isNew: true };
+    reads[7].ok();
+    await settle();
+    expect(onChange.mock.calls).toEqual([["'Seven', sans-serif"]]);
+    expect(showToast).not.toHaveBeenCalled();
+    onChange.mockClear();
+    await choose('Eight');
+    interactiveToolBridge.openText = { isNew: true };
+    reads[8].ok();
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledTimes(1);
+    interactiveToolBridge.openText = undefined;
+    showToast.mockClear();
+
+    // The new text was stored before the font was there: only the next text gets it
+    await choose('Nine');
+    interactiveToolBridge.textsStored += 1;
+    reads[9].ok();
+    await settle();
+    expect(onChange.mock.calls).toEqual([["'Nine', sans-serif"]]);
+    expect(showToast.mock.calls).toEqual([['The font was still loading and was not applied']]);
+    onChange.mockClear();
+    showToast.mockClear();
+
+    // Plain White takes the choice back, also when the font is the standard one until then
+    await choose('Ten');
+    act(() => toolStoreActions.resetTextSettings());
+    reads[10].ok();
+    await settle();
+    expect(onChange).not.toHaveBeenCalled();
+    const onUpdateSettings = vi.fn();
+    act(() =>
+      root.render(
+        <TextEditorOverlay
+          x={0}
+          y={0}
+          settings={{ ...DEFAULT_TEXT_SETTINGS, text: 'Hi' }}
+          primaryColor="#000000"
+          zoom={1}
+          onUpdateSettings={onUpdateSettings}
+          onMove={vi.fn()}
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      )
+    );
+    await settle();
+    await choose('Eleven');
+    const click = (el: MiniElement) =>
+      act(() => void el.dispatchEvent(new Event('click', { bubbles: true, cancelable: true })));
+    click(findByTestId(container, 'text-more-style-btn')!);
+    click(findElements(container, (el) => el.tagName === 'BUTTON' && el.textContent === 'Plain White')[0]);
+    expect(onUpdateSettings).toHaveBeenCalledTimes(1);
+    reads[11].ok();
+    await settle();
+    expect(onUpdateSettings).toHaveBeenCalledTimes(1);
+    expect(showToast).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 });

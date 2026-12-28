@@ -447,6 +447,20 @@ describe('Performance & Optimization System', () => {
     expect(dgpu(8192)).toBe('ultra');
     expect(dgpu(0)).toBe('high');
 
+    // Apple Silicon: unified memory, so the pool follows the machine's RAM
+    const apple = (totalRamMb: number) =>
+      computeRecommendedSettings(
+        {
+          ...hybridOld,
+          totalRamMb,
+          gpus: [{ id: 'mtl-0', name: 'Apple M2 Max', vendor: 'Apple', vramMb: totalRamMb, kind: 'integrated', isPrimary: true }],
+        },
+        nativeAdapterHintFromStatus({ active: true, adapterName: 'Apple M2 Max' })
+      ).settings.gpuTexturePoolPreset;
+    expect(apple(8192)).toBe('low');
+    expect(apple(16384)).toBe('high');
+    expect(apple(32768)).toBe('ultra');
+
     // Engine not up yet: no hint
     expect(nativeAdapterHintFromStatus({ active: false, adapterName: '' })).toBeNull();
   });

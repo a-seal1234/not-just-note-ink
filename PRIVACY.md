@@ -9,6 +9,8 @@ All data created or managed by Ink Studio stays on your computer, including:
 - Native project files (`.ink`) and exported artwork
 - Application settings, custom shortcuts, brush presets, and workspace layouts
 - Temporary LZ4-compressed scratch disk files and write-ahead log (WAL) crash recovery data
+- Copies of the font files you add to Ink Studio, kept until you remove them. They are not shared in collaboration sessions
+- Copies of the sound files used in animations, kept for crash recovery and removed after 30 days without use
 
 No user account or registration is required to use Ink Studio.
 

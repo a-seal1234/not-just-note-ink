@@ -27,6 +27,9 @@ export const DUAL_BRUSH_COMPOSITE_MODES: readonly DualBrushCompositeMode[] = [
   'lighten',
   'hard-mix',
   'normal',
+  'add-glow',
+  'color-dodge',
+  'height-linear',
 ] as const;
 
 const DUAL_MODE_SET = new Set<string>(DUAL_BRUSH_COMPOSITE_MODES);
@@ -43,14 +46,8 @@ export function normalizeDualBrushCompositeMode(mode?: string): DualBrushComposi
   if (cleaned === 'hard_mix' || cleaned === 'hardmix') return 'hard-mix';
   if (cleaned === 'darker-color') return 'darken';
   if (cleaned === 'lighter-color') return 'lighten';
-  if (
-    cleaned === 'add' ||
-    cleaned === 'add-glow' ||
-    cleaned === 'color-dodge' ||
-    cleaned === 'color-dodge-glow'
-  ) {
-    return 'screen';
-  }
+  if (cleaned === 'add') return 'add-glow';
+  if (cleaned === 'color-dodge-glow') return 'color-dodge';
   return 'multiply';
 }
 
@@ -80,6 +77,12 @@ export function dualBrushCompositeModeToIndex(mode: DualBrushCompositeMode): num
       return 10;
     case 'normal':
       return 11;
+    case 'add-glow':
+      return 12;
+    case 'color-dodge':
+      return 13;
+    case 'height-linear':
+      return 14;
     default:
       return 0;
   }
@@ -143,6 +146,14 @@ export function combineDualBrushAlpha(
       const eff2 = p2 * sil;
       return p1 + eff2 * (1.0 - p1);
     }
+    case 'add-glow': {
+      const sil = p1 * 4.0 < 1.0 ? p1 * 4.0 : 1.0;
+      return Math.min(1, p1 + p2 * sil);
+    }
+    case 'color-dodge':
+      return Math.min(1, p1 / Math.max(0.02, 1.0 - p2));
+    case 'height-linear':
+      return p1 * (1 - 0.2 * p2);
     default:
       return p1 * p2;
   }
@@ -254,6 +265,14 @@ export function resolveDualBrushConfig(
     subTipImages: cfg?.subTipImages ?? src.dualSubTipImages,
     subTipOrder: cfg?.subTipOrder ?? src.dualSubTipOrder,
     isRibbon: cfg?.isRibbon ?? src.dualIsRibbon,
+    blendColor: cfg?.blendColor,
+    antiAlias: cfg?.antiAlias,
+    blendTipsMode: cfg?.blendTipsMode,
+    isColorTip: cfg?.isColorTip,
+    isDualToneTip: cfg?.isDualToneTip,
+    paperTexture: cfg?.paperTexture,
+    paperTextureImage: cfg?.paperTextureImage,
+    paper: cfg?.paper,
   };
 }
 
@@ -308,7 +327,7 @@ export function buildSecondaryBrushSettings(
     flow: cfg.density ?? 1.0,
     brushDensity: cfg.density ?? 1.0,
     adjustDensityByGap: false,
-    blendTipsMode: 'normal',
+    blendTipsMode: cfg.blendTipsMode ?? 'normal',
     spacing: Math.max(0.003, Math.min(2.0, cfg.spacing ?? primaryBs.spacing ?? 0.1)),
     usePressure: primaryBs.usePressure,
     useTilt: false,
@@ -322,7 +341,7 @@ export function buildSecondaryBrushSettings(
     thicknessVertical: cfg.thicknessVertical ?? false,
     flipH: cfg.flipH ?? 'none',
     flipV: cfg.flipV ?? 'none',
-    antiAlias: primaryBs.antiAlias,
+    antiAlias: cfg.antiAlias ?? primaryBs.antiAlias,
     pressureCurve: primaryBs.pressureCurve,
     velocityCurve: primaryBs.velocityCurve,
     angleSensor: cfg.angleSensor,

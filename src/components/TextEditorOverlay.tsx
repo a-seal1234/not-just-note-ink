@@ -17,12 +17,13 @@ import {
   Underline,
   X,
 } from 'lucide-react';
+import { FontFamilySelect } from './FontFamilySelect';
+import { useTextFont } from '../hooks/usePrivateFonts';
+import { interactiveToolBridge } from '../stores/useToolStore';
 import { TextSettings } from '../types/editor';
 import { computeMangaTextLayout, renderMangaTextToCanvas } from '../utils/mangaTextEngine';
 import {
   DEFAULT_TEXT_SETTINGS,
-  getTextFontOptions,
-  queryInstalledSystemFonts,
   TEXT_FONT_PRESETS,
   TEXT_QUICK_COLORS,
 } from '../utils/textSettings';
@@ -71,7 +72,6 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
 
   const [showMoreStyle, setShowMoreStyle] = useState(false);
   const [showColorPopover, setShowColorPopover] = useState(false);
-  const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [fontSizeInput, setFontSizeInput] = useState<string>(String(settings.fontSize));
 
   const isVertical = settings.writingMode === 'vertical-rl';
@@ -96,17 +96,8 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
     }
   }, [editingLayerId, isVertical]);
 
-  const handleLoadSystemFonts = useCallback(() => {
-    if (systemFonts.length > 0) return;
-    void queryInstalledSystemFonts().then((fonts) => {
-      if (fonts.length > 0) setSystemFonts(fonts);
-    });
-  }, [systemFonts.length]);
-
-  const fontOptions = useMemo(
-    () => getTextFontOptions(settings.fontFamily, systemFonts),
-    [settings.fontFamily, systemFonts]
-  );
+  // Changes when a font was loaded: the text is measured and drawn again
+  const fontVersion = useTextFont(settings.fontFamily);
 
   // Compute exact layout matching committed canvas output 1:1
   const layout = useMemo(() => {
@@ -126,6 +117,7 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
       anchorTopLeft: true,
     });
   }, [
+    fontVersion,
     settings.text,
     settings.fontSize,
     settings.fontFamily,
@@ -199,6 +191,7 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
     }
     ctx.restore();
   }, [
+    fontVersion,
     boxWidth,
     boxHeight,
     canvasPad,
@@ -420,6 +413,7 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
   }, [fontSizeInput, onUpdateSettings, settings.fontSize]);
 
   const handleResetToStandard = useCallback(() => {
+    interactiveToolBridge.fontChoice = undefined;
     onUpdateSettings((prev) => ({
       ...DEFAULT_TEXT_SETTINGS,
       text: prev.text,
@@ -624,25 +618,11 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
             </div>
 
             {/* Font Family */}
-            <select
-              aria-label={t('Font Family')}
+            <FontFamilySelect
               value={settings.fontFamily}
-              onFocus={handleLoadSystemFonts}
-              onChange={(e) => onUpdateSettings((prev) => ({ ...prev, fontFamily: e.target.value }))}
+              onChange={(fontFamily) => onUpdateSettings((prev) => ({ ...prev, fontFamily }))}
               className="h-6 max-w-[140px] bg-ui-input text-ui-primary text-[11px] border border-ui-subtle rounded-ui-xs px-1.5 focus:border-ui-focus focus:outline-none cursor-pointer"
-              style={{ fontFamily: settings.fontFamily }}
-            >
-              {fontOptions.map((f) => (
-                <option
-                  key={f.value}
-                  value={f.value}
-                  className="bg-ui-elevated text-ui-primary"
-                  style={{ fontFamily: f.value }}
-                >
-                  {td(f.label)}
-                </option>
-              ))}
-            </select>
+            />
 
             {/* Font Size Stepper + Input */}
             <div className="inline-flex items-center bg-ui-input border border-ui-subtle rounded-ui-xs h-6 overflow-hidden shrink-0">

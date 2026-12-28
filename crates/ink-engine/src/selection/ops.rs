@@ -1295,12 +1295,24 @@ pub fn commit_floating_selection(
     doc: &mut Document,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<SelectionMetaSnapshot, String> {
+    let (meta, written) = commit_floating_and_report(doc, scratch)?;
+    if let Err(err) = written {
+        eprintln!("[selection] lifted art was not written completely: {err}");
+    }
+    Ok(meta)
+}
+
+/// Like [`commit_floating_selection`], and says whether all lifted pixels reached the layer.
+pub(crate) fn commit_floating_and_report(
+    doc: &mut Document,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<(SelectionMetaSnapshot, Result<(), String>), String> {
     let Some(mut sel) = doc.selection.take() else {
-        return Ok(SelectionMetaSnapshot::empty());
+        return Ok((SelectionMetaSnapshot::empty(), Ok(())));
     };
     let Some(fl) = sel.floating.take() else {
         doc.selection = Some(sel);
-        return Ok(doc.selection.as_ref().unwrap().snapshot_meta());
+        return Ok((doc.selection.as_ref().unwrap().snapshot_meta(), Ok(())));
     };
 
     let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
@@ -1310,6 +1322,7 @@ pub fn commit_floating_selection(
     sel.version = fl.mask_version;
     let mask_before = sel.clone();
     let mut history_id = None;
+    let mut written = Ok(());
 
     if let Some(node) = doc.layer_mut(&fl.layer_id) {
         if !clipped.is_empty() {
@@ -1346,7 +1359,7 @@ pub fn commit_floating_selection(
                 }
             }
             let thresh = node.meta.mono_threshold.unwrap_or(128);
-            let _ = node.grid.write_rgba8_rect(&dst, clipped, thresh, scratch);
+            written = node.grid.write_rgba8_rect(&dst, clipped, thresh, scratch).map(|_| ());
         }
 
         // Build CoW tile deltas against `fl.before_tiles`
@@ -1411,5 +1424,5 @@ pub fn commit_floating_selection(
         });
     }
     doc.selection = after;
-    Ok(meta)
+    Ok((meta, written))
 }

@@ -8,6 +8,9 @@ import {
   findShortcutConflicts,
   formatShortcutFromEvent,
   formatShortcutLabel,
+  getEffectiveModifierKeysForTool,
+  isModifierSlotReservedByTool,
+  isSelectionCombineTool,
   matchesKeyboardEvent,
   normalizeShortcut,
   parseShortcut,
@@ -460,5 +463,123 @@ describe('Modifier Key Resolution', () => {
     expect(
       resolveHeldKeyModifierAction({ ctrl: false, shift: false, alt: true, space: true }, cspStyle)
     ).toBe('rotate');
+  });
+
+  it('prioritizes inherent Shift, Alt, and Shift+Alt shortcuts for selection combine tools over Modifier Key settings', () => {
+    const base = {
+      button: 0,
+      pointerType: 'mouse',
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      isSpaceDown: false,
+    };
+
+    expect(isSelectionCombineTool('select-rect')).toBe(true);
+    expect(isSelectionCombineTool('select-lasso')).toBe(true);
+    expect(isSelectionCombineTool('select-wand')).toBe(true);
+    expect(isSelectionCombineTool('select-pen')).toBe(false);
+    expect(isSelectionCombineTool('select-eraser')).toBe(false);
+    expect(isSelectionCombineTool('brush')).toBe(false);
+
+    expect(isModifierSlotReservedByTool('alt', 'select-rect')).toBe(true);
+    expect(isModifierSlotReservedByTool('shift', 'select-rect')).toBe(true);
+    expect(isModifierSlotReservedByTool('shiftAlt', 'select-rect')).toBe(true);
+    expect(isModifierSlotReservedByTool('space', 'select-rect')).toBe(false);
+    expect(isModifierSlotReservedByTool('ctrl', 'select-rect')).toBe(false);
+    expect(isModifierSlotReservedByTool('ctrlAlt', 'select-rect')).toBe(false);
+    expect(isModifierSlotReservedByTool('rightClick', 'select-rect')).toBe(false);
+    expect(isModifierSlotReservedByTool('alt', 'brush')).toBe(false);
+
+    const custom = {
+      ...DEFAULT_MODIFIER_KEY_SETTINGS,
+      alt: 'eyedropper' as const,
+      shift: 'pan' as const,
+      shiftAlt: 'brush-size' as const,
+      ctrl: 'eyedropper' as const,
+      altSpace: 'rotate' as const,
+    };
+
+    for (const selTool of ['select-rect', 'select-lasso', 'select-wand'] as const) {
+      const effective = getEffectiveModifierKeysForTool(custom, selTool);
+      expect(effective.alt).toBe('none');
+      expect(effective.shift).toBe('none');
+      expect(effective.shiftAlt).toBe('none');
+      expect(effective.space).toBe('pan');
+      expect(effective.ctrl).toBe('eyedropper');
+      expect(effective.ctrlAlt).toBe('brush-size');
+      expect(effective.altSpace).toBe('rotate');
+      expect(effective.rightClick).toBe('eyedropper');
+
+      // Reserved selection combine shortcuts must never be intercepted by Modifier Key settings
+      expect(resolvePointerModifierAction({ ...base, altKey: true }, custom, selTool)).toBeNull();
+      expect(resolvePointerModifierAction({ ...base, shiftKey: true }, custom, selTool)).toBeNull();
+      expect(
+        resolvePointerModifierAction({ ...base, shiftKey: true, altKey: true }, custom, selTool)
+      ).toBeNull();
+
+      expect(
+        resolveHeldKeyModifierAction({ ctrl: false, shift: false, alt: true, space: false }, custom, selTool)
+      ).toBe('none');
+      expect(
+        resolveHeldKeyModifierAction({ ctrl: false, shift: true, alt: false, space: false }, custom, selTool)
+      ).toBe('none');
+      expect(
+        resolveHeldKeyModifierAction({ ctrl: false, shift: true, alt: true, space: false }, custom, selTool)
+      ).toBe('none');
+
+      // Non-conflicting modifier slots keep working while selection tool is active
+      expect(resolvePointerModifierAction({ ...base, isSpaceDown: true }, custom, selTool)).toEqual({
+        slot: 'space',
+        action: 'pan',
+      });
+      expect(
+        resolvePointerModifierAction({ ...base, altKey: true, isSpaceDown: true }, custom, selTool)
+      ).toEqual({
+        slot: 'altSpace',
+        action: 'rotate',
+      });
+      expect(resolvePointerModifierAction({ ...base, ctrlKey: true }, custom, selTool)).toEqual({
+        slot: 'ctrl',
+        action: 'eyedropper',
+      });
+      expect(
+        resolvePointerModifierAction({ ...base, ctrlKey: true, altKey: true }, custom, selTool)
+      ).toEqual({
+        slot: 'ctrlAlt',
+        action: 'brush-size',
+      });
+      expect(resolvePointerModifierAction({ ...base, button: 2 }, custom, selTool)).toEqual({
+        slot: 'rightClick',
+        action: 'eyedropper',
+      });
+      expect(resolvePointerModifierAction({ ...base, button: 1 }, custom, selTool)).toEqual({
+        slot: 'middleClick',
+        action: 'pan',
+      });
+      expect(
+        resolveHeldKeyModifierAction({ ctrl: true, shift: false, alt: false, space: false }, custom, selTool)
+      ).toBe('eyedropper');
+      expect(
+        resolveHeldKeyModifierAction({ ctrl: false, shift: false, alt: false, space: true }, custom, selTool)
+      ).toBe('pan');
+    }
+
+    // Non-combine tools (e.g. Brush, Select Pen) retain global Alt/Shift/Shift+Alt modifier bindings
+    expect(resolvePointerModifierAction({ ...base, altKey: true }, custom, 'brush')).toEqual({
+      slot: 'alt',
+      action: 'eyedropper',
+    });
+    expect(resolvePointerModifierAction({ ...base, shiftKey: true }, custom, 'brush')).toEqual({
+      slot: 'shift',
+      action: 'pan',
+    });
+    expect(
+      resolvePointerModifierAction({ ...base, shiftKey: true, altKey: true }, custom, 'select-pen')
+    ).toEqual({
+      slot: 'shiftAlt',
+      action: 'brush-size',
+    });
   });
 });

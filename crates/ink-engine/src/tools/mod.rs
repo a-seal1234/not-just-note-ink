@@ -2,6 +2,7 @@
 //! - `liquify`: Interactive DX12 GPU `RG16Float` displacement field Liquify (all 8 modes + multi-layer)
 //! - `fill`: Direct Rust Flood Fill, Lasso Fill, Smart Line Fill (`enclose-and-fill`, `paint-unfilled`),
 //!   and <0.1 ms native Eyedropper / Pipette
+//! - `easy_fill`: Easy Fill Brush, fills every lineart area a brush trail crosses
 //! - `transform`: Interactive DX12 GPU 5-mode Transform & Warp (`affine`, `perspective`, `mesh`, `puppet`, `cage`)
 //! - `retouch`: Direct Rust Smudge (KM pigment), Blur, Dodge, Burn, Sponge, Clone Stamp, Heal
 //! - `gradient`: Direct Rust + GPU Live Preview Gradients (`linear`, `radial`, `conical`, `diamond`, `mesh`)
@@ -11,6 +12,7 @@
 //! - `filter_effects`: Color, sharpening, artistic and edge filter algorithms used by `filters`
 //! - `vector`: Direct Rust Vector Layer & Cubic Bézier Pen rasterization
 
+pub mod easy_fill;
 pub mod fill;
 pub mod filter_effects;
 pub mod filters;
@@ -89,6 +91,10 @@ pub(crate) fn fit_preview_rgba8<'a>(
     (tw, th, Cow::Owned(v))
 }
 
+pub use easy_fill::{
+    easy_fill_document, easy_fill_preview, EasyFillCache, EasyFillParams, EasyFillPreview,
+    EasyFillPreviewOptions,
+};
 pub use fill::{
     enclose_and_fill_document, flood_fill_document, lasso_fill_document, paint_unfilled_document,
     pick_color_document, pick_color_document_for_layer, pick_color_document_for_layer_with_radius,
@@ -509,6 +515,10 @@ impl GpuToolPreviewOverlay {
     }
 }
 
+#[cfg(test)]
+mod vector_stroke_list_tests;
+#[cfg(test)]
+mod easy_fill_tests;
 #[cfg(test)]
 mod wave2c_tools_tests;
 

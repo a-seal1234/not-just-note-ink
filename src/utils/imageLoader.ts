@@ -35,5 +35,6 @@ export async function openFile(file: File, docId?: string): Promise<LoadedDocume
     animationTimeline: nativeRes.doc.animationTimeline as LoadedDocument['animationTimeline'],
     timelapse: (nativeRes.doc.timelapse as LoadedDocument['timelapse']) ?? null,
     workTimeMs: nativeRes.doc.workTimeMs,
+    skippedCorrectionLayers: nativeRes.skippedCorrectionLayers,
   };
 }

@@ -43,6 +43,12 @@ export const JA_WORKSPACE: TranslationDictionary = {
   // =========================================================================
   'Default Illustration': 'イラスト（標準）',
   'Photoshop Studio': 'Photoshop 風',
+  'Animate Studio': 'Animate 風',
+  'Toonz Studio': 'Toonz 風',
+  'Everything on the right like in Adobe Animate: tools at the edge, properties next to them':
+    'Adobe Animate のように右側へ集約：端にツール、その隣にプロパティ',
+  'Like OpenToonz: tools left, options on top, color and palette right':
+    'OpenToonz 風：左にツール、上にオプション、右にカラーとパレット',
   'Clip Studio': 'CLIP STUDIO 風',
   'Manga Studio': '漫画制作',
   'Minimalist Tablet': 'ミニマル（液タブ向け）',
@@ -50,8 +56,8 @@ export const JA_WORKSPACE: TranslationDictionary = {
     '左にブラシ、右にカラー・レイヤーを配置したバランスの良い標準レイアウト',
   'Slim left tool rail, right Color/Brushes/Layers stack & top Options Bar':
     '左にスリムなツールバー、右にカラー・ブラシ・レイヤー、上部にオプションバーを配置',
-  'Classic CSP SubTool / Property / Size left + Navigator / Color / Layers right':
-    '左にサブツール・プロパティ・サイズ、右にナビゲーター・カラー・レイヤーを配置した定番構成',
+  'Classic CSP SubTool / Property / Color left + Navigator / Layers right':
+    '左にサブツール・プロパティ・カラー、右にナビゲーター・レイヤーを配置した定番構成',
   'Inking-first panels with dedicated Quick Access & Brush Size stack':
     'クイックアクセスとブラシサイズを常設したペン入れ重視の漫画向けレイアウト',
   'Collapsed icon rails for maximum pen-display canvas space':

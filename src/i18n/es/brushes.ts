@@ -34,6 +34,7 @@ export const ES_BRUSHES: TranslationDictionary = {
   'grainMap::Flow': 'Sigue el trazo',
   'textureMode::Compare': 'Densidad comparada',
   'textureMode::Height': 'Altura',
+  'textureMode::Height (Linear)': 'Altura (lineal)',
   'textureMode::Outline': 'Contorno',
   'dualBlend::Lin Burn': 'Subexponer lineal',
   'dualBlend::Col Burn': 'Subexponer color',
@@ -959,7 +960,6 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Sub Tool Shortcut': 'Atajo de subherramienta',
   'Sub Tool options for {name} (move group, shortcut, export)':
     'Opciones de subherramienta para {name} (mover de grupo, atajo, exportar)',
-  '+ Group': '+ Grupo',
   '+ Add Sub Tools': '+ Añadir subherramientas',
   '+ Create New Group': '+ Crear grupo nuevo',
   'New Group': 'Grupo nuevo',
@@ -981,6 +981,22 @@ export const ES_BRUSHES: TranslationDictionary = {
     'Su 1 subherramienta volverá sin riesgo a su sección original.',
   'Its {count} sub tools will safely return to their default sections.':
     'Sus {count} subherramientas volverán sin riesgo a sus secciones originales.',
+  'Delete Group and Brushes':
+    'Eliminar grupo y pinceles',
+  'Delete group "{name}" together with its brushes ({count})?':
+    '¿Eliminar el grupo “{name}” junto con sus pinceles ({count})?',
+  'This permanently removes the brushes from your library and cannot be undone. Default brushes return to their sections.':
+    'Los pinceles se quitarán de forma permanente de la biblioteca y no se podrá deshacer. Los pinceles predeterminados vuelven a sus secciones.',
+  'Its brushes are kept, and imported ones move to "Imported". To remove them too, use "Delete Group and Brushes".':
+    'Sus pinceles se conservan y los importados pasan a “Importados”. Para quitarlos también, usa “Eliminar grupo y pinceles”.',
+  'Delete All Imported Brushes':
+    'Eliminar todos los pinceles importados',
+  'Delete all brushes in "Imported" ({count})?':
+    '¿Eliminar todos los pinceles de “Importados” ({count})?',
+  'This permanently removes them from your library and cannot be undone. Brushes in other groups are not affected.':
+    'Se quitarán de forma permanente de la biblioteca y no se podrá deshacer. Los pinceles de otros grupos no se ven afectados.',
+  'Deleted brushes: {count}':
+    'Pinceles eliminados: {count}',
   'Cancel creating group': 'Cancelar la creación del grupo',
   'Group Shortcut': 'Atajo del grupo',
   'Group Tag Color': 'Color de etiqueta del grupo',
@@ -1037,7 +1053,6 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Reset brush to default': 'Restablecer el pincel a los valores predeterminados',
   'Brush reset to default': 'Pincel restablecido a los valores predeterminados',
   'Delete Brush': 'Eliminar pincel',
-  'Delete brush': 'Eliminar pincel',
   'Are you sure you want to delete this brush?': '¿Seguro que quieres eliminar este pincel?',
   'This permanently removes the brush from your library and cannot be undone.':
     'El pincel se quitará de forma permanente de la biblioteca y no se podrá deshacer.',
@@ -1070,7 +1085,6 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Export .inkb': 'Exportar .inkb',
   'Export Brush (.inkb)': 'Exportar pincel (.inkb)',
   'Export Active Brush (.inkb)': 'Exportar el pincel activo (.inkb)',
-  'Export {name} (.inkb)': 'Exportar {name} (.inkb)',
   'Exported {fileName}': 'Se exportó {fileName}',
   'Export failed': 'Error de exportación',
   'Brush Export Failed': 'Error al exportar el pincel',
@@ -1503,7 +1517,9 @@ export const ES_BRUSHES: TranslationDictionary = {
   Studio: 'Estudio',
   Stab: 'Estab',
   Stabilization: 'Estabilización',
-  'Stabilization & Stroke': 'Estabilización y trazo',
+  'Steadies the line while you draw. 0 turns it off, except in Pull-String mode (status bar).':
+    'Estabiliza la línea mientras dibujas. 0 la desactiva, salvo en el modo Cuerda tensa (barra de estado).',
+  Stroke: 'Trazo',
   'Brush Tip': 'Punta del pincel',
   'Texture & Spray': 'Textura y pulverización',
   'Dynamics & Jitter': 'Dinámica y vibración',
@@ -1586,15 +1602,29 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Brush over outlines and tight corners to fill only tiny enclosed unfilled pixels. Press [ / ] to resize, Esc to cancel.':
     'Pasa el pincel por los bordes de las líneas y las esquinas cerradas para rellenar solo los píxeles pequeños sin rellenar. Pulsa [ / ] para cambiar el tamaño y Esc para cancelar.',
 
+  // Easy Fill Brush
+  'Easy Fill Brush': 'Pincel de relleno fácil',
+  Hatching: 'Tramado',
+  'Ignore Hatching': 'Ignorar el tramado',
+  'Brush over lineart to fill every area the stroke crosses':
+    'Pasa el pincel sobre el lineart para rellenar todas las zonas que cruce el trazo',
+  'Hatching and texture lines up to this wide do not stop the fill. 0 turns it off':
+    'El tramado y las líneas de textura de hasta este ancho no detienen el relleno. 0 lo desactiva',
+  'Brush across the areas you want to fill. Each one is filled up to its outline when you release. Press [ / ] to resize, Esc to cancel.':
+    'Pasa el pincel por las zonas que quieras rellenar. Al soltar, cada una se rellena hasta su contorno. Pulsa [ / ] para cambiar el tamaño y Esc para cancelar.',
+
   // Selection Tools
   Rect: 'Rectángulo',
   Lasso: 'Lazo',
   Wand: 'Varita',
   Erase: 'Borrar',
+  'Selection Mode': 'Modo de selección',
+  'New selection': 'Nueva selección',
+  'Add to selection': 'Añadir a la selección',
+  'Subtract from selection': 'Restar de la selección',
+  'Intersect with selection': 'Intersecar con la selección',
   Contiguous: 'Contiguo',
   'Wand Refer Mode': 'Modo de referencia de la varita',
-  'Refer: All': 'Referir: todo',
-  'Refer: Active': 'Referir: capa activa',
   Ref: 'Ref',
   'Cut Selection (Ctrl+X)': 'Cortar la selección (Ctrl+X)',
   'Copy Selection (Ctrl+C)': 'Copiar la selección (Ctrl+C)',
@@ -1603,7 +1633,6 @@ export const ES_BRUSHES: TranslationDictionary = {
     'Mover la selección a una capa nueva (Ctrl+Shift+J)',
   'Move to New Layer': 'Mover a una capa nueva',
   'Delete Selected Section (Del)': 'Borrar el contenido de la selección (Supr)',
-  'Delete Section': 'Eliminar la selección',
   'Delete Outside Selected Section': 'Borrar fuera de la selección',
   'Delete Outside': 'Eliminar lo de fuera',
   'Invert Selection': 'Invertir la selección',
@@ -1964,6 +1993,7 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Delete tip {name}': 'Eliminar la punta {name}',
   'Rename tip {name}': 'Cambiar el nombre de la punta {name}',
   'selection::Expand': 'Expandir',
+  'selection::Contract': 'Contraer',
   'Import an image as a tip': 'Importar una imagen como punta',
   'Capture from Canvas': 'Capturar del lienzo',
   'Drag a box over your canvas and use it as the tip': 'Arrastra un recuadro sobre el lienzo y úsalo como punta',

@@ -11,7 +11,8 @@ use crate::camera::{
 };
 use crate::clock;
 use crate::compositor::{
-    calculate_visible_doc_bounds, CompositorDisplayConfig, DocBounds, FlattenOptions,
+    calculate_visible_doc_bounds, layer_pose::LayerPlacements, CompositorDisplayConfig, DocBounds,
+    FlattenOptions,
 };
 use crate::document::{CanvasColorMode, DocumentManager, ExpressionColor, LayerNodeMeta};
 use crate::gpu::{CursorProOptions, GpuRenderer, RenderOutcome};
@@ -1076,6 +1077,25 @@ fn normalize_angle_deg(deg: f32) -> f32 {
 
 /// Exact unique raster tile coords a stroke commit changed (deltas + tiles that became empty),
 /// sorted row-major. Mask / impasto deltas are excluded: they never travel as raster tiles.
+/// Tiles a peer changed since this stroke first touched them, in their current state without the
+/// stroke.
+fn tiles_changed_under_stroke(
+    layer: &crate::document::LayerNode,
+    stroke: &ActiveGpuStroke,
+) -> HashMap<TileCoord, Option<Arc<TileData>>> {
+    let grid = &layer.grid;
+    let now = |c| match stroke.is_mask_stroke {
+        true => grid.mask_without_live_stroke(c),
+        false => grid.tile_without_live_stroke(c),
+    };
+    stroke
+        .before_epochs
+        .iter()
+        .filter(|(c, &seen)| layer.grid.remote_epochs.get(c).copied().unwrap_or(0) != seen)
+        .map(|(&c, _)| (c, now(c)))
+        .collect()
+}
+
 pub(crate) fn stroke_touched_raster_coords(
     deltas: &[crate::tiles::CowTileDelta],
     cleared: &[TileCoord],
@@ -2566,6 +2586,7 @@ impl EngineCore {
 
             if should_auto_create_cel {
                 let frame_idx = self.display_config.auto_create_cel_for_frame.unwrap();
+                let folder = self.display_config.auto_create_cel_folder.take();
                 let doc_id_owned = doc.id.clone();
                 let doc_w = doc.dimensions.width.max(1);
                 let doc_h = doc.dimensions.height.max(1);
@@ -2595,7 +2616,7 @@ impl EngineCore {
                     let Some(doc_mut) = mgr_w.get_document_mut(&doc_id_owned) else {
                         return;
                     };
-                    let meta = doc_mut.add_layer(new_meta, Some(0), true, true);
+                    let meta = doc_mut.add_cel(new_meta, folder.as_ref());
                     if let Some(renderer) = self.renderer.0.as_mut() {
                         renderer.sync_document_lazy(doc_mut);
                     }
@@ -2610,19 +2631,21 @@ impl EngineCore {
                     doc_id: doc_id_owned.clone(),
                     frame_index: frame_idx,
                     layer: added_meta.clone(),
-                    insert_index: 0,
+                    folder,
                 });
                 let is_mono = color_mode == CanvasColorMode::Monochrome;
-                (doc_id_owned, added_meta.id, doc_w, doc_h, is_mono, false, None)
+                (doc_id_owned, added_meta.id, doc_w, doc_h, is_mono, false, false, None)
             } else {
                 let Some((layer_id, layer)) = active_layer_opt else {
                     return;
                 };
+                let poses = &self.display_config.layer_poses;
                 if !is_selection_stroke
                     && ((!is_mask_stroke && !layer.meta.layer_type.has_tiles())
                         || layer.meta.locked
                         || hidden_by_cel_override
-                        || !doc.is_layer_effectively_visible(&layer_id))
+                        || !doc.is_layer_effectively_visible(&layer_id)
+                        || LayerPlacements::is_moved(&doc.layers, poses, &layer_id))
                 {
                     return;
                 }
@@ -2643,13 +2666,22 @@ impl EngineCore {
                     doc.dimensions.height.max(1),
                     is_mono,
                     is_mask_stroke,
+                    layer.meta.layer_type == crate::document::LayerType::Vector,
                     layer_impasto_light,
                 )
             }
         };
 
-        let (doc_id, layer_id, doc_w, doc_h, mono_layer, is_mask_stroke, layer_impasto_light) =
-            target_info;
+        let (
+            doc_id,
+            layer_id,
+            doc_w,
+            doc_h,
+            mono_layer,
+            is_mask_stroke,
+            is_vector_layer,
+            layer_impasto_light,
+        ) = target_info;
 
         let mut stroke_brush = self.full_brush.clone();
         if inverted_eraser && !is_selection_stroke {
@@ -2690,6 +2722,17 @@ impl EngineCore {
             stroke_brush.impasto = None;
             stroke_brush.render_mode = crate::brush::BrushRenderMode::Stamp;
             stroke_brush.brush_combine_mode = crate::brush::CspBrushCombineMode::Normal;
+        }
+
+        // Only paint on a raster layer mixes as pigment: the strokes of a vector layer are drawn again
+        // from their paths, each on its own.
+        if is_selection_stroke
+            || is_mask_stroke
+            || (is_vector_layer
+                && !stroke_brush.is_natural_paint_brush()
+                && !stroke_brush.color_mixing)
+        {
+            stroke_brush.perceptual_mixing = false;
         }
 
         // Impasto relief is lit per layer, not per stroke: keep painting with the light the layer
@@ -3845,11 +3888,13 @@ impl EngineCore {
             Mask {
                 batch: crate::brush::CommittedTileBatch,
                 scratch: Arc<dyn ScratchBackend>,
+                painted_on: HashMap<TileCoord, Arc<TileData>>,
             },
             Raster {
                 batch: crate::brush::CommittedTileBatch,
                 scratch: Arc<dyn ScratchBackend>,
                 mono_thresh: u8,
+                painted_on: SparseLayerGrid,
             },
         }
 
@@ -3988,7 +4033,11 @@ impl EngineCore {
                 self.renderer
                     .invalidate_layer_tiles(&active.doc_id, &mask_tmp_id);
                 match commit_res {
-                    Ok(batch) => GpuCommitResult::Mask { batch, scratch },
+                    Ok(batch) => GpuCommitResult::Mask {
+                        batch,
+                        scratch,
+                        painted_on: mask_tiles,
+                    },
                     Err(err) => {
                         eprintln!("[ink-engine] GPU mask stroke commit failed: {err}");
                         self.renderer.clear_live_stroke();
@@ -4015,6 +4064,7 @@ impl EngineCore {
                     batch,
                     scratch,
                     mono_thresh,
+                    painted_on: base_subset,
                 },
                 Err(err) => {
                     eprintln!("[ink-engine] GPU stroke commit failed: {err}");
@@ -4123,7 +4173,8 @@ impl EngineCore {
                                 TILE_SIZE as u32,
                             ));
                         }
-                        let (mut all_deltas, cleared) =
+                        let moved = tiles_changed_under_stroke(layer, &active);
+                        let (mut all_deltas, mut cleared) =
                             layer.grid.apply_gpu_committed_tiles_with_epochs(
                                 &active.layer_id,
                                 batch.color_tiles,
@@ -4131,6 +4182,15 @@ impl EngineCore {
                                 Some(&active.before_epochs),
                                 mono_thresh,
                             );
+                        // Natural media paint on a copy of the canvas taken at first touch.
+                        crate::collab::rebase_finished_stroke(
+                            &mut layer.grid,
+                            &mut all_deltas,
+                            &mut cleared,
+                            &moved,
+                            |c| active.before_tiles.get(&c).cloned().flatten(),
+                            Some(scratch.as_ref()),
+                        );
                         if !batch.impasto_tiles.is_empty() {
                             let before_imp = match &active.kind {
                                 ActiveStrokeKind::NaturalPaint {
@@ -4162,12 +4222,24 @@ impl EngineCore {
                             scratch,
                         )
                     }
-                    GpuCommitResult::Mask { batch, scratch } => {
-                        let (mask_deltas, _) = layer.grid.apply_gpu_committed_mask_tiles_with_epochs(
+                    GpuCommitResult::Mask {
+                        batch,
+                        scratch,
+                        painted_on,
+                    } => {
+                        let moved = tiles_changed_under_stroke(layer, &active);
+                        let (mut mask_deltas, _) = layer.grid.apply_gpu_committed_mask_tiles_with_epochs(
                             &active.layer_id,
                             batch.tiles,
                             &active.before_mask_tiles,
                             Some(&active.before_epochs),
+                        );
+                        crate::collab::rebase_finished_mask_stroke(
+                            &mut layer.grid,
+                            &mut mask_deltas,
+                            &moved,
+                            |c| painted_on.get(&c).cloned(),
+                            Some(scratch.as_ref()),
                         );
                         layer.meta.mask_version = Some(layer.grid.mask_version);
                         (
@@ -4183,14 +4255,26 @@ impl EngineCore {
                         batch,
                         scratch,
                         mono_thresh,
+                        painted_on,
                     } => {
                         let drect = batch.dirty_rect;
-                        let (deltas, cleared) = layer.grid.apply_gpu_committed_tiles_with_epochs(
-                            &active.layer_id,
-                            batch.tiles,
-                            &active.before_tiles,
-                            Some(&active.before_epochs),
-                            mono_thresh,
+                        let moved = tiles_changed_under_stroke(layer, &active);
+                        let (mut deltas, mut cleared) =
+                            layer.grid.apply_gpu_committed_tiles_with_epochs(
+                                &active.layer_id,
+                                batch.tiles,
+                                &active.before_tiles,
+                                Some(&active.before_epochs),
+                                mono_thresh,
+                            );
+                        // The GPU composited onto the tiles as they were at pen-up.
+                        crate::collab::rebase_finished_stroke(
+                            &mut layer.grid,
+                            &mut deltas,
+                            &mut cleared,
+                            &moved,
+                            |c| painted_on.tiles.get(&c).cloned(),
+                            Some(scratch.as_ref()),
                         );
                         let dlods =
                             layer.grid.dirty_lods.each_mut().map(|set| set.drain().collect());
@@ -5045,18 +5129,30 @@ impl EngineCore {
                         None => mgr.active_document(),
                     };
                     match doc_opt {
-                        Some(doc) => Ok((doc.clone_cow_snapshot(), scratch)),
+                        Some(doc) => Ok((doc.clone_cow_snapshot_for_tool(), scratch)),
                         None => Err("No active document available for GPU flatten".to_string()),
                     }
                 };
                 let res = match snap_res {
-                    Ok((snapshot, scratch)) => self.renderer.render_document_flattened(
-                        &snapshot,
-                        Some(scratch.as_ref()),
-                        &options,
-                    ),
+                    Ok((mut snapshot, scratch)) => snapshot
+                        .settle_snapshot_for_saving(Some(scratch.as_ref()))
+                        .and_then(|()| {
+                            self.renderer.render_document_flattened(
+                                &snapshot,
+                                Some(scratch.as_ref()),
+                                &options,
+                            )
+                        }),
                     Err(e) => Err(e),
                 };
+                let _ = reply.send(res);
+            }
+            EngineCommand::RenderSnapshotFlattened { doc, options, reply } => {
+                let res = self.renderer.render_document_flattened(&doc, None, &options);
+                let no_active_docs = self.documents.read().active_document().is_none();
+                self.renderer.invalidate_document(&doc.id, no_active_docs);
+                *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
+                self.dirty = true;
                 let _ = reply.send(res);
             }
             EngineCommand::RenderLayerThumbnail {
@@ -5568,6 +5664,7 @@ impl EngineCore {
                     }
                 }
                 cmd @ EngineCommand::RenderDocumentFlattened { .. }
+                | cmd @ EngineCommand::RenderSnapshotFlattened { .. }
                 | cmd @ EngineCommand::RenderLayerThumbnail { .. } => {
                     if self.is_any_stroke_active() {
                         self.deferred_readback_cmds.push_back(cmd);

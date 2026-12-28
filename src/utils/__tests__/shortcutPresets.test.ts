@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_MODIFIER_KEY_SETTINGS } from '../../types/settings';
 import {
   DEFAULT_COMMANDS,
+  DOCK_PANEL_SHORTCUT_COMMANDS,
   ShortcutManager,
   getSubToolCommandId,
   normalizeShortcut,
@@ -113,6 +114,16 @@ describe('preset files', () => {
       shift: 'pan',
     });
   });
+});
+
+it('lets a key chosen for another command win over the page keys', () => {
+  const event = { key: 'PageUp', code: 'PageUp', ctrlKey: true, shiftKey: false, altKey: false, metaKey: false };
+  const idFor = (overrides: Record<string, string>) =>
+    new ShortcutManager().matchEvent(event, overrides, 'windows')?.id;
+  expect(idFor({ 'layer.moveUp': 'Ctrl+PageUp' })).toBe('layer.moveUp');
+  const panel = DOCK_PANEL_SHORTCUT_COMMANDS[0].id;
+  expect(idFor({ [panel]: 'Ctrl+PageUp' })).toBe(panel);
+  expect(idFor({})).toBe('page.previous');
 });
 
 describe('user presets', () => {

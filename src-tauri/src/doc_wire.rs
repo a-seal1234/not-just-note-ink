@@ -49,7 +49,7 @@ pub struct ParsedLayerMeta {
     pub id: String,
     pub name: String,
     #[serde(rename = "type")]
-    pub layer_type: String, // "raster" | "folder"
+    pub layer_type: String, // "raster" | "folder" | "frame-folder" | "text" | "vector"
     pub visible: bool,
     pub opacity: f32,
     pub blend_mode: String,
@@ -105,6 +105,21 @@ pub struct RawMask {
     pub gray: Vec<u8>,
 }
 
+/// Halftone settings of a layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerTone {
+    /// Lines per inch, at the resolution of the document.
+    pub frequency: f32,
+    pub angle: f32,
+    pub dot_shape: ink_engine::document::ToneDotShape,
+    /// Fixed density in percent, `None` to follow the tones of the layer.
+    pub density: Option<f32>,
+    /// White between the dots.
+    pub white: bool,
+    /// The opacity of the layer changes the size of the dots instead of fading them.
+    pub reflect_opacity: bool,
+}
+
 pub struct AssembledLayer {
     pub id: String,
     pub name: String,
@@ -130,6 +145,7 @@ pub struct AssembledLayer {
     pub comic_frames: Option<Vec<ink_engine::document::ComicFrame>>,
     /// `TextLayerData` of a `text` layer.
     pub text_data: Option<serde_json::Value>,
+    pub tone: Option<LayerTone>,
 }
 
 /// Complete parsed document ready for direct zero-copy hydration into `ink-engine`

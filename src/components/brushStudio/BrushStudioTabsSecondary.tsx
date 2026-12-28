@@ -13,6 +13,7 @@ import {
   DEFAULT_BRUSH_DYNAMICS,
   DEFAULT_IMPASTO_SETTINGS,
   DEFAULT_NATURAL_PAINT_SETTINGS,
+  DEFAULT_PIGMENT_STRENGTH,
 } from '../../types/editor';
 import { cleanNativeDirtyBrush as cleanDirtyBrush } from '../../utils/nativeEngineBridge';
 import { useToolStore } from '../../stores';
@@ -106,7 +107,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
           strengthLabel="Pigment Strength"
           enabled={bs.perceptualMixing !== false}
           onEnabledChange={(enabled) => onPatch({ perceptualMixing: enabled })}
-          strength={np.pigmentMixingStrength}
+          strength={bs.naturalPaint?.pigmentMixingStrength ?? DEFAULT_PIGMENT_STRENGTH}
           onStrengthChange={(s) =>
             onPatch({
               perceptualMixing: true,

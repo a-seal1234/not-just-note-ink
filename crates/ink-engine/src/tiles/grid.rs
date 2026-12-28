@@ -152,6 +152,11 @@ pub struct SparseLayerGrid {
     pub mask_version: u64,
     /// Per-tile remote peer mutation epoch for collaborative conflict-aware selective undo.
     pub remote_epochs: HashMap<TileCoord, u64>,
+    /// The CPU renderer writes the unfinished stroke into the layer every frame. This holds the
+    /// same tiles WITHOUT it, kept current with what peers draw meanwhile (empty between strokes).
+    pub live_clean: HashMap<TileCoord, Option<Arc<TileData>>>,
+    /// [`Self::live_clean`] of a mask stroke.
+    pub live_clean_mask: HashMap<TileCoord, Option<Arc<TileData>>>,
 }
 
 impl Default for SparseLayerGrid {
@@ -173,6 +178,24 @@ impl SparseLayerGrid {
             layer_version: allocate_tile_version(),
             mask_version: allocate_tile_version(),
             remote_epochs: HashMap::new(),
+            live_clean: HashMap::new(),
+            live_clean_mask: HashMap::new(),
+        }
+    }
+
+    /// The tile as it is without a CPU stroke in progress.
+    pub fn tile_without_live_stroke(&self, coord: TileCoord) -> Option<Arc<TileData>> {
+        match self.live_clean.get(&coord) {
+            Some(clean) => clean.clone(),
+            None => self.tiles.get(&coord).cloned(),
+        }
+    }
+
+    /// The mask tile as it is without a CPU stroke in progress.
+    pub fn mask_without_live_stroke(&self, coord: TileCoord) -> Option<Arc<TileData>> {
+        match self.live_clean_mask.get(&coord) {
+            Some(clean) => clean.clone(),
+            None => self.mask_tiles.get(&coord).cloned(),
         }
     }
 
@@ -189,6 +212,8 @@ impl SparseLayerGrid {
             layer_version: allocate_tile_version(),
             mask_version: self.mask_version,
             remote_epochs: self.remote_epochs.clone(),
+            live_clean: HashMap::new(),
+            live_clean_mask: HashMap::new(),
         }
     }
 
@@ -1542,6 +1567,14 @@ impl SparseLayerGrid {
             let start_ly = (-tile_y0).max(0) as usize;
             let end_lx = (doc_w as i32 - tile_x0).min(TILE_SIZE_I32) as usize;
             let end_ly = (doc_h as i32 - tile_y0).min(TILE_SIZE_I32) as usize;
+            // Nothing in a tile inside of the box can make it larger
+            if tile_x0 + start_lx as i32 >= min_x
+                && tile_y0 + start_ly as i32 >= min_y
+                && tile_x0 + end_lx as i32 - 1 <= max_x
+                && tile_y0 + end_ly as i32 - 1 <= max_y
+            {
+                continue;
+            }
 
             if let TileStorage::SolidColor { rgba8, .. } = tile.storage {
                 if rgba8[3] == 0 {
@@ -1982,6 +2015,30 @@ mod tests {
         assert_eq!(u.y, 20);
         assert_eq!(u.right(), i32::MAX);
         assert_eq!(u.bottom(), i32::MAX);
+    }
+    #[test]
+    fn content_bounds_surround_every_painted_pixel_on_the_canvas() {
+        let mut grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+        assert_eq!(grid.content_bounds(600, 500, false, None), None);
+        let mut paint = |x: i32, y: i32, w: u32, h: u32| {
+            let red = [200u8, 0, 0, 90].repeat((w * h) as usize);
+            grid.write_rgba8_rect(&red, RectI32::new(x, y, w, h), 128, None).unwrap();
+        };
+        // Whole tiles in the middle, single pixels around them in other tiles
+        paint(128, 128, 256, 256);
+        paint(300, 37, 1, 1);
+        paint(71, 200, 1, 1);
+        paint(410, 390, 1, 1);
+        paint(5, 499, 1, 1);
+        assert_eq!(
+            grid.content_bounds(600, 500, false, None),
+            Some(RectI32::new(5, 37, 406, 463))
+        );
+        // Of a canvas that was cropped
+        assert_eq!(
+            grid.content_bounds(400, 390, false, None),
+            Some(RectI32::new(71, 37, 313, 347))
+        );
     }
     #[test]
     fn compacted_solid_commit_tiles_store_as_solid_and_match_full_buffers() {

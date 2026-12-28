@@ -253,6 +253,8 @@ describe('Animation timeline .ink save, load & orphaned cel recovery', () => {
       loadDocument: layerMgr.loadDocument,
       switchDocumentSession: layerMgr.switchDocumentSession,
       resizeCanvas: layerMgr.resizeCanvas,
+      moveLayerContents: layerMgr.moveLayerContents,
+      runAfterHistory: (task) => task(),
       copyLayer: layerMgr.copyLayer,
       pasteLayer: layerMgr.pasteLayer,
       deleteLayer: layerMgr.deleteLayer,

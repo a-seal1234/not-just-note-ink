@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { CanvasDimensions } from '../types/editor';
+import { CanvasDimensions, usesFillBrush } from '../types/editor';
 import { toolStoreActions, useToolStore, useUiStore } from '../stores';
 import { stepBrushSizePreset } from '../utils/brushPresetManager';
 import {
@@ -2510,10 +2510,7 @@ export function useCanvasNavigation({
             Math.min(500, Math.round(stepBrushSizePreset(toolState.liquifySettings.size, dir)))
           );
           toolStoreActions.updateLiquifySettings({ size: nextSize });
-        } else if (
-          toolState.tool === 'fill' &&
-          toolState.fillSettings.method === 'paint-unfilled'
-        ) {
+        } else if (usesFillBrush(toolState.tool, toolState.fillSettings)) {
           const nextSize = Math.max(
             2,
             Math.min(

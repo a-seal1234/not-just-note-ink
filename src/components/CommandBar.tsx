@@ -41,7 +41,7 @@ import {
   CommandActionId,
   WORKSPACE_PRESET_LABELS,
 } from '../types/workspace';
-import { HEADER_BUTTONS } from '../utils/workspacePresets';
+import { HEADER_BUTTONS, getPresetDefaultToolOptionsBar } from '../utils/workspacePresets';
 import { ToolType } from '../types/editor';
 import { ThemePreset } from '../types/settings';
 import { isTauriEnvironment } from '../hooks/useMultiplayer';
@@ -781,7 +781,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                 >
                   <span className="truncate">{td(WORKSPACE_PRESET_LABELS[preset])}</span>
                   <span className="flex items-center gap-1 shrink-0">
-                    {preset === 'photoshop-studio' && (
+                    {getPresetDefaultToolOptionsBar(preset) && (
                       <span className="text-[9px] font-ui-mono text-ui-muted">{t('Options')}</span>
                     )}
                     {selected && <Check className="w-3 h-3 text-ui-accent" />}

@@ -26,6 +26,7 @@ import {
   Minimize2,
   MousePointer2,
   PaintBucket,
+  PaintRoller,
   Paintbrush,
   Palette,
   PanelLeft,
@@ -115,6 +116,8 @@ function getCommandIcon(cmd: CommandDefinition): React.ReactNode {
     case 'tool.fill':
     case 'edit.fill':
       return <PaintBucket className={KEYCAP_ICON_CLS} />;
+    case 'tool.easyFill':
+      return <PaintRoller className={KEYCAP_ICON_CLS} />;
     case 'tool.gradient':
       return <Blend className={KEYCAP_ICON_CLS} />;
     case 'tool.retouch':

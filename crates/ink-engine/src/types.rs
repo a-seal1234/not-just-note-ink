@@ -766,6 +766,14 @@ pub enum EngineCommand {
         options: crate::compositor::FlattenOptions,
         reply: Rgba8ImageReply,
     },
+    /// Flattens a document that is not open in the document manager (e.g. a comic page during a
+    /// batch export) and frees its GPU resources again. Needs the GPU renderer: the CPU one
+    /// leaves out comic frames and adjustment layers.
+    RenderSnapshotFlattened {
+        doc: std::sync::Arc<crate::document::Document>,
+        options: crate::compositor::FlattenOptions,
+        reply: Rgba8ImageReply,
+    },
     /// Executes a GPU-accurate single-layer thumbnail render on the DX12 render thread.
     RenderLayerThumbnail {
         doc_id: Option<String>,
@@ -1134,7 +1142,7 @@ pub enum EngineEvent {
         doc_id: String,
         frame_index: u32,
         layer: crate::document::LayerNodeMeta,
-        insert_index: usize,
+        folder: Option<crate::document::CelFolder>,
     },
     /// Emitted after OS DPI/display changes or window restore from minimize so the host UI
     /// re-measures physical viewport cutout bounds and occlusion rects even if CSS size is unchanged.

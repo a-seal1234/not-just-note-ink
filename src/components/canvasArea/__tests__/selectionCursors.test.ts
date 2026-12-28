@@ -7,6 +7,9 @@ import {
   SELECT_PEN_CURSOR_CSS,
   SELECT_RECT_CURSOR_CSS,
   SELECT_WAND_CURSOR_CSS,
+  SELECTION_COMBINE_CURSORS,
+  type SelectionCombineCursorMode,
+  type SelectionCombineCursorTool,
 } from '../types';
 
 const baseParams = {
@@ -94,5 +97,76 @@ describe('Selection tool high-contrast cursors', () => {
     expect(getCursorStyle({ ...baseParams, tool: 'brush', customCursorActive: true }).cursor).toBe('none');
     expect(getCursorStyle({ ...baseParams, tool: 'eraser', customCursorActive: true }).cursor).toBe('none');
     expect(getCursorStyle({ ...baseParams, tool: 'transform' }).cursor).toBe('default');
+  });
+
+  it('renders distinct high-contrast +, -, and intersecting-squares cursor badges for Marquee, Lasso, and Magic Wand', () => {
+    const tools: SelectionCombineCursorTool[] = ['select-rect', 'select-lasso', 'select-wand'];
+    const modes: SelectionCombineCursorMode[] = ['replace', 'add', 'subtract', 'intersect'];
+
+    for (const tool of tools) {
+      const variants = modes.map((mode) => {
+        const css = getCursorStyle({
+          ...baseParams,
+          tool,
+          selectionCombineMode: mode,
+        }).cursor!;
+        expect(css).toBe(SELECTION_COMBINE_CURSORS[tool][mode]);
+        expect(css).toContain(', crosshair');
+        const svg = decodeCursorSvg(css);
+        expect(svg).toContain("stroke='#000000'");
+        expect(svg).toContain("stroke='#ffffff'");
+        expect(svg).not.toContain('%23');
+        return { mode, css, svg };
+      });
+
+      // All 4 modes produce distinct cursor SVGs for each tool
+      expect(new Set(variants.map((v) => v.css)).size).toBe(4);
+
+      const addSvg = variants.find((v) => v.mode === 'add')!.svg;
+      const subtractSvg = variants.find((v) => v.mode === 'subtract')!.svg;
+      const intersectSvg = variants.find((v) => v.mode === 'intersect')!.svg;
+
+      // Add (+) has both horizontal and vertical arms; Subtract (-) has only horizontal bar
+      expect(addSvg).toContain("d='M22 6h6M25 3v6'");
+      expect(subtractSvg).toContain("d='M22 6h6'");
+      expect(subtractSvg).not.toContain('M25 3v6');
+
+      // Intersect renders two overlapping squares plus the solid filled intersection center
+      expect(intersectSvg).toContain("<rect x='20.5' y='2' width='6' height='6' rx='0.8'/>");
+      expect(intersectSvg).toContain("<rect x='24' y='5.5' width='6' height='6' rx='0.8'/>");
+      expect(intersectSvg).toContain(
+        "<rect x='24' y='5.5' width='2.5' height='2.5' fill='#ffffff' stroke='none'/>"
+      );
+    }
+
+    // Lasso fill modes ignore selectionCombineMode and stay on the base lasso cursor
+    for (const fillMethod of ['lasso', 'lasso-erase', 'enclose-and-fill'] as const) {
+      expect(
+        getCursorStyle({
+          ...baseParams,
+          tool: 'fill',
+          fillMethod,
+          selectionCombineMode: 'add',
+        }).cursor
+      ).toBe(SELECT_LASSO_CURSOR_CSS);
+    }
+
+    // Active navigation / modifier overrides still take precedence over combine badges
+    expect(
+      getCursorStyle({
+        ...baseParams,
+        tool: 'select-rect',
+        selectionCombineMode: 'subtract',
+        isSpaceDown: true,
+      }).cursor
+    ).toBe('grab');
+    expect(
+      getCursorStyle({
+        ...baseParams,
+        tool: 'select-rect',
+        selectionCombineMode: 'add',
+        heldModifierAction: 'eyedropper',
+      }).cursor
+    ).toBe(PIPETTE_CURSOR_CSS);
   });
 });

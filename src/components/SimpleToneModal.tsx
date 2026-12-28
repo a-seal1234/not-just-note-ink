@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { HalftoneDotShape } from '../utils/screentoneEngine';
 import { isImeComposing, useI18n } from '../i18n';
 import type { ToneLayerSettings } from '../types/editor';
+import { ToggleSwitch } from './ui';
 import { ToneSwatch } from './tone/ToneSwatch';
 import { ToneSettingsPanel, toneSettingsToSwatchRequest } from './tone/ToneSettingsPanel';
 import { sanitizeTonePatch, toneShapeUsesLattice } from '../utils/toneCatalog';
@@ -10,11 +11,13 @@ import { sanitizeTonePatch, toneShapeUsesLattice } from '../utils/toneCatalog';
 export interface SimpleToneSettings {
   density: number; // 1 to 100
   densityType: 'specified' | 'image';
-  frequency: number; // 20 to 85
-  angle: number; // 0 to 90
+  frequency: number; // 5 to 85
+  angle: number; // 0 to 359
   dotShape: HalftoneDotShape;
   /** Shape-specific extras: noise, texture, offsets, reflect opacity. */
   extras?: ToneLayerSettings;
+  /** Fill the selection in a tone layer with the same settings when there is one. */
+  combine?: boolean;
 }
 
 interface SimpleToneModalProps {
@@ -27,11 +30,12 @@ interface SimpleToneModalProps {
   initialDotShape?: HalftoneDotShape;
   initialDensityType?: 'specified' | 'image';
   dpi?: number;
+  hasSelection?: boolean;
 }
 
-const FREQUENCY_PRESETS = [28, 42.5, 50, 60, 70, 85];
+const FREQUENCY_PRESETS = [27.5, 32.5, 42.5, 50, 60, 70, 85];
 const DENSITY_PRESETS = [5, 10, 20, 30, 40, 50, 60, 70, 80];
-const ANGLE_PRESETS = [0, 30, 45, 60, 90];
+const ANGLE_PRESETS = [0, 45, 90, 135, 180, 270];
 
 export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
   isOpen,
@@ -42,6 +46,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
   initialAngle = 45,
   initialDotShape = 'circle',
   dpi = 600,
+  hasSelection = false,
 }) => {
   const { t } = useI18n();
   const [frequency, setFrequency] = useState(initialFrequency);
@@ -49,6 +54,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
   const [angle, setAngle] = useState(initialAngle);
   const [dotShape, setDotShape] = useState<HalftoneDotShape>(initialDotShape);
   const [extras, setExtras] = useState<ToneLayerSettings>({});
+  const [combine, setCombine] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Synchronize state when modal opens
@@ -63,7 +69,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
   }, [isOpen, initialFrequency, initialDensity, initialAngle, initialDotShape]);
 
   const toneValue = useMemo<ToneLayerSettings>(
-    () => ({ ...extras, toneDotShape: dotShape, toneFrequency: frequency, toneAngle: angle }),
+    () => ({ ...extras, toneDensityType: 'specified' as const, toneDotShape: dotShape, toneFrequency: frequency, toneAngle: angle }),
     [extras, dotShape, frequency, angle]
   );
 
@@ -85,8 +91,8 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
   );
 
   const confirm = useCallback(() => {
-    onConfirm({ frequency, density, angle, dotShape, densityType: 'specified', extras });
-  }, [onConfirm, frequency, density, angle, dotShape, extras]);
+    onConfirm({ frequency, density, angle, dotShape, densityType: 'specified', extras, combine });
+  }, [onConfirm, frequency, density, angle, dotShape, extras, combine]);
 
 
 
@@ -164,7 +170,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
                   value={toneValue}
                   onChange={handleToneChange}
                   dpi={dpi}
-                  showLattice={false}
+                  isNewTone
                   showPreview={false}
                   onError={setError}
                 />
@@ -181,7 +187,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
                 <input
                   type="range"
                   min="0"
-                  max="90"
+                  max="359"
                   step="1"
                   value={angle}
                   onChange={(e) => setAngle(parseInt(e.target.value, 10))}
@@ -258,13 +264,13 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
               <div className="flex items-center space-x-1">
                 <input
                   type="number"
-                  min="20"
+                  min="5"
                   max="85"
                   step="0.5"
                   value={frequency}
                   onChange={(e) => {
                     const v = parseFloat(e.target.value);
-                    if (!isNaN(v)) setFrequency(Math.max(20, Math.min(85, v)));
+                    if (!isNaN(v)) setFrequency(Math.max(5, Math.min(85, v)));
                   }}
                   className="w-12 bg-ui-input border border-ui-default text-ui-primary font-ui-mono tabular-nums text-xs rounded-ui-sm px-1.5 py-0.5 text-right"
                 />
@@ -273,9 +279,9 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
             </div>
             <input
               type="range"
-              min="20"
+              min="5"
               max="85"
-              step="1"
+              step="0.5"
               value={frequency}
               onChange={(e) => setFrequency(parseFloat(e.target.value))}
               className="w-full mb-1.5"
@@ -295,6 +301,16 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
               ))}
             </div>
           </div>
+          )}
+
+          {hasSelection && (
+            <ToggleSwitch
+              size="xs"
+              label={t('Combine with a tone of the same settings')}
+              title={t('Adds the selection to a tone layer that looks the same instead of making a new one')}
+              checked={combine}
+              onChange={setCombine}
+            />
           )}
         </div>
 

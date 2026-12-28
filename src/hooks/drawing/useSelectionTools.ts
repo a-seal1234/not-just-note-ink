@@ -22,7 +22,6 @@ import {
   SelectionTileSnapshot,
 } from '../../utils/selectionUtils';
 import {
-  fromNativeLayerNodeMeta,
   isNativeCanvasActive,
   nativeDeselect,
   nativeSelectAll,
@@ -45,6 +44,7 @@ import {
   nativeSelectionMoveToNewLayer,
   nativeSelectionPaste,
   nativeTransformBegin,
+  whenNativeVectorRasterIdle,
   isCpuCompatibilityModeError,
   nativeTransformCancel,
   nativeTransformCommit,
@@ -53,8 +53,10 @@ import {
   type NativeSelectionCombineMode,
   type NativeTransformSessionSnapshot,
   type NativeWandReferMode,
+  type NativeDocumentMetaSnapshot,
 } from '../../utils/nativeEngineBridge';
 import { documentStoreActions, toolStoreActions, useDocumentStore, useToolStore } from '../../stores';
+import { resolveSelectionCombineMode } from '../../utils/toolParams';
 import { multiplayerService } from '../../services/multiplayerService';
 import { t } from '../../i18n';
 import { meshWarpNeedsGpuMessage } from '../../utils/nativeGpuApi';
@@ -221,10 +223,13 @@ export interface UseSelectionToolsParams {
   activeLayerId: string;
   selectedLayerIds: string[];
   flushPendingHistoryTasks?: () => void;
+  /** Closes the text editor; returns the layer if a text was stored. */
+  finishOpenText?: () => LayerItem | undefined;
   updateLayerThumbnail: (layerId: string, immediate?: boolean) => void;
   pushHistoryStep: PushHistoryStepFn;
   showToast: (msg: string) => void;
-  onSyncNativeLayers?: (layers: LayerItem[], activeLayerId?: string) => void;
+  /** The engine has made a layer that the app does not have yet. */
+  onLayerMade?: (doc: NativeDocumentMetaSnapshot, layerId: string) => void;
   onSelectionClipboardUpdated?: (layerId?: string) => void;
   copySelectionToClipboard?: (
     selection: CanvasSelection,
@@ -302,13 +307,16 @@ function normalizeTransformMode(mode: unknown): TransformMode {
     : 'affine';
 }
 
-function getCombineMode(e?: React.PointerEvent<HTMLElement>): NativeSelectionCombineMode {
-  if (!e) return 'replace';
-  if (e.shiftKey && e.altKey) return 'intersect';
-  if (e.shiftKey) return 'add';
-  if (e.altKey) return 'subtract';
-  return 'replace';
+function getCombineMode(
+  baseMode: NativeSelectionCombineMode,
+  e?: React.PointerEvent<HTMLElement>
+): NativeSelectionCombineMode {
+  return resolveSelectionCombineMode(baseMode, e);
 }
+
+/** A transform copies the pixels, so a text on its way to Rust has to be there first. */
+const whenTextIsStored = (before: Promise<unknown> | null) =>
+  Promise.all([before, whenNativeVectorRasterIdle()]);
 
 export function useSelectionTools({
   dimensions,
@@ -317,8 +325,9 @@ export function useSelectionTools({
   activeLayerId,
   selectedLayerIds,
   flushPendingHistoryTasks,
+  finishOpenText,
   updateLayerThumbnail,
-  onSyncNativeLayers,
+  onLayerMade,
   onSelectionClipboardUpdated,
   showToast,
 }: UseSelectionToolsParams): UseSelectionToolsResult {
@@ -531,12 +540,7 @@ export function useSelectionTools({
     void nativeSelectionMoveToNewLayer(newId, activeLayerId, docId)
       .then((snap) => {
         if (snap) {
-          if (Array.isArray(snap.layers) && snap.layers.length > 0) {
-            onSyncNativeLayers?.(
-              snap.layers.map(fromNativeLayerNodeMeta),
-              snap.activeLayerId ?? newId
-            );
-          }
+          onLayerMade?.(snap, newId);
           updateLayerThumbnail(activeLayerId, true);
           updateLayerThumbnail(newId, true);
           showToast(t('Moved selection to new layer'));
@@ -548,7 +552,7 @@ export function useSelectionTools({
     activeLayer,
     activeLayerId,
     flushPendingHistoryTasks,
-    onSyncNativeLayers,
+    onLayerMade,
     updateLayerThumbnail,
     showToast,
   ]);
@@ -565,12 +569,7 @@ export function useSelectionTools({
       .then((ok) => (ok ? nativeSelectionPaste(newId, docId) : null))
       .then((snap) => {
         if (snap) {
-          if (Array.isArray(snap.layers) && snap.layers.length > 0) {
-            onSyncNativeLayers?.(
-              snap.layers.map(fromNativeLayerNodeMeta),
-              snap.activeLayerId ?? newId
-            );
-          }
+          onLayerMade?.(snap, newId);
           updateLayerThumbnail(newId, true);
           showToast(t('Copied selection to new layer'));
         }
@@ -581,7 +580,7 @@ export function useSelectionTools({
     activeLayer,
     activeLayerId,
     flushPendingHistoryTasks,
-    onSyncNativeLayers,
+    onLayerMade,
     updateLayerThumbnail,
     showToast,
   ]);
@@ -700,19 +699,23 @@ export function useSelectionTools({
         return;
       }
       flushPendingHistoryTasks?.();
+      const text = finishOpenText?.();
+      const newText = layers.some((l) => l.id === text?.id) ? undefined : text;
       const mode = normalizeTransformMode(initialMode);
-      const targets =
-        selectedLayerIds.length > 1
+      const targets = newText
+        ? [newText.id]
+        : selectedLayerIds.length > 1
           ? selectedLayerIds
           : activeLayer.type === 'folder'
             ? [activeLayer.id]
             : [activeLayerId];
       const hasSel = Boolean(selection);
-      const fallbackId = activeLayerId;
+      const fallbackId = newText?.id ?? activeLayerId;
       if (!guardCollabEdit(targets)) return;
 
       // Transform reads the layer, which has a hole where a floating selection was lifted.
-      const ready = selection?.floating ? handleCommitFloatingSelection() : null;
+      const floating = selection?.floating ? handleCommitFloatingSelection() : null;
+      const ready = text ? whenTextIsStored(floating) : floating;
       const begin = () => nativeTransformBegin(mode, targets);
       void (ready ? ready.then(begin) : begin())
         .then((snap) => {
@@ -734,12 +737,14 @@ export function useSelectionTools({
     },
     [
       transformSession?.active,
+      layers,
       activeLayer,
       activeLayerId,
       selectedLayerIds,
       selection,
       handleCommitFloatingSelection,
       flushPendingHistoryTasks,
+      finishOpenText,
       showToast,
       activateTransformToolState,
     ]
@@ -754,10 +759,12 @@ export function useSelectionTools({
       if (!layerId) return;
       if (!guardCollabEdit(layerId)) return;
       flushPendingHistoryTasks?.();
+      const text = finishOpenText?.();
       const mode = normalizeTransformMode(initialMode);
       const ignoreSelection = opts?.ignoreSelection ?? true;
       const hasSel = ignoreSelection ? false : Boolean(selection);
-      const ready = selection?.floating ? handleCommitFloatingSelection() : null;
+      const floating = selection?.floating ? handleCommitFloatingSelection() : null;
+      const ready = text ? whenTextIsStored(floating) : floating;
       const begin = () => nativeTransformBegin(mode, [layerId], ignoreSelection);
       void (ready ? ready.then(begin) : begin())
         .then((snap) => {
@@ -769,7 +776,13 @@ export function useSelectionTools({
           console.warn('[NativeTransform] imported layer begin failed:', err);
         });
     },
-    [selection, handleCommitFloatingSelection, flushPendingHistoryTasks, activateTransformToolState]
+    [
+      selection,
+      handleCommitFloatingSelection,
+      flushPendingHistoryTasks,
+      finishOpenText,
+      activateTransformToolState,
+    ]
   );
 
   const quickTransformInFlightRef = useRef(false);
@@ -889,7 +902,7 @@ export function useSelectionTools({
 
   const handleSelectionPointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>, pt: { x: number; y: number }): boolean => {
-      const { tool, wandSettings } = useToolStore.getState();
+      const { tool, wandSettings, selectionMode } = useToolStore.getState();
       if (
         tool !== 'select-rect' &&
         tool !== 'select-lasso' &&
@@ -906,7 +919,7 @@ export function useSelectionTools({
       }
 
       e.preventDefault();
-      const combineMode = getCombineMode(e);
+      const combineMode = getCombineMode(selectionMode, e);
       const docId = documentStore.getActiveDocumentId();
 
       // Drag inside existing selection (with no modifier keys) lifts floating selection on GPU

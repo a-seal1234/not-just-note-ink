@@ -125,7 +125,7 @@ describe('Semantic OKLCH theme presets & contrast guardrails', () => {
   it('keeps Sumi Sepia renderable for saved themes while Ink Noir takes its picker slot', () => {
     expect(PICKER_LOOK_PRESET_IDS).toContain('ink-noir');
     expect(PICKER_LOOK_PRESET_IDS).not.toContain('sumi-sepia');
-    expect(PICKER_LOOK_PRESET_IDS).toHaveLength(6);
+    expect(PICKER_LOOK_PRESET_IDS).toHaveLength(7);
     const sumi = sanitizeAppearanceConfig({ ...DEFAULT_APPEARANCE_CONFIG, lookPreset: 'sumi-sepia' });
     expect(sumi.lookPreset).toBe('sumi-sepia');
   });
@@ -155,6 +155,7 @@ describe('Semantic OKLCH theme presets & contrast guardrails', () => {
   it('verifies all built-in Look Presets meet WCAG contrast guardrails and material hierarchy', () => {
     const expectedSchemes: Record<(typeof BUILT_IN_LOOK_PRESET_IDS)[number], 'dark' | 'light'> = {
       'ink-noir': 'dark',
+      'studio-grey': 'dark',
       'graphite-atelier': 'dark',
       'obsidian-oled': 'dark',
       'studio-neutral-18': 'dark',
@@ -206,8 +207,80 @@ describe('Semantic OKLCH theme presets & contrast guardrails', () => {
     }
   });
 
+  it('separates the surfaces and selections of Studio Grey clearly', () => {
+    const { tokens } = resolveAppearanceTokens(createAppearanceFromPreset('studio-grey'));
+    const onPanel = (key: SemanticTokenKey) => getContrastRatio(tokens[key], tokens['--ui-bg-panel']);
+    expect(onPanel('--ui-accent-subtle')).toBeGreaterThanOrEqual(1.6);
+    expect(onPanel('--ui-bg-input')).toBeGreaterThanOrEqual(1.25);
+    expect(onPanel('--ui-canvas-matte')).toBeGreaterThanOrEqual(1.25);
+    expect(onPanel('--ui-text-muted')).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('keeps Studio Grey readable on its selections with every accent, brightness and contrast', () => {
+    const accents = ['neutral', 'jade', 'vermilion', 'prussian', 'matcha', 'ochre', 'plum', 'custom'] as const;
+    for (const accent of accents) {
+      for (const surfaceBrightness of [-100, -50, 0, 20, 40, 60, 100]) {
+        for (const surfaceContrast of [0.7, 1, 1.4]) {
+          const { tokens } = resolveAppearanceTokens({
+            ...createAppearanceFromPreset('studio-grey', { accent, customAccentHex: '#202060' }),
+            surfaceBrightness,
+            surfaceContrast,
+          });
+          const label = `${accent} b=${surfaceBrightness} c=${surfaceContrast}`;
+          const ratio = (a: SemanticTokenKey, b: SemanticTokenKey) => getContrastRatio(tokens[a], tokens[b]);
+          const atLeast = (a: SemanticTokenKey, b: SemanticTokenKey, min: number) =>
+            expect(ratio(a, b), `${a} on ${b}, ${label}`).toBeGreaterThanOrEqual(min);
+
+          atLeast('--ui-text-primary', '--ui-accent-subtle', 4.5);
+          atLeast('--ui-text-secondary', '--ui-accent-subtle', 4);
+          atLeast('--ui-text-muted', '--ui-accent-subtle', 3);
+          atLeast('--ui-danger', '--ui-accent-subtle', 3);
+          atLeast('--ui-text-disabled', '--ui-accent-subtle', 2.15);
+          atLeast('--ui-accent', '--ui-accent-subtle', 4.5);
+          atLeast('--ui-accent', '--ui-accent-hover', 3);
+          atLeast('--ui-accent', '--ui-bg-control-active', 3);
+          // Selected items stand out from the panel and from menus
+          atLeast('--ui-accent-subtle', '--ui-bg-panel', 1.4);
+          atLeast('--ui-accent-subtle', '--ui-bg-elevated', 1.1);
+
+          const lightness = (key: SemanticTokenKey) => getRelativeLuminance(tokens[key]);
+          expect(lightness('--ui-text-primary'), label).toBeGreaterThan(lightness('--ui-text-secondary') + 0.05);
+          expect(lightness('--ui-text-secondary'), label).toBeGreaterThan(lightness('--ui-text-muted'));
+          expect(lightness('--ui-text-muted'), label).toBeGreaterThan(lightness('--ui-text-disabled'));
+          expect(lightness('--ui-icon-default'), label).toBeGreaterThan(lightness('--ui-icon-muted'));
+        }
+      }
+    }
+  });
+
+  it('replaces the solid selection of Studio Grey by a tint when its base colors are overridden', () => {
+    const resolve = (tokenOverrides: AppearanceConfig['tokenOverrides']) =>
+      resolveAppearanceTokens({ ...createAppearanceFromPreset('studio-grey'), tokenOverrides }).tokens;
+    expect(resolve({ '--ui-accent': '#4f5f80' })['--ui-accent-subtle']).toBe('rgba(79, 95, 128, 0.14)');
+    for (const accent of ['#4f5f80ff', 'rgb(79, 95, 128)']) {
+      expect(resolve({ '--ui-accent': accent })['--ui-accent-subtle']).toBe(
+        `color-mix(in srgb, ${accent} 14%, transparent)`
+      );
+    }
+    expect(resolve({ '--ui-bg-panel': '#5a6270' })['--ui-accent-subtle']).toMatch(/^rgba\(.*, 0\.14\)$/);
+    expect(resolve({ '--ui-accent': '#4f5f80', '--ui-accent-subtle': '#123456' })['--ui-accent-subtle']).toBe('#123456');
+    // Other colors leave it alone
+    expect(resolve({ '--ui-danger': '#ff0000' })['--ui-accent-subtle']).toMatch(/^#/);
+
+    const light = resolve({
+      '--ui-bg-panel': '#f0f0f0',
+      '--ui-bg-control': '#e4e4e4',
+      '--ui-bg-elevated': '#fafafa',
+      '--ui-bg-input': '#ffffff',
+      '--ui-bg-header': '#e8e8e8',
+    });
+    for (const key of ['--ui-text-primary', '--ui-text-secondary'] as const) {
+      expect(getContrastRatio(light[key], light['--ui-bg-panel'])).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it('keeps achromatic neutral presets strictly gray (r === g === b) for color-accurate painting', () => {
-    for (const presetId of ['graphite-atelier', 'obsidian-oled', 'studio-neutral-18'] as const) {
+    for (const presetId of ['studio-grey', 'graphite-atelier', 'obsidian-oled', 'studio-neutral-18'] as const) {
       const resolved = resolveAppearanceTokens(createAppearanceFromPreset(presetId));
       const surfaceKeys: SemanticTokenKey[] = [
         '--ui-canvas-matte',

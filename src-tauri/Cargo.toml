@@ -1,6 +1,6 @@
 [package]
 name = "ink-studio"
-version = "2.3.0"
+version = "2.4.0"
 description = "Collaborative Drawing Studio"
 authors = ["Sora"]
 license = "GPL-3.0"
@@ -47,6 +47,8 @@ flate2 = "1.0"
 rusqlite = { version = "0.32", features = ["bundled", "serialize"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Installed font families for the Text tool.
+fontdb = "0.24"
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",

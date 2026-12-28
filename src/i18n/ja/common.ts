@@ -328,6 +328,13 @@ export const JA_COMMON: TranslationDictionary = {
   // Documents / recovery
   'Restored "{name}"': '「{name}」を復元しました',
   'Saving .ink project...': '.ink プロジェクトを保存中...',
+  'Saving {name}...': '{name} を保存中...',
+  '"{name}" was not changed. Save the drawing as an .ink file instead?': '「{name}」は変更されていません。代わりに .ink ファイルとして保存しますか？',
+  'Rulers are not stored in .clip files': '定規は .clip ファイルに保存されません',
+  'To keep the rulers, cancel and save a copy as an .ink file.': '定規を残すには、キャンセルして .ink ファイルとしてコピーを保存してください。',
+  'An animation timeline cannot be stored in a .clip file': 'アニメーションタイムラインは .clip ファイルに保存できません',
+  'Save without rulers': '定規なしで保存',
+  'Save As .ink': '.ink として保存',
   'Mesh, Puppet and Cage warps need the graphics card (Metal).': 'メッシュ、パペット、ケージ変形にはグラフィックカード（Metal）が必要です。',
   'Initializing Metal graphics engine...': 'Metal グラフィックエンジンを初期化しています...',
   'Metal renderer did not become active.': 'Metal レンダラーが有効になりませんでした。',

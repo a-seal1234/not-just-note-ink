@@ -1,5 +1,12 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { ToolType, BrushSettings, FillSettings, LiquifySettings, RetouchSettings } from '../types/editor';
+import {
+  ToolType,
+  BrushSettings,
+  FillSettings,
+  LiquifySettings,
+  RetouchSettings,
+  usesFillBrush,
+} from '../types/editor';
 import { useUiStore, useWorkspaceStore } from '../stores';
 import { clampNumber, ratioToValue, valueToRatio } from './ui/sliderMath';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
@@ -123,24 +130,24 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
 
   const isLiquify = tool === 'liquify';
   const isRetouch = tool === 'retouch';
-  const isPaintUnfilled = tool === 'fill' && fillSettings?.method === 'paint-unfilled';
+  const isFillBrush = usesFillBrush(tool, fillSettings);
   const usesStrength = isLiquify || isRetouch;
-  const minSize = isLiquify ? 5 : isRetouch || isPaintUnfilled ? 2 : MIN_BRUSH_SIZE;
-  const maxSize = isLiquify ? 500 : isRetouch || isPaintUnfilled ? 300 : MAX_BRUSH_SIZE;
-  const defaultSize = isLiquify ? 80 : isRetouch ? 40 : isPaintUnfilled ? 24 : 12;
+  const minSize = isLiquify ? 5 : isRetouch || isFillBrush ? 2 : MIN_BRUSH_SIZE;
+  const maxSize = isLiquify ? 500 : isRetouch || isFillBrush ? 300 : MAX_BRUSH_SIZE;
+  const defaultSize = isLiquify ? 80 : isRetouch ? 40 : isFillBrush ? 24 : 12;
 
   const currentSize = isLiquify
     ? (liquifySettings?.size ?? 80)
     : isRetouch
       ? (retouchSettings?.size ?? 40)
-      : isPaintUnfilled
+      : isFillBrush
         ? (fillSettings?.brushSize ?? 24)
         : brushSettings.size;
   const currentOpacity = isLiquify
     ? (liquifySettings?.strength ?? 50) / 100
     : isRetouch
       ? (retouchSettings?.strength ?? 50) / 100
-      : isPaintUnfilled
+      : isFillBrush
         ? (fillSettings?.opacity ?? 1)
         : (brushSettings.opacity ?? 1);
 
@@ -154,7 +161,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
         onUpdateLiquifySettings?.({ size: Math.round(clamped) });
       } else if (isRetouch) {
         onUpdateRetouchSettings?.({ size: Math.round(clamped) });
-      } else if (isPaintUnfilled) {
+      } else if (isFillBrush) {
         onUpdateFillSettings?.({ brushSize: Math.round(clamped) });
       } else {
         onUpdateBrushSettings({ size: clamped });
@@ -163,7 +170,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
     [
       isLiquify,
       isRetouch,
-      isPaintUnfilled,
+      isFillBrush,
       maxSize,
       minSize,
       onUpdateBrushSettings,
@@ -180,7 +187,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
         onUpdateLiquifySettings?.({ strength: Math.round(clamped * 100) });
       } else if (isRetouch) {
         onUpdateRetouchSettings?.({ strength: Math.round(clamped * 100) });
-      } else if (isPaintUnfilled) {
+      } else if (isFillBrush) {
         onUpdateFillSettings?.({ opacity: Math.round(clamped * 100) / 100 });
       } else {
         onUpdateBrushSettings({ opacity: Math.round(clamped * 100) / 100 });
@@ -189,7 +196,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
     [
       isLiquify,
       isRetouch,
-      isPaintUnfilled,
+      isFillBrush,
       onUpdateBrushSettings,
       onUpdateFillSettings,
       onUpdateLiquifySettings,

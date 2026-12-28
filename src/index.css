@@ -318,6 +318,51 @@ input[type="range"]:hover::-moz-range-thumb {
   transform: scale(1.18);
 }
 
+/* Figure sliders: a bigger handle, and a track filled from where the slider starts */
+input[type="range"].feature-slider {
+  --thumb: 14px;
+  --at: calc(var(--thumb) / 2 + (100% - var(--thumb)) * var(--from) / 100);
+  --until: calc(var(--thumb) / 2 + (100% - var(--thumb)) * var(--to) / 100);
+  --tick: calc(var(--thumb) / 2 + (100% - var(--thumb)) * var(--origin) / 100);
+  height: 18px;
+  touch-action: pan-y;
+}
+
+input[type="range"].feature-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  background:
+    linear-gradient(to right, transparent calc(var(--tick) - 1px), var(--ui-text-muted) calc(var(--tick) - 1px) calc(var(--tick) + 1px), transparent calc(var(--tick) + 1px)),
+    linear-gradient(to right, transparent var(--at), var(--ui-accent) var(--at) var(--until), transparent var(--until)),
+    var(--ui-bg-control-active);
+}
+
+input[type="range"].feature-slider::-moz-range-track {
+  height: 6px;
+  background:
+    linear-gradient(to right, transparent var(--at), var(--ui-accent) var(--at) var(--until), transparent var(--until)),
+    var(--ui-bg-control-active);
+}
+
+input[type="range"].feature-slider::-webkit-slider-thumb {
+  width: var(--thumb);
+  height: var(--thumb);
+  margin-top: -4px;
+  border: 2px solid var(--ui-bg-elevated);
+  box-shadow: 0 0 0 1px var(--ui-accent);
+}
+
+input[type="range"].feature-slider::-moz-range-thumb {
+  width: var(--thumb);
+  height: var(--thumb);
+  box-sizing: border-box;
+  border: 2px solid var(--ui-bg-elevated);
+  box-shadow: 0 0 0 1px var(--ui-accent);
+}
+
+input[type="range"].feature-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px var(--ui-border-focus);
+}
+
 input[type="checkbox"] {
   accent-color: var(--ui-accent);
 }
@@ -748,6 +793,45 @@ input[type="checkbox"] {
 :root[data-native-canvas="true"] [aria-modal="true"] [class*="backdrop-blur"] {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+}
+
+/* Areas the Easy Fill Brush is about to fill */
+@keyframes fill-area-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes fill-area-wait {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.fill-area-preview {
+  animation: fill-area-in 90ms ease-out;
+}
+
+/* Still looking for the rest of the area, or painting it */
+.fill-area-preview[data-partial],
+.fill-area-preview[data-phase='filling'] {
+  animation:
+    fill-area-in 90ms ease-out,
+    fill-area-wait 900ms ease-in-out 250ms infinite;
+}
+
+.fill-area-preview[data-phase='done'] {
+  animation: none;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fill-area-preview,
+  .fill-area-preview[data-partial],
+  .fill-area-preview[data-phase='filling'] {
+    animation: none;
+  }
 }
 
 /* Search Commands palette smooth entrance */

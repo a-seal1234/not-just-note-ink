@@ -94,6 +94,7 @@ const MAX_UNDO_STEPS = 30;
 
 const LOOK_PRESET_SHORT_LABELS: Record<BuiltInLookPresetId, string> = {
   'ink-noir': 'Ink Noir',
+  'studio-grey': 'Studio Grey',
   'graphite-atelier': 'Graphite Atelier',
   'obsidian-oled': 'Obsidian OLED',
   'studio-neutral-18': 'Studio Neutral 18%',

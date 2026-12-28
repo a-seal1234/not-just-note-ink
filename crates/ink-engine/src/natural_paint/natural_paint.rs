@@ -211,9 +211,10 @@ struct ColorMixTileUniforms {
     flags1: [u32; 4],
     /// `[is_color_tip_u, is_dual_tone_tip_u, tip_layer_count_u, track_cov_u]`
     flags2: [u32; 4],
-    /// `[dual_enabled_i, dual_slot_i, dual_mode_i, mixing_mode_i]`
+    /// `[dual_kind_i (0 off, 1 opacity, 2 color), dual_slot_i, dual_mode_i, mixing_mode_i]`
     dual_info: [i32; 4],
-    /// `[step_norm, 0.0, 0.0, 0.0]` — spacing-normalized deposition factor (`1.0` at ref spacing 0.25)
+    /// `[step_norm, dry_media, csp_rules, 0.0]`; step_norm is the spacing-normalized deposition factor
+    /// (`1.0` at ref spacing 0.25)
     step_info: [f32; 4],
     /// Packed 8-neighbor tile slots `(slot + 1) as u16` for seamless cross-tile `use_blur`
     blur_nb: [u32; 4],
@@ -1870,6 +1871,13 @@ fn cs_color_mix_stamp(
             // All 9 CSP Paper Texture Modes + Tooth-Preserving Dry-Media Blend Physics (Chalk Blender / Tortillon)
             let dry_media_str = clamp(u.step_info.y, 0.0, 1.0);
             var dry_peak_transfer = 1.0;
+            // Clip Studio brushes: like in the stamp shader, paper and second brush see the dab with its
+            // density already in it.
+            let csp_deposit = u.step_info.z > 0.5 && u.dual_info.w != 2 && dry_media_str <= 0.01;
+            let dab_flow = select(u.geom.z, 1.0, csp_deposit);
+            if (csp_deposit) {{
+                mask_a = mask_a * u.geom.z;
+            }}
             if (u.flags0.y != 0u && u.fx0.z > 0.005 && mask_a > 1e-4) {{
                 let grain_h = sample_paper_grain_height(
                     paper_tex,
@@ -1909,13 +1917,16 @@ fn cs_color_mix_stamp(
                 }}
             }}
 
-            // Dual Brush secondary mask modulation (all 12 CSP DualBrushCompositeModes)
-            if (u.dual_info.x != 0) {{
-                let s_a = select(0.0, dual_pool_load(lp, u.dual_info.y).a, u.dual_info.y >= 0);
-                mask_a = combine_dual_alpha(mask_a, s_a, u32(max(0, u.dual_info.z)));
+            // Dual Brush: the secondary stroke cuts the mask or (Apply RGB) tints the paint below
+            var dual_px = vec4<f32>(0.0);
+            if (u.dual_info.x != 0 && u.dual_info.y >= 0) {{
+                dual_px = dual_pool_load(lp, u.dual_info.y);
+            }}
+            if (u.dual_info.x == 1) {{
+                mask_a = combine_dual_alpha(mask_a, dual_px.a, u32(max(0, u.dual_info.z)));
             }}
 
-            if (aa_level == 0u) {{
+            if (aa_level == 0u && !csp_deposit) {{
                 mask_a = step(0.5, mask_a);
             }}
             mask_a = mask_a * sel_a;
@@ -1960,7 +1971,7 @@ fn cs_color_mix_stamp(
                         vec4<f32>(bo4.rgb * clamp(bo4.a, 0.0, 1.0), clamp(bo4.a, 0.0, 1.0))
                     );
                     let blur_p = sum_p / 24.0;
-                    let bf = clamp(u.fx0.y * mask_a * pow(clamp(u.geom.z, 0.0, 1.0), 0.55) * 1.15, 0.0, 0.92);
+                    let bf = clamp(u.fx0.y * mask_a * pow(clamp(dab_flow, 0.0, 1.0), 0.55) * 1.15, 0.0, 0.92);
                     let cur_a = clamp(cur_col.a, 0.0, 1.0);
                     let cur_p = vec4<f32>(cur_col.rgb * cur_a, cur_a);
                     let out_p = mix(cur_p, blur_p, bf);
@@ -1988,8 +1999,17 @@ fn cs_color_mix_stamp(
                     }}
                 }}
 
+                if (u.dual_info.x == 2 && dual_px.a > 0.0005) {{
+                    dep_rgb = combine_dual_rgb(
+                        dep_rgb,
+                        clamp(dual_px.rgb / dual_px.a, vec3<f32>(0.0), vec3<f32>(1.0)),
+                        dual_px.a,
+                        u32(max(0, u.dual_info.z)),
+                    );
+                }}
+
                 let is_smear_or_dry = (u.dual_info.w == 2 || dry_media_str > 0.01);
-                var raw_dep = clamp(mask_a * u.geom.z * u.geom.w * mixed.a, 0.0, 1.0);
+                var raw_dep = clamp(mask_a * dab_flow * u.geom.w * mixed.a, 0.0, 1.0);
                 if (is_smear_or_dry) {{
                     raw_dep = clamp(raw_dep * 1.25, 0.0, 1.0);
                 }}
@@ -2004,7 +2024,13 @@ fn cs_color_mix_stamp(
                 // pure blenders authoritative 60-100px carry and loaded oils rich single-stroke body!
                 let paint_boost = 1.0 + smoothstep(0.35, 0.85, u.bg_amount.w) * 0.85;
                 let s_dep = clamp(u.step_info.x * select(paint_boost, 2.1, is_smear_or_dry), 0.22, 1.5);
-                let dep_a = clamp(raw_dep * s_dep / (1.0 - raw_dep * (1.0 - s_dep) * 0.76), 0.0, 1.0);
+                var dep_a = clamp(raw_dep * s_dep / (1.0 - raw_dep * (1.0 - s_dep) * 0.76), 0.0, 1.0);
+                if (csp_deposit) {{
+                    // Clip Studio: "Density of paint" only mixes the opacity of the brush with the
+                    // canvas, "Amount of paint" only the color, and every dab lands in full.
+                    let paint_a = mix(clamp(cur_col.a, 0.0, 1.0), 1.0, u.geom.w);
+                    dep_a = clamp(mask_a * paint_a, 0.0, 1.0);
+                }}
                 if (dep_a > 1e-4) {{
                     let alpha_lock = (u.tile_info.w > 0.5);
                     let old_a = cur_col.a;
@@ -4226,7 +4252,7 @@ impl GpuNaturalPaintEngine {
             [&wgpu::TextureView; crate::brush::stroke_pages::STROKE_POOL_PAGES],
             u64,
             &HashMap<TileCoord, u32>,
-            DualBrushCompositeMode,
+            (DualBrushCompositeMode, bool),
         )>,
     ) -> Option<(f32, f32, f32, f32)> {
         if !self.active || dabs.is_empty() {
@@ -4255,7 +4281,10 @@ impl GpuNaturalPaintEngine {
             est_tile_stamps = est_tile_stamps.saturating_add(span * span);
         }
         let coalesce = dabs.len() > 32 || (max_dab_diam > 280.0 && est_tile_stamps > 64);
-        let extra_scale = if dabs.len() > 32 {
+        // CSP dabs land in full instead of being scaled by their step, so skipping some would tear the
+        // stroke into separate stamps.
+        let min_step_radii = if config.csp_rules { 0.03 } else { 0.08 };
+        let extra_scale = if dabs.len() > 32 && !config.csp_rules {
             (dabs.len() as f32 / 48.0).clamp(1.0, 2.25)
         } else {
             1.0
@@ -4301,9 +4330,9 @@ impl GpuNaturalPaintEngine {
             prev_pos = Some([cx, cy]);
 
             if coalesce && i > 0 && i < last_idx {
-                let min_step = (radius * 0.08 * extra_scale)
+                let min_step = (radius * min_step_radii * extra_scale)
                     .max(diam * huge_min_step_frac)
-                    .max(1.0);
+                    .max(if config.csp_rules { 0.5 } else { 1.0 });
                 if accum_step_dist < min_step {
                     continue;
                 }
@@ -4449,7 +4478,14 @@ impl GpuNaturalPaintEngine {
         };
         let sel_default_f = active_sel.map(|s| s.default_alpha_f32()).unwrap_or(1.0);
         let (dual_view_opt, dual_gen, dual_map, dual_enabled, dual_mode_i) = match dual_secondary {
-            Some((v, g, map, mode)) => (Some(v), g, Some(map), 1i32, mode.as_u32() as i32),
+            // 2 = the second brush blends its color, 1 = only its opacity
+            Some((v, g, map, (mode, blend_color))) => (
+                Some(v),
+                g,
+                Some(map),
+                1 + i32::from(blend_color),
+                mode.as_u32() as i32,
+            ),
             None => (None, 0u64, None, 0i32, 0i32),
         };
         let pigment_str = config.effective_pigment_strength();
@@ -4645,7 +4681,7 @@ impl GpuNaturalPaintEngine {
                         has_tip,
                         has_paper,
                         u32::from(config.use_blur),
-                        config.anti_alias.min(3) as u32,
+                        config.raster_anti_alias() as u32,
                     ],
                     flags1: [
                         config.paper_texture_mode.as_u32(),
@@ -4665,7 +4701,12 @@ impl GpuNaturalPaintEngine {
                         dual_mode_i,
                         config.mixing_mode.as_u32() as i32,
                     ],
-                    step_info: [step_norm, dry_media_str, 0.0, 0.0],
+                    step_info: [
+                        step_norm,
+                        dry_media_str,
+                        if config.csp_rules { 1.0 } else { 0.0 },
+                        0.0,
+                    ],
                     blur_nb: pack_blur_neighbor_slots(coord, &self.pools.coord_to_slot),
                 });
             }

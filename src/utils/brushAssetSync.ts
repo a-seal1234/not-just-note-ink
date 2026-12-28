@@ -353,6 +353,15 @@ export function prepareBrushSettingsForWire(bs: BrushSettings): {
     assetsByHash.set(paperRec.hash, paperRec);
   }
 
+  const dualPaperRec = registerLocalDataUrl(
+    bs.dualBrushConfig?.paperTexture,
+    bs.dualBrushConfig?.paperTextureImage
+  );
+  if (dualPaperRec) {
+    refs.dualPaperTextureHash = dualPaperRec.hash;
+    assetsByHash.set(dualPaperRec.hash, dualPaperRec);
+  }
+
   if (bs.subTips && bs.subTips.length > 0) {
     const subRefs: SubTipAssetRef[] = [];
     const limit = Math.min(bs.subTips.length, MAX_SUB_TIPS_PER_BRUSH);
@@ -420,6 +429,8 @@ export function prepareBrushSettingsForWire(bs: BrushSettings): {
       tipImage: _dImg,
       subTips: _dSubTips,
       subTipImages: _dSubImgs,
+      paperTexture: _dPaperUrl,
+      paperTextureImage: _dPaperImg,
       ...cleanDualCfg
     } = rawDualCfg;
     (clean as BrushSettings).dualBrushConfig = cleanDualCfg;
@@ -429,6 +440,7 @@ export function prepareBrushSettingsForWire(bs: BrushSettings): {
     refs.tipHash ||
       refs.dualTipHash ||
       refs.paperTextureHash ||
+      refs.dualPaperTextureHash ||
       refs.subTipHashes?.length ||
       refs.dualSubTipHashes?.length
   );
@@ -588,6 +600,12 @@ export function hydrateBrushSettingsFromHashes(
   if (refs.paperTextureHash) {
     hydrated.paperTextureImage = resolveHash(refs.paperTextureHash);
   }
+  if (refs.dualPaperTextureHash && hydrated.dualBrushConfig) {
+    hydrated.dualBrushConfig = {
+      ...hydrated.dualBrushConfig,
+      paperTextureImage: resolveHash(refs.dualPaperTextureHash),
+    };
+  }
   if (refs.subTipHashes && refs.subTipHashes.length > 0) {
     const subImages: HTMLImageElement[] = [];
     const subTips: CspSubTip[] = [];
@@ -699,6 +717,12 @@ export function hydrateBrushSettingsForLocalUse(
     const paperUrl = getBrushAssetDataUrl(refs.paperTextureHash);
     if (paperUrl) hydrated.paperTexture = paperUrl;
   }
+  if (refs.dualPaperTextureHash && hydrated.dualBrushConfig) {
+    const dualPaperUrl = getBrushAssetDataUrl(refs.dualPaperTextureHash);
+    if (dualPaperUrl) {
+      hydrated.dualBrushConfig = { ...hydrated.dualBrushConfig, paperTexture: dualPaperUrl };
+    }
+  }
 
   if (refs.subTipHashes && refs.subTipHashes.length > 0) {
     const resolvedSubTips: CspSubTip[] = [];
@@ -785,6 +809,9 @@ export function sanitizeBrushAssetRefs(raw: unknown): BrushAssetRefs | undefined
   if (isValidBrushAssetHash(r.tipHash)) out.tipHash = r.tipHash;
   if (isValidBrushAssetHash(r.dualTipHash)) out.dualTipHash = r.dualTipHash;
   if (isValidBrushAssetHash(r.paperTextureHash)) out.paperTextureHash = r.paperTextureHash;
+  if (isValidBrushAssetHash(r.dualPaperTextureHash)) {
+    out.dualPaperTextureHash = r.dualPaperTextureHash;
+  }
   const subTips = sanitizeSubTipHashList(r.subTipHashes);
   if (subTips) out.subTipHashes = subTips;
   const dualSubTips = sanitizeSubTipHashList(r.dualSubTipHashes);
@@ -792,6 +819,7 @@ export function sanitizeBrushAssetRefs(raw: unknown): BrushAssetRefs | undefined
   return out.tipHash ||
     out.dualTipHash ||
     out.paperTextureHash ||
+    out.dualPaperTextureHash ||
     out.subTipHashes ||
     out.dualSubTipHashes
     ? out
@@ -910,6 +938,8 @@ export function canonicalizeBrushProfileSettings(raw: BrushSettings): BrushSetti
       tipImage: _dImg,
       subTips: _dSubTips,
       subTipImages: _dSubImgs,
+      paperTexture: _dPaperUrl,
+      paperTextureImage: _dPaperImg,
       ...restDual
     } = rawDualCfg;
     cleanDualCfg = restDual;

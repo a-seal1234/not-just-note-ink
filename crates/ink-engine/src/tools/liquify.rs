@@ -655,6 +655,8 @@ pub struct GpuLiquifyEngine {
 
     // Active session state
     active: bool,
+    /// Peers' tiles of these layers wait until the session ends.
+    hold: Option<crate::collab::LayerHold>,
     doc_id: String,
     doc_width: u32,
     doc_height: u32,
@@ -670,6 +672,7 @@ impl GpuLiquifyEngine {
             disp_coord_to_slot: HashMap::new(),
             disp_next_slot: 0,
             active: false,
+            hold: None,
             doc_id: String::new(),
             doc_width: 1,
             doc_height: 1,
@@ -1222,6 +1225,7 @@ impl GpuLiquifyEngine {
             .map(|id| LayerWarpState::new(device, id.clone()))
             .collect();
         self.last_step_instant = None;
+        self.hold = Some(crate::collab::LayerHold::new(&doc.id, target_ids.clone()));
         self.active = true;
         Ok(target_ids)
     }
@@ -1745,6 +1749,8 @@ impl GpuLiquifyEngine {
         let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
 
         self.active = false;
+        self.hold = None;
+        self.hold = None;
         let layers_taken = std::mem::take(&mut self.layers);
         let Some(ref mut gpu) = self.gpu else {
             self.cancel_session();
@@ -2005,6 +2011,8 @@ impl GpuLiquifyEngine {
 
     pub fn cancel_session(&mut self) {
         self.active = false;
+        self.hold = None;
+        self.hold = None;
         self.doc_id.clear();
         self.layers.clear();
         self.disp_coord_to_slot.clear();

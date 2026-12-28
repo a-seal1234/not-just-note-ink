@@ -159,7 +159,7 @@ fn default_one() -> f32 {
 // Reference Buffer Builders & Fast Pixel Helpers
 // ============================================================================
 
-fn resolve_target_layer_id(doc: &Document, explicit: Option<&str>) -> Result<LayerId, String> {
+pub(super) fn resolve_target_layer_id(doc: &Document, explicit: Option<&str>) -> Result<LayerId, String> {
     let lid = explicit
         .map(str::to_string)
         .or_else(|| doc.active_layer_id.clone())
@@ -182,10 +182,12 @@ fn resolve_target_layer_id(doc: &Document, explicit: Option<&str>) -> Result<Lay
 pub(crate) enum CompositeLayerFilter {
     AllVisible,
     ReferenceOnly,
+    /// Visible layers from the bottom of the stack up to and including this `doc.layers` index.
+    UpToLayer(usize),
 }
 
 #[inline]
-fn premul_rgba8(r: u8, g: u8, b: u8, a: u8) -> [i32; 4] {
+pub(super) fn premul_rgba8(r: u8, g: u8, b: u8, a: u8) -> [i32; 4] {
     let ai = a as i32;
     [
         (r as i32 * ai + 127) / 255,
@@ -196,7 +198,7 @@ fn premul_rgba8(r: u8, g: u8, b: u8, a: u8) -> [i32; 4] {
 }
 
 #[inline]
-fn premul_diff_linf(a: [i32; 4], b: [i32; 4]) -> i32 {
+pub(super) fn premul_diff_linf(a: [i32; 4], b: [i32; 4]) -> i32 {
     (a[0] - b[0])
         .abs()
         .max((a[1] - b[1]).abs())
@@ -273,7 +275,7 @@ fn apply_expression_and_tint_rect(rgba: &mut [u8], layer: &LayerNode) {
     }
 }
 
-fn is_layer_or_ancestor_reference(doc: &Document, layer: &LayerNode) -> bool {
+pub(super) fn is_layer_or_ancestor_reference(doc: &Document, layer: &LayerNode) -> bool {
     if layer.meta.is_reference.unwrap_or(false) {
         return true;
     }
@@ -398,7 +400,7 @@ pub(crate) fn composite_document_rect_rgba(
             CompositeLayerFilter::AllVisible
         }
     } else {
-        CompositeLayerFilter::AllVisible
+        filter
     };
 
     struct PendingClipUnit {
@@ -415,8 +417,11 @@ pub(crate) fn composite_document_rect_rgba(
             continue;
         }
         let is_clipped = layer.meta.clipped.unwrap_or(false);
-        let in_filter = eff_filter == CompositeLayerFilter::AllVisible
-            || is_layer_or_ancestor_reference(doc, layer);
+        let in_filter = match eff_filter {
+            CompositeLayerFilter::AllVisible => true,
+            CompositeLayerFilter::ReferenceOnly => is_layer_or_ancestor_reference(doc, layer),
+            CompositeLayerFilter::UpToLayer(top) => idx >= top,
+        };
 
         if !is_clipped {
             if let Some(unit) = pending_unit.take() {
@@ -501,7 +506,7 @@ pub(crate) fn composite_document_rect_rgba(
     Ok(out)
 }
 
-fn build_reference_rgba(
+pub(super) fn build_reference_rgba(
     doc: &Document,
     target_layer_id: &str,
     refer_mode: FillReferMode,
@@ -560,7 +565,7 @@ fn morph_close_box(barrier: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8>
 }
 
 /// 45° diamond / diagonal closing used by Smart Line Fill so diagonal lineart gaps bridge cleanly!
-fn morph_close_isotropic(barrier: &[u8], w: usize, h: usize, gap: usize) -> Vec<u8> {
+pub(super) fn morph_close_isotropic(barrier: &[u8], w: usize, h: usize, gap: usize) -> Vec<u8> {
     if gap == 0 {
         return barrier.to_vec();
     }
@@ -629,7 +634,7 @@ fn morph_close_isotropic(barrier: &[u8], w: usize, h: usize, gap: usize) -> Vec<
     out
 }
 
-fn dilate_1d_horiz(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+pub(super) fn dilate_1d_horiz(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
     let mut dst = vec![0u8; w * h];
     dst.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let srow = &src[y * w..(y + 1) * w];
@@ -650,7 +655,7 @@ fn dilate_1d_horiz(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
     dst
 }
 
-fn dilate_1d_vert(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+pub(super) fn dilate_1d_vert(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
     let mut dst = vec![0u8; w * h];
     dst.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let y0 = y.saturating_sub(r);
@@ -665,7 +670,7 @@ fn dilate_1d_vert(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
     dst
 }
 
-fn erode_1d_horiz(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+pub(super) fn erode_1d_horiz(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
     let mut dst = vec![0u8; w * h];
     dst.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let srow = &src[y * w..(y + 1) * w];
@@ -686,7 +691,7 @@ fn erode_1d_horiz(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
     dst
 }
 
-fn erode_1d_vert(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+pub(super) fn erode_1d_vert(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
     let mut dst = vec![1u8; w * h];
     dst.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let y0 = y.saturating_sub(r);
@@ -807,7 +812,7 @@ fn apply_area_scale(mask: &mut [u8], barrier: &[u8], w: usize, h: usize, scale: 
 /// Commits an alpha coverage buffer (`0..=255`) of `fill_rgba` inside `work_rect` onto `layer_id`
 /// honoring active `SparseSelectionMask`, `opacity`, `alphaLocked`, and recording an atomic CoW Undo step!
 #[allow(clippy::too_many_arguments)]
-fn commit_fill_coverage_mask(
+pub(super) fn commit_fill_coverage_mask(
     doc: &mut Document,
     layer_id: &str,
     work_rect: RectI32,
@@ -1023,7 +1028,7 @@ fn commit_fill_coverage_mask(
 /// Smooth tolerance-graded & geometry-aware anti-aliased edge pass for binary fill masks
 /// (`0/1` -> `0..=255`). Smooths straight, curved, and gentle diagonal boundaries while
 /// strictly respecting original `barrier` walls (never leaking across `close_gap` bridges!).
-fn binary_mask_to_coverage(
+pub(super) fn binary_mask_to_coverage(
     mask: &[u8],
     barrier: &[u8],
     edge_softness: Option<&[u8]>,

@@ -23,6 +23,7 @@ import {
   subscribeNativeStrokeCommitted,
 } from '../utils/nativeEngineBridge';
 import { recoveryService } from '../services/recoveryService';
+import { performanceManager } from '../utils/performanceManager';
 import { formatRotationDegrees } from '../utils/canvasUtils';
 import type { PageWorldRect, WorldPoint } from '../utils/notebookLayout';
 import type { NotebookSlotLayout } from '../utils/notebookContracts';
@@ -898,7 +899,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
               `:${l.toneDotShape ?? ''}:${l.toneDensity ?? ''}:${l.toneDensityType ?? ''}` +
               `:${l.toneNoiseSize ?? ''}:${l.toneNoiseFactor ?? ''}:${l.toneOffsetX ?? ''}:${l.toneOffsetY ?? ''}` +
               `:${l.toneTextureId ?? ''}:${l.toneTextureScale ?? ''}:${l.toneTextureMix ?? ''}` +
-              `:${l.toneTextureInvert ? 1 : 0}:${l.toneReflectOpacity === false ? 0 : 1}` +
+              `:${l.toneTextureInvert ? 1 : 0}:${l.toneReflectOpacity === false ? 0 : 1}:${l.toneWhite ? 1 : 0}:${l.tonePosterize ?? ''}` +
               `:${l.layerColorEnabled ? 1 : 0}:${l.layerColor ?? ''}:${l.layerSubColor ?? ''}` +
               `:${l.expressionColor ?? ''}:${l.monoThreshold ?? ''}` +
               `:${l.monoExpressBlack === false ? 0 : 1}:${l.monoExpressWhite === false ? 0 : 1}` +
@@ -1026,6 +1027,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           triggerRefresh();
         }
       });
+      const unsubPurge = performanceManager.subscribePurge(triggerRefresh);
       // Flush right at pen-up, not after the recovery service's ~1.5 s post-stroke grace window.
       const unsubDrawing = recoveryService.subscribeStrokeInProgress((inProgress) => {
         if (!inProgress && pendingRefreshRef.current) {
@@ -1049,6 +1051,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         unsubStroke();
         unsubHistory();
         unsubPixels();
+        unsubPurge();
         unsubDrawing();
         unsubNativeActive();
         if (typeof document !== 'undefined') {

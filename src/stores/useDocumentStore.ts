@@ -87,6 +87,17 @@ function cloneRulerValue<T>(val: T): T {
 
 export const useDocumentStore = createStore<DocumentStoreState>(createInitialDocumentState);
 
+/** Edits per document, counted so that a save can tell whether more came while it ran. */
+const documentEditCounts = new Map<string, number>();
+
+export function getDocumentEditCount(id: string): number {
+  return documentEditCounts.get(id) ?? 0;
+}
+
+export function countDocumentEdit(id: string): void {
+  documentEditCounts.set(id, getDocumentEditCount(id) + 1);
+}
+
 export const documentStoreActions = {
   setRulerHistoryRecorder(recorder: DocumentHistoryRecorder | null): void {
     activeRulerHistoryRecorder = recorder;
@@ -176,6 +187,7 @@ export const documentStoreActions = {
 
   markDocumentDirty(id: string | null, isDirty: boolean): void {
     if (!id) return;
+    if (isDirty) countDocumentEdit(id);
     useDocumentStore.setState((prev) => {
       const target = prev.documents.find((d) => d.id === id);
       if (!target || Boolean(target.isDirty) === isDirty) return prev;

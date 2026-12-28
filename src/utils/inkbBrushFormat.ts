@@ -86,6 +86,9 @@ const VALID_TEXTURE_MODES = new Set<CspPaperTextureMode>([
   'linear-burn',
   'height',
   'outline',
+  'color-dodge',
+  'hard-mix',
+  'height-linear',
 ]);
 const VALID_RENDER_MODES = new Set<BrushRenderMode>(['stamp', 'bristle-ribbon', 'bristle-hybrid']);
 const VALID_GRAIN_MAPPING_MODES = new Set<GrainMappingMode>([
@@ -354,6 +357,17 @@ function sanitizeDynamics(val: unknown): BrushDynamics | undefined {
     hueJitterSensor: sanitizeSensor(d.hueJitterSensor),
     saturationJitterSensor: sanitizeSensor(d.saturationJitterSensor),
     luminanceJitterSensor: sanitizeSensor(d.luminanceJitterSensor),
+    hueShift: optNum(d.hueShift, -1, 1),
+    saturationShift: optNum(d.saturationShift, -1, 1),
+    brightnessShift: optNum(d.brightnessShift, -1, 1),
+    colorChangeTarget:
+      d.colorChangeTarget === 'both' || d.colorChangeTarget === 'sub'
+        ? d.colorChangeTarget
+        : undefined,
+    strokeHueJitter: optNum(d.strokeHueJitter, 0, 1),
+    strokeSaturationJitter: optNum(d.strokeSaturationJitter, 0, 1),
+    strokeBrightnessJitter: optNum(d.strokeBrightnessJitter, 0, 1),
+    strokeSubColorJitter: optNum(d.strokeSubColorJitter, 0, 1),
   };
 }
 
@@ -434,6 +448,39 @@ function sanitizeDualBrushConfig(val: unknown): CspDualBrushConfig | undefined {
   }
   const isRibbon = optBool(d.isRibbon);
   if (isRibbon !== undefined) out.isRibbon = isRibbon;
+  const blendColor = optBool(d.blendColor);
+  if (blendColor !== undefined) out.blendColor = blendColor;
+  const antiAlias = optNum(d.antiAlias, 0, 3);
+  if (antiAlias !== undefined) out.antiAlias = Math.round(antiAlias);
+  if (d.blendTipsMode === 'darken' || d.blendTipsMode === 'compare') {
+    out.blendTipsMode = d.blendTipsMode;
+  }
+  const isColorTip = optBool(d.isColorTip);
+  if (isColorTip !== undefined) out.isColorTip = isColorTip;
+  const isDualToneTip = optBool(d.isDualToneTip);
+  if (isDualToneTip !== undefined) out.isDualToneTip = isDualToneTip;
+  const paperTexture = sanitizeDataUrl(d.paperTexture);
+  if (paperTexture) out.paperTexture = paperTexture;
+  if (d.paper && typeof d.paper === 'object' && !Array.isArray(d.paper)) {
+    const p = d.paper as Record<string, unknown>;
+    out.paper = {
+      density: clampNum(p.density, 0, 1, 0),
+      densitySensor: sanitizeSensor(p.densitySensor),
+      mode: VALID_TEXTURE_MODES.has(p.mode as CspPaperTextureMode)
+        ? (p.mode as CspPaperTextureMode)
+        : undefined,
+      mappingMode: VALID_GRAIN_MAPPING_MODES.has(p.mappingMode as GrainMappingMode)
+        ? (p.mappingMode as GrainMappingMode)
+        : undefined,
+      scale: optNum(p.scale, 0.01, 20),
+      rotate: optNum(p.rotate, -360, 360),
+      brightness: optNum(p.brightness, -100, 100),
+      contrast: optNum(p.contrast, -100, 100),
+      inverted: optBool(p.inverted),
+      applyEachPlot: optBool(p.applyEachPlot),
+      emphasizeDensity: optBool(p.emphasizeDensity),
+    };
+  }
   return out;
 }
 
@@ -580,6 +627,7 @@ export function buildExportableBrush(
     velocityCurve: merged.velocityCurve,
     brushDensity: merged.brushDensity,
     adjustDensityByGap: merged.adjustDensityByGap,
+    cspRules: merged.cspRules,
     blendTipsMode: merged.blendTipsMode,
     brushCombineMode: merged.brushCombineMode,
     sizeSensor: merged.sizeSensor,
@@ -694,6 +742,7 @@ async function resolveDeferredBrushAssets(brush: CspBrush): Promise<CspBrush> {
       ...out.dualBrushConfig,
       tipDataUrl: out.dualBrushConfig.tipDataUrl ?? source.dualBrushConfig.tipDataUrl,
       subTips: out.dualBrushConfig.subTips ?? source.dualBrushConfig.subTips,
+      paperTexture: out.dualBrushConfig.paperTexture ?? source.dualBrushConfig.paperTexture,
     };
   }
   return out;
@@ -843,6 +892,7 @@ export function parseInkbFile(buffer: ArrayBuffer, fileName: string = 'Brush.ink
     velocityCurve: sanitizeCurve(b.velocityCurve),
     brushDensity: optNum(b.brushDensity, 0, 1),
     adjustDensityByGap: optBool(b.adjustDensityByGap),
+    cspRules: optBool(b.cspRules),
     blendTipsMode:
       typeof b.blendTipsMode === 'string' &&
       VALID_BLEND_TIPS.has(b.blendTipsMode as CspBlendTipsMode)

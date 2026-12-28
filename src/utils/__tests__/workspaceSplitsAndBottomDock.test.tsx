@@ -928,4 +928,148 @@ describe('Side-by-Side Split Palettes, Bottom Dock Zone & Granular Locks', () =>
       dom.cleanup();
     }
   });
+
+  it('makes a new column from a drop up to 48 px beside the docks and floats beyond that', () => {
+    const dom = installMiniDom();
+    try {
+      const box = (left: number, width: number, top = 0, height = 800) => {
+        const el = dom.mockDoc.createElement('div');
+        el.rectOverride = { left, top, width, height };
+        dom.mockDoc.body.appendChild(el);
+        return el as unknown as HTMLDivElement;
+      };
+      const [ws, left, right, stage] = [box(0, 1200), box(0, 240), box(900, 300), box(240, 660, 40, 740)];
+      const layout = cloneLayout(DEFAULT_ILLUSTRATION_LAYOUT);
+      const source = { kind: 'docked-tab' as const, panelId: 'layers' as const };
+      const at = (x: number, from: Parameters<typeof detectDockDropTarget>[6] = source) =>
+        detectDockDropTarget(x, 400, ws, left, right, layout, from, stage);
+
+      expect(at(288)).toMatchObject({
+        kind: 'dock-column',
+        side: 'left',
+        insertColumnIndex: layout.leftDocks.length,
+        previewRect: { left: 242, width: 46 },
+      });
+      expect(at(289)).toBeNull();
+      expect(at(851)).toBeNull();
+      expect(at(852)).toMatchObject({
+        kind: 'dock-column',
+        side: 'right',
+        insertColumnIndex: 0,
+        previewRect: { left: 852, width: 46 },
+      });
+
+      // A floating window is often put right beside a dock
+      const floating = { kind: 'floating-window' as const, panelId: 'layers' as const };
+      expect(at(266, floating)).toMatchObject({ side: 'left', previewRect: { width: 24 } });
+      expect(at(267, floating)).toBeNull();
+      expect(at(873, floating)).toBeNull();
+      expect(at(874, floating)).toMatchObject({ side: 'right', previewRect: { left: 874 } });
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  describe('dragging a panel by its header', () => {
+    type Handler = (e: unknown) => void;
+    const propsOf = (el: MiniEl) =>
+      Object.entries(el).find(([k]) => k.startsWith('__reactProps'))![1] as unknown as Record<
+        string,
+        Handler
+      >;
+
+    function mountGroup() {
+      const dom = installMiniDom();
+      const group: DockGroup = {
+        id: 'grp',
+        panelIds: ['color', 'color-sets'],
+        activePanelId: 'color-sets',
+        heightRatio: 1,
+      };
+      const col: DockColumn = { id: 'col', width: 440, collapsed: false, groups: [group] };
+      useWorkspaceStore.setState({
+        layout: { ...cloneLayout(DEFAULT_ILLUSTRATION_LAYOUT), rightDocks: [col] },
+        workspaceLocks: { lockWidth: false, lockHeight: false, lockMove: false },
+      });
+      const onDrag = vi.fn();
+      const root = createRoot(dom.container as unknown as Element);
+      act(() => {
+        root.render(
+          <DockGroupView
+            side="right"
+            col={col}
+            group={group}
+            themePreset="modern"
+            draggingPanelId={null}
+            onStartDragPanel={() => {}}
+            onEndDragPanel={() => {}}
+            onStartPointerTabDrag={onDrag}
+            renderPanelBody={() => null}
+          />
+        );
+      });
+      const byId = (id: string) => dom.mockDoc.body.findByAttr('data-testid', id)!;
+      const header = dom.container.findAllByAttr('data-dock-group-header')[0];
+      const press = (target: MiniEl, button = 0) =>
+        act(() => propsOf(header).onPointerDown?.({ button, target, currentTarget: header }));
+      return {
+        onDrag,
+        byId,
+        header,
+        press,
+        unmount() {
+          act(() => root.unmount());
+          dom.cleanup();
+        },
+      };
+    }
+
+    it('moves the shown panel from the empty part of the header only', () => {
+      const { onDrag, byId, header, press, unmount } = mountGroup();
+      const strip = byId('dock-tab-color').parentNode!;
+      try {
+        for (const target of [strip, header]) {
+          press(target);
+          expect(onDrag).toHaveBeenLastCalledWith(expect.anything(), 'color-sets', 'col', 'grp', 2, expect.any(String));
+        }
+        expect(onDrag).toHaveBeenCalledTimes(2);
+
+        // Another mouse button, a button of the header, and its menu, which is a child in React only
+        press(strip, 2);
+        const menuButton = byId('dock-menu-btn-color-sets');
+        (menuButton as unknown as { closest: () => MiniEl }).closest = () => menuButton;
+        press(menuButton);
+        act(() => propsOf(menuButton).onClick({}));
+        press(byId('dock-menu-popover-color-sets'));
+
+        act(() => useWorkspaceStore.setState({ workspaceLocks: { lockWidth: false, lockHeight: false, lockMove: true } }));
+        press(strip);
+        expect(onDrag).toHaveBeenCalledTimes(2);
+      } finally {
+        unmount();
+      }
+    });
+
+    it('keeps touch drags of tabs, and scrolls the strip only when tabs do not fit', () => {
+      const proto = MiniEl.prototype as unknown as Record<string, unknown>;
+      try {
+        proto.clientWidth = 100;
+        for (const [width, tabs, expected] of [
+          [100, 2, 'none'],
+          [101, 2, 'pan-x'],
+          [101, 1, 'none'],
+        ] as const) {
+          proto.scrollWidth = width;
+          proto.childElementCount = tabs;
+          const { byId, unmount } = mountGroup();
+          expect(byId('dock-tab-color').parentNode!.style.touchAction).toBe(expected);
+          unmount();
+        }
+      } finally {
+        delete proto.clientWidth;
+        delete proto.scrollWidth;
+        delete proto.childElementCount;
+      }
+    });
+  });
 });

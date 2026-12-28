@@ -376,6 +376,27 @@ main {
   grid-template-columns: minmax(0, 5fr) minmax(0, 8fr);
 }
 
+.artist {
+  max-width: 860px;
+}
+
+.artist h3 {
+  margin-top: 20px;
+}
+
+.artist-for {
+  margin-top: 4px;
+  font-size: 16px;
+  color: var(--soft);
+}
+
+.artist-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 14px;
+}
+
 /* Brush strokes */
 
 .strokes {
@@ -613,6 +634,15 @@ main {
   border-radius: 8px;
   background: var(--grey);
   font: 15px/1.6 Consolas, "Cascadia Mono", Menlo, monospace;
+}
+
+.mac-notes {
+  max-width: 44em;
+  margin-top: 18px;
+}
+
+.mac-notes h3 + p {
+  margin-top: 6px;
 }
 
 .ref {

@@ -87,7 +87,9 @@ describe('.sut fields reach the brush (real CSP column names)', () => {
     expect(dyn.colorJitterPerStroke).toBeFalsy();
     expect(dyn.hueJitter).toBeCloseTo(0.5, 5); // 180° of the 360° range
     expect(dyn.saturationJitter).toBeCloseTo(0.2, 5);
-    expect(dyn.brightnessJitter).toBeCloseTo(0.1, 5);
+    // Driven by pressure without Random: a fixed shift with its sign, not a jitter
+    expect(dyn.brightnessJitter).toBe(0);
+    expect(dyn.brightnessShift).toBeCloseTo(-0.1, 5);
     expect(dyn.foregroundBackgroundJitter).toBeCloseTo(0.4, 5);
     expect(dyn.hueJitterSensor?.useRandom).toBe(true);
     expect(dyn.luminanceJitterSensor?.usePressure).toBe(true);
@@ -134,6 +136,38 @@ describe('.sut fields reach the brush (real CSP column names)', () => {
 });
 
 describe('.sut fields reach the native engine payload', () => {
+  it('an image named as a tip is the tip, also when it is marked as paper texture', async () => {
+    const path = '.:12:34:aaaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee';
+    const blob = new TextEncoder().encode(path);
+    const png = new Uint8Array(33);
+    png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const parse = (columns: Record<string, unknown>) =>
+      parseSutExtractedData({
+        nodeName: 'Paper as tip',
+        variantId: 1,
+        variantValues: new Map(Object.entries(columns).map(([k, v]) => [k.toLowerCase(), v])),
+        materials: [
+          {
+            pwId: '1',
+            originalPath: '',
+            catalogPath: path,
+            fileData: new Uint8Array(),
+            decodedPng: png,
+            width: 8,
+            height: 8,
+            isPaperTexture: true,
+            decodedFromLayer: true,
+          },
+        ],
+      });
+    const named = await parse({ BrushUsePatternImage: 1, BrushPatternImageArray: blob });
+    expect(named.tipDataUrl).toMatch(/^data:image/);
+    const dual = await parse({ UseDualBrush: 1, DualUsePatternImage: 1, DualPatternImageArray: blob });
+    expect(JSON.stringify(dual)).toContain('data:image');
+    // Nothing names it: a paper is never guessed to be the tip
+    expect((await parse({ BrushUsePatternImage: 1 })).tipDataUrl).toBeUndefined();
+  });
+
   it('sends angleSensor, spray direction sensor/random/deviation, jitter sensors and ribbonRepeatMode', async () => {
     const brush = await parseSut({
       BrushUseSpray: 1,

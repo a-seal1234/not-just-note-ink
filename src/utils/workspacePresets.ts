@@ -114,6 +114,8 @@ export function resolveAdaptiveTabDensity(
 export const WORKSPACE_STORAGE_KEY = 'ink_studio_workspace_v1';
 
 const VALID_PANEL_SET = new Set<string>(ALL_DOCK_PANEL_IDS);
+/** Panels that stay usable in a column narrower than the others allow. */
+const SLIM_PANEL_IDS = new Set<DockPanelId>(['color-history', 'color-sets', 'pages']);
 const VALID_COMMAND_SET = new Set<string>(COMMAND_CATALOG.map((c) => c.id));
 
 export const DEFAULT_ILLUSTRATION_LAYOUT: WorkspaceLayout = {
@@ -178,7 +180,7 @@ export const DEFAULT_ILLUSTRATION_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-navigator-subview',
-          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info'],
           activePanelId: 'navigator',
           heightRatio: 0.26,
         },
@@ -190,7 +192,7 @@ export const DEFAULT_ILLUSTRATION_LAYOUT: WorkspaceLayout = {
         },
         {
           id: 'grp-layers-history',
-          panelIds: ['layers', 'history', 'auto-actions'],
+          panelIds: ['layers', 'objects-3d', 'history', 'auto-actions'],
           activePanelId: 'layers',
           heightRatio: 0.48,
         },
@@ -274,13 +276,13 @@ export const MANGA_STUDIO_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-manga-nav-subview',
-          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info'],
           activePanelId: 'navigator',
           heightRatio: 0.26,
         },
         {
           id: 'grp-manga-layers',
-          panelIds: ['layers'],
+          panelIds: ['layers', 'objects-3d'],
           activePanelId: 'layers',
           heightRatio: 0.5,
         },
@@ -332,7 +334,7 @@ export const MINIMALIST_TABLET_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-tablet-layers',
-          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info', 'layers', 'history', 'auto-actions', 'quick-access'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info', 'layers', 'objects-3d', 'history', 'auto-actions', 'quick-access'],
           activePanelId: 'layers',
           heightRatio: 1,
         },
@@ -370,7 +372,7 @@ export const PHOTOSHOP_STUDIO_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-ps-util',
-          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info', 'history', 'quick-access', 'auto-actions'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info', 'history', 'quick-access', 'auto-actions'],
           activePanelId: 'navigator',
           heightRatio: 1,
         },
@@ -395,7 +397,7 @@ export const PHOTOSHOP_STUDIO_LAYOUT: WorkspaceLayout = {
         },
         {
           id: 'grp-ps-layers',
-          panelIds: ['layers'],
+          panelIds: ['layers', 'objects-3d'],
           activePanelId: 'layers',
           heightRatio: 0.42,
         },
@@ -406,8 +408,8 @@ export const PHOTOSHOP_STUDIO_LAYOUT: WorkspaceLayout = {
 
 /**
  * Classic Clip Studio Paint archetype:
- * Left Tool rail + stacked Sub Tool / Tool Property / Brush Size,
- * Right collapsed History/Quick/Actions rail + Navigator / Color / dedicated Layers stack.
+ * Left Tool rail + stacked Sub Tool / Tool Property (Brush Size as its second tab) / Color,
+ * Right collapsed History/Quick/Actions rail + Navigator / dedicated Layers stack.
  */
 export const CLIP_STUDIO_LAYOUT: WorkspaceLayout = {
   leftDocks: [
@@ -433,19 +435,19 @@ export const CLIP_STUDIO_LAYOUT: WorkspaceLayout = {
           id: 'grp-csp-subtool',
           panelIds: ['subtool'],
           activePanelId: 'subtool',
-          heightRatio: 0.35,
+          heightRatio: 0.34,
         },
         {
           id: 'grp-csp-prop',
-          panelIds: ['tool-property'],
+          panelIds: ['tool-property', 'brush-size'],
           activePanelId: 'tool-property',
-          heightRatio: 0.4,
+          heightRatio: 0.35,
         },
         {
-          id: 'grp-csp-size',
-          panelIds: ['brush-size'],
-          activePanelId: 'brush-size',
-          heightRatio: 0.25,
+          id: 'grp-csp-color',
+          panelIds: ['color', 'color-sliders', 'color-sets', 'color-history'],
+          activePanelId: 'color',
+          heightRatio: 0.31,
         },
       ],
     },
@@ -471,21 +473,140 @@ export const CLIP_STUDIO_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-csp-navigator',
-          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info'],
           activePanelId: 'navigator',
-          heightRatio: 0.26,
-        },
-        {
-          id: 'grp-csp-color',
-          panelIds: ['color', 'color-sliders', 'color-sets', 'color-history'],
-          activePanelId: 'color',
           heightRatio: 0.28,
         },
         {
           id: 'grp-csp-layers',
-          panelIds: ['layers'],
+          panelIds: ['layers', 'objects-3d'],
           activePanelId: 'layers',
-          heightRatio: 0.46,
+          heightRatio: 0.72,
+        },
+      ],
+    },
+  ],
+};
+
+/**
+ * Adobe Animate archetype ("Essentials"):
+ * Everything on the right, so that the canvas and the timeline below it get the whole left side.
+ * Tools at the outer edge, Properties / Color / Layers next to them, the rest as icons.
+ */
+export const ANIMATE_STUDIO_LAYOUT: WorkspaceLayout = {
+  leftDocks: [],
+  rightDocks: [
+    {
+      id: 'col-an-util',
+      width: 204,
+      collapsed: true,
+      groups: [
+        {
+          id: 'grp-an-util',
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info', 'history', 'quick-access', 'auto-actions'],
+          activePanelId: 'navigator',
+          heightRatio: 1,
+        },
+      ],
+    },
+    {
+      id: 'col-an-main',
+      width: 236,
+      collapsed: false,
+      groups: [
+        {
+          id: 'grp-an-properties',
+          panelIds: ['tool-property', 'subtool', 'brush-size'],
+          activePanelId: 'tool-property',
+          heightRatio: 0.34,
+        },
+        {
+          id: 'grp-an-color',
+          panelIds: ['color', 'color-sets', 'color-sliders', 'color-history'],
+          activePanelId: 'color',
+          heightRatio: 0.28,
+        },
+        {
+          id: 'grp-an-layers',
+          panelIds: ['layers', 'objects-3d'],
+          activePanelId: 'layers',
+          heightRatio: 0.38,
+        },
+      ],
+    },
+    {
+      id: 'col-an-tools',
+      width: 46,
+      collapsed: false,
+      groups: [
+        {
+          id: 'grp-an-tools',
+          panelIds: ['tools'],
+          activePanelId: 'tools',
+          heightRatio: 1,
+        },
+      ],
+    },
+  ],
+};
+
+/**
+ * OpenToonz archetype:
+ * Tools left with their options in the bar on top, brushes as icons, and on the right the color
+ * editor with the palette always open below it.
+ */
+export const TOONZ_STUDIO_LAYOUT: WorkspaceLayout = {
+  leftDocks: [
+    {
+      id: 'col-tz-tools',
+      width: 46,
+      collapsed: false,
+      groups: [
+        {
+          id: 'grp-tz-tools',
+          panelIds: ['tools'],
+          activePanelId: 'tools',
+          heightRatio: 1,
+        },
+      ],
+    },
+    {
+      id: 'col-tz-brushes',
+      width: 204,
+      collapsed: true,
+      groups: [
+        {
+          id: 'grp-tz-brushes',
+          panelIds: ['subtool', 'brush-size', 'tool-property'],
+          activePanelId: 'subtool',
+          heightRatio: 1,
+        },
+      ],
+    },
+  ],
+  rightDocks: [
+    {
+      id: 'col-tz-main',
+      width: 236,
+      collapsed: false,
+      groups: [
+        {
+          id: 'grp-tz-color',
+          panelIds: ['color', 'color-sliders', 'color-history'],
+          activePanelId: 'color',
+          heightRatio: 0.32,
+        },
+        {
+          id: 'grp-tz-palette',
+          panelIds: ['color-sets'],
+          activePanelId: 'color-sets',
+          heightRatio: 0.24,
+        },
+        {
+          id: 'grp-tz-layers',
+          panelIds: ['layers', 'objects-3d', 'navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info', 'history', 'quick-access', 'auto-actions'],
+          activePanelId: 'layers',
+          heightRatio: 0.44,
         },
       ],
     },
@@ -675,10 +796,10 @@ export function getFloatingSizeBounds(panelIds: DockPanelId[]): {
       maxHeight: FLOATING_MAX_HEIGHT,
     };
   }
-  const isSlimSwatchOnly =
-    panelIds.length > 0 && panelIds.every((pid) => pid === 'color-history' || pid === 'color-sets');
-  let minWidth = isSlimSwatchOnly ? 72 : 176;
-  let minHeight = isSlimSwatchOnly ? 130 : 140;
+  const isSlimOnly =
+    panelIds.length > 0 && panelIds.every((pid) => SLIM_PANEL_IDS.has(pid));
+  let minWidth = isSlimOnly ? 72 : 176;
+  let minHeight = isSlimOnly ? 130 : 140;
   for (const pid of panelIds) {
     const meta = DOCK_PANEL_META[pid];
     if (!meta) continue;
@@ -881,6 +1002,10 @@ export function getPresetLayout(preset: BuiltInWorkspacePresetId): WorkspaceLayo
       return cloneLayout(PHOTOSHOP_STUDIO_LAYOUT);
     case 'clip-studio':
       return cloneLayout(CLIP_STUDIO_LAYOUT);
+    case 'animate-studio':
+      return cloneLayout(ANIMATE_STUDIO_LAYOUT);
+    case 'toonz-studio':
+      return cloneLayout(TOONZ_STUDIO_LAYOUT);
     case 'manga-studio':
       return cloneLayout(MANGA_STUDIO_LAYOUT);
     case 'minimalist-tablet':
@@ -892,7 +1017,7 @@ export function getPresetLayout(preset: BuiltInWorkspacePresetId): WorkspaceLayo
 }
 
 export function getPresetDefaultToolOptionsBar(preset: BuiltInWorkspacePresetId): boolean {
-  return preset === 'photoshop-studio';
+  return preset === 'photoshop-studio' || preset === 'toonz-studio';
 }
 
 function mirrorColumnSplitRows(col: DockColumn): DockColumn {
@@ -1539,11 +1664,11 @@ export function getColumnWidthBounds(col: DockColumn): { min: number; max: numbe
   if (maxCellsInRow <= 1 && panels.length === 1 && panels[0] === 'tools') {
     return { min: 44, max: 92 };
   }
-  const isSlimSwatchOnly =
+  const isSlimOnly =
     maxCellsInRow <= 1 &&
     panels.length > 0 &&
-    panels.every((pid) => pid === 'color-history' || pid === 'color-sets');
-  let min = isSlimSwatchOnly ? 72 : 136;
+    panels.every((pid) => SLIM_PANEL_IDS.has(pid));
+  let min = isSlimOnly ? 72 : 136;
   let max = 380;
   for (const pid of panels) {
     const meta = DOCK_PANEL_META[pid];
@@ -2146,6 +2271,10 @@ export function togglePanelInLayout(
         c.groups[0].panelIds[0] === 'tools'
       )
   );
+  // A page list needs height: it gets its own column next to the canvas
+  if (panelId === 'pages') {
+    return movePanelInLayout(layout, panelId, { side: targetSide });
+  }
   if (preferredCol && panelId !== 'tools') {
     return movePanelInLayout(layout, panelId, {
       side: targetSide,
@@ -2462,22 +2591,26 @@ function sanitizeCommandBarIds(raw: unknown): CommandActionId[] {
   return out;
 }
 
-const AUTO_MIGRATED_PANELS: DockPanelId[] = ['info', 'studio-3d'];
+const AUTO_MIGRATED_PANELS: DockPanelId[] = ['info', 'studio-3d', 'materials-3d', 'objects-3d'];
 
 function attachMigratedPanelToLayout(
   layout: WorkspaceLayout,
   panelId: DockPanelId
 ): WorkspaceLayout {
   if (findPanelLocation(layout, panelId) || findFloatingPanelLocation(layout, panelId)) return layout;
-  const anchor =
-    findPanelLocation(layout, 'navigator') ?? findPanelLocation(layout, 'sub-view');
+  const anchorId = (panelId === 'objects-3d' ? (['layers'] as const) : (['navigator', 'sub-view'] as const)).find(
+    (id) => findPanelLocation(layout, id)
+  );
+  const anchor = anchorId && findPanelLocation(layout, anchorId);
   if (anchor) {
-    return movePanelInLayout(layout, panelId, {
+    const moved = movePanelInLayout(layout, panelId, {
       side: anchor.side,
       targetColId: anchor.colId,
       targetGroupId: anchor.groupId,
       ...(anchor.cellId ? { targetCellId: anchor.cellId } : {}),
     });
+    // A panel that arrives with an update must not cover the one the user works with
+    return setGroupActivePanelInLayout(moved, anchor.colId, anchor.groupId, anchorId, anchor.cellId);
   }
   return togglePanelInLayout(layout, panelId);
 }
@@ -2944,7 +3077,7 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
     const showToolOptionsBar =
       typeof parsed.showToolOptionsBar === 'boolean'
         ? parsed.showToolOptionsBar
-        : activePreset === 'photoshop-studio';
+        : activePreset !== 'custom' && getPresetDefaultToolOptionsBar(activePreset);
     const statusBarModules = sanitizeStatusBarModules(parsed.statusBarModules);
     const workspaceLocks = sanitizeWorkspaceLocks(parsed.workspaceLocks);
 

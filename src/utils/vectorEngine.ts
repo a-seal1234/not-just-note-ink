@@ -820,3 +820,49 @@ export function findNearestVectorStroke(
   return closest;
 }
 
+export interface ListedStroke {
+  index: number;
+  /** Stroke id and the number of strokes before it with the same id. */
+  key: [string, number];
+  stroke: VectorStroke;
+}
+
+export interface StrokeListChange {
+  removed: ListedStroke[];
+  added: ListedStroke[];
+}
+
+/** Key of each stroke in a list; ids can be missing or doubled. */
+function strokeKeys(strokes: VectorStroke[]): [string, number][] {
+  const seen = new Map<string, number>();
+  return strokes.map(({ id = '' }) => {
+    const count = seen.get(id) ?? 0;
+    seen.set(id, count + 1);
+    return [id, count];
+  });
+}
+
+/**
+ * What an edit changed in the stroke list of a layer; a changed stroke is in both lists. The app
+ * and Rust apply such changes to their own list, so strokes that others added stay.
+ */
+export function strokeListChange(before: VectorStroke[], after: VectorStroke[]): StrokeListChange {
+  const missingIn = (list: VectorStroke[], other: VectorStroke[]): ListedStroke[] => {
+    const others = new Map(strokeKeys(other).map((key, i) => [JSON.stringify(key), other[i]]));
+    return strokeKeys(list)
+      .map((key, index) => ({ index, key, stroke: list[index] }))
+      .filter(({ key, stroke }) => others.get(JSON.stringify(key)) !== stroke);
+  };
+  return { removed: missingIn(before, after), added: missingIn(after, before) };
+}
+
+export function applyStrokeListChange(
+  strokes: VectorStroke[],
+  { removed, added }: StrokeListChange
+): VectorStroke[] {
+  const touched = new Set([...removed, ...added].map((s) => JSON.stringify(s.key)));
+  const keys = strokeKeys(strokes);
+  const next = strokes.filter((_, i) => !touched.has(JSON.stringify(keys[i])));
+  for (const s of added) next.splice(s.index, 0, s.stroke);
+  return next;
+}

@@ -1,4 +1,7 @@
+mod clip_writer;
 pub mod clip_parser;
+mod csp_fonts;
+mod csp_import;
 mod dcomp_host;
 mod deep_link;
 mod doc_wire;
@@ -17,6 +20,12 @@ mod native_docs;
 mod native_engine;
 mod native_tools;
 mod os_hotkeys;
+mod page_canvas;
+mod private_fonts;
+mod project;
+mod project_clip_import;
+mod project_export;
+mod prores;
 mod psd_parser;
 mod raster_journal;
 mod raster_ops;
@@ -180,10 +189,12 @@ fn legacy_sanitize_id(raw: &str) -> String {
 
 const ALLOWED_DOCUMENT_EXTS: &[&str] = &[
     "ink", "inkb", "psd", "psb", "clip", "csp", "lip", "sut", "sutg", "png", "jpg", "jpeg", "webp",
-    "bmp", "gif", "svg", "avif", "ico", "tif", "tiff", "glb", "gltf", "obj", "cls", "json", "sora", // .sora: read-only legacy migrator
+    "bmp", "gif", "svg", "avif", "ico", "tif", "tiff", "glb", "gltf", "obj", "cls", "json", "inkproj",
+    "cmc", "sora", // .sora: read-only legacy migrator
 ];
 
-const DIRECT_SAVE_ALLOWED_EXTS: &[&str] = &["ink", "psd", "psb", "png", "jpg", "jpeg", "webp"];
+const DIRECT_SAVE_ALLOWED_EXTS: &[&str] =
+    &["ink", "inkproj", "psd", "psb", "png", "jpg", "jpeg", "webp", "cbz", "pdf"];
 
 const DELETE_ALLOWED_EXTS: &[&str] = &[
     "ink", "psd", "psb", "clip", "csp", "png", "jpg", "jpeg", "webp", "bmp", "gif", "svg",
@@ -618,11 +629,19 @@ async fn validate_write_path(
     raw_path: &str,
     allowed_dirs: &[PathBuf],
 ) -> Result<PathBuf, String> {
+    validate_write_path_with(raw_path, allowed_dirs, DIRECT_SAVE_ALLOWED_EXTS)
+}
+
+fn validate_write_path_with(
+    raw_path: &str,
+    allowed_dirs: &[PathBuf],
+    extensions: &[&str],
+) -> Result<PathBuf, String> {
     if raw_path.is_empty() || raw_path.contains('\0') {
         return Err("Invalid file path".to_string());
     }
     let p = Path::new(raw_path);
-    let resolved = resolve_canonical_target_path(p, DIRECT_SAVE_ALLOWED_EXTS)?;
+    let resolved = resolve_canonical_target_path(p, extensions)?;
 
     let in_write_allowlist = AUTHORIZED_WRITE_PATHS
         .read()
@@ -658,7 +677,24 @@ fn get_allowed_base_dirs(app: &tauri::AppHandle) -> Vec<PathBuf> {
             dirs.push(canonical);
         }
     }
+    if let Ok(guard) = PROJECT_PAGE_DIRS.read() {
+        dirs.extend(guard.iter().cloned());
+    }
     dirs
+}
+
+/// `pages/` folders of the comic projects opened in this session. The project file itself has to
+/// be authorized first, so this only widens access to the pages that belong to it.
+static PROJECT_PAGE_DIRS: LazyLock<RwLock<HashSet<PathBuf>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+fn register_project_pages(project_path: &Path) -> Result<(), String> {
+    let dir = std::fs::canonicalize(project::pages_dir(project_path)?)
+        .map_err(|e| format!("Cannot access the project pages: {e}"))?;
+    if let Ok(mut guard) = PROJECT_PAGE_DIRS.write() {
+        guard.insert(dir);
+    }
+    Ok(())
 }
 
 fn is_path_authorized(canonical: &Path, allowed_dirs: &[PathBuf]) -> bool {
@@ -835,6 +871,219 @@ async fn read_file_binary(
         .await
         .map_err(|e| e.to_string())?;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Authorizes a `.inkproj` path, then runs a project operation on it off the async runtime.
+async fn run_project_op<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    path: &str,
+    op: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    if !has_allowed_extension(Path::new(path), &[project::PROJECT_EXT]) {
+        return Err("Not a comic project file".to_string());
+    }
+    let (canonical, _) = validate_read_path(path, &get_allowed_base_dirs(app)).await?;
+    tokio::task::spawn_blocking(move || op(&canonical))
+        .await
+        .map_err(|e| format!("Project worker failed: {e}"))?
+}
+
+#[tauri::command]
+async fn project_create(
+    app: tauri::AppHandle,
+    path: String,
+    layout: project::PageLayout,
+    page: project::PageSpec,
+    page_count: usize,
+) -> Result<project::ProjectSnapshot, String> {
+    if !has_allowed_extension(Path::new(&path), &[project::PROJECT_EXT]) {
+        return Err("Not a comic project file".to_string());
+    }
+    let target = validate_write_path(&path, &get_allowed_base_dirs(&app)).await?;
+    tokio::task::spawn_blocking(move || {
+        let (project_path, snapshot) = project::create(&target, layout, page, page_count)?;
+        register_allowed_path(&project_path);
+        register_project_pages(&project_path)?;
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|e| format!("Project worker failed: {e}"))?
+}
+
+#[tauri::command]
+async fn project_open(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, |p| {
+        let snapshot = project::open(p)?;
+        register_project_pages(p)?;
+        Ok(snapshot)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn project_set_layout(
+    app: tauri::AppHandle,
+    path: String,
+    layout: project::PageLayout,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, move |p| project::set_layout(p, layout)).await
+}
+
+#[tauri::command]
+async fn project_set_page_numbers(
+    app: tauri::AppHandle,
+    path: String,
+    numbers: project::PageNumbers,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, move |p| project::set_page_numbers(p, numbers)).await
+}
+
+#[tauri::command]
+async fn project_set_settings(
+    app: tauri::AppHandle,
+    path: String,
+    layout: project::PageLayout,
+    page: project::PageSpec,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, move |p| project::set_settings(p, layout, page)).await
+}
+
+#[tauri::command]
+async fn project_combine_pages(
+    app: tauri::AppHandle,
+    path: String,
+    first_id: String,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, move |p| project::combine_pages(p, &first_id)).await
+}
+
+#[tauri::command]
+async fn project_split_spread(
+    app: tauri::AppHandle,
+    path: String,
+    id: String,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, move |p| project::split_spread(p, &id)).await
+}
+
+#[tauri::command]
+async fn project_add_pages(
+    app: tauri::AppHandle,
+    path: String,
+    index: usize,
+    count: usize,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, move |p| project::add_pages(p, index, count)).await
+}
+
+#[tauri::command]
+async fn project_duplicate_pages(
+    app: tauri::AppHandle,
+    path: String,
+    ids: Vec<String>,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, move |p| project::duplicate_pages(p, &ids)).await
+}
+
+#[tauri::command]
+async fn project_remove_pages(
+    app: tauri::AppHandle,
+    path: String,
+    ids: Vec<String>,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, move |p| project::remove_pages(p, &ids)).await
+}
+
+#[tauri::command]
+async fn project_reorder_pages(
+    app: tauri::AppHandle,
+    path: String,
+    ids: Vec<String>,
+) -> Result<project::ProjectSnapshot, String> {
+    run_project_op(&app, &path, move |p| project::reorder_pages(p, &ids)).await
+}
+
+/// Converts a Clip Studio Paint multi-page work (`.cmc`) into a new comic project at `path`.
+#[tauri::command]
+async fn project_import_clip(
+    app: tauri::AppHandle,
+    source: String,
+    path: String,
+) -> Result<Option<project_clip_import::ImportedProject>, String> {
+    if !has_allowed_extension(Path::new(&source), &[project_clip_import::CLIP_WORK_EXT])
+        || !has_allowed_extension(Path::new(&path), &[project::PROJECT_EXT])
+    {
+        return Err("Not a Clip Studio Paint multi-page file".to_string());
+    }
+    let allowed_dirs = get_allowed_base_dirs(&app);
+    let (source, _) = validate_read_path(&source, &allowed_dirs).await?;
+    let target = validate_write_path(&path, &allowed_dirs).await?;
+    tokio::task::spawn_blocking(move || {
+        let Some((project_path, imported)) =
+            project_clip_import::run(&source, &target, |done, total| {
+                let _ = app.emit(
+                    project_clip_import::PROGRESS_EVENT,
+                    project_export::ExportProgress { done, total },
+                );
+            })?
+        else {
+            return Ok(None);
+        };
+        register_allowed_path(&project_path);
+        register_project_pages(&project_path)?;
+        Ok(Some(imported))
+    })
+    .await
+    .map_err(|e| format!("Project worker failed: {e}"))?
+}
+
+/// Exports pages of a comic project. Returns the path written, or nothing when canceled.
+#[tauri::command]
+async fn project_export(
+    app: tauri::AppHandle,
+    path: String,
+    ids: Vec<String>,
+    target: String,
+    options: project_export::ExportOptions,
+    stamps: Vec<project_export::NumberStamp>,
+) -> Result<Option<String>, String> {
+    if !has_allowed_extension(Path::new(&target), &[options.extension()]) {
+        return Err("The file name does not match the export format".to_string());
+    }
+    let target = validate_write_path(&target, &get_allowed_base_dirs(&app)).await?;
+    native_engine::wait_for_init().await;
+    let events = app.clone();
+    run_project_op(&app, &path, move |p| {
+        project_export::run(p, &ids, &target, &options, &stamps, |done, total| {
+            let _ = events.emit(
+                project_export::PROGRESS_EVENT,
+                project_export::ExportProgress { done, total },
+            );
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+fn project_import_cancel() {
+    project_clip_import::cancel();
+}
+
+#[tauri::command]
+fn project_export_cancel() {
+    project_export::cancel();
+}
+
+#[tauri::command]
+async fn project_page_previews(
+    app: tauri::AppHandle,
+    path: String,
+    ids: Vec<String>,
+) -> Result<Vec<project::PagePreview>, String> {
+    run_project_op(&app, &path, move |p| project::page_previews(p, &ids)).await
 }
 
 #[tauri::command]
@@ -1510,6 +1759,7 @@ async fn native_engine_render_navigator_preview(
     apply_value_check: Option<bool>,
 ) -> Result<tauri::ipc::Response, String> {
     let opts = ink_engine::FlattenOptions {
+        view: None,
         max_dim: Some(max_dim.unwrap_or(512).clamp(64, 1024)),
         region: None,
         fill_white_background: !show_checkerboard.unwrap_or(false),
@@ -1518,6 +1768,8 @@ async fn native_engine_render_navigator_preview(
         soft_proof: soft_proof.unwrap_or_default(),
         apply_value_check: apply_value_check.unwrap_or(false),
         cel_visibility_overrides: std::collections::HashMap::new(),
+        layer_poses: std::collections::HashMap::new(),
+        moments: Vec::new(),
         onion_skin_frames: Vec::new(),
     };
     let (w, h, rgba) = tokio::task::spawn_blocking(move || {
@@ -1770,6 +2022,34 @@ fn percent_decode_header(s: &str) -> String {
 }
 
 /// Lists user tone textures currently known to the engine (e.g. restored from an opened `.ink`).
+/// Stores a sound file for the animation timeline (raw body) and returns its `audio:<sha-256>` id.
+#[tauri::command]
+async fn native_audio_source_put(req: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let data = match req.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        _ => return Err("Expected raw binary body for an audio file".to_string()),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        use sha2::{Digest, Sha256};
+        let id = format!("audio:{}", hex::encode(Sha256::digest(&data)));
+        ink_engine::io::audio_sources::insert_audio_source(&id, data)?;
+        Ok(id)
+    })
+    .await
+    .map_err(|e| format!("Audio import worker failed: {e}"))?
+}
+
+/// Original bytes of a timeline sound. Empty when this computer doesn't have the file.
+#[tauri::command]
+async fn native_audio_source_get(id: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        ink_engine::io::audio_sources::audio_source(&id).map(|bytes| bytes.to_vec())
+    })
+    .await
+    .map_err(|e| format!("Audio read worker failed: {e}"))?;
+    Ok(tauri::ipc::Response::new(bytes.unwrap_or_default()))
+}
+
 #[tauri::command]
 fn native_engine_has_tone_texture(id: String) -> bool {
     ink_engine::compositor::tone_maps::user_tone_texture(&id).is_some()
@@ -1889,6 +2169,8 @@ async fn native_engine_open_file(
     let bytes = tokio::fs::read(&canonical)
         .await
         .map_err(|e| format!("Failed to read file {}: {}", canonical.display(), e))?;
+    // Project pages are authorized per session: keep them reopenable from the recent files.
+    register_allowed_path(&canonical);
     tokio::task::spawn_blocking(move || {
         native_docs::open_document_from_bytes(doc_id, file_name, &bytes)
     })
@@ -1966,6 +2248,20 @@ async fn native_engine_save_ink(
         tile_count: streamed.tile_count,
         mask_count: streamed.mask_count,
     })
+}
+
+/// Saves into the `.clip` file the document was opened from.
+#[tauri::command]
+async fn native_engine_save_clip(
+    app: tauri::AppHandle,
+    doc_id: String,
+    path: String,
+) -> Result<native_docs::SaveNativeClipResult, String> {
+    // Only this command may write `.clip` files: it keeps what the app does not know
+    let target = validate_write_path_with(&path, &get_allowed_base_dirs(&app), &["clip"])?;
+    tokio::task::spawn_blocking(move || native_docs::save_document_clip(&doc_id, &target))
+        .await
+        .map_err(|e| format!("Clip Studio Paint save worker failed: {e}"))?
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2392,6 +2688,7 @@ async fn native_engine_update_layer(
     Ok(snap)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn native_engine_sync_layers(
     app: tauri::AppHandle,
@@ -2401,6 +2698,7 @@ async fn native_engine_sync_layers(
     record_history: Option<bool>,
     history_label: Option<String>,
     duplicates: Option<Vec<(String, String)>>,
+    document_state_delta: Option<serde_json::Value>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     native_engine::wait_for_init().await;
     let rec = record_history.unwrap_or(false);
@@ -2413,6 +2711,7 @@ async fn native_engine_sync_layers(
             rec,
             history_label,
             &duplicates.unwrap_or_default(),
+            document_state_delta,
         )
     })
     .await
@@ -2501,6 +2800,24 @@ async fn native_engine_merge_folder(
 }
 
 #[tauri::command]
+async fn native_engine_merge_layers(
+    app: tauri::AppHandle,
+    doc_id: String,
+    layer_ids: Vec<String>,
+    new_layer_id: String,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    let doc_id_emit = doc_id.clone();
+    let (snap, collab) = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::merge_layers(&doc_id, layer_ids, new_layer_id)
+    })
+    .await
+    .map_err(|e| format!("Merge layers worker failed: {e}"))??;
+    emit_doc_history(&app, &doc_id_emit, &snap.history);
+    native_tools::emit_collab_local_pixels(&app, collab);
+    Ok(snap)
+}
+
+#[tauri::command]
 async fn native_engine_merge_visible_to_new_layer(
     app: tauri::AppHandle,
     doc_id: String,
@@ -2583,6 +2900,8 @@ async fn native_engine_resize_canvas(
     scale_content: Option<bool>,
     bg_hex: Option<String>,
     record_history: Option<bool>,
+    document_state_delta: Option<serde_json::Value>,
+    contents: Option<Vec<ink_engine::history::ResizedContent>>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     let rec = record_history.unwrap_or(true);
     let doc_id_emit = doc_id.clone();
@@ -2595,6 +2914,8 @@ async fn native_engine_resize_canvas(
             scale_content.unwrap_or(false),
             bg_hex.as_deref().unwrap_or("#ffffff"),
             rec,
+            document_state_delta,
+            contents.unwrap_or_default(),
         )
     })
     .await
@@ -2646,6 +2967,36 @@ async fn native_engine_ingest_dirty_rect(
         emit_doc_history(&app, &doc_id_for_emit, &snap.history);
     }
     native_tools::emit_collab_local_pixels(&app, collab);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn native_engine_commit_text_layer(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    let body = raw_body(&request)?.to_vec();
+    let (snap, collab) =
+        tauri::async_runtime::spawn_blocking(move || native_docs::commit_text_layer(&body))
+            .await
+            .map_err(|e| format!("Text layer commit worker failed: {e}"))??;
+    emit_doc_history(&app, &snap.id, &snap.history);
+    native_tools::emit_collab_local_pixels(&app, collab);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn native_engine_rasterize_layer(
+    app: tauri::AppHandle,
+    doc_id: String,
+    layer_id: String,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::rasterize_layer(&doc_id, &layer_id)
+    })
+    .await
+    .map_err(|e| format!("Rasterize layer worker failed: {e}"))??;
+    emit_doc_history(&app, &snap.id, &snap.history);
     Ok(snap)
 }
 
@@ -2870,13 +3221,73 @@ async fn get_system_hardware_info() -> Result<system_perf::SystemHardwareInfo, S
         .map_err(|e| format!("Failed to query system hardware info: {}", e))
 }
 
-/// Installed font family names for the Text tool, for WebViews without `queryLocalFonts`
-/// (WebKitGTK). Empty on platforms whose WebView has that API.
+/// Installed font family names for the Text tool.
 #[tauri::command]
 async fn list_system_fonts() -> Result<Vec<String>, String> {
     tokio::task::spawn_blocking(system_fonts::list_system_font_families)
         .await
         .map_err(|e| format!("Failed to list system fonts: {}", e))
+}
+
+/// Runs `work` with the folder of the fonts that the user added to the app.
+async fn with_private_fonts<T: Send + 'static>(
+    app: tauri::AppHandle,
+    work: impl FnOnce(&Path) -> T + Send + 'static,
+) -> Result<T, String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("No folder for fonts: {e}"))?
+        .join("fonts");
+    tokio::task::spawn_blocking(move || work(&dir))
+        .await
+        .map_err(|e| format!("Font worker failed: {e}"))
+}
+
+#[tauri::command]
+async fn private_fonts_list(app: tauri::AppHandle) -> Result<Vec<private_fonts::PrivateFont>, String> {
+    with_private_fonts(app, |dir| private_fonts::list(dir, system_fonts::list_system_font_families)).await
+}
+
+/// Adds the font file in the request body.
+#[tauri::command]
+async fn private_fonts_add(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<private_fonts::AddResult, String> {
+    let data = raw_body(&request)?.to_vec();
+    with_private_fonts(app, move |dir| {
+        private_fonts::add(dir, &data, system_fonts::list_system_font_families).into()
+    })
+    .await
+}
+
+/// Adds a font file that is on this computer, such as one of another program.
+#[tauri::command]
+async fn private_fonts_add_path(
+    app: tauri::AppHandle,
+    path: PathBuf,
+) -> Result<private_fonts::AddResult, String> {
+    with_private_fonts(app, move |dir| {
+        private_fonts::add_path(dir, &path, system_fonts::list_system_font_families).into()
+    })
+    .await
+}
+
+#[tauri::command]
+async fn private_fonts_read(
+    app: tauri::AppHandle,
+    id: String,
+    index: usize,
+) -> Result<tauri::ipc::Response, String> {
+    with_private_fonts(app, move |dir| private_fonts::read(dir, &id, index))
+        .await?
+        .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+async fn private_fonts_remove(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    with_private_fonts(app, move |dir| private_fonts::remove(dir, &id)).await?
 }
 
 #[tauri::command]
@@ -3285,6 +3696,15 @@ pub fn run() {
             // saved outside Documents/InkStudio can be reopened directly after app restarts.
             init_persisted_allowed_paths(app.handle());
 
+            // Sounds of unsaved animations, for crash recovery
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                if let Err(err) =
+                    ink_engine::io::audio_sources::set_audio_cache_dir(dir.join("audio-cache"))
+                {
+                    eprintln!("[audio] Failed to prepare the audio cache: {}", err);
+                }
+            }
+
             // Register and queue any files or `inkstudio://` deep links passed on cold launch.
             let launch_args: Vec<String> = std::env::args_os()
                 .skip(1)
@@ -3554,6 +3974,22 @@ pub fn run() {
             read_file_from_disk,
             read_file_binary,
             write_allowed_file_binary,
+            project_create,
+            project_open,
+            project_import_clip,
+            project_import_cancel,
+            project_set_layout,
+            project_set_page_numbers,
+            project_set_settings,
+            project_combine_pages,
+            project_split_spread,
+            project_add_pages,
+            project_duplicate_pages,
+            project_remove_pages,
+            project_reorder_pages,
+            project_page_previews,
+            project_export,
+            project_export_cancel,
             take_pending_open_files,
             take_pending_deep_links,
             can_self_update,
@@ -3580,6 +4016,11 @@ pub fn run() {
             native_save_file_with_dialog,
             parse_sut_sqlite,
             parse_sutg_sqlite,
+            csp_import::csp_import_choose,
+            csp_import::csp_import_scan,
+            csp_import::csp_import_scan_fonts,
+            csp_import::csp_import_read_file,
+            csp_import::csp_import_read_group,
             native_flate_compress,
             native_flate_decompress,
             tablet_start_input,
@@ -3619,6 +4060,8 @@ pub fn run() {
             native_engine_upload_brush_texture,
             native_engine_register_tone_texture,
             native_engine_has_tone_texture,
+            native_audio_source_put,
+            native_audio_source_get,
             native_engine_render_tone_swatch,
             native_engine_set_policy,
             native_engine_set_collab_points_enabled,
@@ -3629,6 +4072,7 @@ pub fn run() {
             native_engine_open_file,
             native_engine_open_file_bytes,
             native_engine_save_ink,
+            native_engine_save_clip,
             native_engine_save_ink_incremental,
             native_prepare_incremental_save_path,
             native_engine_save_ink_with_dialog,
@@ -3647,11 +4091,14 @@ pub fn run() {
             native_engine_set_background_color,
             native_engine_merge_down,
             native_engine_merge_folder,
+            native_engine_merge_layers,
             native_engine_merge_visible_to_new_layer,
             native_engine_add_mask,
             native_engine_remove_mask,
             native_engine_resize_canvas,
             native_engine_ingest_dirty_rect,
+            native_engine_commit_text_layer,
+            native_engine_rasterize_layer,
             native_engine_undo,
             native_engine_redo,
             native_engine_jump_history,
@@ -3695,6 +4142,8 @@ pub fn run() {
             native_tools::native_lasso_fill_doc,
             native_tools::native_enclose_fill_doc,
             native_tools::native_paint_unfilled_doc,
+            native_tools::native_easy_fill_doc,
+            native_tools::native_easy_fill_preview,
             native_tools::native_pick_color,
             native_tools::native_transform_begin,
             native_tools::native_transform_update,
@@ -3740,6 +4189,7 @@ pub fn run() {
             native_tools::native_collab_remote_layer_dispose,
             native_tools::native_collab_remote_drafts_clear,
             native_tools::native_collab_encode_tiles,
+            native_tools::native_collab_shadow,
             native_tools::native_collab_apply_tile_delta,
             native_tools::native_collab_apply_tile_deltas,
             native_tools::native_collab_encode_mask,
@@ -3750,11 +4200,19 @@ pub fn run() {
             native_engine_export_image_to_path,
             native_tools::native_engine_import_image_layer,
             native_tools::native_engine_read_layer_rgba,
+            native_tools::native_engine_layer_content_bounds,
+            native_tools::native_engine_painted_layers,
+            native_tools::native_engine_render_prores_frame,
             native_tools::native_engine_read_layer_mask_rgba,
             os_hotkeys_sync,
             os_hotkeys_stop,
             get_system_hardware_info,
             list_system_fonts,
+            private_fonts_list,
+            private_fonts_add,
+            private_fonts_add_path,
+            private_fonts_read,
+            private_fonts_remove,
             get_scratch_disk_usage,
             apply_performance_config,
             purge_unused_scratch_files,

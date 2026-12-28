@@ -5,6 +5,7 @@
 //! `Document`'s sparse tile grid with Rayon parallelism, 4×4 supersampled AA, active
 //! `SparseSelectionMask`, and atomic Copy-on-Write Undo!
 
+use crate::history::{StrokeListChange, StrokeListDelta};
 use crate::document::{Document, LayerId};
 use crate::memory::ScratchBackend;
 use crate::tiles::{parse_hex_rgba8, CowTileDelta, RectI32, TileKind};
@@ -273,10 +274,14 @@ pub(crate) fn tessellate_vector_stroke(path: &VectorStrokePath) -> Vec<[f32; 6]>
 
 /// Rasterizes a vector layer's complete `strokes` list cleanly onto the layer's sparse tiles
 /// (replacing existing vector layer pixels with an atomic CoW Undo entry!).
+///
+/// `stroke_change` is what changed in the editable stroke list of the layer. It is applied to the
+/// list in the document, so that saving, undo and crash recovery keep it in step with the pixels.
 pub fn rasterize_vector_layer(
     doc: &mut Document,
     layer_id: &str,
     strokes: &[VectorStrokePath],
+    stroke_change: Option<StrokeListChange>,
     record_history: bool,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<VectorRasterResult, String> {
@@ -519,9 +524,12 @@ pub fn rasterize_vector_layer(
         d
     };
 
-    let modified = !deltas.is_empty();
+    let stroke_delta = stroke_change
+        .and_then(|change| StrokeListDelta::new(layer_id, change))
+        .filter(|delta| doc.apply_stroke_list_delta(delta, false));
+    let modified = !deltas.is_empty() || stroke_delta.is_some();
     if modified && record_history {
-        doc.record_stroke_deltas(layer_id, "vector", "Vector Stroke", deltas, None, None);
+        doc.record_layer_step(layer_id, "vector", "Vector Stroke", deltas, stroke_delta, None, None);
     } else if modified {
         doc.dirty_for_render = true;
     }

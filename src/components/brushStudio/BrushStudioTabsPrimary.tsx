@@ -10,6 +10,7 @@ import type {
   CspSubTipOrder,
   CspTaperSettings,
   CspTipFlipMode,
+  DualBrushCompositeMode,
   GrainMappingMode,
   SurfaceTextureId,
 } from '../../types/editor';
@@ -752,11 +753,13 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
           value={bs.paperTextureMode ?? 'compare'}
           options={[
             { id: 'height', label: tc('textureMode', 'Height') },
+            { id: 'height-linear', label: tc('textureMode', 'Height (Linear)') },
             { id: 'compare', label: tc('textureMode', 'Compare') },
             { id: 'multiply', label: tc('blendMode', 'Multiply') },
             { id: 'subtract', label: tc('blendMode', 'Subtract') },
             { id: 'overlay', label: tc('blendMode', 'Overlay') },
             { id: 'outline', label: tc('textureMode', 'Outline') },
+            { id: 'color-dodge', label: tc('blendMode', 'Color Dodge') },
           ]}
           onChange={(v) => onPatch({ paperTextureMode: v })}
         />
@@ -943,30 +946,9 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
               />
             </div>
 
-            <StudioSegmented<
-              | 'multiply'
-              | 'subtract'
-              | 'darken'
-              | 'height'
-              | 'linear-burn'
-              | 'color-burn'
-              | 'compare-density'
-              | 'overlay'
-              | 'screen'
-            >
+            <StudioSegmented<DualBrushCompositeMode>
               label={t('Composite Blend Mode')}
-              value={
-                (bs.dualBrushCompositeMode as
-                  | 'multiply'
-                  | 'subtract'
-                  | 'darken'
-                  | 'height'
-                  | 'linear-burn'
-                  | 'color-burn'
-                  | 'compare-density'
-                  | 'overlay'
-                  | 'screen') || 'multiply'
-              }
+              value={(bs.dualBrushCompositeMode as DualBrushCompositeMode) || 'multiply'}
               options={[
                 { id: 'multiply', label: tc('blendMode', 'Multiply') },
                 { id: 'subtract', label: tc('blendMode', 'Subtract') },
@@ -977,6 +959,8 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
                 { id: 'compare-density', label: tc('textureMode', 'Compare') },
                 { id: 'overlay', label: tc('blendMode', 'Overlay') },
                 { id: 'screen', label: tc('blendMode', 'Screen') },
+                { id: 'add-glow', label: tc('blendMode', 'Add (Glow)') },
+                { id: 'color-dodge', label: tc('blendMode', 'Color Dodge') },
               ]}
               onChange={(v) => patchDual({ dualBrushCompositeMode: v })}
             />

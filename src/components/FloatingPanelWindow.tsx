@@ -25,6 +25,7 @@ import {
 import { getFloatingSizeBounds, resolveAdaptiveTabDensity } from '../utils/workspacePresets';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { useWorkspaceStore, workspaceStoreActions } from '../stores';
+import { useTabStripTouchAction } from '../hooks/useTabStripTouchAction';
 import { isImeComposing, useI18n } from '../i18n';
 
 export const FLOATING_HEADER_HEIGHT = 28;
@@ -42,7 +43,7 @@ export interface FloatingPanelWindowProps {
   ) => React.ReactNode;
   onStartHeaderDrag: (e: React.PointerEvent<HTMLDivElement>, floatingId: string) => void;
   onStartTabDrag: (
-    e: React.PointerEvent<HTMLButtonElement>,
+    e: React.PointerEvent<HTMLElement>,
     panelId: DockPanelId,
     floatingId: string
   ) => void;
@@ -72,6 +73,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
     const menuBtnRef = useRef<HTMLButtonElement>(null);
     const portalMenuRef = useRef<HTMLDivElement>(null);
+    const tabStripRef = useRef<HTMLDivElement>(null);
 
     const safePanelIds = Array.isArray(panel?.panelIds)
       ? panel.panelIds.filter((pid) => Boolean(DOCK_PANEL_META[pid]))
@@ -82,6 +84,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     const activeMeta = activePanelId ? DOCK_PANEL_META[activePanelId] : undefined;
     const isMultiTab = safePanelIds.length > 1;
     const isNarrow = panel.width < 150;
+    useTabStripTouchAction(tabStripRef, 'x', safePanelIds.join('|'));
     const panelShortcutLabel = useDockPanelShortcutLabel(activePanelId);
 
     const computeMenuPosition = useCallback(() => {
@@ -355,6 +358,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
             );
             return (
             <div
+              ref={tabStripRef}
               data-tab-density={floatTabDensity}
               onWheel={(e) => {
                 const el = e.currentTarget;

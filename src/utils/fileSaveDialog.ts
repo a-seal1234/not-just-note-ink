@@ -26,6 +26,7 @@ export type ExportFileCategory =
   | 'timelapse'
   | 'animation'
   | 'project'
+  | 'project-export'
   | 'other';
 
 export interface SaveFileDialogOptions {

@@ -455,6 +455,12 @@ impl DocumentManager {
         snap
     }
 
+    /// Puts `doc` under `id` without opening it as a tab, so that the compositor can draw a
+    /// picture of it. The caller removes it with [`Self::close_document`].
+    pub fn insert_detached(&mut self, id: DocumentId, doc: Document) {
+        self.documents.insert(id, doc);
+    }
+
     /// Switches the active document tab in O(1) without clearing or re-uploading pixels.
     /// Optionally compresses the previous tab's raw tiles into L2 LZ4 RAM to save memory.
     pub fn switch_document(&mut self, doc_id: &str) -> Result<DocumentMetaSnapshot, String> {

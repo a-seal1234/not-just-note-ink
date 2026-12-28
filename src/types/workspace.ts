@@ -9,15 +9,18 @@ export type DockPanelId =
   | 'navigator'
   | 'sub-view'
   | 'studio-3d'
+  | 'materials-3d'
   | 'info'
   | 'color'
   | 'color-sliders'
   | 'color-sets'
   | 'color-history'
   | 'layers'
+  | 'objects-3d'
   | 'history'
   | 'quick-access'
-  | 'auto-actions';
+  | 'auto-actions'
+  | 'pages';
 
 export type DockSide = 'left' | 'right' | 'bottom';
 
@@ -47,6 +50,8 @@ export type BuiltInWorkspacePresetId =
   | 'default-illustration'
   | 'photoshop-studio'
   | 'clip-studio'
+  | 'animate-studio'
+  | 'toonz-studio'
   | 'manga-studio'
   | 'minimalist-tablet';
 
@@ -56,6 +61,8 @@ export const BUILT_IN_WORKSPACE_PRESET_IDS: readonly BuiltInWorkspacePresetId[] 
   'default-illustration',
   'photoshop-studio',
   'clip-studio',
+  'animate-studio',
+  'toonz-studio',
   'manga-studio',
   'minimalist-tablet',
 ] as const;
@@ -367,15 +374,18 @@ export const ALL_DOCK_PANEL_IDS: DockPanelId[] = [
   'navigator',
   'sub-view',
   'studio-3d',
+  'materials-3d',
   'info',
   'color',
   'color-sliders',
   'color-sets',
   'color-history',
   'layers',
+  'objects-3d',
   'history',
   'quick-access',
   'auto-actions',
+  'pages',
 ];
 
 export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
@@ -462,6 +472,30 @@ export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
     defaultFloatWidth: 360,
     defaultFloatHeight: 620,
     minFloatHeight: 340,
+  },
+  'objects-3d': {
+    id: 'objects-3d',
+    title: '3D Layers',
+    shortTitle: '3D Layers',
+    defaultSide: 'right',
+    defaultWidth: 224,
+    minWidth: 176,
+    maxWidth: 440,
+    defaultFloatWidth: 260,
+    defaultFloatHeight: 320,
+    minFloatHeight: 120,
+  },
+  'materials-3d': {
+    id: 'materials-3d',
+    title: '3D Materials',
+    shortTitle: 'Materials',
+    defaultSide: 'right',
+    defaultWidth: 224,
+    minWidth: 176,
+    maxWidth: 440,
+    defaultFloatWidth: 280,
+    defaultFloatHeight: 420,
+    minFloatHeight: 170,
   },
   info: {
     id: 'info',
@@ -571,6 +605,18 @@ export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
     defaultFloatHeight: 310,
     minFloatHeight: 160,
   },
+  pages: {
+    id: 'pages',
+    title: 'Pages',
+    shortTitle: 'Pages',
+    defaultSide: 'left',
+    defaultWidth: 160,
+    minWidth: 96,
+    maxWidth: 440,
+    defaultFloatWidth: 280,
+    defaultFloatHeight: 480,
+    minFloatHeight: 220,
+  },
 };
 
 export interface CommandCatalogEntry {
@@ -618,6 +664,8 @@ export const WORKSPACE_PRESET_LABELS: Record<WorkspacePresetId, string> = {
   'default-illustration': 'Default Illustration',
   'photoshop-studio': 'Photoshop Studio',
   'clip-studio': 'Clip Studio',
+  'animate-studio': 'Animate Studio',
+  'toonz-studio': 'Toonz Studio',
   'manga-studio': 'Manga Studio',
   'minimalist-tablet': 'Minimalist Tablet',
   custom: 'Custom',
@@ -626,7 +674,9 @@ export const WORKSPACE_PRESET_LABELS: Record<WorkspacePresetId, string> = {
 export const WORKSPACE_PRESET_DESCRIPTIONS: Record<BuiltInWorkspacePresetId, string> = {
   'default-illustration': 'Balanced Atelier layout with brushes left & color/layers right',
   'photoshop-studio': 'Slim left tool rail, right Color/Brushes/Layers stack & top Options Bar',
-  'clip-studio': 'Classic CSP SubTool / Property / Size left + Navigator / Color / Layers right',
+  'clip-studio': 'Classic CSP SubTool / Property / Color left + Navigator / Layers right',
+  'animate-studio': 'Everything on the right like in Adobe Animate: tools at the edge, properties next to them',
+  'toonz-studio': 'Like OpenToonz: tools left, options on top, color and palette right',
   'manga-studio': 'Inking-first panels with dedicated Quick Access & Brush Size stack',
   'minimalist-tablet': 'Collapsed icon rails for maximum pen-display canvas space',
 };

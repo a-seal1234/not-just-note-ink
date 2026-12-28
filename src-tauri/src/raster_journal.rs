@@ -19,7 +19,7 @@ use crate::native_docs;
 use crate::recovery;
 use ink_engine::document::{Document, DocumentManager};
 use parking_lot::RwLock;
-use ink_engine::io::encode_cow_deltas_to_wal_payload;
+use ink_engine::io::{encode_cow_deltas_to_wal_payload, encode_vector_strokes_to_wal_payload};
 use ink_engine::tiles::{CowTileDelta, TileCoord, TileKind};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +27,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{LazyLock, Mutex};
 
 const WAL_ENTRY_STROKE_TILE_DELTA: u8 = 1;
+const WAL_ENTRY_VECTOR_STROKE: u8 = 2;
 /// Tiles per WAL frame (keeps every frame far below the 64 MB frame ceiling).
 const TILES_PER_FRAME: usize = 48;
 /// Upper bound on tiles journaled for one scan; larger structural edits rely on checkpoints.
@@ -110,6 +111,17 @@ fn kind_from_code(code: u8) -> TileKind {
 /// `entry id -> applied` for every history step, as of the last journal write.
 type AppliedMap = HashMap<String, bool>;
 
+/// Changes of one document, ready to be written with no lock held.
+struct Batch {
+    doc_id: String,
+    /// Cursor to adopt once the batch is durably on disk.
+    cursor: AppliedMap,
+    session_dir: std::path::PathBuf,
+    deltas: Vec<CowTileDelta>,
+    /// Current stroke lists of the changed vector layers.
+    stroke_lists: Vec<(String, serde_json::Value)>,
+}
+
 #[derive(Default)]
 struct JournalWorker {
     docs: HashMap<String, AppliedMap>,
@@ -163,9 +175,7 @@ impl JournalWorker {
     }
 
     fn scan_in(&mut self, docs: &RwLock<DocumentManager>) {
-        // (doc_id, cursor to adopt once the batch is durably on disk, session_dir, deltas)
-        let mut batches: Vec<(String, AppliedMap, std::path::PathBuf, Vec<CowTileDelta>)> =
-            Vec::new();
+        let mut batches: Vec<Batch> = Vec::new();
         let mut overflow_checkpoints = Vec::new();
         let scratch;
         {
@@ -192,6 +202,7 @@ impl JournalWorker {
                 };
 
                 let mut keys: HashSet<TileKey> = HashSet::new();
+                let mut stroke_layers: HashSet<&str> = HashSet::new();
                 for entry in doc.history.entries() {
                     let now_applied = current.get(&entry.meta.id).copied().unwrap_or(false);
                     let changed = match prev.get(&entry.meta.id) {
@@ -209,6 +220,12 @@ impl JournalWorker {
                             ty: d.coord.ty,
                         });
                     }
+                    if let Some(ref strokes) = entry.stroke_list_delta {
+                        stroke_layers.insert(&strokes.layer_id);
+                    }
+                    if let Some(ref content) = entry.content_delta {
+                        stroke_layers.insert(&content.layer_id);
+                    }
                     if let Some(ref tree) = entry.layer_tree_delta {
                         // Structural edits (merge, rasterize, duplicate...): journal the full
                         // current contents of every touched layer, plus removals of tiles that
@@ -222,7 +239,7 @@ impl JournalWorker {
                         }
                     }
                 }
-                if keys.is_empty() {
+                if keys.is_empty() && stroke_layers.is_empty() {
                     self.docs.insert(doc_id.clone(), current);
                     continue;
                 }
@@ -235,7 +252,7 @@ impl JournalWorker {
                     // compacted away without being part of the snapshot. (Frames between the
                     // watermark and the snapshot are replayed on top of it idempotently.)
                     let watermark = recovery::wal_watermark_blocking(&session_dir);
-                    let doc_snap = doc.clone_cow_snapshot();
+                    let doc_snap = doc.clone_cow_snapshot_for_tool();
                     overflow_checkpoints.push((
                         doc_id.clone(),
                         current,
@@ -268,10 +285,14 @@ impl JournalWorker {
                         remote_epoch: 0,
                     });
                 }
-                if deltas.is_empty() {
+                let stroke_lists: Vec<_> = stroke_layers
+                    .into_iter()
+                    .filter_map(|id| Some((id.to_string(), doc.layer(id)?.meta.vector_strokes.clone()?)))
+                    .collect();
+                if deltas.is_empty() && stroke_lists.is_empty() {
                     self.docs.insert(doc_id.clone(), current);
                 } else {
-                    batches.push((doc_id.clone(), current, session_dir, deltas));
+                    batches.push(Batch { doc_id, cursor: current, session_dir, deltas, stroke_lists });
                 }
             }
         }
@@ -281,8 +302,11 @@ impl JournalWorker {
             // on the next scan instead of being silently skipped.
             self.docs.insert(doc_id, next_cursor);
         }
-        for (doc_id, next_cursor, session_dir, doc_snap, watermark) in overflow_checkpoints {
-            match ink_engine::io::encode_document_checkpoint(&doc_snap, Some(scratch.as_ref())) {
+        for (doc_id, next_cursor, session_dir, mut doc_snap, watermark) in overflow_checkpoints {
+            let encoded = doc_snap
+                .settle_snapshot_before_lift(Some(scratch.as_ref()))
+                .and_then(|()| ink_engine::io::encode_document_checkpoint(&doc_snap, Some(scratch.as_ref())));
+            match encoded {
                 Ok((manifest_json, snapshot, thumb)) => {
                     match recovery::write_checkpoint_blocking(
                         &session_dir,
@@ -310,14 +334,24 @@ impl JournalWorker {
     /// batches were durably written (and may therefore advance the journal cursor).
     fn write_batches(
         &self,
-        batches: Vec<(String, AppliedMap, std::path::PathBuf, Vec<CowTileDelta>)>,
+        batches: Vec<Batch>,
         scratch: std::sync::Arc<dyn ink_engine::memory::ScratchBackend>,
     ) -> Vec<(String, AppliedMap)> {
         let mut written = Vec::with_capacity(batches.len());
         // Encode all chunks off-lock and append each session's batch with ONE `sync_data()`!
-        for (doc_id, cursor, session_dir, deltas) in batches {
+        for Batch { doc_id, cursor, session_dir, deltas, stroke_lists } in batches {
             let mut encoded_payloads: Vec<Vec<u8>> =
                 Vec::with_capacity(deltas.len().div_ceil(TILES_PER_FRAME));
+            // A lost stroke list does not hold back the cursor: every entry has the full list, so
+            // the next stroke or checkpoint brings it, and the tiles would be written over and over
+            for (layer_id, strokes) in &stroke_lists {
+                let appended = encode_vector_strokes_to_wal_payload(layer_id, strokes).and_then(|p| {
+                    recovery::append_wal_entries_batch_blocking(&session_dir, WAL_ENTRY_VECTOR_STROKE, &[p])
+                });
+                if let Err(e) = appended {
+                    eprintln!("[raster-journal] stroke list append failed: {e}");
+                }
+            }
             let mut encode_failed = false;
             for chunk in deltas.chunks(TILES_PER_FRAME) {
                 match encode_cow_deltas_to_wal_payload(chunk, Some(scratch.as_ref())) {
@@ -474,5 +508,87 @@ mod tests {
         docs.write().get_document_mut(doc_id).unwrap().undo();
         worker.scan_in(&docs);
         assert!(!session_dir.exists(), "closed session must stay closed");
+    }
+
+    #[test]
+    fn journal_tracks_the_strokes_of_vector_layers() {
+        use ink_engine::document::{LayerNodeMeta, LayerType};
+        use ink_engine::tools::{rasterize_vector_layer, VectorStrokePath, VectorStrokePoint};
+
+        let doc_id = "doc-vector-journal-e2e";
+        let docs = RwLock::new(DocumentManager::new(
+            MemoryBudgetConfig::default(),
+            Arc::new(InMemoryScratchBackend::new()),
+        ));
+        let size = CanvasDimensions { width: 256, height: 256, dpi: 300 };
+        docs.write().create_document(doc_id, "Journal", size, CanvasColorMode::Color, "#ffffff", 60.0);
+        let mut meta = LayerNodeMeta::new_raster("vector", "Vector");
+        meta.layer_type = LayerType::Vector;
+        docs.write().get_document_mut(doc_id).unwrap().add_layer(meta, Some(0), false, false);
+
+        let session_dir = recovery::recovery_root_for_tests().join(doc_id);
+        let _ = std::fs::remove_dir_all(&session_dir);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let (manifest, snapshot, _) =
+            encode_document_checkpoint(docs.read().get_document(doc_id).unwrap(), None).unwrap();
+        std::fs::write(session_dir.join("manifest.json"), &manifest).unwrap();
+        let mut worker = JournalWorker::default();
+        worker.baseline_in(&docs, doc_id);
+
+        let draw = |ids: &[&str]| {
+            let point = |x| VectorStrokePoint { x, y: 110.0, pressure: 1.0, width: Some(8.0) };
+            let paths: Vec<_> = ids
+                .iter()
+                .map(|id| VectorStrokePath {
+                    id: id.to_string(),
+                    points: vec![point(20.0), point(200.0)],
+                    color: "#000000".to_string(),
+                    size: 8.0,
+                    opacity: 1.0,
+                    hardness: 0.95,
+                    closed: false,
+                })
+                .collect();
+            let last = ids.len() - 1;
+            let change = serde_json::from_value(serde_json::json!({ "removed": [], "added": [
+                { "index": last, "key": [ids[last], 0], "stroke": { "id": ids[last] } }
+            ] }))
+            .unwrap();
+            let mut mgr = docs.write();
+            let doc = mgr.get_document_mut(doc_id).unwrap();
+            rasterize_vector_layer(doc, "vector", &paths, Some(change), true, None).unwrap();
+        };
+        let mut recovered = || {
+            worker.scan_in(&docs);
+            let wal = std::fs::read(session_dir.join("journal.wal")).unwrap();
+            let entries: Vec<_> = recovery::parse_wal_frames(&wal)
+                .into_iter()
+                .map(|f| WalRawEntry { entry_type: f.entry_type, payload: f.payload })
+                .collect();
+            let (doc, _, _) =
+                replay_recovery_into_document("back", &manifest, Some(&snapshot), &entries, 50).unwrap();
+            let list = doc.layer("vector").unwrap().meta.vector_strokes.clone().unwrap();
+            (list, pixel(&doc, "vector", 110, 110)[3])
+        };
+
+        draw(&["a"]);
+        assert_eq!(recovered(), (serde_json::json!([{ "id": "a" }]), 255));
+        // Same pixels, one more stroke: the list alone is enough for an entry
+        draw(&["a", "b"]);
+        assert_eq!(recovered().0, serde_json::json!([{ "id": "a" }, { "id": "b" }]));
+        // A checkpoint of the rasterized layer has no strokes: undo has to write them again
+        docs.write().get_document_mut(doc_id).unwrap().rasterize_layer("vector", None).unwrap();
+        recovered();
+        let journal_size = || std::fs::metadata(session_dir.join("journal.wal")).unwrap().len();
+        let size = journal_size();
+        docs.write().get_document_mut(doc_id).unwrap().undo();
+        assert_eq!(recovered().0, serde_json::json!([{ "id": "a" }, { "id": "b" }]));
+        assert!(journal_size() > size);
+        for left in [serde_json::json!([{ "id": "a" }]), serde_json::json!([])] {
+            docs.write().get_document_mut(doc_id).unwrap().undo();
+            assert_eq!(recovered().0, left);
+        }
+        assert_eq!(recovered().1, 0);
+        std::fs::remove_dir_all(&session_dir).unwrap();
     }
 }

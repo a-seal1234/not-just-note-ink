@@ -7,9 +7,9 @@ import { WelcomeScreen } from '../WelcomeScreen';
 import { BrushStudioModal } from '../BrushStudioModal';
 import { ToolOptionsBar } from '../ToolOptionsBar';
 import { ToolPropertyInspector } from '../ToolPropertyInspector';
-import { uiStoreActions, toolStoreActions } from '../../stores';
+import { uiStoreActions, toolStoreActions, useToolStore } from '../../stores';
 import { DEFAULT_APPEARANCE_CONFIG } from '../../types/appearance';
-import type { LayerItem } from '../../types/editor';
+import type { LayerItem, ToolType } from '../../types/editor';
 import type { RecentDocument } from '../../utils/recentDocumentsManager';
 import { clearBrushPreviewCache, renderBrushStrokePreview } from '../../utils/brushPreview';
 import { SURFACE_TEXTURE_CATALOG } from '../../utils/proceduralBrushTips';
@@ -541,6 +541,190 @@ describe('Pass 7 Signature Craft Surfaces', () => {
     for (const tex of SURFACE_TEXTURE_CATALOG) {
       expect(surfaceSelect!.textContent).toContain(tex.label);
     }
+  });
+
+  it('ToolOptionsBar and ToolPropertyInspector offer the same ranges and options for a setting', () => {
+    root = createRoot(container as unknown as HTMLElement);
+    const onContractSelection = vi.fn();
+    const renderBar = () =>
+      act(() => {
+        root!.render(<ToolOptionsBar forceVisible onContractSelection={onContractSelection} />);
+      });
+    const renderPanel = () =>
+      act(() => {
+        root!.render(
+          <ToolPropertyInspector width={220} customBrushes={[]} setCustomBrushes={vi.fn()} />
+        );
+      });
+    const readSlider = (label: string) => {
+      const found = walk(
+        container,
+        (el) => el.getAttribute('role') === 'slider' && el.getAttribute('aria-label') === label
+      );
+      expect(found, label).toHaveLength(1);
+      return ['aria-valuemin', 'aria-valuemax', 'aria-valuenow', 'aria-valuetext', 'data-variant'].map(
+        (name) => found[0].getAttribute(name)
+      );
+    };
+
+    // Above the old bar maximum of 100
+    act(() => toolStoreActions.updateWandSettings({ tolerance: 200, referMode: 'reference' }));
+    act(() => toolStoreActions.updateBrushSettings({ size: 400 }));
+
+    const cases: Array<[ToolType, string, string]> = [
+      ['select-wand', 'Tol', 'Tolerance'],
+      ['select-pen', 'Size', 'Size'],
+      ['select-eraser', 'Size', 'Size'],
+      ['liquify', 'Size', 'Size'],
+      ['retouch', 'Size', 'Size'],
+      ['shape', 'Stroke', 'Stroke'],
+      ['shape', 'Opacity', 'Opacity'],
+      ['pen', 'Width', 'Stroke Width'],
+      ['pen', 'Opacity', 'Opacity'],
+      ['gradient', 'Opacity', 'Opacity'],
+      ['frame', 'Border', 'Border Width'],
+    ];
+    for (const [tool, barLabel, panelLabel] of cases) {
+      act(() => toolStoreActions.selectTool(tool));
+      renderBar();
+      const inBar = readSlider(barLabel);
+      renderPanel();
+      expect(inBar, `${tool}: ${barLabel}`).toEqual(readSlider(panelLabel));
+    }
+
+    act(() => toolStoreActions.selectTool('select-wand'));
+    renderBar();
+    expect(readSlider('Tol')[2]).toBe('200');
+    const refOption = walk(
+      container,
+      (el) => el.getAttribute('role') === 'radio' && el.textContent.trim() === 'Ref'
+    )[0];
+    expect(refOption?.getAttribute('aria-checked')).toBe('true');
+    const contract = walk(
+      container,
+      (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Contract'
+    )[0];
+    act(() => contract!.click());
+    expect(onContractSelection).toHaveBeenCalledTimes(1);
+  });
+
+  it('exposes synchronized Selection Mode (New / Add / Subtract / Intersect) in ToolPropertyInspector and ToolOptionsBar', () => {
+    root = createRoot(container as unknown as HTMLElement);
+    toolStoreActions.setSelectionMode('replace');
+    const expectedModes = [
+      { value: 'replace', title: 'New selection' },
+      { value: 'add', title: 'Add to selection' },
+      { value: 'subtract', title: 'Subtract from selection' },
+      { value: 'intersect', title: 'Intersect with selection' },
+    ] as const;
+
+    const renderBoth = () =>
+      act(() => {
+        root!.render(
+          <>
+            <ToolOptionsBar forceVisible />
+            <ToolPropertyInspector width={220} customBrushes={[]} setCustomBrushes={vi.fn()} />
+          </>
+        );
+      });
+
+    // Shown for all three combine-capable selection tools: Rect, Lasso, Wand
+    for (const selTool of ['select-rect', 'select-lasso', 'select-wand'] as const) {
+      act(() => toolStoreActions.selectTool(selTool));
+      renderBoth();
+
+      const barGroup = byTestId(container, 'tool-options-selection-mode');
+      const panelGroup = byTestId(container, 'tool-property-selection-mode');
+      expect(barGroup, `${selTool} bar`).not.toBeNull();
+      expect(panelGroup, `${selTool} panel`).not.toBeNull();
+
+      // Tool Property displays the "Selection Mode" label directly above the control
+      expect(panelGroup!.parentNode?.textContent).toContain('Selection Mode');
+
+      // Option Bar places Selection Mode directly between two BarDivider separators after the sub-tool group
+      const barSiblings = (barGroup!.parentNode?.childNodes ?? []).filter(
+        (n): n is NonNullable<typeof barGroup> => 'getAttribute' in n
+      );
+      const idx = barSiblings.indexOf(barGroup!);
+      expect(idx, `${selTool} bar index`).toBeGreaterThan(1);
+      expect(barSiblings[idx - 1]?.getAttribute('aria-hidden')).toBe('true');
+      expect(barSiblings[idx + 1]?.getAttribute('aria-hidden')).toBe('true');
+
+      for (const m of expectedModes) {
+        const barBtn = byTestId(container, `tool-options-selection-mode-${m.value}`);
+        const panelBtn = byTestId(container, `tool-property-selection-mode-${m.value}`);
+        expect(barBtn?.getAttribute('title')).toBe(m.title);
+        expect(panelBtn?.getAttribute('title')).toBe(m.title);
+      }
+    }
+
+    // Default is New selection ('replace') and clicking in either surface syncs both + store
+    act(() => toolStoreActions.selectTool('select-rect'));
+    renderBoth();
+    expect(useToolStore.getState().selectionMode).toBe('replace');
+    expect(
+      byTestId(container, 'tool-options-selection-mode-replace')?.getAttribute('aria-checked')
+    ).toBe('true');
+    expect(
+      byTestId(container, 'tool-property-selection-mode-replace')?.getAttribute('aria-checked')
+    ).toBe('true');
+
+    act(() => {
+      byTestId(container, 'tool-property-selection-mode-add')!.click();
+    });
+    expect(useToolStore.getState().selectionMode).toBe('add');
+    expect(
+      byTestId(container, 'tool-options-selection-mode-add')?.getAttribute('aria-checked')
+    ).toBe('true');
+
+    act(() => {
+      byTestId(container, 'tool-options-selection-mode-subtract')!.click();
+    });
+    expect(useToolStore.getState().selectionMode).toBe('subtract');
+    expect(
+      byTestId(container, 'tool-property-selection-mode-subtract')?.getAttribute('aria-checked')
+    ).toBe('true');
+
+    act(() => {
+      byTestId(container, 'tool-property-selection-mode-intersect')!.click();
+    });
+    expect(useToolStore.getState().selectionMode).toBe('intersect');
+    expect(
+      byTestId(container, 'tool-options-selection-mode-intersect')?.getAttribute('aria-checked')
+    ).toBe('true');
+
+    // Hidden for Selection Pen and Selection Eraser (which paint/erase mask strokes natively)
+    for (const nonCombineTool of ['select-pen', 'select-eraser'] as const) {
+      act(() => toolStoreActions.selectTool(nonCombineTool));
+      renderBoth();
+      expect(byTestId(container, 'tool-options-selection-mode')).toBeNull();
+      expect(byTestId(container, 'tool-property-selection-mode')).toBeNull();
+    }
+
+    act(() => {
+      toolStoreActions.setSelectionMode('replace');
+    });
+  });
+
+  it('shows Stabilization with Size and Opacity, without opening a section', () => {
+    root = createRoot(container as unknown as HTMLElement);
+    act(() => {
+      toolStoreActions.selectTool('brush');
+      toolStoreActions.updateBrushSettings({ stabilization: 20 });
+      root!.render(
+        <ToolPropertyInspector width={220} customBrushes={[]} setCustomBrushes={vi.fn()} />
+      );
+    });
+    const sections = walk(container, (el) => el.getAttribute('aria-expanded') === 'true');
+    expect(sections).toEqual([]);
+    const sliders = walk(container, (el) => el.getAttribute('aria-label') === 'Stabilization');
+    expect(sliders).toHaveLength(1);
+    expect(sliders[0].getAttribute('aria-valuenow')).toBe('20');
+    expect(sliders[0].getAttribute('aria-valuemax')).toBe('50');
+
+    // The options bar offers the same range: the engine takes no more than 50
+    act(() => root!.render(<ToolOptionsBar forceVisible />));
+    expect(byTestId(container, 'tool-options-stab-slider')?.getAttribute('aria-valuemax')).toBe('50');
   });
 
   it('renders crisp Canvas2D fallback previews for pure chalk-grain and soft-blur blenders', () => {

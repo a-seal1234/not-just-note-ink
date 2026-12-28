@@ -11,6 +11,7 @@ import {
   Eraser,
   Pipette,
   PaintBucket,
+  PaintRoller,
   BoxSelect,
   Lasso,
   Wand2,
@@ -43,6 +44,9 @@ import {
   MousePointer2,
   Droplets,
   Menu,
+  BookOpen,
+  PersonStanding,
+  Boxes,
 } from 'lucide-react';
 import { CspBrush, MenuItem, MenuSection, ToolType, isBrushLikeTool } from '../types/editor';
 import { ThemePreset } from '../types/settings';
@@ -95,6 +99,7 @@ const QUICK_TOOL_CATALOG: Array<{ id: ToolType; label: string }> = [
   { id: 'pipette', label: 'Eyedropper' },
   { id: 'liquify', label: 'Liquify' },
   { id: 'fill', label: 'Fill Bucket' },
+  { id: 'easy-fill', label: 'Easy Fill Brush' },
   { id: 'gradient', label: 'Gradient' },
   { id: 'retouch', label: 'Retouch / Blend' },
   { id: 'shape', label: 'Shapes' },
@@ -208,6 +213,8 @@ function renderToolIcon(tool: ToolType): React.ReactNode {
       return <LiquifyIcon className={cls} />;
     case 'fill':
       return <PaintBucket className={cls} />;
+    case 'easy-fill':
+      return <PaintRoller className={cls} />;
     case 'gradient':
       return <Blend className={cls} />;
     case 'retouch':
@@ -266,6 +273,10 @@ function renderPanelIcon(panelId: QuickAccessPanelTargetId): React.ReactNode {
       return <Images className={cls} />;
     case 'studio-3d':
       return <Box className={cls} />;
+    case 'objects-3d':
+      return <Boxes className={cls} />;
+    case 'materials-3d':
+      return <PersonStanding className={cls} />;
     case 'info':
       return <Info className={cls} />;
     case 'layers':
@@ -276,6 +287,8 @@ function renderPanelIcon(panelId: QuickAccessPanelTargetId): React.ReactNode {
       return <LayoutGrid className={cls} />;
     case 'auto-actions':
       return <Zap className={cls} />;
+    case 'pages':
+      return <BookOpen className={cls} />;
     case 'quick-brush':
       return <Star className={cls} />;
     case 'appearance-studio':

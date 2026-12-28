@@ -12,6 +12,8 @@ import {
   workspaceStoreActions,
 } from '../../stores';
 import { loadWorkspaceState } from '../../utils/workspacePresets';
+import { useTouchPaletteController } from '../../hooks/useTouchPaletteController';
+import { isWorkspaceInteractionActive } from '../../utils/workspacePointerGuard';
 import { DockWorkspace } from '../DockWorkspace';
 import { GlobalShortcutListener } from '../GlobalShortcutListener';
 import { AppearanceStudioDrawer } from '../AppearanceStudioDrawer';
@@ -141,6 +143,10 @@ class MiniEl extends EventTarget {
 
   get firstChild() {
     return this.childNodes[0] ?? null;
+  }
+
+  get children() {
+    return this.childNodes.filter((c) => c instanceof MiniEl);
   }
 
   get textContent(): string {
@@ -703,9 +709,7 @@ describe('Pass 6: Focus Mode & Customizable Floating Micro-HUDs', () => {
     expect(JSON.stringify(useWorkspaceStore.getState().layout)).toBe(snapshotBeforeTab);
   });
 
-  it('keeps a collapsed dock popover open while the canvas is pressed (issue #25)', async () => {
-    const col = useWorkspaceStore.getState().layout.leftDocks[0];
-    workspaceStoreActions.toggleColumnCollapsed(col.id, true);
+  const mountWorkspace = async (child: React.ReactNode = null) => {
     await act(async () => {
       root = createRoot(dom.container as unknown as Element);
       root.render(
@@ -723,10 +727,181 @@ describe('Pass 6: Focus Mode & Customizable Floating Micro-HUDs', () => {
           }
         >
           <div data-testid="canvas-stage-placeholder" />
+          {child}
         </DockWorkspace>
       );
       await Promise.resolve();
     });
+  };
+
+  describe('panel drags with several pointers', () => {
+    type Phase = 'capture' | 'bubble';
+    let listeners: Array<{ type: string; fn: (e: Event) => void; phase: Phase }>;
+    const onUndo = vi.fn();
+    const TouchPalettes = () => {
+      useTouchPaletteController({ onUndo });
+      return null;
+    };
+
+    beforeEach(async () => {
+      listeners = [];
+      onUndo.mockClear();
+      const phaseOf = (options: unknown): Phase =>
+        options === true || (options as { capture?: boolean } | undefined)?.capture ? 'capture' : 'bubble';
+      dom.mockWin.addEventListener = (type: string, fn: (e: Event) => void, options?: unknown) =>
+        void listeners.push({ type, fn, phase: phaseOf(options) });
+      dom.mockWin.removeEventListener = (type: string, fn: unknown, options?: unknown) => {
+        listeners = listeners.filter(
+          (l) => l.type !== type || l.fn !== fn || l.phase !== phaseOf(options)
+        );
+      };
+      uiStoreActions.updateTouchGestures(
+        { enableTouchGestures: true, paletteTwoFingerTap: 'undo' },
+        { persist: false }
+      );
+      await mountWorkspace(<TouchPalettes />);
+    });
+    afterEach(() => {
+      uiStoreActions.updateTouchGestures({ paletteTwoFingerTap: 'disable' }, { persist: false });
+    });
+
+    /** Sends an event the way a browser does: window capture, the element, window bubble. */
+    const send = (
+      type: string,
+      target: MiniEl,
+      pointerId: number,
+      x: number,
+      pointerType = 'touch',
+      init: { ctrlKey?: boolean } = {}
+    ) => {
+      const ev = Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+        button: 0,
+        pointerId,
+        pointerType,
+        isPrimary: pointerId === 1 || pointerType === 'pen',
+        clientX: x,
+        clientY: 300,
+        ...init,
+      });
+      Object.defineProperty(ev, 'target', { value: target, configurable: true });
+      const run = (phase: Phase) =>
+        listeners.filter((l) => l.type === type && l.phase === phase).forEach((l) => l.fn(ev));
+      act(() => {
+        run('capture');
+        if (!ev.cancelBubble) target.dispatchEvent(ev);
+        if (!ev.cancelBubble) run('bubble');
+      });
+    };
+    const tab = () => dom.container.findByAttr('data-testid', 'dock-tab-layers')!;
+    const ghost = () => dom.mockDoc.body.findByAttr('data-testid', 'panel-drag-ghost');
+
+    it.each(['armed', 'running'])('ends a drag at a two-finger tap, however that ends (%s)', (state) => {
+      const layout = JSON.stringify(useWorkspaceStore.getState().layout);
+      for (const [ends, first] of [['pointerup', 1], ['pointerup', 2], ['pointercancel', 1]] as const) {
+        send('pointerdown', tab(), 1, 1300);
+        if (state === 'running') send('pointermove', tab(), 1, 1290);
+        expect(Boolean(ghost())).toBe(state === 'running');
+        // Only a moving panel keeps input from the canvas
+        expect(isWorkspaceInteractionActive()).toBe(state === 'running');
+
+        send('pointerdown', tab(), 2, 1320);
+        send('pointermove', tab(), 1, 1290);
+        send(ends, tab(), first, 1300);
+        send(ends, tab(), 3 - first, 1300);
+        expect(isWorkspaceInteractionActive()).toBe(false);
+        expect(ghost()).toBeNull();
+      }
+      expect(onUndo).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(useWorkspaceStore.getState().layout)).toBe(layout);
+    });
+
+    it('drags the empty header with mouse and pen, not with a palm or ctrl', () => {
+      const header = tab().parentNode!;
+      for (const [pointerType, ctrlKey, drags] of [
+        ['touch', false, false],
+        ['mouse', true, false],
+        ['mouse', false, true],
+        ['pen', false, true],
+      ] as const) {
+        send('pointerdown', header, 1, 1300, pointerType, { ctrlKey });
+        send('pointermove', header, 1, 1200, pointerType);
+        expect(Boolean(ghost())).toBe(drags);
+        send('pointercancel', header, 1, 1200, pointerType);
+      }
+    });
+
+    it('drags a tab with a finger while another one rests elsewhere', () => {
+      send('pointerdown', dom.container, 1, 700);
+      send('pointerdown', tab(), 2, 1300);
+      send('pointermove', tab(), 2, 1200);
+      expect(ghost()).not.toBeNull();
+      send('pointercancel', tab(), 2, 1200);
+    });
+
+    it('runs one drag at a time', () => {
+      const layout = JSON.stringify(useWorkspaceStore.getState().layout);
+      send('pointerdown', tab(), 7, 1300, 'pen');
+      send('pointermove', tab(), 7, 700, 'pen');
+      send('pointerdown', tab(), 1, 1300);
+      send('pointermove', tab(), 1, 1200);
+      expect(ghost()!.style.left).toBe('712px');
+      send('pointerup', tab(), 1, 1200);
+      expect(JSON.stringify(useWorkspaceStore.getState().layout)).toBe(layout);
+      expect(isWorkspaceInteractionActive()).toBe(true);
+      send('pointercancel', tab(), 7, 700, 'pen');
+      expect(isWorkspaceInteractionActive()).toBe(false);
+    });
+
+    it('ends a drag whose release got lost', () => {
+      const start = () => {
+        send('pointerdown', tab(), 1, 1300, 'mouse');
+        send('pointermove', tab(), 1, 1200, 'mouse');
+        expect(ghost()).not.toBeNull();
+      };
+      start();
+      send('blur', dom.container, 0, 0);
+      expect(ghost()).toBeNull();
+
+      start();
+      send('pointerdown', dom.container, 1, 700, 'mouse');
+      expect(ghost()).toBeNull();
+      expect(isWorkspaceInteractionActive()).toBe(false);
+    });
+
+    it('does not move a panel after a long press opened its menu', () => {
+      send('pointerdown', tab(), 1, 1300);
+      send('contextmenu', tab(), 1, 1300);
+      send('pointermove', tab(), 1, 1200);
+      expect(ghost()).toBeNull();
+      send('pointerup', tab(), 1, 1200);
+    });
+
+    it('goes on with the pen while the palm touches the screen', () => {
+      send('pointerdown', tab(), 7, 1300, 'pen');
+      send('pointermove', tab(), 7, 700, 'pen');
+      send('pointerdown', dom.container, 1, 900);
+      send('pointermove', dom.container, 1, 950);
+      send('pointerup', dom.container, 1, 950);
+      expect(ghost()!.style.left).toBe('712px');
+      send('pointercancel', tab(), 7, 700, 'pen');
+      expect(isWorkspaceInteractionActive()).toBe(false);
+    });
+
+    it('lets open menus see a press on the empty header', () => {
+      const onWindowDown = vi.fn();
+      window.addEventListener('pointerdown', onWindowDown);
+      send('pointerdown', tab().parentNode!, 1, 1300, 'mouse');
+      expect(onWindowDown).toHaveBeenCalledTimes(1);
+      send('pointermove', tab().parentNode!, 1, 1200, 'mouse');
+      expect(ghost()).not.toBeNull();
+      send('pointercancel', tab().parentNode!, 1, 1200, 'mouse');
+    });
+  });
+
+  it('keeps a collapsed dock popover open while the canvas is pressed (issue #25)', async () => {
+    const col = useWorkspaceStore.getState().layout.leftDocks[0];
+    workspaceStoreActions.toggleColumnCollapsed(col.id, true);
+    await mountWorkspace();
     act(() => {
       workspaceStoreActions.togglePopover(col.id, col.groups[0].panelIds[0]);
     });

@@ -19,21 +19,26 @@ vi.mock('react', async (importOriginal) => {
 });
 
 /** Native commands in order; a command is listed as `name:done` once it has resolved. */
-const calls = vi.hoisted(() => ({ list: [] as string[] }));
+const calls = vi.hoisted(() => ({ list: [] as string[], layerIds: [] as unknown[] }));
 
 vi.mock('../nativeEngineBridge', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   const out: Record<string, unknown> = { ...actual };
   for (const [name, value] of Object.entries(actual)) {
     if (typeof value === 'function' && /^native[A-Z]/.test(name)) {
-      out[name] = async () => {
+      out[name] = async (...args: unknown[]) => {
         calls.list.push(name);
+        if (name === 'nativeTransformBegin') calls.layerIds.push(args[1]);
         await Promise.resolve();
         calls.list.push(`${name}:done`);
         return null;
       };
     }
   }
+  out.whenNativeVectorRasterIdle = async () => {
+    await Promise.resolve();
+    calls.list.push('text stored');
+  };
   return out;
 });
 
@@ -50,7 +55,7 @@ const LAYER = {
   parentId: null,
 } as unknown as LayerItem;
 
-function tools(floating: boolean) {
+function tools(floating: boolean, finishOpenText?: () => LayerItem | undefined) {
   const bounds = { x: 0, y: 0, width: 64, height: 64 };
   stateSeeds.queue = [
     { bounds, ...(floating ? { floating: { layerId: 'ink', x: 20, y: 0, width: 64, height: 64 } } : {}) },
@@ -62,6 +67,7 @@ function tools(floating: boolean) {
     activeLayerId: 'ink',
     selectedLayerIds: ['ink'],
     flushPendingHistoryTasks: vi.fn(),
+    finishOpenText,
     updateLayerThumbnail: vi.fn(),
     showToast: vi.fn(),
   } as unknown as Parameters<typeof useSelectionTools>[0]);
@@ -72,6 +78,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 describe('transform while a selection floats (issue #26)', () => {
   beforeEach(() => {
     calls.list = [];
+    calls.layerIds = [];
   });
 
   it.each([
@@ -90,5 +97,15 @@ describe('transform while a selection floats (issue #26)', () => {
   it('begins at once when nothing floats', () => {
     tools(false).handleStartTransform('affine');
     expect(calls.list).toEqual(['nativeTransformBegin']);
+  });
+
+  it('stores an open text before it copies the pixels, and transforms a new one', async () => {
+    tools(false, () => LAYER).handleStartTransform('affine');
+    tools(false, () => ({ ...LAYER, id: 'new-text' })).handleStartTransform('affine');
+    tools(false, () => LAYER).handleStartTransformLayer('ink');
+    expect(calls.list).toEqual([]);
+    await settle();
+    expect(calls.list.lastIndexOf('text stored')).toBeLessThan(calls.list.indexOf('nativeTransformBegin'));
+    expect(calls.layerIds).toEqual([['ink'], ['new-text'], ['ink']]);
   });
 });

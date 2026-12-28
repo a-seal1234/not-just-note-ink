@@ -387,6 +387,25 @@ export function computeMergeFolderLayers(
   };
 }
 
+export function createFolderLayer(
+  id: string,
+  name: string,
+  parentId: string | null = null
+): LayerItem {
+  return {
+    id,
+    name,
+    type: 'folder',
+    visible: true,
+    opacity: 1,
+    blendMode: 'pass-through',
+    locked: false,
+    collapsed: false,
+    parentId,
+    thumbnailUrl: '',
+  };
+}
+
 export function computeGroupLayers(
   layers: LayerItem[],
   selectedIds: string[],
@@ -421,18 +440,7 @@ export function computeGroupLayers(
     }
   });
 
-  const newFolder: LayerItem = {
-    id: folderId,
-    name: t('Folder {n}', { n: count }),
-    type: 'folder',
-    visible: true,
-    opacity: 1,
-    blendMode: 'pass-through',
-    locked: false,
-    collapsed: false,
-    parentId: folderParentId,
-    thumbnailUrl: '',
-  };
+  const newFolder = createFolderLayer(folderId, t('Folder {n}', { n: count }), folderParentId);
 
   const movingIds = new Set<string>();
   const getDescendants = (parentId: string) => {

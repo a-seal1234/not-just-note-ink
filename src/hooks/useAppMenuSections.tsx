@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AdjustmentType,
   AnimationTimeline,
   CanvasDimensions,
   CanvasSelection,
@@ -12,6 +13,7 @@ import {
   TransformMode,
   isFolderLikeLayer,
 } from '../types/editor';
+import { ADJUSTMENT_LABELS, ADJUSTMENT_TYPES } from '../utils/adjustmentTypes';
 import { PerspectiveRuler, StraightRuler } from '../types/perspective';
 import {
   AnimationCelInsertMode,
@@ -27,6 +29,9 @@ import {
   subscribeCanvasGrid,
   updateCanvasGrid,
 } from '../utils/canvasGrid';
+import { projectManager } from '../services/projectManager';
+import { projectStoreActions, useProjectStore } from '../stores/useProjectStore';
+import { isTauriDesktop } from '../utils/osFileOpen';
 import {
   buildExportableBrush,
   exportBrushToInkbFile,
@@ -78,6 +83,7 @@ export interface UseAppMenuSectionsParams {
   hasOpenDocument: boolean;
   dimensions: CanvasDimensions;
   layers: LayerItem[];
+  selectedLayerIds: string[];
   activeLayer: LayerItem | undefined;
   activeLayerId: string;
   selection: CanvasSelection | null;
@@ -135,7 +141,7 @@ export interface UseAppMenuSectionsParams {
   toggleTone?: (layerId: string) => void;
   handleOpenAdjustmentModal: (
     layerId?: string,
-    initialType?: 'curves' | 'gradient-map' | 'levels' | 'color-balance'
+    initialType?: AdjustmentType
   ) => void;
   addLayerMask: (layerId: string, options?: { invert?: boolean }) => void;
   removeLayerMask: (layerId: string) => void;
@@ -173,6 +179,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     hasOpenDocument,
     dimensions,
     layers,
+    selectedLayerIds,
     activeLayer,
     activeLayerId,
     selection,
@@ -300,7 +307,10 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
   }, [shortcutOverrides]);
   const searchCommandsShortcut = sc('app.searchCommands');
   const valueCheckEnabled = useDocumentStore((s) => s.valueCheckEnabled);
+  const toneArea = useUiStore((s) => s.toneArea);
   const [canvasGrid, setCanvasGrid] = useState(readCanvasGrid);
+  const hasProject = useProjectStore((s) => s.project !== null);
+  const showPrintGuides = useProjectStore((s) => s.showPrintGuides);
   useEffect(() => subscribeCanvasGrid(setCanvasGrid), []);
   const visiblePanels = useMemo(() => listVisiblePanelIds(workspaceLayout), [workspaceLayout]);
   const [symmetryRuler, updateSymmetryRuler] = useSymmetryRulerState();
@@ -329,6 +339,12 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             label: t('New...'),
             shortcut: sc('file.new'),
             onClick: () => uiStoreActions.setNewCanvasModalOpen(true),
+          },
+          {
+            id: 'file-new-project',
+            label: t('New Comic Project...'),
+            disabled: !isTauriDesktop(),
+            onClick: () => uiStoreActions.setNewProjectModalOpen(true),
           },
           {
             id: 'file-open',
@@ -366,6 +382,15 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               input.click();
             },
           },
+          ...(isTauriEnvironment()
+            ? [
+                {
+                  id: 'file-import-clip-studio',
+                  label: t('Import from Clip Studio...'),
+                  onClick: () => uiStoreActions.setClipStudioImportOpen(true),
+                },
+              ]
+            : []),
           {
             id: 'file-export-brush',
             label: t('Export Active Brush (.inkb)...'),
@@ -429,6 +454,19 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             onClick: () => {
               import('../utils/debugLog').then((m) => m.exportDebugLog());
             },
+          },
+          {
+            id: 'file-export-pages',
+            label: t('Export Pages...'),
+            disabled: !hasProject,
+            onClick: () => uiStoreActions.setExportPagesModalOpen(true),
+          },
+          {
+            id: 'file-page-numbers',
+            label: t('Page Numbers...'),
+            disabled: !hasProject,
+            onClick: () => uiStoreActions.setPageNumbersModalOpen(true),
+>>>>>>> v2.4.0
           },
           {
             id: 'file-timelapse-submenu',
@@ -881,26 +919,11 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             label: t('New Adjustment Layer'),
             disabled: !hasOpenDocument,
             submenu: [
-              {
-                id: 'layer-adj-curves',
-                label: t('Tone Curves...'),
-                onClick: () => handleOpenAdjustmentModal(undefined, 'curves'),
-              },
-              {
-                id: 'layer-adj-gradient-map',
-                label: t('Gradient Map...'),
-                onClick: () => handleOpenAdjustmentModal(undefined, 'gradient-map'),
-              },
-              {
-                id: 'layer-adj-levels',
-                label: t('Levels...'),
-                onClick: () => handleOpenAdjustmentModal(undefined, 'levels'),
-              },
-              {
-                id: 'layer-adj-color-balance',
-                label: t('Color Balance...'),
-                onClick: () => handleOpenAdjustmentModal(undefined, 'color-balance'),
-              },
+              ...ADJUSTMENT_TYPES.map((type) => ({
+                id: `layer-adj-${type}`,
+                label: td(`${ADJUSTMENT_LABELS[type]}...`),
+                onClick: () => handleOpenAdjustmentModal(undefined, type),
+              })),
             ],
           },
           {
@@ -973,10 +996,13 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'layer-merge-down',
-            label: t('Merge with Layer Below'),
+            label: selectedLayerIds.length > 1 ? t('Merge Selected Layers') : t('Merge with Layer Below'),
             shortcut: sc('layer.mergeDown'),
-            disabled: !hasOpenDocument || !activeLayer || activeLayer.type !== 'raster' || layers.length <= 1,
-            onClick: handleMergeDown,
+            disabled:
+              !hasOpenDocument ||
+              (selectedLayerIds.length <= 1 &&
+                (!activeLayer || activeLayer.type !== 'raster' || layers.length <= 1)),
+            onClick: () => handleMergeDown(),
           },
           {
             id: 'layer-merge-visible-new',
@@ -1662,6 +1688,31 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             },
           },
           {
+            id: 'view-tone-area',
+            label: t('Show Tone Area'),
+            disabled: !hasOpenDocument,
+            submenu: [
+              {
+                id: 'view-tone-area-off',
+                label: t('Off'),
+                checked: toneArea === 'off',
+                onClick: () => uiStoreActions.setToneArea('off'),
+              },
+              {
+                id: 'view-tone-area-selected',
+                label: t('Selected Tone'),
+                checked: toneArea === 'selected',
+                onClick: () => uiStoreActions.setToneArea('selected'),
+              },
+              {
+                id: 'view-tone-area-all',
+                label: t('All Tones'),
+                checked: toneArea === 'all',
+                onClick: () => uiStoreActions.setToneArea('all'),
+              },
+            ],
+          },
+          {
             id: 'view-navigator-preview-mode',
             label: t('Navigator Preview Mode'),
             disabled: !hasOpenDocument,
@@ -1728,6 +1779,33 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 onClick: () => updateCanvasGrid({ subdivisions, enabled: true }),
               })),
             ],
+          },
+          {
+            id: 'view-print-guides',
+            label: t('Show Print Guides'),
+            checked: showPrintGuides && hasProject,
+            disabled: !hasProject,
+            onClick: () => projectStoreActions.togglePrintGuides(),
+          },
+          {
+            id: 'view-project-settings',
+            label: t('Project Settings...'),
+            disabled: !hasProject,
+            onClick: () => uiStoreActions.setProjectSettingsModalOpen(true),
+          },
+          {
+            id: 'view-page-previous',
+            label: t('Previous Page'),
+            shortcut: sc('page.previous'),
+            disabled: !hasProject,
+            onClick: () => void projectManager.stepPage(-1),
+          },
+          {
+            id: 'view-page-next',
+            label: t('Next Page'),
+            shortcut: sc('page.next'),
+            disabled: !hasProject,
+            onClick: () => void projectManager.stepPage(1),
           },
           { id: 'view-div-ruler', label: '', divider: true },
           {
@@ -2179,6 +2257,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       activeSavedWorkspaceId,
       addLayerMask,
       canvasGrid,
+      hasProject,
+      showPrintGuides,
       sc,
       handlePromptSelectionAmount,
       handleSelectLayerPixels,
@@ -2220,6 +2300,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       handleInvertSelection,
       handleMergeDown,
       handleMergeFolder,
+      selectedLayerIds,
       handleMoveSelectionToNewLayer,
       handleOpenAdjustmentModal,
       handleOpenFilter,
@@ -2279,6 +2360,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       toggleMaskLinked,
       toggleTone,
       valueCheckEnabled,
+      toneArea,
       visiblePanels,
       workspaceLocks,
       zoomIn,

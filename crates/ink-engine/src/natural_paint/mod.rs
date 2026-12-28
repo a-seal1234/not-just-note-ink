@@ -26,9 +26,9 @@ pub use impasto::{
 pub use natural_paint::GpuNaturalPaintEngine;
 pub use pigment::{
     composite_pigment_over_pixel, encode_pigment_over_white, linear_rgb_to_oklab, linear_to_srgb,
-    mix_oklab_srgb, mix_pigments_srgb, oklab_to_linear_rgb, spectral_state_to_srgb,
+    merge_pigment_stroke_pixel, mix_oklab_srgb, mix_pigments_srgb, oklab_to_linear_rgb, spectral_state_to_srgb,
     srgb_to_linear, srgb_to_spectral_state, DirtyBrushGpuBank, GpuBristleSlot, GpuSpatialTipCell,
-    MAX_BRISTLES, PIGMENT_WGSL, SPECTRAL_STATE_SIZE, TOTAL_BRISTLE_SLOTS, UNDERBED_BANDS,
+    MAX_BRISTLES, PIGMENT_STROKE_WGSL, PIGMENT_WGSL, SPECTRAL_STATE_SIZE, TOTAL_BRISTLE_SLOTS, UNDERBED_BANDS,
     UNDERBED_SLOT_BASE,
 };
 pub use ribbon::{

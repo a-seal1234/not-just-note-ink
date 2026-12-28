@@ -180,6 +180,7 @@ export function useCanvasDrawing({
     abortActiveStroke: brushSession.abortActiveStroke,
     pushHistoryStep: history.pushHistoryStep,
     flushPendingHistoryTasks: history.flushPendingHistoryTasks,
+    runAfterHistory: history.runAfterHistory,
     handlePointerDown: brushSession.handlePointerDown,
     handlePointerMove: brushSession.handlePointerMove,
     handlePointerUp: brushSession.handlePointerUp,

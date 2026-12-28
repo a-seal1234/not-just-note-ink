@@ -127,6 +127,8 @@ export const BUILTIN_SHORTCUT_PRESETS: readonly ShortcutPreset[] = [
       'layer.selectBelow': 'PageDown',
       'layer.moveUp': 'Ctrl+PageUp',
       'layer.moveDown': 'Ctrl+PageDown',
+      'page.previous': '',
+      'page.next': '',
       'layer.toggleClipping': 'Ctrl+Shift+G',
       'edit.redo': 'Ctrl+Shift+Z',
       'edit.deselect': 'Ctrl+Shift+A',

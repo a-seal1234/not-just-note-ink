@@ -1,5 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BrushSettings, FillSettings, LiquifySettings, RetouchSettings, ToolType } from '../../types/editor';
+import {
+  BrushSettings,
+  FillSettings,
+  LiquifySettings,
+  RetouchSettings,
+  ToolType,
+  usesFillBrush,
+} from '../../types/editor';
 import { ModifierAction } from '../../types/settings';
 import { getBrushTipOutline, resolveBrushTipImage, TipOutline } from '../../utils/brushOutline';
 import { computeTipStampDimensions, isNaturalPaintBrush } from '../../utils/brushMath';
@@ -131,7 +138,7 @@ export function useCanvasEffects({
   } | null>(null);
 
   const isBrushOrEraser = tool === 'brush' || tool === 'decoration' || tool === 'eraser';
-  const isPaintUnfilled = tool === 'fill' && fillSettings?.method === 'paint-unfilled';
+  const isFillBrush = usesFillBrush(tool, fillSettings);
   const isCustomTip = Boolean(
     tipOutline && !brushSettings.isRibbon && isBrushOrEraser
   );
@@ -142,7 +149,7 @@ export function useCanvasEffects({
       ? liquifySettings.size
       : tool === 'retouch' && retouchSettings
         ? retouchSettings.size
-        : isPaintUnfilled
+        : isFillBrush
           ? Math.max(2, Math.min(300, fillSettings?.brushSize ?? 24))
           : brushSettings.size;
   const activeToolSize =
@@ -303,7 +310,7 @@ export function useCanvasEffects({
       tool !== 'retouch' &&
       tool !== 'select-pen' &&
       tool !== 'select-eraser' &&
-      !isPaintUnfilled);
+      !isFillBrush);
   const shouldHideCursorRingRef = useRef(shouldHideCursorRing);
   shouldHideCursorRingRef.current = shouldHideCursorRing;
   const nativeCanvasActiveRef = useRef(nativeCanvasActive);
@@ -605,7 +612,7 @@ export function useCanvasEffects({
           size: Math.max(2, Math.min(300, Math.round(pendingSize))),
           hardness: Math.round(pendingHardness * 100),
         });
-      } else if (isPaintUnfilled && onUpdateFillSettings) {
+      } else if (isFillBrush && onUpdateFillSettings) {
         onUpdateFillSettings({
           brushSize: Math.max(2, Math.min(300, Math.round(pendingSize))),
         });
@@ -682,7 +689,7 @@ export function useCanvasEffects({
     };
   }, [
     isResizingBrush,
-    isPaintUnfilled,
+    isFillBrush,
     isSquare,
     onUpdateBrushSettings,
     onUpdateFillSettings,
