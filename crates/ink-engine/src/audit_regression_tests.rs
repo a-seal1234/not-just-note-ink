@@ -495,7 +495,7 @@ fn commit_text(doc: &mut Document, text: &str, rects: &[RectI32]) {
     let pixels: Vec<Vec<u8>> = rects.iter().map(|r| ink(*r)).collect();
     let rects: Vec<(RectI32, &[u8])> =
         rects.iter().copied().zip(pixels.iter().map(Vec::as_slice)).collect();
-    doc.commit_text_layer("t", text.to_string(), serde_json::json!({ "text": text }), &rects.iter().map(|r| *r).collect::<Vec<_>>(), None)
+    doc.commit_text_layer("t", text.to_string(), &serde_json::json!({ "text": text }), &rects.iter().map(|r| *r).collect::<Vec<_>>(), None)
         .unwrap();
 }
 
@@ -661,7 +661,7 @@ fn doc_with_placed_content() -> Document {
     commit_text(&mut doc, "first", &[RectI32::new(0, 0, 32, 32)]);
     let rect = RectI32::new(50, 50, 64, 64);
     let data = serde_json::json!({ "text": "words", "x": 50.0, "y": 50.0 });
-    doc.commit_text_layer("t", "words".to_string(), data, &[rect], None).unwrap();
+    doc.commit_text_layer("t", "words".to_string(), &data, &[rect], None).unwrap();
     let mut lines = LayerNodeMeta::new_raster("v", "Lines");
     lines.layer_type = LayerType::Vector;
     lines.vector_strokes = Some(crate::vector::layer::VectorLayerState::default());
