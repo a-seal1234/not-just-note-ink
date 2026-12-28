@@ -214,6 +214,7 @@ export type CommandActionId =
   | 'transparent-ink'
   | 'eyedropper'
   | 'selection'
+  | 'symmetry'
   | 'fullscreen';
 
 export type FocusHudPresetId = 'atelier-hud' | 'pure-canvas' | 'custom';
@@ -251,7 +252,20 @@ export interface FocusHudConfig {
 
 export type NavigatorPreviewMode = 'color' | 'bw' | 'split';
 
-export type QuickAccessItemKind = 'command' | 'tool' | 'color' | 'brush';
+export type LayerActionBarPosition = 'bottom' | 'top';
+
+export type QuickAccessPanelTargetId =
+  | DockPanelId
+  | 'quick-brush'
+  | 'appearance-studio'
+  | 'brush-studio';
+
+export const EXTRA_QUICK_ACCESS_PANEL_IDS: readonly Exclude<
+  QuickAccessPanelTargetId,
+  DockPanelId
+>[] = ['quick-brush', 'appearance-studio', 'brush-studio'] as const;
+
+export type QuickAccessItemKind = 'command' | 'tool' | 'color' | 'brush' | 'panel' | 'menu';
 
 export interface QuickAccessItem {
   id: string;
@@ -261,6 +275,9 @@ export interface QuickAccessItem {
   toolId?: ToolType;
   color?: string;
   brushPresetId?: BrushPresetId;
+  panelId?: QuickAccessPanelTargetId;
+  menuItemId?: string;
+  menuCategory?: string;
 }
 
 export type QuickAccessViewMode = 'grid' | 'list';
@@ -313,6 +330,7 @@ export interface PersistedWorkspaceState {
   workspaceLocks?: WorkspaceLocks;
   navigatorPreviewMode?: NavigatorPreviewMode;
   navigatorSplitRatio?: number;
+  layerActionBarPosition?: LayerActionBarPosition;
   migratedPanels?: DockPanelId[];
   migratedQuickBrushDefaults?: boolean;
   migratedCommandBarSaveIncremental?: boolean;
@@ -579,6 +597,7 @@ export const COMMAND_CATALOG: CommandCatalogEntry[] = [
   { id: 'transparent-ink', label: 'Transparent Ink', shortLabel: 'Transp', shortcut: 'C' },
   { id: 'eyedropper', label: 'Eyedropper', shortLabel: 'Pick', shortcut: 'I' },
   { id: 'selection', label: 'Lasso Selection', shortLabel: 'Select', shortcut: 'L' },
+  { id: 'symmetry', label: 'Symmetry Ruler', shortLabel: 'Symm' },
   { id: 'fullscreen', label: 'Toggle Fullscreen', shortLabel: 'Full', shortcut: 'F11' },
   { id: 'toggle-palettes', label: 'Focus Mode (Hide Palettes)', shortLabel: 'Focus', shortcut: 'Tab' },
   { id: 'toggle-quick-brushes', label: 'Quick Brush Panel', shortLabel: 'Brushes', shortcut: 'Shift+B' },

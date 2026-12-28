@@ -167,7 +167,7 @@ fn monitor_pixels(display: &gtk::gdk::Display) -> u64 {
     geometry::largest_monitor_pixels(&monitors)
 }
 
-fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
+fn setup_gtk_host(webview: &webkit2gtk::WebView, app_handle: tauri::AppHandle) -> Result<HostSetup, String> {
     webkit::configure_webview(webview);
     let widget: gtk::Widget = webview.clone().upcast();
     let window = widget
@@ -271,7 +271,13 @@ fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
     ));
     handlers.push((
         win_obj.clone(),
-        window.connect_scale_factor_notify(|w| on_scale_factor_changed(w.scale_factor())),
+        window.connect_scale_factor_notify(move |w| {
+            let scale = geometry::sanitize_scale(w.scale_factor());
+            on_scale_factor_changed(scale);
+            // The web view converts CSS to physical pixels with this scale; without the
+            // event it keeps sending viewports sized for the scale the window started with.
+            let _ = app_handle.emit(EVENT_WINDOW_SCALE_CHANGED, scale);
+        }),
     ));
     handlers.push((
         win_obj.clone(),
@@ -562,7 +568,7 @@ where
     let app_for_setup = app_handle.clone();
     let setup_res = main_window.with_webview(move |platform_webview| {
         let webview = platform_webview.inner();
-        match setup_gtk_host(&webview) {
+        match setup_gtk_host(&webview, app_for_setup.clone()) {
             Ok(setup) => {
                 log_engine_line(&format!(
                     "Linux host ready ({}, largest display {} px)",

@@ -156,12 +156,21 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
           height={dimensions.height}
           viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
         >
-          <path d={draftPathD} stroke="#000000" strokeWidth={1.5 * invZoom} fill="none" />
+          <path
+            d={draftPathD}
+            stroke="#000000"
+            strokeWidth={2.5 * invZoom}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            fill="none"
+          />
           <path
             d={draftPathD}
             stroke="#ffffff"
-            strokeWidth={1.5 * invZoom}
+            strokeWidth={1.25 * invZoom}
             strokeDasharray={`${4 * invZoom} ${4 * invZoom}`}
+            strokeLinecap="round"
+            strokeLinejoin="round"
             fill="none"
           />
         </svg>

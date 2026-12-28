@@ -22,6 +22,12 @@ let baselineRawDprAtZoom1: number | null = null;
 let linuxScaleSyncPromise: Promise<void> | null = null;
 let linuxScaleSyncGen = 0;
 let linuxScaleUnlisten: (() => void) | null = null;
+let linuxHostScaleUnlisten: (() => void) | null = null;
+/** Host scale events received so far; lets a slower `scaleFactor()` answer be recognised as stale. */
+let linuxHostScaleEvents = 0;
+
+/** Emitted by the Linux host (`linux_host::setup_gtk_host`) with the toplevel's new GTK scale. */
+export const EVENT_WINDOW_SCALE_CHANGED = 'native-engine://window-scale-changed';
 let applySequence = 0;
 
 /**
@@ -69,6 +75,19 @@ function recordBaselineDprIfUnzoomed(raw: number): void {
 }
 
 /**
+ * Records a display scale reported after startup and, when it differs from the tracked one,
+ * tells viewport / overlay listeners to convert CSS to physical pixels again.
+ */
+function applyNativeDisplayScaleChange(sf: unknown): void {
+  if (typeof sf !== 'number' || !Number.isFinite(sf) || sf <= 0) return;
+  const changed = nativeDisplayScaleFactor !== sf;
+  nativeDisplayScaleFactor = sf;
+  if (changed) {
+    notifyInterfaceScaleApplied(Math.round(activeNativeWebviewZoom * 100), activeNativeWebviewZoom);
+  }
+}
+
+/**
  * Queries Tauri's native window scale factor (GTK `window.scale_factor()`, independent of WebKit
  * page zoom) and subscribes to monitor scale changes on Linux/WebKitGTK.
  *
@@ -85,10 +104,33 @@ export function ensureLinuxDisplayScaleSync(): Promise<void> {
       const win = getCurrentWindow();
       const prevDpr = getEffectivePhysicalDpr();
 
+      // Subscribed before the query below, so a change racing it is never missed. tao does not
+      // emit `ScaleFactorChanged` on GTK (`onScaleChanged` stays silent there), so the Linux
+      // host reports monitor scale changes itself.
+      if (!linuxHostScaleUnlisten) {
+        try {
+          const { listen } = await import('@tauri-apps/api/event');
+          const unlisten = await listen<number>(EVENT_WINDOW_SCALE_CHANGED, ({ payload }) => {
+            if (linuxScaleSyncGen !== gen) return;
+            linuxHostScaleEvents += 1;
+            applyNativeDisplayScaleChange(payload);
+          });
+          if (linuxScaleSyncGen !== gen) {
+            unlisten();
+          } else {
+            linuxHostScaleUnlisten = unlisten;
+          }
+        } catch {
+          // Event API unavailable; the one-shot query below still applies.
+        }
+      }
+
       if (typeof win.scaleFactor === 'function') {
+        const eventsBeforeQuery = linuxHostScaleEvents;
         const sf = await win.scaleFactor();
         if (linuxScaleSyncGen !== gen) return;
-        if (Number.isFinite(sf) && sf > 0) {
+        // A host event that landed during the query is newer than the query's answer.
+        if (eventsBeforeQuery === linuxHostScaleEvents && Number.isFinite(sf) && sf > 0) {
           nativeDisplayScaleFactor = sf;
           const nextDpr = getEffectivePhysicalDpr();
           if (Math.abs(nextDpr - prevDpr) > 1e-3) {
@@ -102,17 +144,7 @@ export function ensureLinuxDisplayScaleSync(): Promise<void> {
 
       if (typeof win.onScaleChanged === 'function' && !linuxScaleUnlisten) {
         const unlisten = await win.onScaleChanged(({ payload }) => {
-          const sf = payload?.scaleFactor;
-          if (typeof sf === 'number' && Number.isFinite(sf) && sf > 0) {
-            const changed = nativeDisplayScaleFactor !== sf;
-            nativeDisplayScaleFactor = sf;
-            if (changed) {
-              notifyInterfaceScaleApplied(
-                Math.round(activeNativeWebviewZoom * 100),
-                activeNativeWebviewZoom
-              );
-            }
-          }
+          applyNativeDisplayScaleChange(payload?.scaleFactor);
         });
         if (linuxScaleSyncGen !== gen) {
           unlisten();
@@ -198,14 +230,16 @@ export function resetInterfaceScaleState(): void {
   linuxScaleSyncPromise = null;
   linuxScaleSyncGen += 1;
   applySequence += 1;
-  if (linuxScaleUnlisten) {
+  linuxHostScaleEvents = 0;
+  for (const unlisten of [linuxScaleUnlisten, linuxHostScaleUnlisten]) {
     try {
-      linuxScaleUnlisten();
+      unlisten?.();
     } catch {
       // Ignore cleanup errors in tests
     }
-    linuxScaleUnlisten = null;
   }
+  linuxScaleUnlisten = null;
+  linuxHostScaleUnlisten = null;
 }
 
 export const INTERFACE_SCALE_APPLIED_EVENT = 'ink-interface-scale-applied';

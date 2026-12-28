@@ -51,7 +51,39 @@ import {
   useWorkspaceStore,
   workspaceStoreActions,
 } from '../stores';
+import {
+  readSymmetryRulerState,
+  updateSymmetryRulerState,
+  useSymmetryRulerState,
+} from '../utils/symmetryRuler';
 import { isImeComposing, t as translate, useI18n } from '../i18n';
+
+export const SymmetryIcon: React.FC<{ className?: string }> = ({
+  className = 'w-3.5 h-3.5 shrink-0',
+}) => (
+  <svg viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M8 2v2M8 6.5v3M8 12v2"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+    />
+    <path
+      d="M5.5 4.25L2.25 8l3.25 3.75V4.25z"
+      stroke="currentColor"
+      strokeWidth="1.25"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M10.5 4.25L13.75 8l-3.25 3.75V4.25z"
+      fill="currentColor"
+      fillOpacity="0.3"
+      stroke="currentColor"
+      strokeWidth="1.25"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
 
 export async function toggleAppFullscreen(): Promise<void> {
   try {
@@ -155,6 +187,8 @@ export function renderCommandIcon(id: CommandActionId, palettesHidden = false): 
       return <Pipette className={cls} />;
     case 'selection':
       return <Lasso className={cls} />;
+    case 'symmetry':
+      return <SymmetryIcon className={cls} />;
     case 'fullscreen':
       return <Expand className={cls} />;
     case 'toggle-palettes':
@@ -236,6 +270,17 @@ export function executeWorkspaceCommand(
     case 'selection':
       toolStoreActions.selectTool('select-lasso');
       break;
+    case 'symmetry': {
+      const current = readSymmetryRulerState();
+      const isActive = current.enabled && current.mode !== 'off';
+      const next = updateSymmetryRulerState({ enabled: !isActive }, current);
+      uiStoreActions.showToast(
+        next.enabled
+          ? translate('Symmetry Ruler: ON ({mode})', { mode: next.mode })
+          : translate('Symmetry Ruler: OFF')
+      );
+      break;
+    }
     case 'fullscreen':
       if (handlers.onToggleFullscreen) {
         handlers.onToggleFullscreen();
@@ -311,6 +356,10 @@ export function isCommandActive(
       tool === 'select-eraser'
     );
   }
+  if (id === 'symmetry') {
+    const sym = readSymmetryRulerState();
+    return sym.enabled && sym.mode !== 'off';
+  }
   return false;
 }
 
@@ -334,8 +383,9 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
   const showToolOptionsBar = useWorkspaceStore((s) => s.showToolOptionsBar);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
   const quickBrushPanelVisible = useWorkspaceStore((s) => s.quickBrushPanel.visible);
-  // Subscribe so the toggle-finger-tools pill reflects live changes immediately
+  // Subscribe so the toggle-finger-tools & symmetry pills reflect live changes immediately
   useUiStore((s) => s.appSettings.touchGestures.useToolsWithFinger);
+  useSymmetryRulerState();
 
   const [isCustomizeOpen, setIsCustomizeOpen] = useState(false);
   const [isPresetMenuOpen, setIsPresetMenuOpen] = useState(false);

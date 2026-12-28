@@ -415,6 +415,20 @@ describe('keyboardLayoutData geometry & shortcut indexing', () => {
     const spaceHolds = index.modifierHoldsByKey.get('Space') ?? [];
     expect(spaceHolds.map((h) => h.slot)).toEqual(['space', 'ctrlSpace', 'shiftSpace']);
 
+    // When Alt+Space is mapped (e.g. CSP/SAI/FireAlpaca Rotate), it appears on both Space and Alt
+    const altSpaceIndex = buildKeyboardBindingsIndex(
+      DEFAULT_COMMANDS,
+      {},
+      { ...DEFAULT_MODIFIER_KEY_SETTINGS, altSpace: 'rotate' },
+      layout
+    );
+    expect((altSpaceIndex.modifierHoldsByKey.get('Space') ?? []).map((h) => h.slot)).toContain(
+      'altSpace'
+    );
+    expect((altSpaceIndex.modifierHoldsByKey.get('Alt') ?? []).map((h) => h.slot)).toContain(
+      'altSpace'
+    );
+
     // US QWERTY includes every default shortcut key (0 off-keyboard)
     expect(index.offKeyboard).toHaveLength(0);
   });

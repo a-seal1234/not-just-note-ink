@@ -109,7 +109,7 @@ export const GpuCrashFallbackNotice: React.FC = () => {
             </h2>
             <p className="text-[11px] text-ui-secondary leading-relaxed">
               {t(
-                'Ink Studio closed unexpectedly while starting your graphics card last time, so the canvas is now drawn on the processor. Everything works, but big brushes may be slower. If you have updated your graphics driver, you can try the graphics card again.'
+                'Ink Studio closed unexpectedly while starting your graphics card last time, so the canvas is now drawn on the processor. Many brushes will look like plain stamps: bristles, paper grain, wet edges, color mixing, dual brushes and ribbons do not work in this mode. Try the graphics card again to get them back.'
               )}
             </p>
           </div>

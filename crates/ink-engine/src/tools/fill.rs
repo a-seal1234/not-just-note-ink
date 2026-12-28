@@ -1481,6 +1481,11 @@ pub fn lasso_fill_document(
     }
 
     let coverage = rasterize_polygon_coverage(&params.points, work_rect, params.anti_alias);
+    let label = if fill_rgba[3] == 0 {
+        "Lasso Erase"
+    } else {
+        "Lasso Fill"
+    };
     commit_fill_coverage_mask(
         doc,
         &layer_id,
@@ -1489,7 +1494,7 @@ pub fn lasso_fill_document(
         fill_rgba,
         params.opacity,
         "fill",
-        "Lasso Fill",
+        label,
         scratch,
     )
 }

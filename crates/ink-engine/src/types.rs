@@ -407,6 +407,7 @@ pub struct ModifierKeyBindings {
     pub alt: ModifierAction,
     pub ctrl_space: ModifierAction,
     pub shift_space: ModifierAction,
+    pub alt_space: ModifierAction,
     pub ctrl_alt: ModifierAction,
     pub shift_alt: ModifierAction,
     pub right_click: ModifierAction,
@@ -424,6 +425,7 @@ impl Default for ModifierKeyBindings {
             alt: ModifierAction::Eyedropper,
             ctrl_space: ModifierAction::ZoomDrag,
             shift_space: ModifierAction::Rotate,
+            alt_space: ModifierAction::None,
             ctrl_alt: ModifierAction::BrushSize,
             shift_alt: ModifierAction::BrushSize,
             right_click: ModifierAction::Eyedropper,
@@ -450,6 +452,9 @@ impl ModifierKeyBindings {
         if space && shift && self.shift_space != ModifierAction::None {
             return self.shift_space;
         }
+        if space && alt && self.alt_space != ModifierAction::None {
+            return self.alt_space;
+        }
         if ctrl && alt && self.ctrl_alt != ModifierAction::None {
             return self.ctrl_alt;
         }
@@ -469,6 +474,18 @@ impl ModifierKeyBindings {
             return self.shift;
         }
         ModifierAction::None
+    }
+
+    /// Returns whether 15-degree rotation snapping should be active for `(space, ctrl, alt)`.
+    /// Alt/Ctrl snap rotation to 15° unless that modifier is itself bound to activate Rotate
+    /// (e.g. `alt_space = Rotate` or `ctrl_space = Rotate`).
+    #[inline]
+    pub fn should_snap_rotation_15_deg(&self, space: bool, ctrl: bool, alt: bool) -> bool {
+        let alt_activates_rotate = (space && self.alt_space == ModifierAction::Rotate)
+            || self.alt == ModifierAction::Rotate;
+        let ctrl_activates_rotate = (space && self.ctrl_space == ModifierAction::Rotate)
+            || self.ctrl == ModifierAction::Rotate;
+        (alt && !alt_activates_rotate) || (ctrl && !ctrl_activates_rotate)
     }
 }
 
@@ -1385,5 +1402,31 @@ impl SurfaceTarget {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod modifier_key_tests {
+    use super::*;
+
+    #[test]
+    fn alt_space_resolves_and_deserializes() {
+        let defaults = ModifierKeyBindings::default();
+        assert_eq!(defaults.alt_space, ModifierAction::None);
+
+        let custom: ModifierKeyBindings =
+            serde_json::from_str(r#"{"altSpace": "rotate"}"#).expect("deserialize altSpace");
+        assert_eq!(custom.alt_space, ModifierAction::Rotate);
+        assert_eq!(
+            custom.resolve_keyboard_chord(true, false, false, true),
+            ModifierAction::Rotate
+        );
+        // Alt+Space bound to Rotate should NOT force 15° snapping while rotating with Alt+Space,
+        // while adding Ctrl still enables 15° snapping.
+        assert!(!custom.should_snap_rotation_15_deg(true, false, true));
+        assert!(custom.should_snap_rotation_15_deg(true, true, true));
+
+        // Default Shift+Space Rotate still snaps when Alt is held.
+        assert!(defaults.should_snap_rotation_15_deg(true, false, true));
     }
 }

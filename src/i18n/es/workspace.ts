@@ -844,4 +844,22 @@ export const ES_WORKSPACE: TranslationDictionary = {
   // 'Rename' + 'Delete' live in common.ts (Cambiar nombre / Eliminar) — not
   // redefined here to avoid cross-domain value conflicts.
   'Backup': 'Copia de seguridad',
+  'Menus': 'Menús',
+  'Cmds': 'Com.',
+  'Command': 'Comando',
+  'No shortcuts. Click Edit to add menus, panels, tools, commands, brushes, or colors.': 'No hay accesos directos. Haz clic en Editar para añadir menús, paneles, herramientas, comandos, pinceles o colores.',
+  'Search menus, panels, tools...': 'Buscar menús, paneles, herramientas...',
+  'Clear Search': 'Borrar búsqueda',
+  'No matching items': 'No hay elementos coincidentes',
+  'No menu commands available': 'No hay comandos de menú disponibles',
+  'Retouch / Blend': 'Retoque / Fusión',
+  'Pen / Vector': 'Pluma / Vector',
+  'Symm': 'Sim.',
+  'View Mirror is active — click to reset view flip': 'El reflejo de la vista está activo. Haz clic para restablecer el volteo',
+  'Flip H+V': 'Voltear H+V',
+  'Live Value Check (B/W) is active — click or press Shift+Y to return to Color': 'La comprobación de valores (B/N) está activa. Haz clic o pulsa Shift+Y para volver al color',
+  'Toggle Symmetry Ruler': 'Activar/desactivar regla de simetría',
+  'Symmetry Ruler: ON ({mode}) — Click to disable': 'Regla de simetría: activada ({mode}). Haz clic para desactivarla',
+  'Quadrant': 'Cuadrantes',
+  'Kaleidoscope': 'Caleidoscopio',
 };

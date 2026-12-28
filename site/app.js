@@ -298,16 +298,26 @@
   function renderHeaderAndHero() {
     const latest = getLatestStable();
     const heroPill = document.getElementById('hero-release-pill');
-    const primaryBtn = document.getElementById('primary-download-btn');
-    const primaryLabel = document.getElementById('primary-download-label');
-    const primaryMeta = document.getElementById('primary-download-meta');
+    const heroMeta = document.getElementById('hero-download-meta');
     const syncStatus = document.getElementById('sync-status');
+
+    // The visitor's own system gets the solid button, the other one stays outlined.
+    const highlighted = detectVisitorOS() === 'linux' ? 'linux' : 'windows';
+    const found = [];
+    for (const [os, fileKind] of [['windows', 'Windows installer'], ['linux', 'Linux AppImage']]) {
+      const btn = document.getElementById(`hero-download-${os}`);
+      if (!btn) continue;
+      // Assets are sorted by priority, so the first match is the recommended file.
+      const asset = latest ? latest.assets.find((a) => a.os === os) : null;
+      btn.href = asset ? asset.url : RELEASES_PAGE_URL;
+      btn.classList.toggle('btn-ghost', os !== highlighted);
+      if (asset) {
+        found.push(asset.size ? `${fileKind} ${formatBytes(asset.size)}` : fileKind);
+      }
+    }
 
     if (!latest) {
       if (heroPill) heroPill.textContent = 'GPL-3.0';
-      if (primaryBtn) primaryBtn.href = RELEASES_PAGE_URL;
-      if (primaryLabel) primaryLabel.textContent = 'View GitHub Releases';
-      if (primaryMeta) primaryMeta.textContent = 'Windows installer ready, macOS and Linux build from source, opens .psd, .clip, and .sut';
       if (syncStatus) syncStatus.textContent = 'Waiting for first published release';
       return;
     }
@@ -316,24 +326,8 @@
     if (syncStatus) {
       syncStatus.textContent = `Latest release: ${latest.tag}, ${formatDate(latest.publishedAt)}`;
     }
-
-    const visitorOs = detectVisitorOS();
-    const osAssets = latest.assets.filter((a) => a.os === visitorOs);
-    const preferred = osAssets[0] || latest.assets[0] || null;
-
-    if (preferred && primaryBtn && primaryLabel && primaryMeta) {
-      primaryBtn.href = preferred.url;
-      const osNames = { windows: 'Windows', macos: 'macOS', linux: 'Linux' };
-      const osName = osNames[preferred.os] || 'Desktop';
-      primaryLabel.textContent = `Download for ${osName} (${latest.tag})`;
-      const parts = [preferred.name];
-      if (preferred.size) parts.push(formatBytes(preferred.size));
-      parts.push('automatic updates included');
-      primaryMeta.textContent = parts.join(', ');
-    } else if (primaryBtn && primaryLabel && primaryMeta) {
-      primaryBtn.href = latest.url;
-      primaryLabel.textContent = `Download ${latest.tag}`;
-      primaryMeta.textContent = `Published ${formatDate(latest.publishedAt)} on GitHub Releases`;
+    if (heroMeta && found.length) {
+      heroMeta.textContent = `${latest.tag}: ${found.join(', ')}.`;
     }
   }
 

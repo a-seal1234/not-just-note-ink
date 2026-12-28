@@ -6,6 +6,8 @@ vi.mock('@tauri-apps/api/webview', () => ({
 }));
 
 let mockWindowScaleFactor: number | null = null;
+/** When set, `scaleFactor()` answers only after it resolves (with the value read beforehand). */
+let mockScaleFactorGate: Promise<void> | null = null;
 let mockScaleChangeHandler: ((event: { payload: { scaleFactor: number } }) => void) | null = null;
 const mockUnlistenScale = vi.fn();
 
@@ -15,7 +17,11 @@ vi.mock('@tauri-apps/api/window', () => ({
       throw new Error('window API unavailable');
     }
     return {
-      scaleFactor: vi.fn(async () => mockWindowScaleFactor!),
+      scaleFactor: vi.fn(async () => {
+        const answer = mockWindowScaleFactor!;
+        await mockScaleFactorGate;
+        return answer;
+      }),
       onScaleChanged: vi.fn(async (cb: (event: { payload: { scaleFactor: number } }) => void) => {
         mockScaleChangeHandler = cb;
         return mockUnlistenScale;
@@ -24,9 +30,22 @@ vi.mock('@tauri-apps/api/window', () => ({
   },
 }));
 
+let mockHostScaleHandler: ((event: { payload: number }) => void) | null = null;
+let mockHostScaleEventName: string | null = null;
+const mockUnlistenHostScale = vi.fn();
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (name: string, cb: (event: { payload: number }) => void) => {
+    mockHostScaleEventName = name;
+    mockHostScaleHandler = cb;
+    return mockUnlistenHostScale;
+  }),
+}));
+
 import {
   applyInterfaceScale,
   ensureLinuxDisplayScaleSync,
+  EVENT_WINDOW_SCALE_CHANGED,
   getEffectivePhysicalDpr,
   INTERFACE_SCALE_APPLIED_EVENT,
   isWebKitGtkRuntime,
@@ -58,6 +77,10 @@ describe('getEffectivePhysicalDpr (setZoom vs devicePixelRatio)', () => {
     mockWindowScaleFactor = null;
     mockScaleChangeHandler = null;
     mockUnlistenScale.mockClear();
+    mockScaleFactorGate = null;
+    mockHostScaleHandler = null;
+    mockHostScaleEventName = null;
+    mockUnlistenHostScale.mockClear();
   });
 
   afterEach(() => {
@@ -152,6 +175,59 @@ describe('getEffectivePhysicalDpr (setZoom vs devicePixelRatio)', () => {
     expect(getEffectivePhysicalDpr()).toBeCloseTo(2.5, 10);
     expect(dispatchEvent).toHaveBeenCalledTimes(1);
     expect((dispatchEvent.mock.calls[0][0] as CustomEvent).type).toBe(INTERFACE_SCALE_APPLIED_EVENT);
+  });
+
+  it('Linux / WebKitGTK follows the host scale event when the window starts at 1x and enters a 2x monitor (tao emits no ScaleFactorChanged on GTK)', async () => {
+    // A 4K tablet at 200% next to 1x monitors: the toplevel is created at scale 1 and only
+    // then enters the 2x output. Without the host event the viewport stayed half-sized.
+    mockWindowScaleFactor = 1;
+    const { win, dispatchEvent } = stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 1 });
+    await ensureLinuxDisplayScaleSync();
+    expect(getEffectivePhysicalDpr()).toBe(1);
+    expect(mockHostScaleEventName).toBe(EVENT_WINDOW_SCALE_CHANGED);
+    expect(mockHostScaleHandler).not.toBeNull();
+
+    win.devicePixelRatio = 2;
+    mockHostScaleHandler!({ payload: 2 });
+    expect(getEffectivePhysicalDpr()).toBe(2);
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+    expect((dispatchEvent.mock.calls[0][0] as CustomEvent).type).toBe(INTERFACE_SCALE_APPLIED_EVENT);
+
+    // Same scale again: nothing to resync. Garbage payloads are ignored.
+    mockHostScaleHandler!({ payload: 2 });
+    mockHostScaleHandler!({ payload: 0 });
+    mockHostScaleHandler!({ payload: Number.NaN });
+    expect(getEffectivePhysicalDpr()).toBe(2);
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+
+    await applyInterfaceScale(125);
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(2.5, 10);
+  });
+
+  it('Linux / WebKitGTK: a host scale event that lands during the startup scaleFactor() query wins over its stale answer', async () => {
+    mockWindowScaleFactor = 1;
+    stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 1 });
+    let openGate!: () => void;
+    mockScaleFactorGate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    const sync = ensureLinuxDisplayScaleSync();
+    await vi.waitFor(() => expect(mockHostScaleHandler).not.toBeNull());
+    mockHostScaleHandler!({ payload: 2 });
+    openGate();
+    await sync;
+    expect(getEffectivePhysicalDpr()).toBe(2);
+  });
+
+  it('resetInterfaceScaleState drops the host scale subscription', async () => {
+    mockWindowScaleFactor = 1;
+    stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 1 });
+    await ensureLinuxDisplayScaleSync();
+    const stale = mockHostScaleHandler!;
+    resetInterfaceScaleState();
+    expect(mockUnlistenHostScale).toHaveBeenCalledTimes(1);
+    stale({ payload: 2 });
+    expect(getEffectivePhysicalDpr()).toBe(1);
   });
 
   it('Linux / modern WebKitGTK fallback without window API: detects folded zoom via baseline and fractional ratio', async () => {

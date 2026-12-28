@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.github.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
   <title>Ink Studio: free painting and comics app</title>
-  <meta name="description" content="Ink Studio is a free, open-source painting and comics app. Paint that mixes like real paint, Clip Studio brush import, and a shared canvas for drawing with friends.">
+  <meta name="description" content="Ink Studio is a free, open-source painting and comics app for Windows and Linux. Paint that mixes like real paint, Clip Studio brush import, and a shared canvas for drawing with friends.">
   <meta name="theme-color" content="#0b0c0a">
 
   <!-- Open Graph / Social Preview -->
   <meta property="og:site_name" content="Ink Studio">
   <meta property="og:title" content="Ink Studio: free painting and comics app">
-  <meta property="og:description" content="A free, open-source painting and comics app. Paint that mixes like real paint, Clip Studio brush import, and a shared canvas for drawing with friends.">
+  <meta property="og:description" content="A free, open-source painting and comics app for Windows and Linux. Paint that mixes like real paint, Clip Studio brush import, and a shared canvas for drawing with friends.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://praisesora.github.io/inkstudio/">
   <meta property="og:image" content="https://praisesora.github.io/inkstudio/assets/og-preview.jpg">
@@ -28,8 +28,8 @@
 
   <link rel="icon" href="./assets/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" href="./assets/app-icon.png">
-  <link rel="stylesheet" href="./styles.css?v=2.1.0">
-  <script src="./app.js?v=2.1.0" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=2.2.0">
+  <script src="./app.js?v=2.2.0" defer></script>
 </head>
 <body>
   <header class="site-header">
@@ -65,19 +65,17 @@
       >
 
       <div class="wrap hero-inner">
-        <h1 class="hero-title">Ink Studio <span class="hero-ver">2.1</span></h1>
+        <h1 class="hero-title">Ink Studio <span class="hero-ver">2.2</span></h1>
         <p class="hero-lead">
           A free painting and comics app. Paint that mixes like real paint,
           your Clip Studio brushes, and a shared canvas for drawing with friends.
         </p>
 
         <div class="hero-actions">
-          <a id="primary-download-btn" href="https://github.com/praisesora/inkstudio/releases/latest" class="btn btn-lg">
-            <span id="primary-download-label">Download</span>
-          </a>
-          <a href="#new" class="btn btn-lg btn-ghost">What's new in 2.1</a>
+          <a id="hero-download-windows" href="https://github.com/praisesora/inkstudio/releases/latest" class="btn btn-lg">Download for Windows</a>
+          <a id="hero-download-linux" href="https://github.com/praisesora/inkstudio/releases/latest" class="btn btn-lg btn-ghost">Download for Linux</a>
         </div>
-        <p id="primary-download-meta" class="hero-meta">Windows installer. macOS and Linux can be built from source.</p>
+        <p class="hero-meta"><span id="hero-download-meta">Free for Windows and Linux.</span> <a href="#download" class="text-link">Other packages</a> · <a href="#new" class="text-link">What's new in 2.2</a></p>
 
         <dl class="hero-facts">
           <div><dt>Latest</dt><dd id="hero-release-pill">GPL-3.0</dd></div>
@@ -148,38 +146,38 @@
     <section id="new" class="section section-alt">
       <div class="wrap split">
         <div class="split-side">
-          <h2>New in 2.1</h2>
+          <h2>New in 2.2</h2>
           <p>
-            Ink Studio now runs on almost any Windows PC, handles canvases up to 20000 px,
-            and lets friends join your room from anywhere with one link.
+            Ink Studio now runs on Linux, lines end the way you lift the pen,
+            and friends see your strokes while you're still drawing them.
           </p>
           <a href="https://github.com/praisesora/inkstudio/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="text-link">Full changelog</a>
         </div>
 
         <ul class="news">
           <li>
-            <h3>Works on older PCs</h3>
-            <p>No DX12? The canvas now draws on the processor instead of going black. Older Intel graphics, old GeForce cards, virtual machines and Remote Desktop all work.</p>
+            <h3>Now on Linux</h3>
+            <p>64-bit <code>.deb</code>, <code>.rpm</code> and AppImage packages for Wayland and X11, with pen pressure, tilt, native file dialogs and your system fonts.</p>
           </li>
           <li>
-            <h3>20000 px canvases</h3>
-            <p>Canvases up to 20000 × 20000 px, with smoother drawing at 100% zoom and half the video memory per tile.</p>
+            <h3>Sharper stroke ends</h3>
+            <p>Line art brushes start and end in a natural point, and the end of a line follows the way you actually release the pen.</p>
           </li>
           <li>
-            <h3>Invite anyone, anywhere</h3>
-            <p>One link joins your room from any network. It opens Ink Studio and connects on its own, up to 16 people.</p>
+            <h3>Live strokes together</h3>
+            <p>See collaborators' strokes while they draw them. Undo, fills, filters and layer changes now sync far more reliably.</p>
           </li>
           <li>
-            <h3>New halftone tones</h3>
-            <p>26 dot shapes, texture tones, and your own scanned textures with seamless tiling and lighting cleanup.</p>
+            <h3>Lasso Erase</h3>
+            <p>Draw a freehand shape to erase everything inside it. The eraser can use Brush Studio now, too.</p>
           </li>
           <li>
-            <h3>Save Incremental</h3>
-            <p>Ctrl+Alt+S saves a numbered copy next to your file, so you can keep every version.</p>
+            <h3>Fit and Fill</h3>
+            <p>Dropped or pasted images open in Free Transform, with one click to fit them inside the canvas or cover it.</p>
           </li>
           <li>
-            <h3>Quick paper color</h3>
-            <p>Double-click the Background layer to change the paper color. The Quick Palette is now editable too.</p>
+            <h3>Your Quick Access</h3>
+            <p>Add panels and menu commands next to your tools and brushes, and find things with the new search box.</p>
           </li>
         </ul>
       </div>
@@ -227,7 +225,7 @@
           </div>
           <div>
             <dt>Pen tablets</dt>
-            <dd>Wintab and Windows Ink, tilt, stabilization, pressure curves globally and per brush.</dd>
+            <dd>Wintab and Windows Ink on Windows, native tablet input on Linux, tilt, stabilization, pressure curves globally and per brush.</dd>
           </div>
           <div>
             <dt>Dry to wet</dt>
@@ -344,7 +342,7 @@
         <div class="section-head section-head-row">
           <div>
             <h2>Download</h2>
-            <p>Free under GPL-3.0. The Windows version updates itself.</p>
+            <p>Free under GPL-3.0. The Windows and AppImage versions update themselves.</p>
           </div>
           <p class="status" id="sync-status">Checking for the latest release...</p>
         </div>

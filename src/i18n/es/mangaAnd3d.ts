@@ -928,4 +928,6 @@ export const ES_MANGA_AND_3D: TranslationDictionary = {
   'Unsupported 3D scene format.': 'Formato de escena 3D no compatible.',
   'WebGL is unavailable in this environment.': 'WebGL no está disponible en este entorno.',
   'Failed to load 3D model.': 'No se pudo cargar el modelo 3D.',
+  'Drag to move toolbar': 'Arrastra para mover la barra',
+  'WebGL context lost — waiting for GPU recovery.': 'Se perdió el contexto WebGL. Esperando a que la GPU se recupere.',
 };

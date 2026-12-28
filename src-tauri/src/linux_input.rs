@@ -385,10 +385,11 @@ impl InputState {
                 self.end_nav(ts);
                 return Outcome::proceed();
             }
+            let mk = self.hit_test.try_modifier_keys();
             self.nav.push(NativeNavEvent::GestureMove {
                 phys_x: phys.0,
                 phys_y: phys.1,
-                snap_15_deg: alt || ctrl,
+                snap_15_deg: mk.should_snap_rotation_15_deg(self.space_held, ctrl, alt),
                 timestamp_ms: ts,
             });
             return Outcome::stop();

@@ -452,6 +452,8 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Hold Ctrl + Space and drag': 'Mantén Ctrl + Espacio y arrastra',
   'Shift + Space + Drag': 'Shift + Espacio + arrastrar',
   'Hold Shift + Space and drag': 'Mantén Shift + Espacio y arrastra',
+  'Alt + Space + Drag': 'Alt + Espacio + arrastrar',
+  'Hold Alt + Space and drag': 'Mantén Alt + Espacio y arrastra',
   'Ctrl + Alt + Drag': 'Ctrl + Alt + arrastrar',
   'Interactive brush size (horizontal) & hardness (vertical)':
     'Tamaño del pincel interactivo (horizontal) y dureza (vertical)',

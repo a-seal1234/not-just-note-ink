@@ -1733,6 +1733,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
               themePreset={themePreset}
               colorMode={colorMode}
               commandHandlers={commandHandlers}
+              menuSections={menuSections}
               onDeselect={canvasProps.onDeselect}
               onTransformSelection={canvasProps.onTransformSelection}
               onClearSelection={canvasProps.onClearSelection}

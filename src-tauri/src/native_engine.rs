@@ -134,6 +134,10 @@ pub const EVENT_DEVICE_RECOVERED: &str = "native-engine://device-recovered";
 pub const EVENT_READY: &str = "native-engine://ready";
 pub const EVENT_ENGINE_CRASHED: &str = "native-engine://engine-crashed";
 pub const EVENT_BRUSH_TEXTURES_EVICTED: &str = "native-engine://brush-textures-evicted";
+/// Linux only: the toplevel's GTK scale factor changed (the window entered a monitor with
+/// another scale). tao never emits `ScaleFactorChanged` on GTK, so the web view would keep
+/// converting CSS to physical pixels with the startup scale. Payload: the new integer scale.
+pub const EVENT_WINDOW_SCALE_CHANGED: &str = "native-engine://window-scale-changed";
 /// Document pixels changed outside local strokes / history (e.g. collaborators' tile deltas),
 /// so previews such as the Navigator must refresh. Payload: [`DocPixelsChangedPayload`].
 pub const EVENT_DOC_PIXELS_CHANGED: &str = "native-engine://doc-pixels-changed";
@@ -375,11 +379,12 @@ mod win_host {
         GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, IsIconic,
         IsWindow, IsWindowVisible, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
         UnhookWindowsHookEx, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GW_HWNDPREV, HHOOK, MSG,
-        MSLLHOOKSTRUCT, SIZE_MINIMIZED, SM_SWAPBUTTON, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE,
-        WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
+        MSLLHOOKSTRUCT, SC_KEYMENU, SIZE_MINIMIZED, SM_SWAPBUTTON, WA_INACTIVE, WH_MOUSE_LL,
+        WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
         WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
         WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_QUIT, WM_SIZE,
-        WM_WINDOWPOSCHANGED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
     };
 
     const LIFECYCLE_SUBCLASS_ID: usize = 0x494E_4B45; // "INKE"
@@ -1089,12 +1094,17 @@ mod win_host {
                                 });
                                 return false;
                             }
+                            let mk = hit_test.try_modifier_keys();
                             nav_tx.push(NativeNavEvent::GestureMove {
                                 phys_x: px,
                                 phys_y: py,
-                                // Alt or Ctrl snaps rotation to 15° (matching useCanvasNavigation.ts);
-                                // Shift is the Rotate trigger itself (Space+Shift+Drag / Middle+Shift+Drag).
-                                snap_15_deg: is_vk_pressed(VK_MENU) || is_vk_pressed(VK_CONTROL),
+                                // Alt or Ctrl snaps rotation to 15° (matching useCanvasNavigation.ts),
+                                // unless that modifier itself is bound to trigger Rotate (e.g. Alt+Space).
+                                snap_15_deg: mk.should_snap_rotation_15_deg(
+                                    is_vk_pressed(VK_SPACE),
+                                    is_vk_pressed(VK_CONTROL),
+                                    is_vk_pressed(VK_MENU),
+                                ),
                                 timestamp_ms: now_ms,
                             });
                             return false;
@@ -1559,6 +1569,16 @@ mod win_host {
         uid_subclass: usize,
         _dw_ref_data: usize,
     ) -> LRESULT {
+        // Suppress the Windows System Menu (Restore/Move/Size/Minimize/Maximize/Close) on
+        // Alt+Space so Ink Studio can use Alt+Space as a canvas modifier (e.g. Rotate/Zoom)
+        // or Animation Timeline Play/Pause without popping up the Win32 window menu.
+        if msg == WM_SYSCOMMAND
+            && (wparam & 0xFFF0) == SC_KEYMENU as usize
+            && (lparam == VK_SPACE as isize || is_vk_pressed(VK_SPACE))
+        {
+            return 0;
+        }
+
         let _ = std::panic::catch_unwind(|| match msg {
             WM_MOVE | WM_WINDOWPOSCHANGED => {
                 refresh_cached_client_screen_rect(hwnd);

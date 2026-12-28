@@ -928,4 +928,6 @@ export const JA_MANGA_AND_3D: TranslationDictionary = {
   'Unsupported 3D scene format.': '未対応の3Dシーン形式です。',
   'WebGL is unavailable in this environment.': 'この環境ではWebGLを利用できません。',
   'Failed to load 3D model.': '3Dモデルの読み込みに失敗しました。',
+  'Drag to move toolbar': 'ドラッグしてツールバーを移動',
+  'WebGL context lost — waiting for GPU recovery.': 'WebGLコンテキストが失われました。GPUの復帰を待っています。',
 };

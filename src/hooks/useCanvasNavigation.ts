@@ -2118,7 +2118,15 @@ export function useCanvasNavigation({
         const rawTarget =
           rotateStartRef.current.startCanvasRotation + rotateStartRef.current.totalAngleDelta;
 
-        const detent = applyRotationDetent(rawTarget, snappedCardinal, Boolean(ev.altKey || ev.ctrlKey));
+        const modKeys = useUiStore.getState().appSettings.modifierKeys;
+        const altActivatesRotate =
+          (isSpaceDownRef.current && modKeys.altSpace === 'rotate') || modKeys.alt === 'rotate';
+        const ctrlActivatesRotate =
+          (isSpaceDownRef.current && modKeys.ctrlSpace === 'rotate') || modKeys.ctrl === 'rotate';
+        const stepSnapActive = Boolean(
+          (ev.altKey && !altActivatesRotate) || (ev.ctrlKey && !ctrlActivatesRotate)
+        );
+        const detent = applyRotationDetent(rawTarget, snappedCardinal, stepSnapActive);
         snappedCardinal = detent.snappedCardinal;
         if (detent.newlySnapped && detent.displayCardinalDeg !== null) {
           dispatchActionToast(`Rotation ${detent.displayCardinalDeg}°`, 'nav');
@@ -2972,10 +2980,11 @@ export function useCanvasNavigation({
       const nextAlt = e.key === 'Alt' ? true : Boolean(e.altKey);
       syncModifierState(nextShift, nextCtrl, nextAlt);
 
-      // Space key for Pan / Rotate / Scrubby Zoom (skip Alt+Space so Animation playback can use it).
+      // Space key for Pan / Rotate / Scrubby Zoom (skip Alt+Space when unmapped so Animation playback can use it).
       // Blur focused non-text controls (checkbox, range, select, button) so Space NEVER toggles
       // checkboxes or reopens dropdowns when initiating canvas Space-pan (#5.3).
-      if (isSpaceKeyEvent(e) && !e.altKey) {
+      const altSpaceBound = useUiStore.getState().appSettings.modifierKeys.altSpace !== 'none';
+      if (isSpaceKeyEvent(e) && (!e.altKey || altSpaceBound)) {
         e.preventDefault();
         if (targetEl && isNonTextFocusableControl(targetEl)) {
           targetEl.blur?.();

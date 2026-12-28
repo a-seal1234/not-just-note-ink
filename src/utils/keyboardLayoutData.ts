@@ -694,6 +694,15 @@ export function buildKeyboardBindingsIndex(
       shift: true,
       alt: false,
     });
+    addHold('Space', {
+      slot: 'altSpace',
+      comboLabel: 'Alt + Space + Drag',
+      action: modifierKeys.altSpace,
+      actionLabel: MODIFIER_ACTION_SHORT_LABELS[modifierKeys.altSpace],
+      ctrl: false,
+      shift: false,
+      alt: true,
+    });
 
     addHold('Shift', {
       slot: 'shift',
@@ -729,6 +738,15 @@ export function buildKeyboardBindingsIndex(
       action: modifierKeys.ctrlAlt,
       actionLabel: MODIFIER_ACTION_SHORT_LABELS[modifierKeys.ctrlAlt],
       ctrl: true,
+      shift: false,
+      alt: true,
+    });
+    addHold('Alt', {
+      slot: 'altSpace',
+      comboLabel: 'Alt + Space + Drag',
+      action: modifierKeys.altSpace,
+      actionLabel: MODIFIER_ACTION_SHORT_LABELS[modifierKeys.altSpace],
+      ctrl: false,
       shift: false,
       alt: true,
     });

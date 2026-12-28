@@ -78,6 +78,7 @@ export interface ToolStoreState {
   brushSettings: BrushSettings;
   lastBrushSettings: BrushSettings | null;
   lastDecorationSettings: BrushSettings | null;
+  lastEraserSettings: BrushSettings | null;
   primaryColor: string;
   secondaryColor: string;
   isTransparentColor: boolean;
@@ -329,6 +330,7 @@ const createInitialToolState = (): ToolStoreState => {
     brushSettings,
     lastBrushSettings: brushSettings,
     lastDecorationSettings: null,
+    lastEraserSettings: null,
     primaryColor: '#000000',
     secondaryColor: '#ffffff',
     isTransparentColor: false,
@@ -768,6 +770,37 @@ export function hydrateMissingBrushImages(settings: BrushSettings): void {
   })();
 }
 
+/** Tip/texture images are too heavy for saved settings, so they are carried over in memory. */
+const ERASER_ASSET_KEYS = [
+  'customTipDataUrl',
+  'customTipImage',
+  'isColorTip',
+  'subTips',
+  'subTipImages',
+  'paperTexture',
+  'paperTextureImage',
+  'dualTipDataUrl',
+  'dualTipImage',
+  'dualSubTips',
+  'dualSubTipImages',
+] as const;
+
+function restoreEraserAssets(
+  settings: Partial<BrushSettings>,
+  last: BrushSettings | null
+): Partial<BrushSettings> {
+  if (!last) return settings;
+  const restored: Record<string, unknown> = { ...settings };
+  for (const key of ERASER_ASSET_KEYS) restored[key] = last[key];
+  if (settings.dualBrushConfig) {
+    restored.dualBrushConfig = mergeDualBrushConfigPreservingAssets(
+      last.dualBrushConfig,
+      settings.dualBrushConfig
+    );
+  }
+  return restored as Partial<BrushSettings>;
+}
+
 export const toolStoreActions = {
   selectTool(newTool: ToolType): void {
     const state = useToolStore.getState();
@@ -782,6 +815,9 @@ export const toolStoreActions = {
       }
     }
     if (prevTool === newTool) return;
+    if (prevTool === 'eraser') {
+      useToolStore.setState({ lastEraserSettings: state.brushSettings });
+    }
 
     const savedBrushSettings =
       prevTool === 'brush' && isValidBrushPresetId(state.brushSettings.preset)
@@ -800,7 +836,10 @@ export const toolStoreActions = {
 
     if (newTool === 'eraser') {
       const preservedPresetId = resolveCurrentPaintPresetId(state);
-      const eraserSettings = getEffectiveBrushSettings(ERASER_PRESET_ID);
+      const eraserSettings = restoreEraserAssets(
+        getEffectiveBrushSettings(ERASER_PRESET_ID),
+        state.lastEraserSettings
+      );
       useToolStore.setState({
         tool: newTool,
         activePresetId: preservedPresetId,
@@ -956,6 +995,8 @@ export const toolStoreActions = {
 
     useToolStore.setState({
       tool: targetTool,
+      lastEraserSettings:
+        state.tool === 'eraser' ? state.brushSettings : state.lastEraserSettings,
       activePresetId: presetId,
       activeBrushPresetId:
         targetTool === 'brush' ? presetId : state.activeBrushPresetId,

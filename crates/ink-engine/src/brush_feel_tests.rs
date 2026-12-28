@@ -2356,7 +2356,16 @@ fn natural_tips_start_grows_from_a_point_instead_of_a_touchdown_blob() {
 
 #[test]
 fn natural_tips_release_ends_in_a_point_at_the_lift() {
-    let (tr, lift) = recorded_style_stroke();
+    // A release at the speed of a real flick (~5 px/ms): the point may only reshape what was on
+    // screen for a frame or two, which at this speed is a full point.
+    let (mut tr, _) = recorded_style_stroke();
+    let n = tr.len();
+    let mut y = tr[n - 5].1;
+    for s in &mut tr[n - 4..] {
+        y += 20.0;
+        s.1 = y;
+    }
+    let lift = tr[n - 1].3 + 1000.0 / TIP_HZ;
     let (lx, ly) = (tr.last().unwrap().0, tr.last().unwrap().1);
     for stab in [0.0f32, 10.0, 20.0] {
         let pts = run_with_lift(&tr, lift, tips_cfg(stab, true));
@@ -2518,6 +2527,7 @@ fn catch_up_tail_continues_the_line_without_a_kink() {
 
 /// A real fast flick (Wintab pen, G-Pen size 20, stabilization 27, zoom 1/3): straight down at
 /// speed, then the hand slows and curls ~100 deg to the side while the pressure falls to the lift.
+#[allow(clippy::approx_constant)] // recorded pressures, not constants
 const RECORDED_CURL_FLICK: &[(f64, f64, f32, f64)] = &[
     (2624.2, 3457.6, 0.023, 0.0),
     (2626.4, 3450.9, 0.068, 2.6),
@@ -2588,4 +2598,183 @@ fn heavy_stabilization_ends_without_an_s_wiggle() {
     );
     assert!(left.max(right) < 40.0, "the tip hooks: it bends {:.1} deg", left.max(right));
     assert!(pts.last().unwrap().width < 0.05 * body as f32, "tip is not a point");
+}
+
+/// A real circle (Wintab pen, G-Pen size 20, stabilization 17, zoom 2/3), released while still
+/// curving, with the usual small lift-off curl in the last samples.
+#[allow(clippy::approx_constant)] // recorded pressures, not constants
+const RECORDED_CIRCLE: &[(f64, f64, f32, f64)] = &[
+    (487.9, 834.1, 0.011, 0.0),
+    (475.7, 827.5, 0.027, 2.4),
+    (462.4, 819.7, 0.045, 3.9),
+    (450.2, 810.8, 0.062, 7.8),
+    (439.0, 801.9, 0.078, 11.8),
+    (429.0, 791.9, 0.095, 16.3),
+    (421.3, 780.8, 0.110, 20.3),
+    (413.5, 767.5, 0.126, 24.9),
+    (407.9, 755.3, 0.141, 28.9),
+    (403.5, 740.8, 0.153, 33.1),
+    (401.3, 727.5, 0.166, 37.1),
+    (400.2, 711.9, 0.178, 41.3),
+    (400.2, 696.4, 0.188, 45.5),
+    (401.3, 680.8, 0.197, 48.2),
+    (404.6, 666.4, 0.205, 50.4),
+    (410.2, 650.8, 0.212, 54.3),
+    (415.7, 635.3, 0.219, 58.5),
+    (422.4, 619.7, 0.225, 62.0),
+    (431.3, 605.3, 0.230, 66.5),
+    (440.2, 591.9, 0.233, 70.4),
+    (451.3, 577.5, 0.237, 74.8),
+    (463.5, 564.2, 0.241, 78.8),
+    (475.7, 551.9, 0.245, 80.2),
+    (490.2, 539.7, 0.248, 84.0),
+    (505.7, 529.7, 0.251, 87.9),
+    (522.4, 519.7, 0.255, 95.4),
+    (540.1, 510.8, 0.257, 99.5),
+    (557.9, 503.1, 0.260, 103.3),
+    (577.9, 496.4, 0.262, 105.1),
+    (599.0, 490.8, 0.264, 107.7),
+    (619.0, 487.5, 0.266, 112.1),
+    (641.3, 485.3, 0.267, 116.4),
+    (662.4, 485.3, 0.269, 120.3),
+    (684.6, 486.4, 0.270, 125.5),
+    (705.7, 490.8, 0.271, 129.0),
+    (725.7, 496.4, 0.271, 132.8),
+    (745.7, 503.1, 0.271, 137.1),
+    (763.5, 511.9, 0.272, 141.4),
+    (780.1, 523.1, 0.273, 145.5),
+    (794.6, 535.3, 0.274, 145.9),
+    (807.9, 547.5, 0.275, 150.0),
+    (819.0, 561.9, 0.276, 153.8),
+    (827.9, 576.4, 0.277, 158.3),
+    (834.6, 593.0, 0.281, 162.1),
+    (839.0, 608.6, 0.285, 167.6),
+    (841.2, 626.4, 0.291, 171.5),
+    (840.1, 644.2, 0.297, 175.0),
+    (836.8, 661.9, 0.304, 178.8),
+    (831.2, 680.8, 0.309, 183.2),
+    (823.5, 699.7, 0.313, 187.3),
+    (812.4, 718.6, 0.318, 191.3),
+    (800.1, 737.5, 0.322, 195.4),
+    (785.7, 756.4, 0.326, 195.9),
+    (769.0, 774.2, 0.329, 199.9),
+    (750.1, 791.9, 0.333, 203.8),
+    (730.1, 808.6, 0.335, 210.0),
+    (707.9, 824.1, 0.333, 212.0),
+    (685.7, 838.6, 0.331, 216.1),
+    (662.4, 850.8, 0.326, 220.3),
+    (639.0, 863.0, 0.318, 225.2),
+    (615.7, 873.0, 0.309, 228.8),
+    (593.5, 881.9, 0.297, 233.2),
+    (573.5, 888.6, 0.285, 237.2),
+    (553.5, 895.3, 0.275, 241.6),
+    (535.7, 899.7, 0.265, 245.4),
+    (519.0, 903.0, 0.253, 246.0),
+    (505.7, 904.1, 0.239, 250.0),
+    (493.5, 904.1, 0.220, 254.0),
+    (483.5, 904.1, 0.184, 258.2),
+    (474.6, 900.8, 0.106, 262.0),
+    (469.0, 897.5, 0.048, 267.9),
+];
+
+#[test]
+fn circle_end_tapers_along_the_curve_without_a_crease() {
+    // The pressure eases off gradually over the last part of the circle; the tip must still be
+    // long enough to cover the lift-off curl, so the end keeps bending with the circle instead of
+    // creasing sharply in the last few knots.
+    let cfg = StrokePipelineConfig {
+        base_size: 20.0,
+        min_size_factor: 0.0,
+        use_pressure: true,
+        stabilization: 17.0,
+        pressure_smoothing: 0.35,
+        sharp_corners: true,
+        natural_pressure_tips: true,
+        zoom: 0.6667,
+        ..Default::default()
+    };
+    let pts = run_with_lift(RECORDED_CIRCLE, 272.5, cfg);
+    let aw = with_arc(&pts);
+    let total = aw.last().unwrap().0;
+    let end: Vec<StrokePoint> = pts
+        .iter()
+        .zip(&aw)
+        .filter(|(_, (s, _))| total - s <= 40.0)
+        .map(|(p, _)| *p)
+        .collect();
+    for (i, &d) in turns_deg(&end).iter().enumerate() {
+        assert!(d > -0.5, "the tip bends against the circle ({d:.1} deg) at knot {i}");
+        assert!(d < 6.0, "the tip creases ({d:.1} deg) at knot {i}");
+    }
+    assert!(pts.last().unwrap().width < 0.3, "tip is not a point");
+}
+
+#[test]
+fn natural_tips_keep_the_drawn_end_when_the_pen_rests_before_lifting() {
+    // Draw, stop with the pen still pressed (as when checking the line before lifting), then
+    // lift: the end was already on screen at full width and must stay exactly that, not snap
+    // into a point at pen-up. Lifting while still moving keeps the point.
+    let dt = 1000.0 / TIP_HZ;
+    let (moving, lift_moving) = recorded_style_stroke();
+    let mut resting: Vec<(f64, f64, f32, f64)> = moving[..moving.len() - 4].to_vec();
+    let &(x, y, p, mut t) = resting.last().unwrap();
+    for _ in 0..25 {
+        t += dt;
+        resting.push((x, y, p, t));
+    }
+    for stab in [0.0f32, 10.0, 20.0] {
+        let cfg = tips_cfg(stab, true);
+        let rested = run_with_lift(&resting, t + dt, cfg.clone());
+        let body = rested.iter().fold(0.0f32, |m, q| m.max(q.width));
+        let end = rested.last().unwrap().width;
+        assert!(end > 0.8 * body, "stab={stab}: a rested end snapped into a point ({end:.1} of {body:.1})");
+
+        let flicked = run_with_lift(&moving, lift_moving, cfg);
+        let body = flicked.iter().fold(0.0f32, |m, q| m.max(q.width));
+        let end = flicked.last().unwrap().width;
+        assert!(end < 0.05 * body, "stab={stab}: a release while moving lost its point");
+    }
+}
+
+#[test]
+fn natural_tips_never_reshape_what_was_on_screen_before_the_lift() {
+    // A slow ending (as recorded on video): the pressure eases off over ~50 ms while the pen
+    // keeps creeping forward. Everything the live stroke showed for longer than a frame or two
+    // must keep its width at pen-up instead of snapping into a needle; only the last moments and
+    // the not-yet-drawn catch-up may form the point.
+    let dt = 1000.0 / TIP_HZ;
+    let mut tr = Vec::new();
+    let (mut y, mut t) = (100.0f64, 0.0f64);
+    for i in 0..40 {
+        tr.push((300.0, y, if i < 5 { 0.2 + 0.1 * i as f32 } else { 0.67 }, t));
+        y += 6.0;
+        t += dt;
+    }
+    for i in 0..14 {
+        tr.push((300.0, y, 0.67 - 0.04 * i as f32, t));
+        y += 3.0;
+        t += dt;
+    }
+    let lift = t + 2.0 * dt;
+    for stab in [0.0f32, 17.0] {
+        let mut cfg = tips_cfg(stab, true);
+        cfg.base_size = 20.0;
+        let mut pipe = NativeStrokePipeline::new();
+        pipe.begin(tr[0].0, tr[0].1, tr[0].2, 0.0, 0.0, 0.0, tr[0].3, false, None, cfg);
+        for &(x, y, p, t) in &tr[1..] {
+            pipe.push_move(x, y, p, 0.0, 0.0, 0.0, t, false);
+        }
+        let shown: Vec<StrokePoint> = pipe.live_points().to_vec();
+        let fin = pipe.end(lift).finalized_points.unwrap();
+        for (a, b) in shown.iter().zip(&fin) {
+            if a.timestamp_ms < lift - 40.0 {
+                assert!(
+                    (a.width - b.width).abs() < 0.05 * a.width.max(1.0) && (a.x - b.x).abs() + (a.y - b.y).abs() < 0.05,
+                    "stab={stab}: knot at t={:.0} changed at pen-up: width {:.2} -> {:.2}",
+                    a.timestamp_ms, a.width, b.width
+                );
+            }
+        }
+        assert!(fin.last().unwrap().width < 0.1 * fin.iter().fold(0.0f32, |m, p| m.max(p.width)), "stab={stab}: no point at all");
+    }
 }

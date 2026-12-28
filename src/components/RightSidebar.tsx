@@ -39,6 +39,8 @@ import {
   X,
   Ban,
   Spline,
+  ArrowUpToLine,
+  ArrowDownToLine,
 } from 'lucide-react';
 import {
   HistoryItemMeta,
@@ -64,12 +66,26 @@ import {
   filterLayerTree,
   getLayerColorLabelPreset,
 } from '../utils/layerOrganization';
+import {
+  LayerTintSwatch,
+  addLayerTintSwatch,
+  isSameTintSwatchPair,
+  loadLayerTintSwatches,
+  removeLayerTintSwatch,
+  saveLayerTintSwatches,
+} from '../utils/layerTintSwatches';
 import { ColorPanel } from './ColorPanel';
 import { PdfLinkedLayerControls } from './PdfLinkedLayerControls';
 import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { positionContextMenu } from '../utils/contextMenuPosition';
-import { useToolStore, toolStoreActions, useUiStore } from '../stores';
+import {
+  useToolStore,
+  toolStoreActions,
+  useUiStore,
+  useWorkspaceStore,
+  workspaceStoreActions,
+} from '../stores';
 import type { LayerThumbSize } from '../types/appearance';
 import {
   HairlineTabs,
@@ -461,11 +477,35 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
   const [contextMenu, setContextMenu] = useState<{ layerId: string; x: number; y: number } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const [actionBarMenu, setActionBarMenu] = useState<{ x: number; y: number } | null>(null);
+  const actionBarMenuRef = useRef<HTMLDivElement>(null);
   const [bgColorPicker, setBgColorPicker] = useState<{
     layerId: string;
     x: number;
     y: number;
   } | null>(null);
+
+  const [layerTintSwatches, setLayerTintSwatches] = useState<LayerTintSwatch[]>(() =>
+    loadLayerTintSwatches()
+  );
+
+  const handleAddLayerTintSwatch = useCallback((mainColor: string, subColor: string) => {
+    setLayerTintSwatches((prev) => {
+      const next = addLayerTintSwatch(prev, mainColor, subColor);
+      if (next.length !== prev.length) {
+        saveLayerTintSwatches(next);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleRemoveLayerTintSwatch = useCallback((swatchId: string) => {
+    setLayerTintSwatches((prev) => {
+      const next = removeLayerTintSwatch(prev, swatchId);
+      saveLayerTintSwatches(next);
+      return next;
+    });
+  }, []);
 
   // Custom accessible Blend Mode popover with live canvas hover preview & mouse-wheel cycling
   const [blendMenuOpen, setBlendMenuOpen] = useState(false);
@@ -605,6 +645,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     return () => notifyOccludersDirty();
   }, [
     Boolean(contextMenu),
+    Boolean(actionBarMenu),
     isColorLabelPickerOpen,
     colorLabelPopoverPos.left,
     colorLabelPopoverPos.top,
@@ -739,6 +780,30 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     return () => window.removeEventListener('resize', place);
   });
 
+  useEffect(() => {
+    if (!actionBarMenu) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (actionBarMenuRef.current && !actionBarMenuRef.current.contains(e.target as Node)) {
+        setActionBarMenu(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') setActionBarMenu(null);
+    };
+    window.addEventListener('pointerdown', handleOutsideClick);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutsideClick);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [actionBarMenu]);
+
+  useLayoutEffect(() => {
+    if (!actionBarMenu || !actionBarMenuRef.current) return;
+    positionContextMenu(actionBarMenuRef.current, actionBarMenu.x, actionBarMenu.y);
+  }, [actionBarMenu]);
+
   const [isResizing, setIsResizing] = useState(false);
   const startXRef = useRef(0);
   const startWidthRef = useRef(width);
@@ -783,6 +848,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     (s) => s.appSettings.appearance.layerThumbSize ?? 'standard'
   );
   const density = useUiStore((s) => s.appSettings.appearance.density ?? 'balanced');
+  const layerActionBarPosition = useWorkspaceStore((s) => s.layerActionBarPosition);
   const thumbMetrics = LAYER_THUMB_METRICS[layerThumbSize] ?? LAYER_THUMB_METRICS.standard;
 
   const activeLayer = hasOpenDocument ? layers.find((l) => l.id === activeLayerId) || layers[0] : undefined;
@@ -1142,6 +1208,125 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     window.addEventListener('keydown', handleKeyDown);
   };
 
+  const layerActionBarNode = (
+    <div
+      data-testid="layers-action-bar"
+      data-position={layerActionBarPosition}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setActionBarMenu({ x: e.clientX, y: e.clientY });
+      }}
+      className={`shrink-0 px-1.5 py-1 ${
+        layerActionBarPosition === 'top' ? 'border-b' : 'border-t'
+      } border-ui-subtle bg-ui-header flex items-center justify-between gap-1`}
+    >
+      <div className="flex items-center gap-0.5">
+        <IconButton
+          size="xs"
+          onClick={() => onAddLayer('raster')}
+          title={t('New Layer (Ctrl+Shift+N)')}
+          icon={<Plus className="w-3.5 h-3.5" />}
+        />
+        <IconButton
+          size="xs"
+          onClick={() => {
+            if (onGroupSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
+              onGroupSelectedLayers();
+            } else {
+              onAddLayer('folder');
+            }
+          }}
+          title={t('New Folder / Group (Ctrl+G)')}
+          icon={<FolderPlus className="w-3 h-3" />}
+        />
+        {(onAddLayerMask || onToggleLayerMask) && (
+          <IconButton
+            size="xs"
+            disabled={!activeLayerCanHaveMask}
+            active={Boolean(activeLayerHasMask && activeLayer?.maskEnabled !== false)}
+            onClick={() => {
+              if (!activeLayer) return;
+              if (activeLayerHasMask) {
+                onToggleLayerMask?.(activeLayer.id);
+              } else {
+                onAddLayerMask?.(activeLayer.id);
+              }
+            }}
+            title={
+              activeLayerHasMask
+                ? activeLayer?.maskEnabled === false
+                  ? t('Enable Layer Mask')
+                  : t('Toggle Layer Mask')
+                : t('Add Layer Mask')
+            }
+            icon={<LayerMaskIcon className="w-3 h-3" />}
+          />
+        )}
+        {onOpenAdjustmentModal && (
+          <IconButton
+            size="xs"
+            onClick={() => onOpenAdjustmentModal(undefined, 'curves')}
+            title={t('New Adjustment Layer')}
+            icon={<SlidersHorizontal className="w-3 h-3" />}
+          />
+        )}
+        {onOpenLayerStylesModal && (
+          <IconButton
+            size="xs"
+            disabled={!activeLayerCanHaveStyles}
+            onClick={() => activeLayer && onOpenLayerStylesModal(activeLayer.id)}
+            title={t('Layer Styles (fx)')}
+            label="fx"
+            className="px-1 font-ui-mono"
+          />
+        )}
+      </div>
+
+      <div className="flex items-center gap-0.5">
+        {activeLayer && (
+          <IconButton
+            size="xs"
+            onClick={() => onDuplicateLayer(activeLayer.id)}
+            title={t('Duplicate Layer (Ctrl+J)')}
+            icon={<Copy className="w-3 h-3" />}
+          />
+        )}
+        <IconButton
+          size="xs"
+          variant="danger"
+          disabled={!activeLayer}
+          onClick={() => {
+            if (onDeleteSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
+              onDeleteSelectedLayers();
+            } else if (activeLayerId) {
+              onDeleteLayer(activeLayerId);
+            }
+          }}
+          title={t('Delete Layer')}
+          icon={<Trash2 className="w-3 h-3" />}
+        />
+        <IconButton
+          size="xs"
+          data-testid="layers-action-bar-position-toggle"
+          onClick={() => workspaceStoreActions.toggleLayerActionBarPosition()}
+          title={
+            layerActionBarPosition === 'top'
+              ? t('Move Layer Bar to Bottom')
+              : t('Move Layer Bar to Top')
+          }
+          icon={
+            layerActionBarPosition === 'top' ? (
+              <ArrowDownToLine className="w-3 h-3" />
+            ) : (
+              <ArrowUpToLine className="w-3 h-3" />
+            )
+          }
+        />
+      </div>
+    </div>
+  );
+
   return (
     <aside
       style={isDockedSingle ? undefined : { width }}
@@ -1281,6 +1466,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
               </div>
             ) : (
               <>
+                {layerActionBarPosition === 'top' && layerActionBarNode}
+
                 {/* Sticky Layer Properties Header: Blend Mode + Opacity + Quick Flags Strip */}
                 {activeLayer && (
                   <div
@@ -2744,35 +2931,121 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                         onChange={() => onToggleLayerColor?.(activeLayer.id)}
                       />
 
-                      {activeLayer.layerColorEnabled && (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-[10px]">
-                            <span className="text-ui-muted">{t('Main')}</span>
-                            <input
-                              type="color"
-                              value={activeLayer.layerColor || '#1c73c2'}
-                              onChange={(e) => onSetLayerColor?.(activeLayer.id, e.target.value)}
-                              className="w-5 h-4 bg-transparent cursor-pointer"
-                            />
+                      {activeLayer.layerColorEnabled && (() => {
+                        const currentMainTint = activeLayer.layerColor || '#1c73c2';
+                        const currentSubTint = activeLayer.layerSubColor || '#ffffff';
+                        const currentPairExists = layerTintSwatches.some((s) =>
+                          isSameTintSwatchPair(s, currentMainTint, currentSubTint)
+                        );
+                        return (
+                          <div className="space-y-1.5" data-testid="layer-tint-controls">
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-ui-muted">{t('Main')}</span>
+                              <input
+                                type="color"
+                                aria-label={t('Main')}
+                                value={currentMainTint}
+                                onChange={(e) => onSetLayerColor?.(activeLayer.id, e.target.value)}
+                                className="w-5 h-4 bg-transparent cursor-pointer"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-ui-muted">{t('Sub')}</span>
+                              <input
+                                type="color"
+                                aria-label={t('Sub')}
+                                value={currentSubTint}
+                                onChange={(e) => onSetLayerSubColor?.(activeLayer.id, e.target.value)}
+                                className="w-5 h-4 bg-transparent cursor-pointer"
+                              />
+                            </div>
+
+                            {/* Custom Layer Tint Swatches (Main / Sub pairs) */}
+                            <div className="space-y-1 pt-0.5" data-testid="layer-tint-swatches">
+                              <div className="flex items-center justify-between text-[10px]">
+                                <span className="text-ui-muted">{t('Swatches')}</span>
+                                <button
+                                  type="button"
+                                  data-testid="layer-tint-add-swatch"
+                                  disabled={currentPairExists}
+                                  onClick={() =>
+                                    handleAddLayerTintSwatch(currentMainTint, currentSubTint)
+                                  }
+                                  title={t('Add current colors as swatch')}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[9.5px] text-ui-secondary hover:text-ui-primary disabled:opacity-45 disabled:cursor-default transition-colors cursor-pointer"
+                                >
+                                  <Plus className="w-2.5 h-2.5" />
+                                  <span>{t('Add')}</span>
+                                </button>
+                              </div>
+                              {layerTintSwatches.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {layerTintSwatches.map((swatch) => {
+                                    const isActive = isSameTintSwatchPair(
+                                      swatch,
+                                      currentMainTint,
+                                      currentSubTint
+                                    );
+                                    const swatchTitle = `${t('Main')}: ${swatch.mainColor.toUpperCase()} / ${t('Sub')}: ${swatch.subColor.toUpperCase()}`;
+                                    return (
+                                      <div
+                                        key={swatch.id}
+                                        data-testid={`layer-tint-swatch-${swatch.id}`}
+                                        className={`group inline-flex items-center rounded-ui-xs border transition-colors ${
+                                          isActive
+                                            ? 'border-ui-accent bg-ui-control-hover ring-1 ring-ui-accent/50'
+                                            : 'border-ui-subtle bg-ui-control hover:border-ui-default'
+                                        }`}
+                                      >
+                                        <button
+                                          type="button"
+                                          data-testid={`layer-tint-swatch-apply-${swatch.id}`}
+                                          title={swatchTitle}
+                                          aria-label={swatchTitle}
+                                          aria-pressed={isActive}
+                                          onClick={() => {
+                                            onSetLayerColor?.(activeLayer.id, swatch.mainColor);
+                                            onSetLayerSubColor?.(activeLayer.id, swatch.subColor);
+                                          }}
+                                          className="flex items-center gap-1 pl-1 pr-0.5 py-0.5 cursor-pointer"
+                                        >
+                                          <span
+                                            className="w-4 h-3.5 rounded-[2px] border border-black/30 shrink-0"
+                                            style={{
+                                              background: `linear-gradient(135deg, ${swatch.mainColor} 50%, ${swatch.subColor} 50%)`,
+                                            }}
+                                          />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid={`layer-tint-swatch-remove-${swatch.id}`}
+                                          title={t('Remove swatch')}
+                                          aria-label={t('Remove swatch')}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleRemoveLayerTintSwatch(swatch.id);
+                                          }}
+                                          className="px-0.5 py-0.5 text-ui-muted hover:text-ui-danger transition-colors cursor-pointer"
+                                        >
+                                          <X className="w-2.5 h-2.5" />
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => onApplyLayerColor?.(activeLayer.id)}
+                              className="w-full py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
+                            >
+                              {t('Apply Tint')}
+                            </button>
                           </div>
-                          <div className="flex items-center justify-between text-[10px]">
-                            <span className="text-ui-muted">{t('Sub')}</span>
-                            <input
-                              type="color"
-                              value={activeLayer.layerSubColor || '#ffffff'}
-                              onChange={(e) => onSetLayerSubColor?.(activeLayer.id, e.target.value)}
-                              className="w-5 h-4 bg-transparent cursor-pointer"
-                            />
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => onApplyLayerColor?.(activeLayer.id)}
-                            className="w-full py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
-                          >
-                            {t('Apply Tint')}
-                          </button>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </SectionDisclosure>
                   </div>
                 )}
@@ -3362,6 +3635,44 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
             document.body
           );
         })()}
+
+      {/* Layer Action Bar Context Menu (Move to Top / Move to Bottom) */}
+      {actionBarMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={actionBarMenuRef}
+            data-testid="layers-action-bar-context-menu"
+            data-native-occluder="true"
+            style={{ left: actionBarMenu.x, top: actionBarMenu.y, zIndex: 1000 }}
+            className="fixed min-w-[164px] rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                workspaceStoreActions.setLayerActionBarPosition(
+                  layerActionBarPosition === 'top' ? 'bottom' : 'top'
+                );
+                setActionBarMenu(null);
+              }}
+              className="w-full flex items-center gap-2 text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-control-hover text-ui-secondary hover:text-ui-primary cursor-pointer"
+            >
+              {layerActionBarPosition === 'top' ? (
+                <>
+                  <ArrowDownToLine className="w-3 h-3 shrink-0" />
+                  <span>{t('Move to Bottom')}</span>
+                </>
+              ) : (
+                <>
+                  <ArrowUpToLine className="w-3 h-3 shrink-0" />
+                  <span>{t('Move to Top')}</span>
+                </>
+              )}
+            </button>
+          </div>,
+          document.body
+        )}
 
       {/* Quick Background Layer Color Picker Popover */}
       {bgColorPicker &&

@@ -54,6 +54,72 @@ commit), web bake for collab-hydrated strokes, and bezier-handle fidelity in the
 outline pipeline (handles render as a smooth polyline — same as the PDF export). PNG
 export on web is still blocked on the window engine (deferred to the Parity Audit round;
 the error message now explains what works instead). The f64 Deep Zoom round follows.
+## v2.2.0
+
+### New
+- Ink Studio now runs on Linux (64-bit), available as `.deb`, `.rpm`, and `AppImage` packages. It works on both Wayland and X11, draws with Vulkan, and falls back to CPU mode on graphics cards that can't run it
+- On Linux, drawing tablets work with pen pressure, tilt, rotation, barrel buttons, and the eraser end, and you can use a touchscreen, or pan and pinch zoom on a touchpad
+- On Linux you also get native file dialogs, your installed system fonts in the `Text` tool, collab invite links, Timelapse recording (needs `ffmpeg`), and `.ink` / `.inkb` file associations with the `.deb` and `.rpm` packages
+- On Linux, the `AppImage` updates itself, while `.deb` and `.rpm` installs show a link to the new version on GitHub Releases
+- Added an `Interface Renderer (WebKit)` setting in `Preferences` -> `Performance` on Linux, which can fix a blank or flickering window on NVIDIA cards under Wayland
+- Line art brushes whose size follows pen pressure now start and end in a natural sharp point, with no blob where the pen touches down and no blunt cap where it lifts. Brushes with their own `Starting` / `Ending` taper keep using theirs
+- Collaborators' strokes now appear live while they are still drawing them, with their brush tip, size, opacity, eraser, and symmetry, on the correct layer, and turn into the final stroke without a flash
+- Added `Lasso Erase`: draw a freehand shape to erase everything inside it. Find it in the `Fill` tool methods, from the `Eraser` tool options, or give it your own shortcut
+- You can now use `Brush Studio` with the `Eraser`
+- Added `Alt + Space + Drag` as its own combination you can assign in `Preferences` -> `Modifier Keys`
+- Added `Fit` and `Fill` buttons to `Free Transform` to fit an image inside the canvas or cover it in one click, plus a live readout of its size in pixels
+- Added custom `Layer Tint` swatches: save your favorite `Main` / `Sub` color pairs and apply them in one click, with blue and red animation presets included
+- The button bar in the `Layer` panel can now be moved to the top or back to the bottom (with its new button, or by right-clicking the bar)
+- `Quick Access` can now hold panels and menu commands as well as tools, commands, and brushes, and has a new search box
+- Added more tools to `Quick Access` (`Gradient`, `Retouch / Blend`, `Pen / Vector`, `Selection Eraser`, `Object`, and `3D`)
+- Added a `Symmetry Ruler` button that you can put on the top command bar or in `Quick Access` to turn symmetry on and off
+- If a broken graphics driver crashes Ink Studio while it is starting, the next launch now opens in CPU mode with a notice that explains what doesn't work there, and a `Try Graphics Card Again & Restart` button
+
+### Improvements
+- Stroke ends now follow the way you actually release the pen, including with stabilization on, so lines no longer stop blunt with a hair-thin tail behind them
+- With stabilization on, line width now matches the pressure you used at that exact spot instead of running ahead of the line
+- Lifting the pen no longer visibly reshapes the line you were just looking at, and if you rest the pen before lifting, the end stays exactly as drawn
+- Dropping, importing, or pasting an image from outside the app now opens `Free Transform` on it right away
+- The selection toolbar and the 3D toolbar can now be dragged anywhere on screen
+- The 3D toolbar now sits at the bottom of the screen, and its popups open up or down depending on where you put it
+- Selection tools now have their own high contrast cursors that stay visible on light, dark, and gray artwork, and each one shows which tool you're using
+- The selection outline is easier to see while you are drawing it
+- The eraser now has `Brush Studio` and pressure settings within reach from the tool options and `Tool Property`
+- Brush blend mode can now be changed right from `Tool Property`
+- Added an `Anti-Alias` toggle for `Lasso Fill` and `Lasso Erase`
+- Exporting and saving PNG, JPEG, and WebP images now uses much less memory, because files are written straight to disk
+- The top bar now fits better in narrow windows
+- `Copy Diagnostics` now also includes the log from the previous launch, so a crash can still be tracked down after restarting
+- Spanish and Japanese translations for the new features, plus many older buttons and messages that were still in English
+
+### Bug Fixes
+- Fixed fast curved lines (like a quickly drawn `3`) sometimes getting little ink bumps or hooks, while real sharp corners still stay sharp
+- Fixed the `Transform` button on the selection toolbar, tool options bar, and `Tool Property` not starting a transform
+- Fixed transforming a whole layer cutting off everything outside the canvas, including large imported images
+- Fixed pixels copied or cut from the selection toolbar not being pasted by `Ctrl+V`
+- Fixed pasting a copied layer into another document not bringing its pixels along
+- Fixed selections being invisible in CPU mode: the moving outline and the preview of floating pixels now show
+- Fixed custom brushes not remembering their blend mode
+- Fixed the eraser losing its custom tip or texture after switching tools
+- Fixed the layer right-click menu being hidden behind the next panel column or running off the window
+- Fixed the layer color label popup getting cut off at the panel edge
+- Fixed the mouse wheel zooming the canvas instead of scrolling popups like the `Quick Palette` editor, which now also stays inside the window
+- Fixed size and opacity tooltips on the floating brush bar sometimes staying on screen after switching to another app
+- Fixed `Alt+Space` opening the Windows window menu
+- Fixed collab undo and redo not always reaching everyone, especially on areas that were empty before
+- Fixed `Ctrl+Z` in a collab session wiping what other people had painted over your stroke. Their pixels are now kept, and you get a notice
+- Fixed fills, shapes, gradients, filters, Liquify, transforms, selection edits, layer merges, and background color changes not syncing properly to other people
+- Fixed strokes or layers sometimes going missing for people who had just joined a session
+- Fixed cleared or deleted content sometimes coming back on other people's screens
+- Fixed symmetry and diagonal strokes sometimes erasing other people's paint
+- Fixed partial layer mask changes erasing the whole mask for collaborators
+- Fixed `Clear Canvas` from the menu not syncing to other people
+- Fixed grayscale and monochrome canvases not syncing correctly in collab
+- Fixed viewers, and people without access to a locked layer, being able to change their own copy of the canvas and drift out of sync. They now see a message instead
+
+### Other
+- Removed the `3D Reference Stage` start card. Import models and create primitives from the 3D toolbar
+- The installers no longer include an extra developer tool (`sut_inspect`) next to the app
 
 ## v2.1.0
 

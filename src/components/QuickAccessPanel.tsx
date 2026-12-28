@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   LayoutGrid,
   List,
@@ -22,24 +22,61 @@ import {
   PenTool,
   Shapes,
   Sparkles,
+  Search,
+  X,
+  Compass,
+  Images,
+  Box,
+  Info,
+  Layers,
+  History,
+  Zap,
+  Star,
+  PanelLeft,
+  Sliders,
+  SwatchBook,
+  Clock,
+  Ruler,
+  Film,
+  FileText,
+  Blend,
+  MousePointer2,
+  Droplets,
+  Menu,
 } from 'lucide-react';
-import { ToolType, isPaintTool } from '../types/editor';
+import { CspBrush, MenuItem, MenuSection, ToolType, isPaintTool } from '../types/editor';
 import { ThemePreset } from '../types/settings';
-import { COMMAND_CATALOG, CommandActionId, QuickAccessItem } from '../types/workspace';
+import {
+  ALL_DOCK_PANEL_IDS,
+  COMMAND_CATALOG,
+  CommandActionId,
+  DOCK_PANEL_META,
+  DockPanelId,
+  QuickAccessItem,
+  QuickAccessPanelTargetId,
+} from '../types/workspace';
 import { ALL_BUILTIN_BRUSHES } from '../utils/presetBrushes';
 import {
+  CUSTOM_BRUSHES_CHANGED_EVENT,
+  getCachedCustomBrushes,
   isBuiltinBrushDeleted,
+  loadCustomBrushes,
   subscribeDeletedBuiltinBrushesChanged,
 } from '../utils/brushStorage';
 import { migrateLegacyPresetId } from '../utils/brushPresetManager';
 import { activateSubToolPreset } from '../utils/subToolNavigation';
+import { listVisiblePanelIds } from '../utils/workspacePresets';
+import { useSymmetryRulerState } from '../utils/symmetryRuler';
 import {
   toolStoreActions,
+  uiStoreActions,
   useToolStore,
+  useUiStore,
   useWorkspaceStore,
   workspaceStoreActions,
 } from '../stores';
 import {
+  SymmetryIcon,
   WorkspaceCommandHandlers,
   executeWorkspaceCommand,
   isCommandActive,
@@ -57,15 +94,103 @@ const QUICK_TOOL_CATALOG: Array<{ id: ToolType; label: string }> = [
   { id: 'pipette', label: 'Eyedropper' },
   { id: 'liquify', label: 'Liquify' },
   { id: 'fill', label: 'Fill Bucket' },
+  { id: 'gradient', label: 'Gradient' },
+  { id: 'retouch', label: 'Retouch / Blend' },
   { id: 'shape', label: 'Shapes' },
+  { id: 'pen', label: 'Pen / Vector' },
   { id: 'select-rect', label: 'Marquee' },
   { id: 'select-lasso', label: 'Lasso' },
   { id: 'select-wand', label: 'Magic Wand' },
   { id: 'select-pen', label: 'Selection Pen' },
+  { id: 'select-eraser', label: 'Selection Eraser' },
   { id: 'transform', label: 'Transform' },
   { id: 'text', label: 'Text' },
   { id: 'frame', label: 'Frame Border' },
+  { id: 'object', label: 'Object' },
+  { id: '3d', label: '3D' },
 ];
+
+interface QuickPanelCatalogEntry {
+  id: QuickAccessPanelTargetId;
+  label: string;
+}
+
+const QUICK_PANEL_CATALOG: QuickPanelCatalogEntry[] = [
+  ...ALL_DOCK_PANEL_IDS.map((pid) => ({
+    id: pid as QuickAccessPanelTargetId,
+    label: DOCK_PANEL_META[pid].title,
+  })),
+  { id: 'quick-brush', label: 'Quick-Access Brush Panel' },
+  { id: 'appearance-studio', label: 'Appearance Studio' },
+  { id: 'brush-studio', label: 'Brush Studio' },
+];
+
+interface FlattenedMenuEntry {
+  id: string;
+  label: string;
+  pinnedLabel: string;
+  sectionId: string;
+  sectionLabel: string;
+  trail: string;
+  item: MenuItem;
+}
+
+function stripTrailingEllipsis(label: string): string {
+  return label.replace(/(\.{3}|…)\s*$/, '').trim();
+}
+
+function flattenMenuSections(sections: MenuSection[] | undefined): FlattenedMenuEntry[] {
+  if (!sections || sections.length === 0) return [];
+  const out: FlattenedMenuEntry[] = [];
+  const seen = new Set<string>();
+
+  const walk = (
+    items: readonly MenuItem[],
+    sectionId: string,
+    sectionLabel: string,
+    parentTrail: string[]
+  ) => {
+    for (const item of items) {
+      if (item.divider) continue;
+      // Dock panels live in the dedicated Panels tab with smart toggle behavior
+      if (item.id.startsWith('window-panel-')) continue;
+
+      if (item.submenu && item.submenu.length > 0) {
+        const groupLabel = stripTrailingEllipsis(item.label);
+        walk(item.submenu, sectionId, sectionLabel, [...parentTrail, groupLabel]);
+        continue;
+      }
+
+      if (!item.onClick) continue;
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+
+      const cleanLabel = stripTrailingEllipsis(item.label);
+      const pinnedLabel =
+        item.id === 'ruler-symmetry-toggle'
+          ? 'Symmetry Ruler'
+          : item.id.startsWith('ruler-symmetry-mode-')
+          ? `Symmetry: ${cleanLabel}`
+          : cleanLabel;
+
+      out.push({
+        id: item.id,
+        label: cleanLabel,
+        pinnedLabel,
+        sectionId,
+        sectionLabel,
+        trail: parentTrail.length > 0 ? `${sectionLabel} › ${parentTrail.join(' › ')}` : sectionLabel,
+        item,
+      });
+    }
+  };
+
+  for (const section of sections) {
+    walk(section.items, section.id, section.label, []);
+  }
+
+  return out;
+}
 
 function renderToolIcon(tool: ToolType): React.ReactNode {
   const cls = 'w-3.5 h-3.5 shrink-0';
@@ -82,8 +207,14 @@ function renderToolIcon(tool: ToolType): React.ReactNode {
       return <LiquifyIcon className={cls} />;
     case 'fill':
       return <PaintBucket className={cls} />;
+    case 'gradient':
+      return <Blend className={cls} />;
+    case 'retouch':
+      return <Droplets className={cls} />;
     case 'shape':
       return <Shapes className={cls} />;
+    case 'pen':
+      return <PenTool className={cls} />;
     case 'select-rect':
       return <BoxSelect className={cls} />;
     case 'select-lasso':
@@ -91,26 +222,104 @@ function renderToolIcon(tool: ToolType): React.ReactNode {
     case 'select-wand':
       return <Wand2 className={cls} />;
     case 'select-pen':
-    case 'select-eraser':
       return <PenTool className={cls} />;
+    case 'select-eraser':
+      return <Eraser className={cls} />;
     case 'transform':
       return <Scaling className={cls} />;
     case 'text':
       return <Type className={cls} />;
     case 'frame':
       return <Frame className={cls} />;
+    case 'object':
+      return <MousePointer2 className={cls} />;
+    case '3d':
+      return <Box className={cls} />;
     default:
       return <Paintbrush className={cls} />;
   }
 }
 
+function renderPanelIcon(panelId: QuickAccessPanelTargetId): React.ReactNode {
+  const cls = 'w-3.5 h-3.5 shrink-0';
+  switch (panelId) {
+    case 'color':
+      return <Palette className={cls} />;
+    case 'color-sliders':
+      return <Sliders className={cls} />;
+    case 'color-sets':
+      return <SwatchBook className={cls} />;
+    case 'color-history':
+      return <Clock className={cls} />;
+    case 'tools':
+      return <PanelLeft className={cls} />;
+    case 'subtool':
+      return <Paintbrush className={cls} />;
+    case 'tool-property':
+      return <SlidersHorizontal className={cls} />;
+    case 'brush-size':
+      return <Scaling className={cls} />;
+    case 'navigator':
+      return <Compass className={cls} />;
+    case 'sub-view':
+      return <Images className={cls} />;
+    case 'studio-3d':
+      return <Box className={cls} />;
+    case 'info':
+      return <Info className={cls} />;
+    case 'layers':
+      return <Layers className={cls} />;
+    case 'history':
+      return <History className={cls} />;
+    case 'quick-access':
+      return <LayoutGrid className={cls} />;
+    case 'auto-actions':
+      return <Zap className={cls} />;
+    case 'quick-brush':
+      return <Star className={cls} />;
+    case 'appearance-studio':
+      return <Sparkles className={cls} />;
+    case 'brush-studio':
+      return <SlidersHorizontal className={cls} />;
+    default:
+      return <PanelLeft className={cls} />;
+  }
+}
+
+function renderMenuIcon(menuItemId?: string, menuCategory?: string): React.ReactNode {
+  const cls = 'w-3.5 h-3.5 shrink-0';
+  const id = menuItemId ?? '';
+  if (id.includes('symmetry')) return <SymmetryIcon className={cls} />;
+  if (id.includes('ruler') || id.includes('grid')) return <Ruler className={cls} />;
+  if (id.startsWith('filter-')) return <Sparkles className={cls} />;
+  if (id.includes('tonal') || id.includes('adjustment')) return <SlidersHorizontal className={cls} />;
+  if (id.startsWith('layer-') || menuCategory === 'layer') return <Layers className={cls} />;
+  if (id.startsWith('select-') || menuCategory === 'select') return <BoxSelect className={cls} />;
+  if (id.startsWith('anim-') || menuCategory === 'animation') return <Film className={cls} />;
+  if (id.startsWith('file-') || menuCategory === 'file') return <FileText className={cls} />;
+  if (id.startsWith('window-') || menuCategory === 'window') return <PanelLeft className={cls} />;
+  return <Menu className={cls} />;
+}
+
+type QuickAccessAddTab = 'menu' | 'panel' | 'tool' | 'command' | 'brush';
+
+interface QuickAccessSearchHit {
+  key: string;
+  label: string;
+  subtitle: string;
+  icon: React.ReactNode;
+  onAdd: () => void;
+}
+
 export interface QuickAccessPanelProps {
   handlers: WorkspaceCommandHandlers;
+  menuSections?: MenuSection[];
   themePreset?: ThemePreset;
 }
 
 export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
   handlers,
+  menuSections,
   themePreset = 'modern',
 }) => {
   const { t, td } = useI18n();
@@ -118,6 +327,12 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
   const viewMode = useWorkspaceStore((s) => s.quickAccessViewMode);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
   const quickBrushPanelVisible = useWorkspaceStore((s) => s.quickBrushPanel.visible);
+  const workspaceLayout = useWorkspaceStore((s) => s.layout);
+  const isAppearanceStudioOpen = useUiStore((s) => s.isAppearanceStudioOpen);
+  const isBrushStudioModalOpen = useUiStore((s) => s.isBrushStudioModalOpen);
+  // Subscribe so toggle-finger-tools & symmetry states reflect live changes immediately
+  useUiStore((s) => s.appSettings.touchGestures.useToolsWithFinger);
+  useSymmetryRulerState();
 
   const activeTool = useToolStore((s) => s.tool);
   const primaryColor = useToolStore((s) => s.primaryColor);
@@ -125,8 +340,10 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
   const activeBrushName = useToolStore((s) => s.brushSettings.brushName);
 
   const [isEditing, setIsEditing] = useState(false);
-  const [addTab, setAddTab] = useState<'command' | 'tool' | 'brush'>('command');
+  const [addTab, setAddTab] = useState<QuickAccessAddTab>('menu');
+  const [searchQuery, setSearchQuery] = useState('');
   const [, setDeletedBuiltinRev] = useState(0);
+  const [customBrushes, setCustomBrushes] = useState<CspBrush[]>(() => getCachedCustomBrushes());
 
   useEffect(
     () =>
@@ -135,6 +352,61 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
       }),
     []
   );
+
+  useEffect(() => {
+    if (!isEditing) return;
+    let active = true;
+    setCustomBrushes([...getCachedCustomBrushes()]);
+    void loadCustomBrushes().then((loaded) => {
+      if (active) setCustomBrushes(loaded);
+    });
+    const handleBrushesChanged = () => {
+      if (active) setCustomBrushes([...getCachedCustomBrushes()]);
+    };
+    window.addEventListener(CUSTOM_BRUSHES_CHANGED_EVENT, handleBrushesChanged);
+    return () => {
+      active = false;
+      window.removeEventListener(CUSTOM_BRUSHES_CHANGED_EVENT, handleBrushesChanged);
+    };
+  }, [isEditing]);
+
+  const visiblePanelIds = useMemo(
+    () => listVisiblePanelIds(workspaceLayout),
+    [workspaceLayout]
+  );
+
+  const flattenedMenus = useMemo(
+    () => flattenMenuSections(menuSections),
+    [menuSections]
+  );
+
+  const menuEntryById = useMemo(
+    () => new Map(flattenedMenus.map((entry) => [entry.id, entry])),
+    [flattenedMenus]
+  );
+
+  const isPanelTargetActive = (panelId: QuickAccessPanelTargetId): boolean => {
+    if (panelId === 'quick-brush') return quickBrushPanelVisible;
+    if (panelId === 'appearance-studio') return isAppearanceStudioOpen;
+    if (panelId === 'brush-studio') return isBrushStudioModalOpen;
+    return !palettesHidden && visiblePanelIds.has(panelId as DockPanelId);
+  };
+
+  const handleActivatePanel = (panelId: QuickAccessPanelTargetId) => {
+    if (panelId === 'quick-brush') {
+      workspaceStoreActions.toggleQuickBrushPanelVisible();
+      return;
+    }
+    if (panelId === 'appearance-studio') {
+      uiStoreActions.toggleAppearanceStudio();
+      return;
+    }
+    if (panelId === 'brush-studio') {
+      uiStoreActions.setBrushStudioModalOpen(!useUiStore.getState().isBrushStudioModalOpen);
+      return;
+    }
+    workspaceStoreActions.toggleDockPanelFromShortcut(panelId as DockPanelId);
+  };
 
   const handleActivateItem = (item: QuickAccessItem) => {
     if (item.kind === 'command' && item.commandId) {
@@ -152,6 +424,17 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
     }
     if (item.kind === 'brush' && item.brushPresetId) {
       activateSubToolPreset(item.brushPresetId);
+      return;
+    }
+    if (item.kind === 'panel' && item.panelId) {
+      handleActivatePanel(item.panelId);
+      return;
+    }
+    if (item.kind === 'menu' && item.menuItemId) {
+      const entry = menuEntryById.get(item.menuItemId);
+      if (entry && !entry.item.disabled) {
+        entry.item.onClick?.();
+      }
     }
   };
 
@@ -191,6 +474,198 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
       toolId,
     });
   };
+
+  const handleAddPanel = (panelId: QuickAccessPanelTargetId, label: string) => {
+    workspaceStoreActions.addQuickAccessItem({
+      id: `qa-panel-${panelId}-${Date.now().toString(36)}`,
+      kind: 'panel',
+      label,
+      panelId,
+    });
+  };
+
+  const handleAddMenu = (entry: FlattenedMenuEntry) => {
+    workspaceStoreActions.addQuickAccessItem({
+      id: `qa-menu-${entry.id}-${Date.now().toString(36)}`,
+      kind: 'menu',
+      label: entry.pinnedLabel,
+      menuItemId: entry.id,
+      menuCategory: entry.sectionId,
+    });
+  };
+
+  const handleAddBrush = (presetId: string, name: string) => {
+    workspaceStoreActions.addQuickAccessItem({
+      id: `qa-brush-${presetId}-${Date.now().toString(36)}`,
+      kind: 'brush',
+      label: name,
+      brushPresetId: presetId,
+    });
+  };
+
+  const isItemDisabled = (item: QuickAccessItem): boolean => {
+    if (item.kind === 'command' && item.commandId) {
+      return isCommandDisabled(item.commandId, handlers);
+    }
+    if (item.kind === 'menu' && item.menuItemId) {
+      const entry = menuEntryById.get(item.menuItemId);
+      return entry ? Boolean(entry.item.disabled) : false;
+    }
+    return false;
+  };
+
+  const isItemActive = (item: QuickAccessItem): boolean => {
+    if (item.kind === 'command' && item.commandId) {
+      return isCommandActive(item.commandId, handlers, palettesHidden, quickBrushPanelVisible, activeTool);
+    }
+    if (item.kind === 'tool' && item.toolId) {
+      return item.toolId === activeTool;
+    }
+    if (item.kind === 'brush' && item.brushPresetId) {
+      return (
+        migrateLegacyPresetId(item.brushPresetId) === activePresetId &&
+        isPaintTool(activeTool)
+      );
+    }
+    if (item.kind === 'color' && item.color) {
+      return item.color.toLowerCase() === primaryColor.toLowerCase();
+    }
+    if (item.kind === 'panel' && item.panelId) {
+      return isPanelTargetActive(item.panelId);
+    }
+    if (item.kind === 'menu' && item.menuItemId) {
+      const entry = menuEntryById.get(item.menuItemId);
+      return Boolean(entry?.item.checked);
+    }
+    return false;
+  };
+
+  const renderItemIcon = (item: QuickAccessItem, compactColor = false): React.ReactNode => {
+    if (item.kind === 'command' && item.commandId) {
+      return renderCommandIcon(item.commandId, palettesHidden);
+    }
+    if (item.kind === 'tool' && item.toolId) {
+      return renderToolIcon(item.toolId);
+    }
+    if (item.kind === 'color') {
+      return (
+        <span
+          className={`${compactColor ? 'w-3.5 h-3.5' : 'w-4 h-4'} rounded-ui-xs border border-ui-default shrink-0`}
+          style={{ backgroundColor: item.color }}
+        />
+      );
+    }
+    if (item.kind === 'brush') {
+      return <Paintbrush className="w-3.5 h-3.5 shrink-0" />;
+    }
+    if (item.kind === 'panel' && item.panelId) {
+      return renderPanelIcon(item.panelId);
+    }
+    if (item.kind === 'menu') {
+      return renderMenuIcon(item.menuItemId, item.menuCategory);
+    }
+    return <Sparkles className="w-3.5 h-3.5 shrink-0" />;
+  };
+
+  const trimmedQuery = searchQuery.trim().toLowerCase();
+
+  const searchHits = useMemo<QuickAccessSearchHit[]>(() => {
+    if (!isEditing || !trimmedQuery) return [];
+    const tokens = trimmedQuery.split(/\s+/).filter(Boolean);
+    const matches = (...fields: string[]): boolean => {
+      const haystack = fields.join(' ').toLowerCase();
+      return tokens.every((tok) => haystack.includes(tok));
+    };
+
+    const hits: QuickAccessSearchHit[] = [];
+
+    for (const panel of QUICK_PANEL_CATALOG) {
+      const localized = td(panel.label);
+      if (matches(panel.label, localized, panel.id, 'panel window palette')) {
+        hits.push({
+          key: `search-panel-${panel.id}`,
+          label: localized,
+          subtitle: t('Panel'),
+          icon: renderPanelIcon(panel.id),
+          onAdd: () => handleAddPanel(panel.id, panel.label),
+        });
+      }
+    }
+
+    for (const entry of flattenedMenus) {
+      if (matches(entry.label, entry.pinnedLabel, entry.trail, entry.id)) {
+        hits.push({
+          key: `search-menu-${entry.id}`,
+          label: entry.label,
+          subtitle: entry.trail,
+          icon: renderMenuIcon(entry.id, entry.sectionId),
+          onAdd: () => handleAddMenu(entry),
+        });
+      }
+    }
+
+    for (const tool of QUICK_TOOL_CATALOG) {
+      const localized = t(tool.label);
+      if (matches(tool.label, localized, tool.id, 'tool')) {
+        hits.push({
+          key: `search-tool-${tool.id}`,
+          label: localized,
+          subtitle: t('Tool'),
+          icon: renderToolIcon(tool.id),
+          onAdd: () => handleAddTool(tool.id, tool.label),
+        });
+      }
+    }
+
+    for (const cmd of COMMAND_CATALOG) {
+      const localized = td(cmd.label);
+      if (matches(cmd.label, localized, cmd.id, 'command')) {
+        hits.push({
+          key: `search-cmd-${cmd.id}`,
+          label: localized,
+          subtitle: t('Command'),
+          icon: renderCommandIcon(cmd.id),
+          onAdd: () => handleAddCommand(cmd.id, cmd.label),
+        });
+      }
+    }
+
+    for (const b of customBrushes) {
+      if (matches(b.name, b.id, 'custom brush')) {
+        hits.push({
+          key: `search-cbrush-${b.id}`,
+          label: b.name,
+          subtitle: t('Custom Brush'),
+          icon: <Paintbrush className="w-3 h-3 shrink-0" />,
+          onAdd: () => handleAddBrush(b.id, b.name),
+        });
+      }
+    }
+
+    for (const b of ALL_BUILTIN_BRUSHES) {
+      if (isBuiltinBrushDeleted(b.id)) continue;
+      const localized = td(b.name);
+      if (matches(b.name, localized, b.id, 'brush')) {
+        hits.push({
+          key: `search-bbrush-${b.id}`,
+          label: localized,
+          subtitle: t('Brush'),
+          icon: <Paintbrush className="w-3 h-3 shrink-0" />,
+          onAdd: () => handleAddBrush(b.id, b.name),
+        });
+      }
+    }
+
+    return hits.slice(0, 60);
+  }, [isEditing, trimmedQuery, flattenedMenus, customBrushes, t, td]);
+
+  const addTabs: Array<{ id: QuickAccessAddTab; label: string }> = [
+    { id: 'menu', label: t('Menus') },
+    { id: 'panel', label: t('Panels') },
+    { id: 'tool', label: t('Tools') },
+    { id: 'command', label: t('Cmds') },
+    { id: 'brush', label: t('Brushes') },
+  ];
 
   return (
     <div
@@ -243,7 +718,13 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
 
           <button
             type="button"
-            onClick={() => setIsEditing((v) => !v)}
+            data-testid="quick-access-edit-toggle"
+            onClick={() => {
+              setIsEditing((v) => {
+                if (v) setSearchQuery('');
+                return !v;
+              });
+            }}
             title={t('Customize Quick Access')}
             className={`h-5 px-1.5 rounded-ui-xs flex items-center gap-1 text-[10px] border transition-colors cursor-pointer ${
               isEditing
@@ -261,25 +742,13 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
       <div className="flex-1 min-h-0 overflow-y-auto p-1.5">
         {items.length === 0 ? (
           <div className="p-3 text-center text-[11px] text-ui-muted">
-            {t('No shortcuts. Click Edit to add tools, commands, brushes, or colors.')}
+            {t('No shortcuts. Click Edit to add menus, panels, tools, commands, brushes, or colors.')}
           </div>
         ) : viewMode === 'grid' && !isEditing ? (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(46px,1fr))] gap-1">
             {items.map((item) => {
-              const disabled =
-                item.kind === 'command' && item.commandId
-                  ? isCommandDisabled(item.commandId, handlers)
-                  : false;
-              const active =
-                (item.kind === 'command' &&
-                  item.commandId &&
-                  isCommandActive(item.commandId, handlers, palettesHidden, quickBrushPanelVisible)) ||
-                (item.kind === 'tool' && item.toolId === activeTool) ||
-                (item.kind === 'brush' &&
-                  item.brushPresetId &&
-                  migrateLegacyPresetId(item.brushPresetId) === activePresetId &&
-                  isPaintTool(activeTool)) ||
-                (item.kind === 'color' && item.color?.toLowerCase() === primaryColor.toLowerCase());
+              const disabled = isItemDisabled(item);
+              const active = isItemActive(item);
               const displayLabel = td(item.label);
 
               return (
@@ -297,15 +766,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                       : 'bg-ui-control hover:bg-ui-control-hover text-ui-secondary hover:text-ui-primary border border-ui-subtle cursor-pointer'
                   }`}
                 >
-                  {item.kind === 'command' && item.commandId && renderCommandIcon(item.commandId, palettesHidden)}
-                  {item.kind === 'tool' && item.toolId && renderToolIcon(item.toolId)}
-                  {item.kind === 'color' && (
-                    <span
-                      className="w-4 h-4 rounded-ui-xs border border-ui-default"
-                      style={{ backgroundColor: item.color }}
-                    />
-                  )}
-                  {item.kind === 'brush' && <Paintbrush className="w-3.5 h-3.5 shrink-0" />}
+                  {renderItemIcon(item, false)}
                   <span className="text-[9px] leading-tight truncate max-w-full">
                     {displayLabel}
                   </span>
@@ -316,21 +777,8 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
         ) : (
           <div className="space-y-0.5">
             {items.map((item, idx) => {
-              const disabled =
-                !isEditing && item.kind === 'command' && item.commandId
-                  ? isCommandDisabled(item.commandId, handlers)
-                  : false;
-              const active =
-                !isEditing &&
-                ((item.kind === 'command' &&
-                  item.commandId &&
-                  isCommandActive(item.commandId, handlers, palettesHidden, quickBrushPanelVisible)) ||
-                  (item.kind === 'tool' && item.toolId === activeTool) ||
-                  (item.kind === 'brush' &&
-                  item.brushPresetId &&
-                  migrateLegacyPresetId(item.brushPresetId) === activePresetId &&
-                  isPaintTool(activeTool)) ||
-                  (item.kind === 'color' && item.color?.toLowerCase() === primaryColor.toLowerCase()));
+              const disabled = !isEditing ? isItemDisabled(item) : false;
+              const active = !isEditing && isItemActive(item);
               const displayLabel = td(item.label);
 
               return (
@@ -350,15 +798,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                       disabled ? 'opacity-35 cursor-not-allowed' : 'cursor-pointer'
                     }`}
                   >
-                    {item.kind === 'command' && item.commandId && renderCommandIcon(item.commandId, palettesHidden)}
-                    {item.kind === 'tool' && item.toolId && renderToolIcon(item.toolId)}
-                    {item.kind === 'color' && (
-                      <span
-                        className="w-3.5 h-3.5 rounded-ui-xs border border-ui-default shrink-0"
-                        style={{ backgroundColor: item.color }}
-                      />
-                    )}
-                    {item.kind === 'brush' && <Paintbrush className="w-3.5 h-3.5 shrink-0" />}
+                    {renderItemIcon(item, true)}
                     <span className="truncate">{displayLabel}</span>
                   </button>
 
@@ -401,33 +841,62 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
 
       {/* Add-Item Drawer when Editing */}
       {isEditing && (
-        <div className="shrink-0 border-t border-ui-default bg-ui-header p-1.5 space-y-1.5">
-          <div className="flex items-center justify-between gap-1">
-            <div className="flex items-center gap-0.5">
-              {(['command', 'tool', 'brush'] as const).map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  onClick={() => setAddTab(tab)}
-                  className={`px-1.5 py-0.5 rounded-ui-xs text-[10px] capitalize cursor-pointer transition-colors ${
-                    addTab === tab
-                      ? 'bg-ui-control-active text-ui-primary font-medium'
-                      : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
-                  }`}
-                >
-                  {t(`${tab}s`)}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => workspaceStoreActions.resetQuickAccessItems()}
-              title={t('Reset Quick Access to defaults')}
-              className="p-1 rounded-ui-xs text-ui-icon-muted hover:text-ui-warning hover:bg-ui-control-hover cursor-pointer transition-colors"
-            >
-              <RotateCcw className="w-3 h-3" />
-            </button>
+        <div
+          data-testid="quick-access-edit-drawer"
+          className="shrink-0 border-t border-ui-default bg-ui-header p-1.5 space-y-1.5"
+        >
+          {/* Search across all menus, panels, tools, commands, and brushes */}
+          <div className="relative flex items-center">
+            <Search className="w-3 h-3 text-ui-icon-muted absolute left-1.5 pointer-events-none" />
+            <input
+              type="text"
+              data-testid="quick-access-search-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t('Search menus, panels, tools...')}
+              className="w-full h-6 pl-5 pr-5 rounded-ui-xs bg-ui-input border border-ui-subtle focus:border-ui-accent-border text-[10px] text-ui-primary placeholder:text-ui-muted outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                title={t('Clear Search')}
+                className="absolute right-1 p-0.5 text-ui-icon-muted hover:text-ui-primary cursor-pointer"
+              >
+                <X className="w-2.5 h-2.5" />
+              </button>
+            )}
           </div>
+
+          {!trimmedQuery && (
+            <div className="flex items-center justify-between gap-1">
+              <div className="flex items-center gap-0.5 flex-wrap">
+                {addTabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`quick-access-tab-${tab.id}`}
+                    onClick={() => setAddTab(tab.id)}
+                    className={`px-1.5 py-0.5 rounded-ui-xs text-[10px] cursor-pointer transition-colors ${
+                      addTab === tab.id
+                        ? 'bg-ui-control-active text-ui-primary font-medium'
+                        : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => workspaceStoreActions.resetQuickAccessItems()}
+                title={t('Reset Quick Access to defaults')}
+                className="p-1 rounded-ui-xs text-ui-icon-muted hover:text-ui-warning hover:bg-ui-control-hover cursor-pointer transition-colors shrink-0"
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center gap-1">
             <button
@@ -448,61 +917,144 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
             </button>
           </div>
 
-          <div className="max-h-28 overflow-y-auto space-y-0.5">
-            {addTab === 'command' &&
-              COMMAND_CATALOG.map((cmd) => (
-                <button
-                  key={cmd.id}
-                  type="button"
-                  onClick={() => handleAddCommand(cmd.id, cmd.label)}
-                  className="w-full flex items-center justify-between px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
-                >
-                  <span className="flex items-center gap-1.5 truncate">
-                    {renderCommandIcon(cmd.id)}
-                    <span className="truncate">{td(cmd.label)}</span>
-                  </span>
-                  <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
-                </button>
-              ))}
+          <div className="max-h-44 overflow-y-auto space-y-0.5">
+            {trimmedQuery ? (
+              searchHits.length === 0 ? (
+                <div className="p-2 text-center text-[10px] text-ui-muted">
+                  {t('No matching items')}
+                </div>
+              ) : (
+                searchHits.map((hit) => (
+                  <button
+                    key={hit.key}
+                    type="button"
+                    onClick={hit.onAdd}
+                    className="w-full flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      {hit.icon}
+                      <span className="min-w-0 flex flex-col text-left">
+                        <span className="truncate leading-tight">{hit.label}</span>
+                        <span className="text-[9px] text-ui-muted truncate leading-tight">
+                          {hit.subtitle}
+                        </span>
+                      </span>
+                    </span>
+                    <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
+                  </button>
+                ))
+              )
+            ) : (
+              <>
+                {addTab === 'menu' &&
+                  (flattenedMenus.length === 0 ? (
+                    <div className="p-2 text-center text-[10px] text-ui-muted">
+                      {t('No menu commands available')}
+                    </div>
+                  ) : (
+                    flattenedMenus.map((entry) => (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        onClick={() => handleAddMenu(entry)}
+                        className="w-full flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          {renderMenuIcon(entry.id, entry.sectionId)}
+                          <span className="min-w-0 flex flex-col text-left">
+                            <span className="truncate leading-tight">{entry.label}</span>
+                            <span className="text-[9px] text-ui-muted truncate leading-tight">
+                              {entry.trail}
+                            </span>
+                          </span>
+                        </span>
+                        <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
+                      </button>
+                    ))
+                  ))}
 
-            {addTab === 'tool' &&
-              QUICK_TOOL_CATALOG.map((tool) => (
-                <button
-                  key={tool.id}
-                  type="button"
-                  onClick={() => handleAddTool(tool.id, tool.label)}
-                  className="w-full flex items-center justify-between px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
-                >
-                  <span className="flex items-center gap-1.5 truncate">
-                    {renderToolIcon(tool.id)}
-                    <span className="truncate">{t(tool.label)}</span>
-                  </span>
-                  <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
-                </button>
-              ))}
+                {addTab === 'panel' &&
+                  QUICK_PANEL_CATALOG.map((panel) => (
+                    <button
+                      key={panel.id}
+                      type="button"
+                      onClick={() => handleAddPanel(panel.id, panel.label)}
+                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
+                    >
+                      <span className="flex items-center gap-1.5 truncate">
+                        {renderPanelIcon(panel.id)}
+                        <span className="truncate">{td(panel.label)}</span>
+                      </span>
+                      <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
+                    </button>
+                  ))}
 
-            {addTab === 'brush' &&
-              ALL_BUILTIN_BRUSHES.filter((b) => !isBuiltinBrushDeleted(b.id)).map((b) => (
-                <button
-                  key={b.id}
-                  type="button"
-                  onClick={() =>
-                    workspaceStoreActions.addQuickAccessItem({
-                      id: `qa-brush-${b.id}-${Date.now().toString(36)}`,
-                      kind: 'brush',
-                      label: b.name,
-                      brushPresetId: b.id,
-                    })
-                  }
-                  className="w-full flex items-center justify-between px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
-                >
-                  <span className="flex items-center gap-1.5 truncate">
-                    <Paintbrush className="w-3 h-3 shrink-0" />
-                    <span className="truncate">{td(b.name)}</span>
-                  </span>
-                  <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
-                </button>
-              ))}
+                {addTab === 'tool' &&
+                  QUICK_TOOL_CATALOG.map((tool) => (
+                    <button
+                      key={tool.id}
+                      type="button"
+                      onClick={() => handleAddTool(tool.id, tool.label)}
+                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
+                    >
+                      <span className="flex items-center gap-1.5 truncate">
+                        {renderToolIcon(tool.id)}
+                        <span className="truncate">{t(tool.label)}</span>
+                      </span>
+                      <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
+                    </button>
+                  ))}
+
+                {addTab === 'command' &&
+                  COMMAND_CATALOG.map((cmd) => (
+                    <button
+                      key={cmd.id}
+                      type="button"
+                      onClick={() => handleAddCommand(cmd.id, cmd.label)}
+                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
+                    >
+                      <span className="flex items-center gap-1.5 truncate">
+                        {renderCommandIcon(cmd.id)}
+                        <span className="truncate">{td(cmd.label)}</span>
+                      </span>
+                      <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
+                    </button>
+                  ))}
+
+                {addTab === 'brush' && (
+                  <>
+                    {customBrushes.map((b) => (
+                      <button
+                        key={`custom-${b.id}`}
+                        type="button"
+                        onClick={() => handleAddBrush(b.id, b.name)}
+                        className="w-full flex items-center justify-between px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
+                      >
+                        <span className="flex items-center gap-1.5 truncate">
+                          <Paintbrush className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{b.name}</span>
+                        </span>
+                        <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
+                      </button>
+                    ))}
+                    {ALL_BUILTIN_BRUSHES.filter((b) => !isBuiltinBrushDeleted(b.id)).map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() => handleAddBrush(b.id, b.name)}
+                        className="w-full flex items-center justify-between px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
+                      >
+                        <span className="flex items-center gap-1.5 truncate">
+                          <Paintbrush className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{td(b.name)}</span>
+                        </span>
+                        <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
+                      </button>
+                    ))}
+                  </>
+                )}
+              </>
+            )}
           </div>
         </div>
       )}

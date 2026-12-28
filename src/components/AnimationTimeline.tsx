@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { AnimationTimeline as TimelineData, LayerItem, AnimationExportFormat } from '../types/editor';
-import { useDocumentStore } from '../stores';
+import { useDocumentStore, useUiStore } from '../stores';
 import {
   AnimationCelInsertMode,
   AnimationCelSpan,
@@ -853,7 +853,9 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
         const isTimelineFocused = Boolean(
           timelineRootRef.current && document.activeElement && timelineRootRef.current.contains(document.activeElement)
         );
-        if (e.altKey || isTimelineFocused) {
+        const altSpaceModifierBound =
+          useUiStore.getState().appSettings.modifierKeys.altSpace !== 'none';
+        if ((e.altKey && !altSpaceModifierBound) || isTimelineFocused) {
           e.preventDefault();
           setIsPlaying((p) => !p);
         }

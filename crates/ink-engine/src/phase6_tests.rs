@@ -652,6 +652,27 @@ fn test_phase6_flood_fill_smart_line_fill_and_eyedropper() {
     assert!(lf.modified);
     assert_eq!(read_pixel(&doc, &color_layer, 200, 200), [0x22, 0xcc, 0xdd, 255]);
 
+    // Lasso Erase: clears pixels inside the enclosed polygon while preserving pixels outside
+    let le = lasso_fill_document(
+        &mut doc,
+        &LassoFillParams {
+            points: vec![[190.0, 190.0], [210.0, 190.0], [210.0, 210.0], [190.0, 210.0]],
+            color: "#00000000".to_string(),
+            opacity: 1.0,
+            anti_alias: true,
+            layer_id: Some(color_layer.clone()),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(le.modified);
+    assert_eq!(read_pixel(&doc, &color_layer, 200, 200)[3], 0);
+    assert_eq!(read_pixel(&doc, &color_layer, 185, 185), [0x22, 0xcc, 0xdd, 255]);
+    assert_eq!(doc.history.entries().last().map(|e| e.meta.label.as_str()), Some("Lasso Erase"));
+    // Restore (200, 200) via undo so downstream eyedropper check still reads #22ccdd
+    let _ = doc.undo();
+    assert_eq!(read_pixel(&doc, &color_layer, 200, 200), [0x22, 0xcc, 0xdd, 255]);
+
     // 3. Instant native Eyedropper (< 0.1 ms)
     let t0 = Instant::now();
     let iters = 200;

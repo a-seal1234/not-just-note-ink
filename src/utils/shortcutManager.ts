@@ -210,6 +210,13 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     springLoaded: true,
   },
   {
+    id: 'tool.lassoErase',
+    label: 'Lasso Erase',
+    description: 'Draw a freehand lasso to erase inside the enclosed area',
+    category: 'Tools',
+    defaultShortcut: '',
+  },
+  {
     id: 'tool.gradient',
     label: 'Gradient Tool',
     description: 'Draw linear, radial, and interactive mesh gradients',
@@ -1753,6 +1760,11 @@ export function resolvePointerModifierAction(
         ? { slot: 'shiftSpace', action: settings.shiftSpace }
         : null;
     }
+    if (ctx.altKey && ctx.isSpaceDown && !ctrl && !ctx.shiftKey) {
+      return settings.altSpace !== 'none'
+        ? { slot: 'altSpace', action: settings.altSpace }
+        : null;
+    }
     if (ctx.isSpaceDown && !ctrl && !ctx.altKey && !ctx.shiftKey) {
       return settings.space !== 'none' ? { slot: 'space', action: settings.space } : null;
     }
@@ -1781,6 +1793,7 @@ export function resolveHeldKeyModifierAction(
   if (state.shift && state.alt && !state.ctrl && !state.space) return settings.shiftAlt;
   if (state.ctrl && state.space && !state.alt) return settings.ctrlSpace;
   if (state.shift && state.space && !state.ctrl && !state.alt) return settings.shiftSpace;
+  if (state.alt && state.space && !state.ctrl && !state.shift) return settings.altSpace;
   if (state.space && !state.ctrl && !state.alt && !state.shift) return settings.space;
   if (state.alt && !state.ctrl && !state.shift && !state.space) return settings.alt;
   if (state.ctrl && !state.alt && !state.shift && !state.space) return settings.ctrl;

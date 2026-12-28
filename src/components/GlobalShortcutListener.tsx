@@ -644,6 +644,10 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         },
 
         // Tools & Colors
+        'tool.lassoErase': () => {
+          toolStoreActions.selectTool('fill');
+          toolStoreActions.updateFillSettings({ method: 'lasso-erase' });
+        },
         'tool.3d': () => {
           if (propsRef.current.hasOpenDocument) {
             toolStoreActions.selectTool('3d');
@@ -846,9 +850,17 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
 
         const modSettings = uiState.appSettings.modifierKeys;
 
+        // If Space is already held and Alt is pressed while Alt+Space is bound, prevent menu focus
+        // and avoid triggering bare-Alt temporary tool hold (e.g. Eyedropper).
+        if (p.isSpaceDown && e.key === 'Alt' && modSettings.altSpace !== 'none') {
+          e.preventDefault();
+          return;
+        }
+
         // 1. Bare modifier key temporary tool holds (Alt / Ctrl / Shift remappable to Eyedropper or Temp Eraser)
         if (
           (e.key === 'Alt' || e.key === 'Control' || e.key === 'Shift') &&
+          !p.isSpaceDown &&
           !p.isDrawingRef.current &&
           !p.isSelectionPenDrawingRef.current
         ) {

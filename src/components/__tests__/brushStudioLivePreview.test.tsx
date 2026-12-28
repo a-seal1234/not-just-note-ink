@@ -521,6 +521,31 @@ describe('Brush Studio Live Preview', () => {
     expect(useToolStore.getState().brushSettings.size).toBe(72);
   });
 
+  it('edits the eraser, not the last used brush, when the eraser is selected', () => {
+    const brush = useToolStore.getState().brushSettings;
+    toolStoreActions.selectTool('eraser');
+    root = createRoot(container as unknown as HTMLElement);
+    act(() => {
+      root!.render(<BrushStudioModal isOpen onClose={vi.fn()} showToast={vi.fn()} />);
+    });
+
+    expect(byTestId(container, 'brush-studio-tab-shape')).not.toBeNull();
+    expect(byTestId(container, 'brush-studio-tab-about')).toBeNull();
+    expect(byTestId(container, 'brush-studio-tab-mixing')).toBeNull();
+
+    toolStoreActions.updateBrushSettings({ customTipDataUrl: 'data:image/png;base64,AAAA' });
+    act(() => toolStoreActions.selectTool('brush'));
+    expect(useToolStore.getState().brushSettings.size).toBe(brush.size);
+    expect(useToolStore.getState().brushSettings.customTipDataUrl).toBeUndefined();
+
+    // A custom eraser tip survives the round trip through the brush.
+    act(() => toolStoreActions.selectTool('eraser'));
+    expect(useToolStore.getState().brushSettings.customTipDataUrl).toBe(
+      'data:image/png;base64,AAAA'
+    );
+    act(() => toolStoreActions.selectTool('brush'));
+  });
+
   it('stays blank on native mount until the user draws, then streams live DX12 updates during continuous slider drags', async () => {
     vi.spyOn(nativeBridge, 'isNativeCanvasActive').mockReturnValue(true);
     const origImageData = (globalThis as Record<string, unknown>).ImageData;

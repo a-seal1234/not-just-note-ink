@@ -1507,15 +1507,22 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Paint Unfilled Area': 'Pintar las zonas sin rellenar',
   'Paint Unfilled': 'Pintar sin rellenar',
   'Lasso Fill': 'Relleno con lazo',
+  'Lasso Erase': 'Borrado con lazo',
   'Draw a lasso around complex line art to fill all closed areas inside without affecting the background':
     'Dibuja un lazo alrededor de un lineart complejo para rellenar todas las zonas cerradas de su interior sin afectar al fondo',
   'Brush over outlines to fill only tiny enclosed unfilled corners and crevices':
     'Pasa el pincel sobre los contornos para rellenar solo las esquinas y rendijas cerradas que quedaron sin rellenar',
   'Draw a freehand shape to fill directly':
     'Dibuja una forma a mano alzada para rellenarla directamente',
+  'Draw a freehand shape to erase directly inside the enclosed area':
+    'Dibuja una forma a mano alzada para borrar directamente el área interior',
+  'Draw a freehand lasso to erase inside the enclosed area':
+    'Dibuja un lazo a mano alzada para borrar el área interior',
   'Transparent (Erase)': 'Transparente (borrar)',
   'Draw a closed shape on canvas to fill. Press Esc to cancel.':
     'Dibuja una forma cerrada en el lienzo para rellenarla. Pulsa Esc para cancelar.',
+  'Draw a closed shape on canvas to erase. Press Esc to cancel.':
+    'Dibuja una forma cerrada en el lienzo para borrarla. Pulsa Esc para cancelar.',
   'Refer Source': 'Origen de la referencia',
   Reference: 'Referencia',
   'Target Area': 'Zona de destino',
@@ -1912,4 +1919,25 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Capturing tip...': 'Capturando punta...',
   'Drag over the canvas to capture a brush tip · Esc to cancel': 'Arrastra sobre el lienzo para capturar una punta de pincel · Esc para cancelar',
   'Cancel capture': 'Cancelar captura',
+  'Live Preview ON — edits update drawn strokes in real time': 'Vista previa en vivo ACTIVADA: los cambios actualizan los trazos dibujados en tiempo real',
+  'Live Preview OFF — strokes stay frozen for comparison': 'Vista previa en vivo DESACTIVADA: los trazos quedan fijos para comparar',
+  'Live': 'En vivo',
+  'Show Sample S-Curve Stroke': 'Mostrar trazo de muestra en S',
+  'New Brush': 'Pincel nuevo',
+  'No decoration brushes. Import (.inkb / .sut) or click New to add one.': 'No hay pinceles de decoración. Importa uno (.inkb / .sut) o haz clic en Nuevo para añadirlo.',
+  'Stabilizer Presets & Pull-String Mode': 'Preajustes del estabilizador y modo de cuerda',
+  'Pull': 'Cuerda',
+  'Stabilizer Presets & Mode': 'Preajustes y modo del estabilizador',
+  'Stabilizer Mode': 'Modo del estabilizador',
+  'CSP Smooth': 'Suavizado CSP',
+  'Pull-String': 'Cuerda tensa',
+  'String Radius': 'Radio de la cuerda',
+  'Stabilizer Presets': 'Preajustes del estabilizador',
+  'Precision': 'Precisión',
+  'GPU Cursor Options': 'Opciones del cursor GPU',
+  'GPU Brush Cursor Options (Center Dot, Crosshair, Direction Tick)': 'Opciones del cursor de pincel GPU (punto central, cruz, marca de dirección)',
+  'Center Dot': 'Punto central',
+  'Crosshair': 'Cruz',
+  'Dot Min Radius': 'Radio mínimo del punto',
+  'Direction Tick': 'Marca de dirección',
 };

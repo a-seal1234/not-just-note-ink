@@ -31,7 +31,7 @@ are kept below).
 
 # Ink Studio
 
-A free and open source painting app for Windows. Illustration, comics, a bit of animation, and drawing with friends on the same canvas.
+A free and open source painting app for Windows and Linux. Illustration, comics, a bit of animation, and drawing with friends on the same canvas.
 
 No subscription, no account, no AI features. It runs offline on your own machine.
 
@@ -41,19 +41,27 @@ No subscription, no account, no AI features. It runs offline on your own machine
 
 ## Download
 
-The current version is **2.1.0**. Get it from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases/latest).
+The current version is **2.2.0**. Get it from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases/latest).
 
-There's an installer (it updates itself) and a portable ZIP if you'd rather not install anything. Windows 10 or 11 is required.
+| Your system | File to take | Updates |
+| --- | --- | --- |
+| Windows 10 or 11 | `…_x64-setup.exe` (installer) | Itself |
+| Windows, no install | `…_x64-portable.zip` | By hand |
+| Linux, any distro | `….AppImage` | Itself |
+| Ubuntu, Debian, Mint | `….deb` | Shows a link |
+| Fedora | `….rpm` | Shows a link |
 
-If the canvas stays blank on startup, the app will offer to switch to Software Compatibility Mode. That usually happens with older GPUs or overlay tools like RivaTuner. If it still doesn't work, hit `Copy Diagnostics` and post it in an issue or on Discord.
+**On Linux** (64-bit, new in 2.2), Ink Studio runs on both Wayland and X11 and draws with Vulkan. Drawing tablets work with pressure, tilt, rotation, barrel buttons and the eraser end. Timelapse recording needs `ffmpeg`. If the window is blank or flickers on an NVIDIA card under Wayland, try the `Interface Renderer (WebKit)` setting in `Preferences` → `Performance`.
+
+If your graphics card can't run the canvas, the app draws on the processor instead (CPU mode). If a broken graphics driver crashes it on startup, the next launch opens in CPU mode and tells you what doesn't work there. Still stuck? Hit `Copy Diagnostics` and post it in an issue or on Discord.
 
 ## What's in it
 
-**Brushes.** 50 built-in brushes, cleaned up in 2.0 so there are fewer near-duplicates. Brush Studio lets you tweak everything with a live scratchpad: pressure curves per brush, dual tips, ribbon brushes, tilt and twist. In the `Tip` tab you can pick a tip from the gallery, import a picture as a tip, or just box-select part of your canvas and turn it into one. Brushes save as `.inkb`, and Clip Studio `.sut` brushes import directly.
+**Brushes.** 50 built-in brushes, cleaned up in 2.0 so there are fewer near-duplicates. Brush Studio lets you tweak everything with a live scratchpad: pressure curves per brush, dual tips, ribbon brushes, tilt and twist. In the `Tip` tab you can pick a tip from the gallery, import a picture as a tip, or just box-select part of your canvas and turn it into one. Brushes save as `.inkb`, and Clip Studio `.sut` brushes import directly. Line art brushes that follow pen pressure start and end in a sharp point, and Brush Studio works with the eraser too.
 
 **Color that mixes like paint.** Blue and yellow give you green, not gray. This works in brushes, smudge, blur and gradients. Impasto adds actual relief to thick strokes. For picking colors there's a wheel, sliders, a 3D color sphere, color sets (`.cls` from Clip Studio works too), and a history of everything you've used. `Shift+Y` flips the canvas to grayscale to check values.
 
-**Editing.** Selections, Liquify (current layer, selected layers or everything visible), Puppet Warp, Mesh and Cage transforms, retouch tools, vector layers, curves, levels, gradient maps and filters. Fill handles gaps in lineart and can paint whatever area you missed. Rotate and flip layers, merge visible into a new layer, crop to selection, and there's a canvas grid that never ends up in your exports.
+**Editing.** Selections, Lasso Fill and Lasso Erase, Liquify (current layer, selected layers or everything visible), Puppet Warp, Mesh and Cage transforms, retouch tools, vector layers, curves, levels, gradient maps and filters. Fill handles gaps in lineart and can paint whatever area you missed. Rotate and flip layers, merge visible into a new layer, crop to selection, and there's a canvas grid that never ends up in your exports. Images you drop or paste in open in Free Transform, with `Fit` and `Fill` buttons. You can save your own layer tint color pairs.
 
 **Comics.** Frame border folders, horizontal and vertical text, screentones, perspective rulers (1, 2 or 3 points) with brush snapping, symmetry ruler.
 
@@ -63,9 +71,9 @@ If the canvas stays blank on startup, the app will offer to switch to Software C
 
 **Time-lapse.** Records while you draw. You can preview it in the app before exporting, pick the capture area (just the artwork, your view, or the whole window) and add a watermark.
 
-**Drawing together.** Start a room and send the code (`INK-XXXX-XXXXXX`) or an invite link. Everyone sees each other's strokes and cursors live, there's a chat, roles (host / editor / viewer), layer locking, and you can grab someone else's brush to try it out.
+**Drawing together.** Start a room and send the code (`INK-XXXX-XXXXXX`) or an invite link. Everyone sees each other's strokes (while they're still being drawn) and cursors live, there's a chat, roles (host / editor / viewer), layer locking, and you can grab someone else's brush to try it out.
 
-**Making it your own.** Several themes (Ink Noir, Graphite Atelier, Obsidian OLED, Studio Neutral 18%, Warm Paper Light, Daylight Crisp) with fine-tuning for brightness, contrast, warmth and accent color, plus saving your own. Workspace presets in the style of Photoshop, Clip Studio and others, panels you can undock or split, a left-handed mirror layout, and Focus Mode on `Tab`. Every shortcut can be remapped, including toggling individual panels, and there's a visual keyboard map. `Ctrl+F` searches all commands. Touchscreens and gestures are supported.
+**Making it your own.** Several themes (Ink Noir, Graphite Atelier, Obsidian OLED, Studio Neutral 18%, Warm Paper Light, Daylight Crisp) with fine-tuning for brightness, contrast, warmth and accent color, plus saving your own. Workspace presets in the style of Photoshop, Clip Studio and others, panels you can undock or split, a left-handed mirror layout, and Focus Mode on `Tab`. Every shortcut can be remapped, including toggling individual panels, and there's a visual keyboard map. Quick Access holds your favorite tools, brushes, panels and menu commands. `Ctrl+F` searches all commands. Touchscreens and gestures are supported.
 
 Languages: English, Japanese, Spanish.
 
@@ -112,12 +120,19 @@ You'll need [Node.js 22+](https://nodejs.org/) and [Rust stable](https://www.rus
 
 ### Desktop (Windows)
 
-Requires Windows 10/11 and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Requires Windows 10/11 or Linux, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ```powershell
 npm install
 npm run tauri dev      # run in dev mode
-npm run tauri build    # build the installer
+npm run tauri build    # build the installer or packages
+```
+
+On Ubuntu, this installs the system libraries:
+
+```bash
+sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf pkg-config libssl-dev \
+  libwayland-dev libxkbcommon-dev libvulkan-dev libxi-dev libxdo-dev libfuse2
 ```
 
 ### Android

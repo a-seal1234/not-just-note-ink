@@ -167,6 +167,7 @@ const MODIFIER_SLOTS: Array<{
   { slot: 'alt', label: 'Alt', desc: 'Hold Alt while clicking or hovering' },
   { slot: 'ctrlSpace', label: 'Ctrl + Space + Drag', desc: 'Hold Ctrl + Space and drag' },
   { slot: 'shiftSpace', label: 'Shift + Space + Drag', desc: 'Hold Shift + Space and drag' },
+  { slot: 'altSpace', label: 'Alt + Space + Drag', desc: 'Hold Alt + Space and drag' },
   {
     slot: 'ctrlAlt',
     label: 'Ctrl + Alt + Drag',

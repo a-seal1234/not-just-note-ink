@@ -35,6 +35,43 @@ import { isNaturalPaintBrush } from '../../utils/brushMath';
 
 export const PIPETTE_CURSOR_CSS = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cg stroke='%23000000' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='m14 7 3 3'/%3E%3Cpath d='M16.6 5.6a2.12 2.12 0 0 1 3 3L7 20.6 2 22l1.4-5L16.6 5.6z'/%3E%3C/g%3E%3Cg stroke='%23ffffff' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='m14 7 3 3'/%3E%3Cpath d='M16.6 5.6a2.12 2.12 0 0 1 3 3L7 20.6 2 22l1.4-5L16.6 5.6z'/%3E%3C/g%3E%3C/svg%3E") 2 22, crosshair`;
 
+/**
+ * High-contrast dual-stroke (black outer halo + crisp white inner stroke) SVG cursors
+ * for selection tools so they remain unmistakably visible on gray, light, and dark backgrounds
+ * while clearly indicating the active selection tool next to the precision crosshair.
+ */
+function buildDualStrokeCursorCss(iconPaths: string, hotspotX = 10, hotspotY = 10): string {
+  const crosshairPaths =
+    `<path d='M10 2v5M10 13v5M2 10h5M13 10h5'/>` +
+    `<circle cx='10' cy='10' r='0.8' fill='#ffffff'/>`;
+  const svg =
+    `<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'>` +
+    `<g stroke='#000000' stroke-width='3.6' stroke-linecap='round' stroke-linejoin='round' fill='none'>${crosshairPaths}${iconPaths}</g>` +
+    `<g stroke='#ffffff' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round' fill='none'>${crosshairPaths}${iconPaths}</g>` +
+    `</svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${hotspotX} ${hotspotY}, crosshair`;
+}
+
+export const SELECT_RECT_CURSOR_CSS = buildDualStrokeCursorCss(
+  `<path d='M16 17h3M22 17h3M28 17v3M28 23v3M25 26h-3M19 26h-3M16 23v-3'/>`
+);
+
+export const SELECT_LASSO_CURSOR_CSS = buildDualStrokeCursorCss(
+  `<ellipse cx='22.5' cy='20.5' rx='6' ry='4.5'/><circle cx='18.5' cy='24.5' r='1.3'/><path d='M18 25.8c-1.2 1.2-1.8 2.4-1.2 3.7'/>`
+);
+
+export const SELECT_WAND_CURSOR_CSS = buildDualStrokeCursorCss(
+  `<path d='M16.5 27.5L25 19'/><path d='M25 15v2.5M25 21.5V24M21 19h2.5M27.5 19H30M22.2 16.2l1.4 1.4M26.4 20.4l1.4 1.4M27.8 16.2l-1.4 1.4'/>`
+);
+
+export const SELECT_PEN_CURSOR_CSS = buildDualStrokeCursorCss(
+  `<path d='M17 28l1.2-4.2L25.5 16.5a1.8 1.8 0 0 1 2.5 2.5L20.7 26.3 17 28z'/><path d='M24.5 26.5h5M27 24v5'/>`
+);
+
+export const SELECT_ERASER_CURSOR_CSS = buildDualStrokeCursorCss(
+  `<path d='M18.5 27h6l4-4a1.6 1.6 0 0 0 0-2.3l-2.8-2.8a1.6 1.6 0 0 0-2.3 0l-5.8 5.8a1.6 1.6 0 0 0 0 2.3l.9 1z'/><path d='M24.5 28.5h5'/>`
+);
+
 export interface CanvasAreaProps {
   viewportRef: React.RefObject<HTMLDivElement | null>;
   dimensions: CanvasDimensions;
@@ -549,10 +586,26 @@ export function getCursorStyle({
     }
     return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'crosshair' : 'default' };
   }
+  if (tool === 'select-rect') {
+    return { cursor: SELECT_RECT_CURSOR_CSS };
+  }
   if (
-    tool === 'select-rect' ||
     tool === 'select-lasso' ||
-    tool === 'select-wand' ||
+    (tool === 'fill' &&
+      (fillMethod === 'lasso' || fillMethod === 'lasso-erase' || fillMethod === 'enclose-and-fill'))
+  ) {
+    return { cursor: SELECT_LASSO_CURSOR_CSS };
+  }
+  if (tool === 'select-wand') {
+    return { cursor: SELECT_WAND_CURSOR_CSS };
+  }
+  if (tool === 'select-pen') {
+    return { cursor: isOverCanvas ? SELECT_PEN_CURSOR_CSS : 'default' };
+  }
+  if (tool === 'select-eraser') {
+    return { cursor: isOverCanvas ? SELECT_ERASER_CURSOR_CSS : 'default' };
+  }
+  if (
     tool === 'fill' ||
     tool === 'gradient' ||
     tool === 'frame' ||

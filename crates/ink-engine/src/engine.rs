@@ -6550,7 +6550,11 @@ impl EngineCore {
                 }
                 match sample.phase {
                     2 => {
-                        let snap_15_deg = (sample.buttons & (0x0200 | 0x0800)) != 0;
+                        let snap_15_deg = self.policy.modifier_keys.should_snap_rotation_15_deg(
+                            (sample.buttons & 0x0400) != 0,
+                            (sample.buttons & 0x0800) != 0,
+                            (sample.buttons & 0x0200) != 0,
+                        );
                         let prev_cam = self.camera;
                         if self.navigator.update(
                             local_css_x,

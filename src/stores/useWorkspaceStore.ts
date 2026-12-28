@@ -10,6 +10,7 @@ import {
   FocusHudConfig,
   FocusHudPoint,
   FocusHudWidgetId,
+  LayerActionBarPosition,
   NavigatorPreviewMode,
   PersistedWorkspaceState,
   QuickAccessItem,
@@ -105,6 +106,7 @@ export interface WorkspaceStoreState {
   workspaceLocks: WorkspaceLocks;
   navigatorPreviewMode: NavigatorPreviewMode;
   navigatorSplitRatio: number;
+  layerActionBarPosition: LayerActionBarPosition;
   migratedPanels?: DockPanelId[];
   migratedQuickBrushDefaults?: boolean;
   migratedCommandBarSaveIncremental?: boolean;
@@ -134,6 +136,7 @@ const createInitialWorkspaceState = (): WorkspaceStoreState => {
     workspaceLocks: sanitizeWorkspaceLocks(loaded.workspaceLocks),
     navigatorPreviewMode: loaded.navigatorPreviewMode ?? 'color',
     navigatorSplitRatio: loaded.navigatorSplitRatio ?? DEFAULT_NAVIGATOR_SPLIT_RATIO,
+    layerActionBarPosition: loaded.layerActionBarPosition === 'top' ? 'top' : 'bottom',
     migratedPanels: loaded.migratedPanels,
     migratedQuickBrushDefaults: loaded.migratedQuickBrushDefaults ?? true,
     migratedCommandBarSaveIncremental: loaded.migratedCommandBarSaveIncremental ?? true,
@@ -165,6 +168,7 @@ function persistCurrentWorkspace(): void {
     workspaceLocks: s.workspaceLocks,
     navigatorPreviewMode: s.navigatorPreviewMode,
     navigatorSplitRatio: s.navigatorSplitRatio,
+    layerActionBarPosition: s.layerActionBarPosition,
     migratedPanels: s.migratedPanels,
     migratedQuickBrushDefaults: s.migratedQuickBrushDefaults ?? true,
     migratedCommandBarSaveIncremental: s.migratedCommandBarSaveIncremental ?? true,
@@ -1018,6 +1022,20 @@ export const workspaceStoreActions = {
       quickAccessItems: DEFAULT_QUICK_ACCESS_ITEMS.map((x) => ({ ...x })),
     });
     persistCurrentWorkspace();
+  },
+
+  setLayerActionBarPosition(position: LayerActionBarPosition): void {
+    const next: LayerActionBarPosition = position === 'top' ? 'top' : 'bottom';
+    useWorkspaceStore.setState({ layerActionBarPosition: next });
+    persistCurrentWorkspace();
+  },
+
+  toggleLayerActionBarPosition(): LayerActionBarPosition {
+    const current = useWorkspaceStore.getState().layerActionBarPosition;
+    const next: LayerActionBarPosition = current === 'top' ? 'bottom' : 'top';
+    useWorkspaceStore.setState({ layerActionBarPosition: next });
+    persistCurrentWorkspace();
+    return next;
   },
 
   // Command Bar customization

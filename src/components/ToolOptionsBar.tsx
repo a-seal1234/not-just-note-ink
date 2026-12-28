@@ -84,6 +84,7 @@ import {
   workspaceStoreActions,
 } from '../stores';
 import { ScrubSlider } from './ui';
+import { BRUSH_COMBINE_OPTIONS } from './brushCombineOptions';
 import { isImeComposing, useI18n } from '../i18n';
 
 export interface ToolOptionsBarProps {
@@ -104,35 +105,12 @@ export interface ToolOptionsBarProps {
   onResetRotation?: () => void;
 }
 
-const BRUSH_COMBINE_OPTIONS: ReadonlyArray<{ value: CspBrushCombineMode; label: string }> = [
-  { value: 'normal', label: 'Normal' },
-  { value: 'behind', label: 'Behind' },
-  { value: 'clear', label: 'Clear' },
-  { value: 'compare-density', label: 'Compare Density' },
-  { value: 'multiply', label: 'Multiply' },
-  { value: 'darken', label: 'Darken' },
-  { value: 'color-burn', label: 'Color Burn' },
-  { value: 'linear-burn', label: 'Linear Burn' },
-  { value: 'lighten', label: 'Lighten' },
-  { value: 'screen', label: 'Screen' },
-  { value: 'add', label: 'Add (Glow)' },
-  { value: 'color-dodge', label: 'Color Dodge' },
-  { value: 'overlay', label: 'Overlay' },
-  { value: 'soft-light', label: 'Soft Light' },
-  { value: 'hard-light', label: 'Hard Light' },
-  { value: 'vivid-light', label: 'Vivid Light' },
-  { value: 'difference', label: 'Difference' },
-  { value: 'hue', label: 'Hue' },
-  { value: 'saturation', label: 'Saturation' },
-  { value: 'color', label: 'Color' },
-  { value: 'luminosity', label: 'Luminosity' },
-];
-
 const FILL_METHOD_OPTIONS: ReadonlyArray<{ value: FillMethod; label: string }> = [
   { value: 'refer-all', label: 'Refer All Layers' },
   { value: 'refer-active', label: 'Active Layer' },
   { value: 'refer-reference', label: 'Reference Layer' },
   { value: 'lasso', label: 'Lasso Fill' },
+  { value: 'lasso-erase', label: 'Lasso Erase' },
   { value: 'enclose-and-fill', label: 'Enclose & Fill' },
   { value: 'paint-unfilled', label: 'Paint Unfilled' },
 ];
@@ -551,6 +529,22 @@ const BrushOptionsSegment: React.FC<{
           document.body
         )}
 
+      {/* Quick switch to Lasso Erase when using Eraser */}
+      {isEraser && (
+        <>
+          <BarDivider />
+          <ToggleChip
+            active={false}
+            label={t('Lasso Erase')}
+            title={t('Draw a freehand shape to erase directly inside the enclosed area')}
+            onClick={() => {
+              toolStoreActions.selectTool('fill');
+              toolStoreActions.updateFillSettings({ method: 'lasso-erase' });
+            }}
+          />
+        </>
+      )}
+
       {/* Blend Mode (Combine Mode) */}
       {isPaintTool(tool) && (
         <>
@@ -736,14 +730,10 @@ const BrushOptionsSegment: React.FC<{
               presetId={normalizedPresetId}
               customBrushes={customBrushes}
               onPatch={handlePatchBrushSettings}
-              onOpenStudioPressure={
-                isPaintTool(tool)
-                  ? () => {
-                      setPressureOpen(false);
-                      uiStoreActions.setBrushStudioModalOpen(true, 'pressure');
-                    }
-                  : undefined
-              }
+              onOpenStudioPressure={() => {
+                setPressureOpen(false);
+                uiStoreActions.setBrushStudioModalOpen(true, 'pressure');
+              }}
               showToast={(msg) => uiStoreActions.showToast(msg)}
             />
           </div>,
@@ -819,18 +809,14 @@ const BrushOptionsSegment: React.FC<{
       )}
 
       {/* Quick Brush Studio Trigger */}
-      {isPaintTool(tool) && (
-        <>
-          <BarDivider />
-          <ActionChip
-            data-testid="tool-options-brush-studio-btn"
-            icon={<Sliders className="w-3 h-3 text-ui-accent" />}
-            label={t('Brush Studio')}
-            title={t('Open Full Brush Studio')}
-            onClick={() => uiStoreActions.setBrushStudioModalOpen(true)}
-          />
-        </>
-      )}
+      <BarDivider />
+      <ActionChip
+        data-testid="tool-options-brush-studio-btn"
+        icon={<Sliders className="w-3 h-3 text-ui-accent" />}
+        label={t('Brush Studio')}
+        title={t('Open Full Brush Studio')}
+        onClick={() => uiStoreActions.setBrushStudioModalOpen(true)}
+      />
     </>
   );
 });
@@ -845,7 +831,10 @@ const FillOptionsSegment: React.FC = React.memo(() => {
 
   return (
     <>
-      <ToolLabelBadge icon={<PaintBucket className="w-3 h-3" />} label={t('Fill')} />
+      <ToolLabelBadge
+        icon={method === 'lasso-erase' ? <Eraser className="w-3 h-3" /> : <PaintBucket className="w-3 h-3" />}
+        label={method === 'lasso-erase' ? t('Lasso Erase') : t('Fill')}
+      />
       <select
         aria-label={t('Fill Method')}
         data-testid="tool-options-fill-method"
@@ -895,7 +884,7 @@ const FillOptionsSegment: React.FC = React.memo(() => {
         />
       </div>
 
-      {method !== 'lasso' && (
+      {method !== 'lasso' && method !== 'lasso-erase' && (
         <>
           <div className="w-[100px] shrink-0">
             <ScrubSlider

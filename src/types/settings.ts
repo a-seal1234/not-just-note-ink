@@ -131,6 +131,7 @@ export type ModifierKeySlot =
   | 'alt'
   | 'ctrlSpace'
   | 'shiftSpace'
+  | 'altSpace'
   | 'ctrlAlt'
   | 'shiftAlt'
   | 'rightClick'
@@ -160,6 +161,7 @@ export interface ModifierKeySettings {
   alt: ModifierAction;
   ctrlSpace: ModifierAction;
   shiftSpace: ModifierAction;
+  altSpace: ModifierAction;
   ctrlAlt: ModifierAction;
   shiftAlt: ModifierAction;
   rightClick: ModifierAction;
@@ -186,6 +188,7 @@ export const DEFAULT_MODIFIER_KEY_SETTINGS: ModifierKeySettings = {
   alt: 'eyedropper',
   ctrlSpace: 'zoom-drag',
   shiftSpace: 'rotate',
+  altSpace: 'none',
   ctrlAlt: 'brush-size',
   shiftAlt: 'brush-size',
   rightClick: 'eyedropper',
@@ -548,6 +551,7 @@ function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
     'alt',
     'ctrlSpace',
     'shiftSpace',
+    'altSpace',
     'ctrlAlt',
     'shiftAlt',
     'rightClick',

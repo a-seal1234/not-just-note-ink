@@ -362,6 +362,11 @@ describe('Modifier Key Resolution', () => {
       resolvePointerModifierAction({ ...base, shiftKey: true, isSpaceDown: true })
     ).toEqual({ slot: 'shiftSpace', action: 'rotate' });
 
+    // Alt+Space defaults to 'none' (so Animation Timeline playback works out of the box)
+    expect(
+      resolvePointerModifierAction({ ...base, altKey: true, isSpaceDown: true })
+    ).toBeNull();
+
     expect(resolvePointerModifierAction({ ...base, isSpaceDown: true })).toEqual({
       slot: 'space',
       action: 'pan',
@@ -431,6 +436,28 @@ describe('Modifier Key Resolution', () => {
 
     expect(
       resolveHeldKeyModifierAction({ ctrl: false, shift: false, alt: false, space: true }, custom)
+    ).toBe('rotate');
+
+    const cspStyle = {
+      ...DEFAULT_MODIFIER_KEY_SETTINGS,
+      altSpace: 'rotate' as const,
+    };
+    expect(
+      resolvePointerModifierAction(
+        {
+          button: 0,
+          pointerType: 'mouse',
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          altKey: true,
+          isSpaceDown: true,
+        },
+        cspStyle
+      )
+    ).toEqual({ slot: 'altSpace', action: 'rotate' });
+    expect(
+      resolveHeldKeyModifierAction({ ctrl: false, shift: false, alt: true, space: true }, cspStyle)
     ).toBe('rotate');
   });
 });

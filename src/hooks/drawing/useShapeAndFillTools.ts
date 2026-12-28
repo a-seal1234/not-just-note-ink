@@ -184,7 +184,7 @@ export interface LassoFillPreview {
   color: string;
   opacity: number;
   isTransparentInk: boolean;
-  mode?: 'lasso' | 'enclose-and-fill' | 'paint-unfilled';
+  mode?: 'lasso' | 'lasso-erase' | 'enclose-and-fill' | 'paint-unfilled';
   brushSize?: number;
 }
 
@@ -341,7 +341,9 @@ export function useShapeAndFillTools({
   const activeLayerIdRef = useRef<string>(activeLayerId);
   activeLayerIdRef.current = activeLayerId;
   const lassoFillPointsRef = useRef<Array<{ x: number; y: number }>>([]);
-  const activeSmartFillModeRef = useRef<'lasso' | 'enclose-and-fill' | 'paint-unfilled' | null>(null);
+  const activeSmartFillModeRef = useRef<
+    'lasso' | 'lasso-erase' | 'enclose-and-fill' | 'paint-unfilled' | null
+  >(null);
   const frameStartRef = useRef<{ x: number; y: number } | null>(null);
   const shapeDragRef = useRef<{
     start: { x: number; y: number };
@@ -459,6 +461,7 @@ export function useShapeAndFillTools({
         s.tool !== 'fill' ||
         (activeMode !== null && s.fillSettings.method !== activeMode) ||
         (s.fillSettings.method !== 'lasso' &&
+          s.fillSettings.method !== 'lasso-erase' &&
           s.fillSettings.method !== 'enclose-and-fill' &&
           s.fillSettings.method !== 'paint-unfilled')
       ) {
@@ -1077,10 +1080,12 @@ export function useShapeAndFillTools({
 
         if (
           fillSettings.method === 'lasso' ||
+          fillSettings.method === 'lasso-erase' ||
           fillSettings.method === 'enclose-and-fill' ||
           fillSettings.method === 'paint-unfilled'
         ) {
           const isTransparentInk = useToolStore.getState().isTransparentColor;
+          const isEraseMode = fillSettings.method === 'lasso-erase' || isTransparentInk;
           const isBg = activeLayerId === 'layer-bg' || activeLayerId.startsWith('layer-bg');
           if (fillSettings.method === 'paint-unfilled' && isTransparentInk && !isBg) {
             showToast?.(t('Switch off Transparent Ink (C) to paint unfilled areas'));
@@ -1097,7 +1102,7 @@ export function useShapeAndFillTools({
             points: [pt],
             color: primaryColor,
             opacity: Math.max(0, Math.min(1, fillSettings.opacity ?? 1)),
-            isTransparentInk,
+            isTransparentInk: isEraseMode,
             mode: fillSettings.method,
             brushSize:
               fillSettings.method === 'paint-unfilled'
@@ -1314,6 +1319,7 @@ export function useShapeAndFillTools({
       if (
         tool === 'fill' &&
         (fillSettings.method === 'lasso' ||
+          fillSettings.method === 'lasso-erase' ||
           fillSettings.method === 'enclose-and-fill' ||
           fillSettings.method === 'paint-unfilled') &&
         lassoFillPointsRef.current.length > 0
@@ -1333,7 +1339,7 @@ export function useShapeAndFillTools({
               points: [...curPts],
               color: ts.primaryColor,
               opacity: Math.max(0, Math.min(1, ts.fillSettings.opacity ?? 1)),
-              isTransparentInk: ts.isTransparentColor,
+              isTransparentInk: method === 'lasso-erase' || ts.isTransparentColor,
               mode: method,
               brushSize:
                 method === 'paint-unfilled'
@@ -1497,6 +1503,7 @@ export function useShapeAndFillTools({
       if (
         tool === 'fill' &&
         (fillSettings.method === 'lasso' ||
+          fillSettings.method === 'lasso-erase' ||
           fillSettings.method === 'enclose-and-fill' ||
           fillSettings.method === 'paint-unfilled') &&
         lassoFillPointsRef.current.length > 0
@@ -1530,7 +1537,8 @@ export function useShapeAndFillTools({
 
         const docId = documentStore.getActiveDocumentId();
         const isTransparentInk = useToolStore.getState().isTransparentColor;
-        const fillColor = isTransparentInk ? '#00000000' : primaryColor;
+        const isEraseMode = activeMethod === 'lasso-erase' || isTransparentInk;
+        const fillColor = isEraseMode ? '#00000000' : primaryColor;
         const fillOpacity = Math.max(0, Math.min(1, fillSettings.opacity ?? 1));
         const targetLayerId = activeLayerId;
         if (!guardCollabEdit(targetLayerId)) return true;

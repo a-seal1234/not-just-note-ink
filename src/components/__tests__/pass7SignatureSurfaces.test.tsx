@@ -847,7 +847,7 @@ describe('Pass 7 Signature Craft Surfaces', () => {
     expect(section).not.toBeNull();
     expect(section?.getAttribute('data-layer-thumb-size')).toBe('standard');
     expect(byTestId(container, 'layers-sticky-header')).not.toBeNull();
-    expect(byTestId(container, 'layers-bottom-action-bar')).not.toBeNull();
+    expect(byTestId(container, 'layers-action-bar')).not.toBeNull();
 
     // Standard thumbnails are 34px x 34px with theme-calibrated checkerboard
     const checkThumbSize = (expectedPx: string) => {
@@ -870,8 +870,8 @@ describe('Pass 7 Signature Craft Surfaces', () => {
     expect(section?.getAttribute('data-layer-thumb-size')).toBe('large');
     checkThumbSize('46px');
 
-    // Bottom action bar triggers Add Layer and Add Folder
-    const bottomBar = byTestId(container, 'layers-bottom-action-bar')!;
+    // Action bar triggers Add Layer and Add Folder
+    const bottomBar = byTestId(container, 'layers-action-bar')!;
     const addLayerBtn = walk(bottomBar, (el) => el.getAttribute('title') === 'New Layer (Ctrl+Shift+N)')[0];
     const addFolderBtn = walk(bottomBar, (el) => el.getAttribute('title') === 'New Folder / Group (Ctrl+G)')[0];
     const stylesBtn = walk(bottomBar, (el) => el.getAttribute('title') === 'Layer Styles (fx)')[0];

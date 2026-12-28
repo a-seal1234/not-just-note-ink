@@ -52,6 +52,7 @@ import {
   PenToolMode,
   isBrushLikeTool,
   isPaintTool,
+  CspBrushCombineMode,
 } from '../types/editor';
 import { isOpenShape } from '../utils/shapeEngine';
 import {
@@ -77,6 +78,7 @@ import {
   ERASER_PRESET_ID,
   DEFAULT_BRUSH_PRESET_ID,
 } from '../utils/brushPresetManager';
+import { BRUSH_COMBINE_OPTIONS } from './brushCombineOptions';
 import { cancelBrushPreviewForCanvas, renderBrushStrokePreview } from '../utils/brushPreview';
 import { isNativeCanvasActive, subscribeNativeCanvasActive } from '../utils/nativeEngineBridge';
 import {
@@ -475,6 +477,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
           adjustDensityByGap:
             newSettings.adjustDensityByGap ?? activeCustomBrush.adjustDensityByGap,
           blendTipsMode: newSettings.blendTipsMode ?? activeCustomBrush.blendTipsMode,
+          brushCombineMode: newSettings.brushCombineMode ?? activeCustomBrush.brushCombineMode,
           spacing: newSettings.spacing ?? activeCustomBrush.spacing,
           hardness: newSettings.hardness ?? activeCustomBrush.hardness,
           thickness: newSettings.thickness ?? activeCustomBrush.thickness,
@@ -638,6 +641,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     label: 'Lasso Fill',
                     title: 'Draw a freehand shape to fill directly',
                   },
+                  {
+                    id: 'lasso-erase',
+                    label: 'Lasso Erase',
+                    title: 'Draw a freehand shape to erase directly inside the enclosed area',
+                  },
                 ] as const
               ).map((m) => (
                 <button
@@ -655,7 +663,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 </button>
               ))}
             </div>
-            {method === 'lasso' ? (
+            {method === 'lasso' || method === 'lasso-erase' ? (
               <div className="space-y-2.5 pt-1 border-t border-ui-subtle">
                 <CompactSlider
                   label={t('Opacity')}
@@ -669,12 +677,24 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 />
                 <ToggleSwitch
                   size="xs"
-                  label={t('Transparent (Erase)')}
-                  checked={isTransparentColor}
-                  onChange={() => toolStoreActions.toggleTransparentColor()}
+                  label={t('Anti-Alias')}
+                  checked={fillSettings.antiAlias ?? true}
+                  onChange={(checked) =>
+                    toolStoreActions.updateFillSettings({ antiAlias: checked })
+                  }
                 />
+                {method === 'lasso' && (
+                  <ToggleSwitch
+                    size="xs"
+                    label={t('Transparent (Erase)')}
+                    checked={isTransparentColor}
+                    onChange={() => toolStoreActions.toggleTransparentColor()}
+                  />
+                )}
                 <div className="text-[10px] text-ui-muted">
-                  {t('Draw a closed shape on canvas to fill. Press Esc to cancel.')}
+                  {method === 'lasso-erase'
+                    ? t('Draw a closed shape on canvas to erase. Press Esc to cancel.')
+                    : t('Draw a closed shape on canvas to fill. Press Esc to cancel.')}
                 </div>
               </div>
             ) : isSmartFill ? (
@@ -2642,17 +2662,16 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         <div className="shrink-0 bg-ui-header border-t border-ui-subtle px-2 py-1.5 space-y-1.5">
           <div className="flex items-center gap-1">
             <canvas ref={previewCanvasRef} className="flex-1 h-8 rounded-ui-sm bg-ui-input border border-ui-subtle block min-w-0" />
-            {isPaintTool(currentTool) && (
-              <button
-                type="button"
-                onClick={() => uiStoreActions.setBrushStudioModalOpen(true)}
-                title={t('Open Brush Studio')}
-                className="h-8 px-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary flex items-center gap-1 text-[10px] shrink-0 cursor-pointer"
-              >
-                <Sliders className="w-3 h-3 text-ui-accent" />
-                <span className="hidden sm:inline">{t('Studio')}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              data-testid="tool-property-brush-studio-btn"
+              onClick={() => uiStoreActions.setBrushStudioModalOpen(true)}
+              title={t('Open Brush Studio')}
+              className="h-8 px-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary flex items-center gap-1 text-[10px] shrink-0 cursor-pointer"
+            >
+              <Sliders className="w-3 h-3 text-ui-accent" />
+              <span className="hidden sm:inline">{t('Studio')}</span>
+            </button>
           </div>
           {activeImportWarnings.length > 0 && (
             <div
@@ -2715,6 +2734,28 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             value={Math.round((brushSettings.opacity ?? 1.0) * 100)}
             onChange={(v) => handleUpdateBrushSettings({ opacity: v / 100 })}
           />
+          {isPaintTool(currentTool) && (
+            <label className="flex items-center gap-2">
+              <span className="text-[10.5px] text-ui-muted shrink-0">{t('Mode')}</span>
+              <select
+                aria-label={t('Brush Blend Mode')}
+                data-testid="tool-property-blend-mode"
+                value={brushSettings.brushCombineMode ?? 'normal'}
+                onChange={(e) =>
+                  handleUpdateBrushSettings({
+                    brushCombineMode: e.target.value as CspBrushCombineMode,
+                  })
+                }
+                className="flex-1 min-w-0 h-6 bg-ui-input border border-ui-subtle hover:border-ui-default text-ui-primary text-[10.5px] px-1.5 rounded-ui-sm cursor-pointer"
+              >
+                {BRUSH_COMBINE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {tc('blendMode', opt.label)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
 
         {/* CSP Sub-Tool Detail Accordions */}
@@ -2925,10 +2966,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               presetId={pressurePresetId}
               customBrushes={customBrushes}
               onPatch={handleUpdateBrushSettings}
-              onOpenStudioPressure={
-                isPaintTool(currentTool)
-                  ? () => uiStoreActions.setBrushStudioModalOpen(true, 'pressure')
-                  : undefined
+              onOpenStudioPressure={() =>
+                uiStoreActions.setBrushStudioModalOpen(true, 'pressure')
               }
               showToast={(msg) => uiStoreActions.showToast(msg)}
             />

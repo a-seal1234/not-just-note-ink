@@ -29,6 +29,7 @@ import {
   DockPanelId,
   DockSide,
   DockSplitCell,
+  EXTRA_QUICK_ACCESS_PANEL_IDS,
   FloatingPanelLastDock,
   FloatingPanelState,
   FocusHudConfig,
@@ -38,10 +39,12 @@ import {
   INK_WORKSPACE_FORMAT_ID,
   INK_WORKSPACE_SCHEMA_VERSION,
   InkWorkspaceBundleFile,
+  LayerActionBarPosition,
   NavigatorPreviewMode,
   ParseWorkspaceBundleResult,
   PersistedWorkspaceState,
   QuickAccessItem,
+  QuickAccessPanelTargetId,
   QuickAccessViewMode,
   QuickBrushPanelOrientation,
   QuickBrushPanelState,
@@ -2393,6 +2396,30 @@ function sanitizeQuickAccessItems(raw: unknown): QuickAccessItem[] {
         label,
         brushPresetId: migrateLegacyPresetId(r.brushPresetId.trim()),
       });
+    } else if (
+      r.kind === 'panel' &&
+      typeof r.panelId === 'string' &&
+      (VALID_PANEL_SET.has(r.panelId) ||
+        (EXTRA_QUICK_ACCESS_PANEL_IDS as readonly string[]).includes(r.panelId))
+    ) {
+      items.push({
+        id,
+        kind: 'panel',
+        label,
+        panelId: r.panelId as QuickAccessPanelTargetId,
+      });
+    } else if (r.kind === 'menu' && typeof r.menuItemId === 'string' && r.menuItemId.trim()) {
+      const menuCategory =
+        typeof r.menuCategory === 'string' && r.menuCategory.trim()
+          ? r.menuCategory.trim().slice(0, 32)
+          : undefined;
+      items.push({
+        id,
+        kind: 'menu',
+        label,
+        menuItemId: r.menuItemId.trim(),
+        ...(menuCategory ? { menuCategory } : {}),
+      });
     }
   }
   return items;
@@ -2843,6 +2870,7 @@ export function createDefaultPersistedWorkspace(): PersistedWorkspaceState {
     workspaceLocks: { ...DEFAULT_WORKSPACE_LOCKS },
     navigatorPreviewMode: 'color',
     navigatorSplitRatio: DEFAULT_NAVIGATOR_SPLIT_RATIO,
+    layerActionBarPosition: 'bottom',
     migratedPanels: [...AUTO_MIGRATED_PANELS],
     migratedQuickBrushDefaults: true,
     migratedCommandBarSaveIncremental: true,
@@ -2944,6 +2972,8 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
       typeof parsed.navigatorSplitRatio === 'number'
         ? clampNavigatorSplitRatio(parsed.navigatorSplitRatio)
         : DEFAULT_NAVIGATOR_SPLIT_RATIO;
+    const layerActionBarPosition: LayerActionBarPosition =
+      parsed.layerActionBarPosition === 'top' ? 'top' : 'bottom';
 
     const result: PersistedWorkspaceState = {
       version: 1,
@@ -2966,6 +2996,7 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
       workspaceLocks,
       navigatorPreviewMode,
       navigatorSplitRatio,
+      layerActionBarPosition,
       migratedPanels: Array.from(existingMigrated),
       migratedQuickBrushDefaults: true,
       migratedCommandBarSaveIncremental: true,

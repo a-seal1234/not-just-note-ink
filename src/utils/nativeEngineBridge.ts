@@ -129,6 +129,7 @@ export interface NativeModifierKeyBindings {
   alt: ModifierAction;
   ctrlSpace: ModifierAction;
   shiftSpace: ModifierAction;
+  altSpace: ModifierAction;
   ctrlAlt: ModifierAction;
   shiftAlt: ModifierAction;
   rightClick: ModifierAction;
@@ -699,7 +700,7 @@ function sanitizeModifierAction(raw: unknown, fallback: ModifierAction): Modifie
 }
 
 /**
- * Extracts the exact 12 `ModifierKeyBindings` fields accepted by Rust `InteractionPolicy`
+ * Extracts the exact 13 `ModifierKeyBindings` fields accepted by Rust `InteractionPolicy`
  * (omitting UI-only `mouseWheel`, which is sent via `wheelMode`).
  */
 export function extractNativeModifierKeyBindings(
@@ -713,6 +714,7 @@ export function extractNativeModifierKeyBindings(
     alt: sanitizeModifierAction(settings.alt, 'eyedropper'),
     ctrlSpace: sanitizeModifierAction(settings.ctrlSpace, 'zoom-drag'),
     shiftSpace: sanitizeModifierAction(settings.shiftSpace, 'rotate'),
+    altSpace: sanitizeModifierAction(settings.altSpace, 'none'),
     ctrlAlt: sanitizeModifierAction(settings.ctrlAlt, 'brush-size'),
     shiftAlt: sanitizeModifierAction(settings.shiftAlt, 'brush-size'),
     rightClick: sanitizeModifierAction(settings.rightClick, 'eyedropper'),

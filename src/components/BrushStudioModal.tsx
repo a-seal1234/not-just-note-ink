@@ -19,6 +19,7 @@ import { IconButton } from './ui';
 import { ALL_BUILTIN_BRUSHES } from '../utils/presetBrushes';
 import {
   DEFAULT_BRUSH_PRESET_ID,
+  ERASER_PRESET_ID,
   NEUTRAL_BRUSH_DEFAULTS,
   getFactoryBrushDefaults,
   resetBrushSettingsToDefault,
@@ -85,6 +86,10 @@ const STUDIO_TABS: Array<{ id: StudioTabId; label: string; icon: React.ReactNode
 
 const VALID_STUDIO_TAB_IDS = new Set<StudioTabId>(STUDIO_TABS.map((tab) => tab.id));
 
+/** Tabs that only make sense for tools that lay down paint, or for saveable presets. */
+const ERASER_HIDDEN_TAB_IDS = new Set<StudioTabId>(['mixing', 'impasto', 'about']);
+const ERASER_STUDIO_TABS = STUDIO_TABS.filter((tab) => !ERASER_HIDDEN_TAB_IDS.has(tab.id));
+
 export interface BrushStudioModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -98,11 +103,15 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
 }) => {
   const { t, td } = useI18n();
   const brushSettings = useToolStore((s) => s.brushSettings);
-  const activePreset = useToolStore((s) => s.activePresetId) || DEFAULT_BRUSH_PRESET_ID;
+  const isEraser = useToolStore((s) => s.tool === 'eraser');
+  // With the eraser, `activePresetId` still names the last paint brush — never edit that one.
+  const activePresetId = useToolStore((s) => s.activePresetId) || DEFAULT_BRUSH_PRESET_ID;
+  const activePreset = isEraser ? ERASER_PRESET_ID : activePresetId;
   const initialStudioTab = useUiStore((s) => s.brushStudioInitialTab);
   const tipCaptureActive = useCanvasTipCaptureActive();
 
-  const [activeTab, setActiveTab] = useState<StudioTabId>('shape');
+  const [selectedTab, setActiveTab] = useState<StudioTabId>('shape');
+  const activeTab = isEraser && ERASER_HIDDEN_TAB_IDS.has(selectedTab) ? 'shape' : selectedTab;
   const [liveScratchpadPressure, setLiveScratchpadPressure] = useState<number | null>(null);
   const [brushName, setBrushName] = useState<string>(brushSettings.brushName || 'Brush');
   const [category, setCategory] = useState<BrushCategory | 'custom'>('natural-paint');
@@ -266,7 +275,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
 
   if (!isOpen) return null;
 
-  const displayBrushName = td(brushName, 'brushName');
+  const displayBrushName = isEraser ? t('Eraser') : td(brushName, 'brushName');
   const isTabFeatureActive = (tabId: StudioTabId): boolean => {
     switch (tabId) {
       case 'pressure':
@@ -325,13 +334,15 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
               title={t('Reset brush to default')}
               icon={<RotateCcw className="w-3.5 h-3.5" />}
             />
-            <button
-              type="button"
-              onClick={() => handleSaveAsNewPreset()}
-              className="h-[var(--ui-control-height)] px-3 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 text-[11px] font-medium transition-opacity cursor-pointer"
-            >
-              {t('Save New Preset')}
-            </button>
+            {!isEraser && (
+              <button
+                type="button"
+                onClick={() => handleSaveAsNewPreset()}
+                className="h-[var(--ui-control-height)] px-3 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 text-[11px] font-medium transition-opacity cursor-pointer"
+              >
+                {t('Save New Preset')}
+              </button>
+            )}
             <IconButton
               size="sm"
               onClick={onClose}
@@ -348,7 +359,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
             aria-label={t('Brush Studio Sections')}
             className="w-[164px] bg-ui-header border-r border-ui-subtle p-1.5 space-y-0.5 shrink-0 overflow-y-auto"
           >
-            {STUDIO_TABS.map((tab) => {
+            {(isEraser ? ERASER_STUDIO_TABS : STUDIO_TABS).map((tab) => {
               const selected = activeTab === tab.id;
               const featureOn = isTabFeatureActive(tab.id);
               const tabLabel = t(tab.label);

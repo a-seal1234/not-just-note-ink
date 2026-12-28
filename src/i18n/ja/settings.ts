@@ -452,6 +452,8 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Hold Ctrl + Space and drag': 'Ctrl + Spaceを押しながらドラッグ',
   'Shift + Space + Drag': 'Shift + Space + ドラッグ',
   'Hold Shift + Space and drag': 'Shift + Spaceを押しながらドラッグ',
+  'Alt + Space + Drag': 'Alt + Space + ドラッグ',
+  'Hold Alt + Space and drag': 'Alt + Spaceを押しながらドラッグ',
   'Ctrl + Alt + Drag': 'Ctrl + Alt + ドラッグ',
   'Interactive brush size (horizontal) & hardness (vertical)':
     '左右ドラッグでブラシサイズ、上下ドラッグで硬さを調整',

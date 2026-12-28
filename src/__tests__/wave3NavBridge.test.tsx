@@ -462,16 +462,18 @@ describe('Wave 3: Frontend Bridge, Pro Engine Controls & Eyedropper Sync', () =>
       commit: false,
     });
 
-    // 5) Policy forwards exact 12 modifierKeys fields (stripping UI-only `mouseWheel`)
+    // 5) Policy forwards exact 13 modifierKeys fields (stripping UI-only `mouseWheel`)
     const extracted = extractNativeModifierKeyBindings({
       ...initialModifierKeys,
       alt: 'pan',
+      altSpace: 'rotate',
       stylusButton1: 'temp-eraser',
       mouseWheel: 'scroll',
     });
     expect(extracted).toBeDefined();
     expect('mouseWheel' in (extracted as any)).toBe(false);
     expect(extracted?.alt).toBe('pan');
+    expect(extracted?.altSpace).toBe('rotate');
     expect(extracted?.stylusButton1).toBe('temp-eraser');
 
     await actualBridge.setNativePolicy({

@@ -842,4 +842,22 @@ export const JA_WORKSPACE: TranslationDictionary = {
   // 'Rename' + 'Delete' live in common.ts (名前を変更 / 削除) — not redefined
   // here to avoid cross-domain value conflicts.
   'Backup': 'バックアップ',
+  'Menus': 'メニュー',
+  'Cmds': 'コマンド',
+  'Command': 'コマンド',
+  'No shortcuts. Click Edit to add menus, panels, tools, commands, brushes, or colors.': 'ショートカットがありません。「編集」をクリックして、メニュー、パレット、ツール、コマンド、ブラシ、色を追加してください。',
+  'Search menus, panels, tools...': 'メニュー、パレット、ツールを検索...',
+  'Clear Search': '検索をクリア',
+  'No matching items': '一致する項目はありません',
+  'No menu commands available': '利用できるメニューコマンドはありません',
+  'Retouch / Blend': '修正・混色',
+  'Pen / Vector': 'ペン・ベクター',
+  'Symm': '対称',
+  'View Mirror is active — click to reset view flip': '表示の反転が有効です。クリックで反転を解除',
+  'Flip H+V': '左右・上下反転',
+  'Live Value Check (B/W) is active — click or press Shift+Y to return to Color': '明度チェック（白黒表示）が有効です。クリックまたは Shift+Y でカラー表示に戻ります',
+  'Toggle Symmetry Ruler': '対称定規のオン/オフ',
+  'Symmetry Ruler: ON ({mode}) — Click to disable': '対称定規: オン（{mode}）。クリックで無効化',
+  'Quadrant': '4分割',
+  'Kaleidoscope': '万華鏡',
 };
