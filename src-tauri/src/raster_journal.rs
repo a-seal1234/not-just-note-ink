@@ -119,7 +119,7 @@ struct Batch {
     session_dir: std::path::PathBuf,
     deltas: Vec<CowTileDelta>,
     /// Current stroke lists of the changed vector layers.
-    stroke_lists: Vec<(String, serde_json::Value)>,
+    stroke_lists: Vec<(String, ink_engine::vector::layer::VectorLayerState)>,
 }
 
 #[derive(Default)]
