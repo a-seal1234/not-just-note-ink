@@ -54,7 +54,7 @@ const layer = (id: string, type: LayerItem['type'], content: Partial<LayerItem>)
   ...content,
 });
 const stroke = (id: string, x: number) =>
-  ({ id, baseWidth: 4, knots: [{ x, y: 20, width: 4 }], bounds: { minX: x, minY: 20, maxX: x, maxY: 20 } }) as VectorStroke;
+  ({ vecNum: 0, baseWidth: 4, knots: [{ x, y: 20, width: 4 }], bounds: { minX: x, minY: 20, maxX: x, maxY: 20 } }) as VectorStroke;
 const layers = () => [
   layer('text', 'text', { textData: { text: 'words', x: 10, y: 20, fontSize: 20 } as TextLayerData }),
   layer('lines', 'vector', { vectorStrokes: [stroke('a', 10)] }),

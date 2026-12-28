@@ -46,7 +46,7 @@ const dims = { width: 200, height: 200, dpi: 300 };
 function stroke(id: string, y: number): VectorStroke {
   const knot = (x: number) => ({ x, y, pressure: 1, width: 4, timestamp: 0 });
   return {
-    id,
+    vecNum: 0,
     layerId: 'v',
     tool: 'brush',
     knots: [knot(10), knot(100)],

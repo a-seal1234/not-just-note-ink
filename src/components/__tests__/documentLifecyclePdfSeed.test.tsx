@@ -99,7 +99,7 @@ function renderLifecycle(initialLayers: LayerItem[], layersSessionId: string | n
   };
   let api: ReturnType<typeof useDocumentLifecycle> | undefined;
   function Probe() {
-    api = useDocumentLifecycle(props as Parameters<typeof useDocumentLifecycle>[0]);
+    api = useDocumentLifecycle(props as unknown as Parameters<typeof useDocumentLifecycle>[0]);
     return null;
   }
   renderToStaticMarkup(<Probe />);
