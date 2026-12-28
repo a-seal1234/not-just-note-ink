@@ -89,7 +89,7 @@ pub use compositor::{
     SoftProofConfig, StackCacheStats, WgpuCompositor,
 };
 pub use document::{
-    BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, ComicFrame, Document,
+    BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, CelFolder, ComicFrame, Document,
     DocumentId, DocumentManager, DocumentMetaSnapshot, ExpressionColor, LayerColorLabel, LayerId,
     LayerNode, LayerNodeMeta, LayerPropsPatch, LayerQuadBuffer, LayerQuadSlot, LayerQuads,
     LayerType, NeighborPageSlot, NeighborSlotTexture, ToneDensityType, ToneDotShape,

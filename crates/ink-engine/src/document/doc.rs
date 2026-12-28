@@ -3151,3 +3151,10 @@ impl Document {
 impl LayerNode {
     pub fn restore_stroke_list(&mut self) {}
 }
+
+// ── NJN stub methods continued ──
+impl Document {
+    pub fn commit_text_layer(&mut self, _layer_id: &str, _name: &str, _text_data: &serde_json::Value, _rects: &[crate::tiles::RectI32], _scratch: Option<&dyn crate::memory::scratch::ScratchBackend>) -> Result<(), String> { Ok(()) }
+    pub fn rasterize_layer(&mut self, _layer_id: &str, _record_history: bool) -> Result<(), String> { Ok(()) }
+    pub fn settle_snapshot_before_lift(&mut self, _scratch: Option<&dyn crate::memory::scratch::ScratchBackend>) {}
+}

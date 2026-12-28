@@ -2776,3 +2776,35 @@ pub fn native_engine_vector_export_layer(
         .cloned()
         .unwrap_or_default())
 }
+
+// ── Upstream v2.4.0 command stubs ──
+
+#[tauri::command]
+pub async fn native_easy_fill_preview(_doc_id: Option<String>, _params: serde_json::Value, _options: serde_json::Value) -> Result<tauri::ipc::Response, String> {
+    Err("native_easy_fill_preview: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_easy_fill_doc(_app: tauri::AppHandle, _doc_id: Option<String>, _params: serde_json::Value) -> Result<serde_json::Value, String> {
+    Err("native_easy_fill_doc: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_collab_shadow(_op: String, _doc_id: Option<String>, _layer_id: Option<String>, _version: Option<u32>) -> Result<Vec<serde_json::Value>, String> {
+    Err("native_collab_shadow: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_engine_render_prores_frame(_doc_id: Option<String>, _options: Option<serde_json::Value>) -> Result<tauri::ipc::Response, String> {
+    Err("native_engine_render_prores_frame: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_engine_layer_content_bounds(_doc_id: Option<String>, _layer_ids: Vec<String>) -> Result<Option<ink_engine::tiles::RectI32>, String> {
+    Err("native_engine_layer_content_bounds: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_engine_painted_layers(_doc_id: Option<String>, _points: Vec<serde_json::Value>) -> Result<Vec<String>, String> {
+    Err("native_engine_painted_layers: not yet ported".into())
+}
