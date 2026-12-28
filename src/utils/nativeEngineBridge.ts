@@ -4,13 +4,19 @@ import type {
   CanvasColorMode,
   CanvasDimensions,
   CanvasTextureSettings,
+  DocumentStateDelta,
   ExpressionColor,
   HistoryItemMeta,
   LayerColorLabel,
   LayerItem,
   LayerType,
   ToolType,
+  VectorStroke,
+  TonePosterizeStep,
 } from '../types/editor';
+import type { CelFolder } from './celFolder';
+import { insertLayerFromSnapshot } from './layerSnapshot';
+import { applyStrokeListChange, strokeListChange, type StrokeListChange } from './vectorEngine';
 import type { PerspectiveRuler, StraightRuler } from '../types/perspective';
 import type {
   ModifierAction,
@@ -18,30 +24,9 @@ import type {
   PressureCurveSettings,
 } from '../types/settings';
 import { resolveDualBrushConfig } from './dualBrushConfig';
-import {
-  webClearLayerQuad,
-  webClearNeighborPageSlots,
-  webClearWorldLayout,
-  webIngestDirtyRect,
-  webOpenInkBytes,
-  webSetLayerQuad,
-  webSetNeighborPageSlots,
-  webSetNeighborSlotTexture,
-  webSetWorldLayout,
-} from './wasmEngineClient';
-import {
-  isEngineBackendActive,
-  isWebEngineEnabled,
-  isWebEngineMode,
-  pushPenSamplesWeb,
-  pushTouchSamplesWeb,
-  waitForWebEngineReady,
-  webEngineReadyState,
-  webInvoke,
-  webListen,
-} from './engineTransport';
 import { isBuiltinSurfaceTextureUrl } from './proceduralBrushTips';
 
+export type ToneAreaDisplay = 'off' | 'selected' | 'all';
 type ToneDotShape = NonNullable<LayerItem['toneDotShape']>;
 type ToneDensityType = NonNullable<LayerItem['toneDensityType']>;
 
@@ -246,21 +231,56 @@ export interface NativeOnionSkinFrame {
   opacity: number;
 }
 
+/** Where a layer or folder is drawn, relative to where its pixels are. */
+export interface NativeLayerPose {
+  x: number;
+  y: number;
+  scale: number;
+  rotation: number;
+  pivotX: number;
+  pivotY: number;
+}
+
 export interface NativeCompositorDisplayConfig {
   showCheckerboard: boolean;
   matteColor: [number, number, number, number];
   softProof: NativeSoftProofConfig;
   valueCheckEnabled: boolean;
+  /** Which tones show the area they cover */
+  toneArea?: ToneAreaDisplay;
   showPixelGrid: boolean;
   showCanvasShadow: boolean;
   onionSkinFrames: NativeOnionSkinFrame[];
   celVisibilityOverrides: Record<string, boolean>;
+  layerPoses: Record<string, NativeLayerPose>;
   autoCreateCelForFrame?: number | null;
+  autoCreateCelFolder?: CelFolder | null;
   layerStackCaching: boolean;
   renderScale?: number;
 }
 
+/** Renders the canvas as seen by this camera, in place of the whole canvas or a region. */
+export interface NativeFlattenView {
+  width: number;
+  height: number;
+  camera: {
+    panX: number;
+    panY: number;
+    zoom: number;
+    rotation: number;
+    flipX: boolean;
+    flipY: boolean;
+  };
+}
+
+/** Where everything is at one moment of a frame with motion blur */
+export interface NativeFlattenMoment {
+  view?: NativeFlattenView;
+  layerPoses: Record<string, NativeLayerPose>;
+}
+
 export interface NativeFlattenOptions {
+  view?: NativeFlattenView;
   maxDim?: number;
   region?: { x: number; y: number; width: number; height: number };
   fillWhiteBackground?: boolean;
@@ -269,6 +289,9 @@ export interface NativeFlattenOptions {
   softProof?: NativeSoftProofConfig;
   applyValueCheck?: boolean;
   celVisibilityOverrides?: Record<string, boolean>;
+  layerPoses?: Record<string, NativeLayerPose>;
+  /** The frame is the mean of these, which replace `view` and `layerPoses` */
+  moments?: NativeFlattenMoment[];
   onionSkinFrames?: NativeOnionSkinFrame[];
 }
 
@@ -348,6 +371,8 @@ export interface NativeLayerNodeMeta {
   toneTextureMix?: number;
   toneTextureInvert?: boolean;
   toneReflectOpacity?: boolean;
+  toneWhite?: boolean;
+  tonePosterize?: TonePosterizeStep[];
   layerColorEnabled?: boolean;
   layerColor?: string;
   layerSubColor?: string;
@@ -395,6 +420,8 @@ export interface NativeLayerPropsPatch {
   toneTextureMix?: number;
   toneTextureInvert?: boolean;
   toneReflectOpacity?: boolean;
+  toneWhite?: boolean;
+  tonePosterize?: TonePosterizeStep[];
   layerColorEnabled?: boolean;
   layerColor?: string;
   layerSubColor?: string;
@@ -459,6 +486,7 @@ export interface NativeOpenDocumentResult {
   previewDataUrl: string | null;
   sourceFormat: string;
   fileSizeBytes?: number;
+  skippedCorrectionLayers?: number;
 }
 
 export interface NativeSaveInkResult {
@@ -493,6 +521,8 @@ export interface NativeHistoryMutationResult {
   changedTiles?: Record<string, { tx: number; ty: number }[]>;
   /** Layers whose mask changed (peers need a mask packet, not raster tiles). */
   changedMaskLayerIds?: string[];
+  /** What changed in the stroke lists of vector layers, in the order it was applied. */
+  strokeChanges?: { layerId: string; change: StrokeListChange }[];
   /** Tiles where a collaborator's pixels were kept by the conflict-aware merge. */
   contestedTileCount?: number;
   preservedPeerEdits?: boolean;
@@ -603,7 +633,7 @@ export interface NativeAutoCreatedCelEvent {
   docId: string;
   frameIndex: number;
   layer: NativeLayerNodeMeta;
-  insertIndex: number;
+  folder: CelFolder | null;
 }
 
 export interface NativeTimelapseCaptureResult {
@@ -634,8 +664,6 @@ const EVENT_AUTO_CREATED_CEL = 'native-engine://auto-created-cel';
 const EVENT_VIEWPORT_INVALIDATED = 'native-engine://viewport-invalidated';
 const EVENT_DEVICE_RECOVERED = 'native-engine://device-recovered';
 const EVENT_READY = 'native-engine://ready';
-const EVENT_STYLUS_GESTURE = 'native-engine://stylus-gesture';
-const EVENT_STYLUS_ROTATION = 'native-engine://stylus-rotation';
 
 // Cross-worker studio DOM event & storage contracts
 export const OCCLUDERS_DIRTY_EVENT = 'ink:occluders-dirty';
@@ -898,52 +926,6 @@ export function dispatchEyedropperLoupe(detail: EyedropperLoupeEventDetail): voi
 type TauriInvokeFn = typeof import('@tauri-apps/api/core').invoke;
 type TauriListenFn = typeof import('@tauri-apps/api/event').listen;
 
-/**
- * The Android IPC bridge serializes invoke payloads as JSON — the raw binary
- * body + custom-header channel only exists on desktop Tauri. Raw-body commands
- * (`native_engine_open_file_bytes`, `native_engine_ingest_dirty_rect`) therefore
- * send a JSON envelope on Android hosts; the Rust side decodes `__rawBodyB64`
- * and reads `__headers` in place of real IPC headers. Desktop/web keep the
- * zero-copy raw body.
- */
-export function isAndroidTauriRuntime(): boolean {
-  return typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent);
-}
-
-export function bytesToBase64(bytes: Uint8Array): string {
-  const CHUNK = 0x8000;
-  let out = '';
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    out += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-  }
-  return btoa(out);
-}
-
-export function wrapRawBodyForAndroid(
-  raw: (cmd: string, args?: unknown, options?: unknown) => Promise<unknown>
-): (cmd: string, args?: unknown, options?: unknown) => Promise<unknown> {
-  return async (cmd, args, options) => {
-    const isBinary = args instanceof Uint8Array || args instanceof ArrayBuffer;
-    const hasHeaders =
-      !!options &&
-      typeof options === 'object' &&
-      !!(options as { headers?: unknown }).headers;
-    if (isAndroidTauriRuntime() && isBinary && hasHeaders) {
-      const bytes = args instanceof Uint8Array ? args : new Uint8Array(args);
-      const headers = (options as { headers: Record<string, string> }).headers;
-      // The envelope replaces both payload and options — keep the 2-arg call
-      // signature so parity tests observe the same arity as the raw invoke.
-      return raw(cmd, { __rawBodyB64: bytesToBase64(bytes), __headers: headers });
-    }
-    // Preserve the caller's exact arity: forwarding an explicit `undefined`
-    // argument would change observable call signatures in parity tests.
-    if (options === undefined) {
-      return args === undefined ? raw(cmd) : raw(cmd, args);
-    }
-    return raw(cmd, args, options);
-  };
-}
-
 let cachedNativeActive = false;
 let initPromise: Promise<boolean> | null = null;
 const activeListeners = new Set<(active: boolean) => void>();
@@ -955,20 +937,11 @@ let tauriListenPromise: Promise<TauriListenFn> | null = null;
 
 async function getTauriInvoke(): Promise<TauriInvokeFn> {
   if (cachedTauriInvoke) return cachedTauriInvoke;
-  // TASK-208 web mode: route commands through the engine transport (ink-wasm)
-  // instead of the Tauri IPC channel. Not gated on the opt-in flag: pre-init
-  // calls reject into the callers' existing catch paths, same as Tauri would.
-  if (isWebEngineMode()) {
-    cachedTauriInvoke = webInvoke as unknown as TauriInvokeFn;
-    return cachedTauriInvoke;
-  }
   if (!tauriInvokePromise) {
     tauriInvokePromise = import('@tauri-apps/api/core')
       .then((m) => {
-        cachedTauriInvoke = wrapRawBodyForAndroid(
-          m.invoke as unknown as (cmd: string, args?: unknown, options?: unknown) => Promise<unknown>
-        ) as unknown as TauriInvokeFn;
-        return cachedTauriInvoke;
+        cachedTauriInvoke = m.invoke;
+        return m.invoke;
       })
       .catch((err) => {
         tauriInvokePromise = null;
@@ -980,14 +953,6 @@ async function getTauriInvoke(): Promise<TauriInvokeFn> {
 
 async function getTauriListen(): Promise<TauriListenFn> {
   if (cachedTauriListen) return cachedTauriListen;
-  // TASK-208 web mode: engine events arrive as native-engine://* CustomEvents.
-  // Subscriptions are set up at app mount — BEFORE the canvas mount enables the
-  // engine — so this must not wait for the opt-in flag (webListen is harmless
-  // pre-init; the ready event is replayed for late subscribers by the transport).
-  if (isWebEngineMode()) {
-    cachedTauriListen = webListen as unknown as TauriListenFn;
-    return cachedTauriListen;
-  }
   if (!tauriListenPromise) {
     tauriListenPromise = import('@tauri-apps/api/event')
       .then((m) => {
@@ -1136,20 +1101,6 @@ function setCachedNativeActive(active: boolean) {
  * DirectComposition swapchain cleanly. Safe to call repeatedly.
  */
 export async function initNativeEngineBridge(): Promise<boolean> {
-  // TASK-208 web mode: the canvas mount owns engine startup; wait for its state.
-  // The mount kicks off startWebEngine() in a LATER effect, so isWebEngineEnabled()
-  // can still be false when this runs first (useNativeEngineViewport's effect is
-  // declared before useWasmCanvasMount's). Falling through to the "not Tauri =>
-  // inactive" latch below then wedges nativeActive off for the whole session —
-  // strokes and camera transforms never route to the engine, so drawing and
-  // zoom/rotate/pan silently do nothing on web while the engine renders fine.
-  // Wait for the engine to come up instead of latching false.
-  if (isWebEngineMode()) {
-    const ready = await waitForWebEngineReady();
-    setCachedNativeActive(ready);
-    if (ready) installEngineCrashWatcher();
-    return ready;
-  }
   if (!isTauriDesktopRuntime()) {
     setCachedNativeActive(false);
     return false;
@@ -1184,10 +1135,6 @@ export async function initNativeEngineBridge(): Promise<boolean> {
  * Resolves immediately to `false` outside Tauri desktop runtimes (web / Vitest).
  */
 async function ensureNativeBridgeActive(): Promise<boolean> {
-  // TASK-208 web mode: delegate readiness to the transport (mount-owned init).
-  if (isWebEngineMode() && isWebEngineEnabled()) {
-    return webEngineReadyState();
-  }
   if (!isTauriDesktopRuntime()) return false;
   if (cachedNativeActive) return true;
   return initNativeEngineBridge();
@@ -1250,7 +1197,7 @@ export function parseCssColorToRgba(
 }
 
 async function invokeFireAndForget(cmd: string, args?: Record<string, unknown>): Promise<void> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
   try {
     const invoke = await getTauriInvoke();
     await invoke(cmd, args);
@@ -1280,15 +1227,6 @@ export function setNativeViewport(rect: NativeViewportRect): Promise<void> {
 }
 
 /**
- * TASK-198: forwards the Settings `Stylus-only drawing` switch to the
- * Android host (Kotlin dispatchTouchEvent flag + Rust ring guard). No-op
- * outside the native runtime; Rust defaults to stylus-only on Android.
- */
-export function setNativeStylusOnly(enabled: boolean): Promise<void> {
-  return invokeFireAndForget('native_engine_set_stylus_only', { enabled });
-}
-
-/**
  * Forwards WebView2 DOM pen events (`pointerType === 'pen'`) into the native DX12 engine
  * strictly as a fallback when neither WinTab nor same-process Win32 `WM_POINTER*` is
  * delivering packets (e.g. Windows Ink enabled over cross-process WebView2).
@@ -1297,14 +1235,7 @@ export function setNativeStylusOnly(enabled: boolean): Promise<void> {
 export async function pushNativePenSamples(
   samples: NativeWebviewPenSample[]
 ): Promise<boolean> {
-  if (samples.length === 0) {
-    return false;
-  }
-  // TASK-208 web mode: packed Float32Array wasm boundary — never JSON.
-  if (isWebEngineMode() && isEngineBackendActive()) {
-    return pushPenSamplesWeb(samples);
-  }
-  if (!cachedNativeActive || !isEngineBackendActive()) {
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || samples.length === 0) {
     return false;
   }
   try {
@@ -1322,14 +1253,7 @@ export async function pushNativePenSamples(
 export async function pushNativeTouchSamples(
   samples: NativeWebviewTouchSample[]
 ): Promise<boolean> {
-  if (samples.length === 0) {
-    return false;
-  }
-  // TASK-208 web mode: packed Float32Array wasm boundary — never JSON.
-  if (isWebEngineMode() && isEngineBackendActive()) {
-    return pushTouchSamplesWeb(samples);
-  }
-  if (!cachedNativeActive || !isEngineBackendActive()) {
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || samples.length === 0) {
     return false;
   }
   try {
@@ -1406,7 +1330,8 @@ export async function flattenNativeDocument(
   docId?: string | null,
   options?: NativeFlattenOptions
 ): Promise<NativeFlattenedImage | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  await whenNativeVectorRasterIdle();
   try {
     const raw = await invokeNative<ArrayBuffer | Uint8Array>('native_engine_flatten_document', {
       docId: docId ?? null,
@@ -1429,7 +1354,7 @@ export async function renderNativeNavigatorPreview(params: {
   softProof?: NativeSoftProofConfig;
   applyValueCheck?: boolean;
 }): Promise<NativeFlattenedImage | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
     const raw = await invokeNative<ArrayBuffer | Uint8Array>(
       'native_engine_render_navigator_preview',
@@ -1547,7 +1472,7 @@ export async function ensureNativeTextureUploaded(
   dataUrl: string | undefined | null,
   kind: 'tip' | 'paper'
 ): Promise<string | null> {
-  if (!dataUrl || typeof dataUrl !== 'string' || !cachedNativeActive || !isEngineBackendActive()) {
+  if (!dataUrl || typeof dataUrl !== 'string' || !cachedNativeActive || !isTauriDesktopRuntime()) {
     return null;
   }
   const hash = `${kind}:${fnv1aHashHex(dataUrl)}`;
@@ -1643,10 +1568,22 @@ export async function registerNativeToneTexture(
   }
 }
 
+/** Stores a sound file for the animation timeline and returns its `audio:<sha-256>` id. */
+export async function storeNativeAudioSource(bytes: Uint8Array): Promise<string> {
+  const invoke = await getTauriInvoke();
+  return invoke<string>('native_audio_source_put', bytes);
+}
+
+/** Original bytes of a timeline sound, or `null` when this computer doesn't have the file. */
+export async function readNativeAudioSource(id: string): Promise<ArrayBuffer | null> {
+  const bytes = await invokeNative<ArrayBuffer>('native_audio_source_get', { id });
+  return bytes.byteLength > 0 ? bytes : null;
+}
+
 /** True when the engine already holds a user tone texture (e.g. restored from an opened `.ink`). */
 export async function hasNativeToneTexture(id: string): Promise<boolean> {
   if (registeredToneTextureIds.has(id)) return true;
-  if (!isEngineBackendActive() || !(await ensureNativeBridgeActive())) return false;
+  if (!isTauriDesktopRuntime() || !(await ensureNativeBridgeActive())) return false;
   try {
     const has = await invokeNative<boolean>('native_engine_has_tone_texture', { id });
     if (has) registeredToneTextureIds.add(id);
@@ -1658,6 +1595,9 @@ export async function hasNativeToneTexture(id: string): Promise<boolean> {
 
 export interface NativeToneSwatchRequest {
   dotShape: ToneDotShape;
+  /** Dots of an image turn into round holes above 50 %. */
+  densityType?: ToneDensityType;
+  posterize?: TonePosterizeStep[];
   frequency: number;
   angle: number;
   noiseSize?: number;
@@ -1757,7 +1697,7 @@ export async function renderNativeBrushPreview(
   width: number,
   height: number
 ): Promise<NativeFlattenedImage | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
     const config = await buildNativeBrushConfigPayload(tool, bs, primaryColor, secondaryColor, false);
     const raw = await invokeNative<ArrayBuffer | Uint8Array>('native_engine_render_brush_preview', {
@@ -1784,7 +1724,7 @@ export async function renderNativeScratchpadPreview(
   width: number,
   height: number
 ): Promise<NativeFlattenedImage | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
     const config = await buildNativeBrushConfigPayload(tool, bs, primaryColor, secondaryColor, false);
     const raw = await invokeNative<ArrayBuffer | Uint8Array>(
@@ -1985,6 +1925,16 @@ function mapDynamicsToNative(dyn: BrushSettings['dynamics']): Record<string, unk
     saturationJitterSensor: mapSensorToNative(dyn?.saturationJitterSensor),
     luminanceJitterSensor: mapSensorToNative(dyn?.luminanceJitterSensor),
     fgBgJitterSensor: mapSensorToNative(dyn?.subColorMixSensor),
+    hueShift: dyn?.hueShift ?? 0,
+    saturationShift: dyn?.saturationShift ?? 0,
+    luminanceShift: dyn?.brightnessShift ?? 0,
+    colorChangeTarget: dyn?.colorChangeTarget ?? 'main',
+    strokeJitter: [
+      dyn?.strokeSubColorJitter ?? 0,
+      dyn?.strokeHueJitter ?? 0,
+      dyn?.strokeSaturationJitter ?? 0,
+      dyn?.strokeBrightnessJitter ?? 0,
+    ],
   };
 }
 
@@ -2109,6 +2059,13 @@ export async function buildNativeBrushConfigPayload(
         : 1.0;
     const rawDualRotRand = rawDual.rotationRandomScale ?? dualExt.rotationRandomScale;
 
+    const dualPaperKey = dualCfg.paper
+      ? await ensureNativeTextureUploaded(
+          dualCfg.paperTexture || dualCfg.paperTextureImage?.src,
+          'paper'
+        )
+      : null;
+
     dualPayload = {
       enabled: true,
       combineMode: dualCfg.compositeMode ?? 'multiply',
@@ -2141,6 +2098,31 @@ export async function buildNativeBrushConfigPayload(
       intervalSensor: mapSensorToNative(rawDual.intervalSensor ?? dualExt.intervalSensor),
       dynamics: dualDynamicsInput ? mapDynamicsToNative(dualDynamicsInput) : null,
       spray: mapSprayToNative(dualCfg.spray),
+      blendColor: Boolean(dualCfg.blendColor),
+      antiAlias:
+        typeof dualCfg.antiAlias === 'number'
+          ? Math.max(0, Math.min(3, Math.round(dualCfg.antiAlias)))
+          : null,
+      blendTipsMode: dualCfg.blendTipsMode ?? 'normal',
+      isColorTip: Boolean(dualCfg.isColorTip),
+      isDualToneTip: Boolean(dualCfg.isDualToneTip),
+      paper:
+        dualCfg.paper && dualPaperKey
+          ? {
+              textureKey: dualPaperKey,
+              density: dualCfg.paper.density,
+              densitySensor: mapSensorToNative(dualCfg.paper.densitySensor),
+              mode: dualCfg.paper.mode ?? 'normal',
+              mappingMode: dualCfg.paper.mappingMode ?? 'canvas-locked',
+              scale: dualCfg.paper.scale ?? 1,
+              rotate: dualCfg.paper.rotate ?? 0,
+              brightness: dualCfg.paper.brightness ?? 0,
+              contrast: dualCfg.paper.contrast ?? 0,
+              invert: Boolean(dualCfg.paper.inverted),
+              applyEachPlot: Boolean(dualCfg.paper.applyEachPlot),
+              emphasizeDensity: Boolean(dualCfg.paper.emphasizeDensity),
+            }
+          : null,
     };
   }
 
@@ -2180,9 +2162,10 @@ export async function buildNativeBrushConfigPayload(
     flow: Math.max(0.01, Math.min(1, safeBs.flow ?? 1.0)),
     brushDensity: Math.max(0.01, Math.min(1, safeBs.brushDensity ?? 1.0)),
     adjustDensityByGap: Boolean(safeBs.adjustDensityByGap),
+    cspRules: Boolean(safeBs.cspRules),
     hardness: Math.max(0, Math.min(1, safeBs.hardness ?? 0.9)),
     antiAlias: Math.max(0, Math.min(3, Math.round(safeBs.antiAlias ?? 2))),
-    spacing: Math.max(0.02, Math.min(4.0, safeBs.spacing || 0.1)),
+    spacing: Math.max(safeBs.cspRules ? 0.01 : 0.02, Math.min(4.0, safeBs.spacing || 0.1)),
     stabilization: Math.max(0, Math.min(50, safeBs.stabilization ?? 0)),
     sharpCorners: Boolean(safeBs.sharpCorners),
     postCorrection: Math.max(0, Math.min(5, Math.round(safeBs.postCorrection ?? 0))),
@@ -2350,7 +2333,7 @@ export async function syncNativeFullBrushConfig(
   secondaryColor: string,
   isBgEraser = false
 ): Promise<void> {
-  if (!cachedNativeActive || !isEngineBackendActive() || !bs) return;
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || !bs) return;
   const seq = ++nativeBrushSyncSeq;
   try {
     const payload = await buildNativeBrushConfigPayload(
@@ -2378,7 +2361,7 @@ export function setNativePolicy(policy: NativeInteractionPolicy): Promise<void> 
 }
 
 export async function isNativeStrokeActive(): Promise<boolean> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return false;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return false;
   try {
     return Boolean(await invokeNative<boolean>('native_engine_is_stroke_active'));
   } catch {
@@ -2391,7 +2374,7 @@ export async function isNativeStrokeActive(): Promise<boolean> {
  * Wave 2B's `EngineCommand::BarrierFlushOrCancelStroke` (`native_flush_active_stroke`).
  */
 export async function flushNativeActiveStroke(commit: boolean = true): Promise<void> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
   try {
     await invokeNative<void>('native_flush_active_stroke', { commit: Boolean(commit) });
   } catch {
@@ -2453,7 +2436,8 @@ export function setNativeCursorProOptions(options: NativeCursorProOptions): Prom
 export async function ensureNativeStrokeFlushedBeforeHistory(
   commitOrTimeout: boolean | number = true
 ): Promise<void> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return;
+  await whenNativeVectorRasterIdle();
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
   const commit = typeof commitOrTimeout === 'boolean' ? commitOrTimeout : true;
   await flushNativeActiveStroke(commit);
 }
@@ -2463,7 +2447,7 @@ export function clearNativeCanvas(): Promise<void> {
 }
 
 export async function getNativeDiagnostics(): Promise<NativeEngineDiagnostics | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
     return await invokeNative<NativeEngineDiagnostics>('native_engine_get_diagnostics');
   } catch {
@@ -2489,13 +2473,6 @@ export async function createNativeDocument(params: {
 }): Promise<NativeDocumentMetaSnapshot | null> {
   if (!params || typeof params !== 'object') {
     return null;
-  }
-  // TASK-208 web: at cold start the WASM engine spawns when the workspace mounts —
-  // which happens right after this call (setAppView runs in the same handler).
-  // Wait for the engine instead of dropping the document creation.
-  if (isWebEngineMode() && !isEngineBackendActive()) {
-    const ready = await waitForWebEngineReady(15_000);
-    if (!ready) return null;
   }
   const active = await ensureNativeBridgeActive();
   if (!active) {
@@ -2591,18 +2568,10 @@ export async function openNativeDocumentFromPath(
   docId: string,
   path: string
 ): Promise<NativeOpenDocumentResult> {
-  const openPromise = (async () => {
-    if (isWebEngineMode() && !isEngineBackendActive()) {
-      const ready = await waitForWebEngineReady(20_000);
-      if (!ready) {
-        throw new Error('Web engine did not become ready in time');
-      }
-    }
-    return invokeNative<NativeOpenDocumentResult>('native_engine_open_file', {
-      docId,
-      path,
-    });
-  })().finally(() => {
+  const openPromise = invokeNative<NativeOpenDocumentResult>('native_engine_open_file', {
+    docId,
+    path,
+  }).finally(() => {
     if (inFlightOpenPromises.get(docId) === openPromise) {
       inFlightOpenPromises.delete(docId);
     }
@@ -2617,27 +2586,6 @@ export async function openNativeDocumentBytes(
   bytes: Uint8Array
 ): Promise<NativeOpenDocumentResult> {
   const openPromise = (async () => {
-    // Web cold-start: wait for the WASM engine spawned by CanvasArea mount
-    // before touching open_ink_bytes / webInvoke (which reject with
-    // "wasm engine init not started" if called before initWasmEngine).
-    if (isWebEngineMode() && !isEngineBackendActive()) {
-      const ready = await waitForWebEngineReady(20_000);
-      if (!ready) {
-        throw new Error('Web engine did not become ready in time');
-      }
-    }
-    // TASK-210 — web branch: route `.ink` opens through the dedicated
-    // `open_ink_bytes` wasm binding (raw bytes borrowed as &[u8], no JSON
-    // bloat) instead of the `native_engine_open_file_bytes` dispatch stub.
-    // Colliding docIds are replaced cleanly by the binding. Other formats keep
-    // the existing dispatch path.
-    if (isWebEngineMode() && fileName.toLowerCase().endsWith('.ink')) {
-      const result = (await webOpenInkBytes({ docId, fileName, bytes })) as
-        | NativeOpenDocumentResult
-        | undefined;
-      if (result && result.doc) return result;
-      throw new Error(`ink-wasm open_ink_bytes returned no document meta for ${docId}`);
-    }
     const invoke = await getTauriInvoke();
     const payload =
       bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
@@ -2662,10 +2610,20 @@ export async function saveNativeInkDocument(
   docId: string,
   path: string
 ): Promise<NativeSaveInkResult> {
+  await whenNativeVectorRasterIdle();
   return invokeNative<NativeSaveInkResult>('native_engine_save_ink', {
     docId,
     path,
   });
+}
+
+/** Saves into the `.clip` file the document was opened from. */
+export async function saveNativeClipDocument(
+  docId: string,
+  path: string
+): Promise<Pick<NativeSaveInkResult, 'bytesWritten' | 'previewDataUrl'>> {
+  await whenNativeVectorRasterIdle();
+  return invokeNative('native_engine_save_clip', { docId, path });
 }
 
 export interface NativeIncrementalSaveTarget {
@@ -2688,6 +2646,7 @@ export async function saveNativeInkDocumentIncremental(
   docId: string,
   sourcePath: string
 ): Promise<NativeSaveInkResult> {
+  await whenNativeVectorRasterIdle();
   return invokeNative<NativeSaveInkResult>('native_engine_save_ink_incremental', {
     docId,
     sourcePath,
@@ -2699,6 +2658,7 @@ export async function saveNativeInkDocumentWithDialog(
   suggestedName: string,
   initialDir?: string
 ): Promise<NativeSaveInkResult> {
+  await whenNativeVectorRasterIdle();
   return invokeNative<NativeSaveInkResult>('native_engine_save_ink_with_dialog', {
     docId,
     suggestedName,
@@ -2710,7 +2670,7 @@ export async function switchNativeDocument(
   docId: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!cachedNativeActive && !(await ensureNativeBridgeActive())) return null;
-  if (!isEngineBackendActive()) return null;
+  if (!isTauriDesktopRuntime()) return null;
   try {
     return await invokeNative<NativeDocumentMetaSnapshot>('native_engine_switch_document', {
       docId,
@@ -2721,7 +2681,7 @@ export async function switchNativeDocument(
 }
 
 export async function closeNativeDocument(docId: string): Promise<boolean> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return false;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return false;
   try {
     return await invokeNative<boolean>('native_engine_close_document', { docId });
   } catch {
@@ -2769,34 +2729,16 @@ export async function addNativeLayer(
   insertIndex?: number,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  // TASK-214 follow-up: await any in-flight document creation for this docId
-  // FIRST — the pending create waits for web engine readiness, so awaiting it
-  // also guarantees the engine is up before the bridge-active check below.
-  // (Mirrors getNativeDocumentState's pending-create handling.)
-  const pendingCreate = inFlightCreatePromises.get(docId);
-  if (pendingCreate) {
-    try {
-      await pendingCreate;
-    } catch {
-      // Fall through — invokeNative will surface the real error.
-    }
-  }
-  // Web cold-start fallback: mirror createNativeDocument — the engine spawns
-  // when the workspace mounts, which happens right after this call. Without
-  // the poll, webEngineReadyState() resolves false immediately (the mount
-  // hook has not started init yet) and the add is silently dropped — the
-  // PdfLinked seed layer then never reaches the engine ("Layer not found"
-  // on the first tile ingest).
-  if (isWebEngineMode() && !isEngineBackendActive()) {
-    const ready = await waitForWebEngineReady(15_000);
-    if (!ready) return null;
-  }
-  if (!(await ensureNativeBridgeActive())) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_add_layer', {
-    docId,
-    layer: toNativeLayerNodeMeta(layer),
-    insertIndex: insertIndex ?? null,
-    recordHistory,
+  return sendLayerOrder(docId, async (unknown) => {
+    if (!(await ensureNativeBridgeActive())) return null;
+    const isBelow = (made: EngineLayer) =>
+      (insertIndex ?? 0) > snapshotLayers(made).findIndex((l) => l.id === made.layerId);
+    return invokeNative<NativeDocumentMetaSnapshot>('native_engine_add_layer', {
+      docId,
+      layer: toNativeLayerNodeMeta(layer),
+      insertIndex: insertIndex === undefined ? null : insertIndex + unknown.filter(isBelow).length,
+      recordHistory,
+    });
   });
 }
 
@@ -2806,11 +2748,13 @@ export async function deleteNativeLayer(
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!(await ensureNativeBridgeActive())) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_delete_layer', {
-    docId,
-    layerId,
-    recordHistory,
-  });
+  return inVectorRasterOrder(() =>
+    invokeNative<NativeDocumentMetaSnapshot>('native_engine_delete_layer', {
+      docId,
+      layerId,
+      recordHistory,
+    })
+  );
 }
 
 export async function duplicateNativeLayer(
@@ -2820,12 +2764,14 @@ export async function duplicateNativeLayer(
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!(await ensureNativeBridgeActive())) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_duplicate_layer', {
-    docId,
-    sourceLayerId,
-    newLayerId,
-    recordHistory,
-  });
+  return inVectorRasterOrder(() =>
+    invokeNative<NativeDocumentMetaSnapshot>('native_engine_duplicate_layer', {
+      docId,
+      sourceLayerId,
+      newLayerId,
+      recordHistory,
+    })
+  );
 }
 
 export async function reorderNativeLayers(
@@ -2834,12 +2780,14 @@ export async function reorderNativeLayers(
   parentOverrides?: Record<string, string | null>,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!(await ensureNativeBridgeActive())) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_reorder_layers', {
-    docId,
-    orderedIds,
-    parentOverrides: parentOverrides ?? null,
-    recordHistory,
+  return sendLayerOrder(docId, async (unknown) => {
+    if (!(await ensureNativeBridgeActive())) return null;
+    return invokeNative<NativeDocumentMetaSnapshot>('native_engine_reorder_layers', {
+      docId,
+      orderedIds: withUnknownIds(unknown, orderedIds, parentOverrides),
+      parentOverrides: parentOverrides ?? null,
+      recordHistory,
+    });
   });
 }
 
@@ -2849,11 +2797,14 @@ export async function updateNativeLayer(
   patch: NativeLayerPropsPatch
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!(await ensureNativeBridgeActive())) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_update_layer', {
-    docId,
-    layerId,
-    patch,
-  });
+  const update = () =>
+    invokeNative<NativeDocumentMetaSnapshot>('native_engine_update_layer', {
+      docId,
+      layerId,
+      patch,
+    });
+  // A lock would reject the strokes drawn before it
+  return inVectorRasterOrder(update);
 }
 
 export async function syncNativeLayers(
@@ -2865,24 +2816,36 @@ export async function syncNativeLayers(
     historyLabel?: string;
     /** `[source, new id]` layers whose pixels are copied in the same undo step. */
     duplicates?: Array<[string, string]>;
+    /** What the app has to restore together with the layers */
+    documentStateDelta?: DocumentStateDelta;
   }
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!(await ensureNativeBridgeActive())) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_sync_layers', {
-    docId,
-    layers: layers.map(toNativeLayerNodeMeta),
-    activeLayerId: activeLayerId ?? null,
-    recordHistory: options?.recordHistory ?? false,
-    historyLabel: options?.historyLabel ?? null,
-    duplicates: options?.duplicates ?? [],
-  });
+  const sync = async (unknown: EngineLayer[]) => {
+    if (!(await ensureNativeBridgeActive())) return null;
+    const list = unknown.reduce(
+      (known, made) => insertLayerFromSnapshot(known, snapshotLayers(made), made.layerId),
+      layers
+    );
+    return invokeNative<NativeDocumentMetaSnapshot>('native_engine_sync_layers', {
+      docId,
+      layers: list.map(toNativeLayerNodeMeta),
+      // Rust has made the new layer the active one
+      activeLayerId: list === layers ? (activeLayerId ?? null) : null,
+      recordHistory: options?.recordHistory ?? false,
+      historyLabel: options?.historyLabel ?? null,
+      duplicates: options?.duplicates ?? [],
+      documentStateDelta: options?.documentStateDelta ?? null,
+    });
+  };
+  // An older list must never arrive after a newer one, or after an edit or undo of its content
+  return sendLayerOrder(docId, sync);
 }
 
 export function setNativeActiveLayer(
   docId: string,
   layerId: string | null
 ): Promise<void> {
-  if (!cachedNativeActive || !isEngineBackendActive() || !docId) return Promise.resolve();
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || !docId) return Promise.resolve();
   return invokeFireAndForget('native_engine_set_active_layer', {
     docId,
     layerId: layerId ?? null,
@@ -2895,7 +2858,7 @@ export async function setNativeCanvasTexture(
   recordHistory: boolean = true,
   options?: { hasBeforeOverride?: boolean; beforeCanvasTexture?: CanvasTextureSettings | null }
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!docId || !isEngineBackendActive()) return null;
+  if (!docId || !isTauriDesktopRuntime()) return null;
   const active = await ensureNativeBridgeActive();
   if (!active) return null;
   try {
@@ -2930,7 +2893,7 @@ export async function syncNativeDocumentMeta(
     workTimeMs?: number;
   }
 ): Promise<void> {
-  if (!cachedNativeActive || !isEngineBackendActive() || !docId) return;
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || !docId) return;
   await invokeNative<void>('native_engine_sync_document_meta', {
     docId,
     name: meta.name ?? null,
@@ -2949,11 +2912,14 @@ export async function clearNativeLayer(
   layerId: string,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_clear_layer', {
-    docId,
-    layerId,
-    recordHistory,
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return inVectorRasterOrder(() => {
+    strokesBeforeFailure.delete(strokeListKey(docId, layerId));
+    return invokeNative<NativeDocumentMetaSnapshot>('native_engine_clear_layer', {
+      docId,
+      layerId,
+      recordHistory,
+    });
   });
 }
 
@@ -2963,7 +2929,7 @@ export async function setNativeBackgroundColor(
   hex: string,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_set_background_color', {
     docId,
     layerId,
@@ -2976,11 +2942,13 @@ export async function mergeNativeDown(
   docId: string,
   srcLayerId: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_merge_down', {
-    docId,
-    srcLayerId,
-  });
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return inVectorRasterOrder(() =>
+    invokeNative<NativeDocumentMetaSnapshot>('native_engine_merge_down', {
+      docId,
+      srcLayerId,
+    })
+  );
 }
 
 export async function mergeNativeFolder(
@@ -2988,10 +2956,25 @@ export async function mergeNativeFolder(
   folderId: string,
   newLayerId: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  await whenNativeVectorRasterIdle();
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_merge_folder', {
     docId,
     folderId,
+    newLayerId,
+  });
+}
+
+export async function mergeNativeLayers(
+  docId: string,
+  layerIds: string[],
+  newLayerId: string
+): Promise<NativeDocumentMetaSnapshot | null> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  await whenNativeVectorRasterIdle();
+  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_merge_layers', {
+    docId,
+    layerIds,
     newLayerId,
   });
 }
@@ -3001,7 +2984,8 @@ export async function mergeNativeVisibleToNewLayer(
   newLayerId: string,
   name: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  await whenNativeVectorRasterIdle();
   return invokeNative<NativeDocumentMetaSnapshot | null>(
     'native_engine_merge_visible_to_new_layer',
     {
@@ -3020,7 +3004,7 @@ export async function addNativeLayerMask(
   /** Build the mask from the active selection (reveals it, or hides it when `invert`). */
   options: { fromSelection?: boolean; invert?: boolean } = {}
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_add_mask', {
     docId,
     layerId,
@@ -3037,7 +3021,7 @@ export async function removeNativeLayerMask(
   applyToRaster: boolean = false,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_remove_mask', {
     docId,
     layerId,
@@ -3054,16 +3038,34 @@ export async function resizeNativeCanvas(params: {
   scaleContent?: boolean;
   bgHex?: string;
   recordHistory?: boolean;
+  /** What undo has to restore in the app together with the canvas */
+  documentStateDelta?: DocumentStateDelta;
+  /** Layers whose text, strokes or frames move with the pixels, in the same undo step */
+  movedLayers?: LayerItem[];
 }): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_resize_canvas', {
-    docId: params.docId,
-    dimensions: params.dimensions,
-    offsetX: Math.round(params.offsetX ?? 0),
-    offsetY: Math.round(params.offsetY ?? 0),
-    scaleContent: Boolean(params.scaleContent),
-    bgHex: params.bgHex ?? '#ffffff',
-    recordHistory: params.recordHistory ?? true,
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  const contents = (params.movedLayers ?? []).map((l) => ({
+    layerId: l.id,
+    textData: l.textData,
+    vectorStrokes: l.vectorStrokes,
+    comicFrames: l.comicFrames,
+  }));
+  return inVectorRasterOrder(() => {
+    // Rust gets the full stroke lists, also those of failed drawings
+    for (const { layerId } of contents) {
+      strokesBeforeFailure.delete(strokeListKey(params.docId, layerId));
+    }
+    return invokeNative<NativeDocumentMetaSnapshot>('native_engine_resize_canvas', {
+      docId: params.docId,
+      dimensions: params.dimensions,
+      offsetX: Math.round(params.offsetX ?? 0),
+      offsetY: Math.round(params.offsetY ?? 0),
+      scaleContent: Boolean(params.scaleContent),
+      bgHex: params.bgHex ?? '#ffffff',
+      recordHistory: params.recordHistory ?? true,
+      documentStateDelta: params.documentStateDelta ?? null,
+      contents,
+    });
   });
 }
 
@@ -3086,28 +3088,7 @@ export async function ingestNativeDirtyRect(params: {
   peerId?: string;
   strokeId?: string;
 }): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  // TASK-208 web: Tauri's raw-bytes-body + headers IPC shape does not exist in the
-  // browser. Route pixels through the dedicated zero-copy wasm binding (Uint8Array
-  // borrowed as &[u8]) instead of the JSON dispatch channel — same engine-side
-  // ingest (tiles + dirty rect + history) as native.
-  if (isWebEngineMode()) {
-    return (await webIngestDirtyRect({
-      docId: params.docId,
-      layerId: params.layerId,
-      x: params.x,
-      y: params.y,
-      width: params.width,
-      height: params.height,
-      isMask: params.isMask,
-      recordHistory: params.recordHistory,
-      actionType: params.actionType,
-      label: params.label,
-      peerId: params.peerId,
-      strokeId: params.strokeId,
-      bytes: params.bytes,
-    })) as NativeDocumentMetaSnapshot;
-  }
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   const invoke = await getTauriInvoke();
   const payload =
     params.bytes.byteOffset === 0 && params.bytes.byteLength === params.bytes.buffer.byteLength
@@ -3133,114 +3114,50 @@ export async function ingestNativeDirtyRect(params: {
 }
 
 /**
- * PR 6 — Upload a transient RGBA8 quad buffer (`base` or `lod`) for a decoupled
- * `PdfLinked` layer. Bypasses `SparseLayerGrid` and the `Rgba16Float` tile pool.
+ * Replaces text and pixels of a text layer in one undo step. Everything goes in one call, so an
+ * undo can never land between the old and the new text.
  */
-export async function setNativeLayerQuad(params: {
+export async function commitNativeTextLayer(params: {
   docId: string;
-  layerId: string;
-  slot: 'base' | 'lod';
-  docRect: [number, number, number, number];
-  width: number;
-  height: number;
-  bytes: Uint8Array;
-}): Promise<unknown> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  if (isWebEngineMode()) {
-    return webSetLayerQuad(params);
+  layer: LayerItem;
+  chunks: Array<{ x: number; y: number; width: number; height: number; bytes: Uint8Array }>;
+}): Promise<NativeDocumentMetaSnapshot | null> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  const { docId, layer, chunks } = params;
+  const json = new TextEncoder().encode(
+    JSON.stringify({
+      docId,
+      layerId: layer.id,
+      name: layer.name,
+      textData: layer.textData,
+      rects: chunks.map(({ x, y, width, height }) => ({ x, y, width, height })),
+    })
+  );
+  const size = chunks.reduce((sum, c) => sum + c.bytes.byteLength, 4 + json.byteLength);
+  const payload = new Uint8Array(size);
+  new DataView(payload.buffer).setUint32(0, json.byteLength, true);
+  payload.set(json, 4);
+  let offset = 4 + json.byteLength;
+  for (const { bytes } of chunks) {
+    payload.set(bytes, offset);
+    offset += bytes.byteLength;
   }
-  return null;
+  return inVectorRasterOrder(async () => {
+    const invoke = await getTauriInvoke();
+    return invoke<NativeDocumentMetaSnapshot>('native_engine_commit_text_layer', payload);
+  }, true);
 }
 
-/**
- * PR 6 — Clear one slot (`'base' | 'lod'`) or both slots (`null`/`undefined`) of a
- * layer's transient `PdfLinked` quad storage.
- */
-export async function clearNativeLayerQuad(params: {
-  docId: string;
-  layerId: string;
-  slot?: 'base' | 'lod' | null;
-}): Promise<unknown> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  if (isWebEngineMode()) {
-    return webClearLayerQuad(params);
-  }
-  return null;
-}
-
-// ---------------------------------------------------------------------------
-// Continuous Scroll — World-Space layout + neighbor ghost slots (Phase 1)
-// ---------------------------------------------------------------------------
-
-/**
- * Continuous Scroll — pushes the notebook's World-Space layout bounds (active-page-relative)
- * to the engine so camera panning flows smoothly across all pages.
- */
-export async function setNativeWorldLayout(params: {
-  bounds: [number, number, number, number];
-  activeRect: [number, number, number, number];
-}): Promise<unknown> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  if (isWebEngineMode()) {
-    return webSetWorldLayout(params);
-  }
-  return null;
-}
-
-/** Continuous Scroll — clears the World-Space layout (back to single-page clamping). */
-export async function clearNativeWorldLayout(): Promise<unknown> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  if (isWebEngineMode()) {
-    return webClearWorldLayout();
-  }
-  return null;
-}
-
-/**
- * Continuous Scroll — replaces the neighbor ghost slot list (display-only; never serialized).
- * Geometry only; upload preview pixels per page via `setNativeNeighborSlotTexture`.
- */
-export async function setNativeNeighborPageSlots(params: {
-  docId: string;
-  slots: Array<{
-    pageId: string;
-    worldRect: [number, number, number, number];
-    backdrop: [number, number, number, number];
-    opacity: number;
-  }>;
-}): Promise<unknown> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  if (isWebEngineMode()) {
-    return webSetNeighborPageSlots(params);
-  }
-  return null;
-}
-
-/**
- * Continuous Scroll — zero-copy ghost preview texture upload for one neighbor page
- * (mirrors `setNativeLayerQuad`: borrows `Uint8Array`; empty bytes removes the texture).
- */
-export async function setNativeNeighborSlotTexture(params: {
-  docId: string;
-  pageId: string;
-  width: number;
-  height: number;
-  bytes: Uint8Array;
-}): Promise<unknown> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  if (isWebEngineMode()) {
-    return webSetNeighborSlotTexture(params);
-  }
-  return null;
-}
-
-/** Continuous Scroll — clears all ghost slots + pixel data for the document. */
-export async function clearNativeNeighborPageSlots(docId: string): Promise<unknown> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  if (isWebEngineMode()) {
-    return webClearNeighborPageSlots(docId);
-  }
-  return null;
+/** Turns a text or vector layer into a raster layer in one undo step, after its last stroke. */
+export async function rasterizeNativeLayer(
+  docId: string,
+  layerId: string
+): Promise<NativeDocumentMetaSnapshot | null> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return inVectorRasterOrder(
+    () => invokeNative<NativeDocumentMetaSnapshot>('native_engine_rasterize_layer', { docId, layerId }),
+    true
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -3248,21 +3165,21 @@ export async function clearNativeNeighborPageSlots(docId: string): Promise<unkno
 // ---------------------------------------------------------------------------
 
 export async function nativeUndo(docId: string): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  return invokeNative<NativeHistoryMutationResult>('native_engine_undo', { docId });
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return invokeHistoryStep('native_engine_undo', { docId });
 }
 
 export async function nativeRedo(docId: string): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  return invokeNative<NativeHistoryMutationResult>('native_engine_redo', { docId });
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return invokeHistoryStep('native_engine_redo', { docId });
 }
 
 export async function nativeJumpHistory(
   docId: string,
   targetIndex: number
 ): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  return invokeNative<NativeHistoryMutationResult>('native_engine_jump_history', {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return invokeHistoryStep('native_engine_jump_history', {
     docId,
     targetIndex,
   });
@@ -3273,8 +3190,8 @@ export async function nativeSelectiveUndo(
   peerId?: string | number | null,
   strokeId?: string | null
 ): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  return invokeNative<NativeHistoryMutationResult>('native_engine_selective_undo', {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return invokeHistoryStep('native_engine_selective_undo', {
     docId,
     peerId: peerId !== undefined && peerId !== null ? String(peerId) : null,
     strokeId: strokeId ?? null,
@@ -3285,8 +3202,8 @@ export async function nativeSelectiveRedo(
   docId: string,
   peerId?: string | number | null
 ): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
-  return invokeNative<NativeHistoryMutationResult>('native_engine_selective_redo', {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return invokeHistoryStep('native_engine_selective_redo', {
     docId,
     peerId: peerId !== undefined && peerId !== null ? String(peerId) : null,
   });
@@ -3300,7 +3217,7 @@ export async function nativePushHistoryMeta(params: {
   documentStateDelta?: unknown;
   coalesceKey?: string;
 }): Promise<NativeHistoryStateSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   return invokeNative<NativeHistoryStateSnapshot>('native_engine_push_history_meta', {
     docId: params.docId,
     actionType: params.actionType,
@@ -3312,7 +3229,7 @@ export async function nativePushHistoryMeta(params: {
 }
 
 export async function nativeGetHistory(docId: string): Promise<NativeHistoryStateSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
     return await invokeNative<NativeHistoryStateSnapshot>('native_engine_get_history', { docId });
   } catch {
@@ -3324,7 +3241,7 @@ export async function nativeResetHistory(
   docId: string,
   label?: string
 ): Promise<NativeHistoryStateSnapshot | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
     return await invokeNative<NativeHistoryStateSnapshot>('native_engine_reset_history', {
       docId,
@@ -3340,7 +3257,7 @@ export async function nativeResetHistory(
 // ---------------------------------------------------------------------------
 
 export async function getNativeMemoryStats(): Promise<NativeMemoryStats | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
     return await invokeNative<NativeMemoryStats>('native_engine_get_memory_stats');
   } catch {
@@ -3351,7 +3268,7 @@ export async function getNativeMemoryStats(): Promise<NativeMemoryStats | null> 
 export async function setNativeMemoryBudget(
   input: NativeMemoryBudgetInput
 ): Promise<NativeMemoryStats | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
     return await invokeNative<NativeMemoryStats>('native_engine_set_memory_budget', { input });
   } catch {
@@ -3360,7 +3277,7 @@ export async function setNativeMemoryBudget(
 }
 
 export async function purgeNativeMemory(): Promise<NativeMemoryStats | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
     return await invokeNative<NativeMemoryStats>('native_engine_purge_memory');
   } catch {
@@ -3375,226 +3292,6 @@ export function requestNativeThumbnails(docId: string, layerIds?: string[]): Pro
   });
 }
 
-// ================= Phase 2 Hard Cutover: Rust-first vector runtime =================
-
-export interface RawPointerSample {
-  /** Canvas-local CSS pixels (`clientX - canvasRect.left`). */
-  screenX: number;
-  /** Canvas-local CSS pixels (`clientY - canvasRect.top`). */
-  screenY: number;
-  pressure: number;
-  tiltX?: number;
-  tiltY?: number;
-  twist?: number;
-  timestampMs: number;
-}
-
-export interface ActiveVectorToolStyle {
-  tool: import('../types/editor').VectorTool;
-  curveType: import('../types/editor').VectorCurveType;
-  color: string;
-  fillColor?: string;
-  baseWidth: number;
-  opacity: number;
-  capStyle: import('../types/editor').VectorCapStyle;
-  joinStyle: import('../types/editor').VectorJoinStyle;
-  miterLimit?: number;
-  brushId?: string;
-  brushOverrides?: import('../types/editor').BrushOverrides;
-  seed?: number;
-  stabilization?: number;
-  // --- NativeStrokePipeline configuration (mirrors Rust ActiveVectorToolStyle) ---
-  usePressure?: boolean;
-  minSizeFactor?: number;
-  pressureCurveGamma?: number;
-  pressureSmoothing?: number;
-  pressureInputMin?: number;
-  pressureInputMax?: number;
-  ignoreGlobalPressureCurve?: boolean;
-  smoothing?: boolean;
-  sharpCorners?: boolean;
-  postCorrection?: number;
-  stabilizerMode?: 'weighted-ema' | 'pull-string';
-  pullStringRadius?: number;
-  enableFlickTaper?: boolean;
-  naturalPressureTips?: boolean;
-  taper?: import('../types/editor').CspTaperSettings;
-  simplifyTolerance?: number;
-}
-
-export interface VectorStrokeSummaryItem {
-  vecNum: number;
-  name?: string;
-  parentId?: string;
-  visible: boolean;
-  locked: boolean;
-  tool: import('../types/editor').VectorTool;
-  color: string;
-  fillColor?: string;
-  baseWidth: number;
-  opacity: number;
-  closed: boolean;
-  bounds: import('../types/editor').VectorBounds;
-  rev: number;
-}
-
-export interface VectorLayerSummary {
-  nextVecNum: number;
-  order: number[];
-  items: VectorStrokeSummaryItem[];
-  canUndo: boolean;
-  canRedo: boolean;
-}
-
-export interface VectorStrokeEndResult {
-  tempId: string;
-  vecNum?: number;
-  pending: boolean;
-  bounds: import('../types/editor').VectorBounds;
-  rev: number;
-  erasedVecNums?: number[];
-  /** Finalized geometry from Rust (single source of truth) — attached on pen-up. */
-  stroke?: import('../types/editor').VectorStroke;
-}
-
-export function vectorStrokeBegin(params: {
-  docId: string;
-  layerId: string;
-  tempId: string;
-  style: ActiveVectorToolStyle;
-  sample: RawPointerSample;
-}): Promise<void> {
-  return invokeNative<void>('native_engine_vector_begin', params);
-}
-
-export function vectorStrokePushPoints(params: {
-  docId: string;
-  layerId: string;
-  tempId: string;
-  samples: RawPointerSample[];
-}): Promise<void> {
-  return invokeNative<void>('native_engine_vector_push_points', params);
-}
-
-export function vectorStrokeEnd(params: {
-  docId: string;
-  layerId: string;
-  tempId: string;
-  deferToHost?: boolean;
-}): Promise<VectorStrokeEndResult | null> {
-  return invokeNative<VectorStrokeEndResult | null>('native_engine_vector_end', {
-    ...params,
-    deferToHost: params.deferToHost ?? false,
-  });
-}
-
-export function vectorStrokeCancel(params: {
-  docId: string;
-  layerId: string;
-  tempId: string;
-}): Promise<void> {
-  return invokeNative<void>('native_engine_vector_cancel', params);
-}
-
-export function vectorPromotePending(params: {
-  docId: string;
-  layerId: string;
-  tempId: string;
-  vecNum: number;
-}): Promise<{ vecNum: number; bounds: import('../types/editor').VectorBounds; rev: number }> {
-  return invokeNative('native_engine_vector_promote_pending', params);
-}
-
-export function vectorAddStrokes(params: {
-  docId: string;
-  layerId: string;
-  strokes: import('../types/editor').VectorStroke[];
-}): Promise<{ vecNums: number[] }> {
-  return invokeNative('native_engine_vector_add_strokes', params);
-}
-
-export function vectorPatchStroke(params: {
-  docId: string;
-  layerId: string;
-  vecNum: number;
-  patch: import('../types/editor').VectorStrokePatch;
-}): Promise<{ rev: number | null }> {
-  return invokeNative('native_engine_vector_patch', params);
-}
-
-export function vectorTransformStroke(params: {
-  docId: string;
-  layerId: string;
-  vecNum: number;
-  transform: import('../types/editor').VectorTransform;
-}): Promise<{ rev: number | null }> {
-  return invokeNative('native_engine_vector_transform', params);
-}
-
-export function vectorUpdateGeometry(params: {
-  docId: string;
-  layerId: string;
-  vecNum: number;
-  knots: import('../types/editor').VectorKnot[];
-  closed: boolean;
-}): Promise<{ rev: number | null }> {
-  return invokeNative('native_engine_vector_update_geometry', params);
-}
-
-export function vectorDeleteStroke(params: {
-  docId: string;
-  layerId: string;
-  vecNum: number;
-}): Promise<{ deleted: boolean }> {
-  return invokeNative('native_engine_vector_delete', params);
-}
-
-export function vectorReorderStroke(params: {
-  docId: string;
-  layerId: string;
-  vecNum: number;
-  toIndex: number;
-}): Promise<{ moved: boolean }> {
-  return invokeNative('native_engine_vector_reorder', params);
-}
-
-export function vectorUndo(docId: string, layerId: string): Promise<{ undone: boolean }> {
-  return invokeNative('native_engine_vector_undo', { docId, layerId });
-}
-
-export function vectorRedo(docId: string, layerId: string): Promise<{ redone: boolean }> {
-  return invokeNative('native_engine_vector_redo', { docId, layerId });
-}
-
-export function vectorGetSummary(docId: string, layerId: string): Promise<VectorLayerSummary> {
-  return invokeNative('native_engine_vector_get_summary', { docId, layerId });
-}
-
-export function vectorGetStroke(
-  docId: string,
-  layerId: string,
-  vecNum: number
-): Promise<import('../types/editor').VectorStroke | null> {
-  return invokeNative('native_engine_vector_get_stroke', { docId, layerId, vecNum });
-}
-
-export function vectorHitTest(params: {
-  docId: string;
-  layerId: string;
-  docX: number;
-  docY: number;
-  tolerance?: number;
-}): Promise<number | null> {
-  return invokeNative('native_engine_vector_hit_test', params);
-}
-
-export function vectorExportLayer(
-  docId: string,
-  layerId: string
-): Promise<import('../types/editor').VectorLayerState> {
-  return invokeNative('native_engine_vector_export_layer', { docId, layerId });
-}
-
 export async function captureNativeTimelapseFrame(params: {
   docId: string;
   sessionId: string;
@@ -3602,7 +3299,7 @@ export async function captureNativeTimelapseFrame(params: {
   maxDim?: number;
   captureArea?: string;
 }): Promise<NativeTimelapseCaptureResult | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   return invokeNative<NativeTimelapseCaptureResult>('native_engine_capture_timelapse_frame', {
     docId: params.docId,
     sessionId: params.sessionId,
@@ -3617,7 +3314,7 @@ export async function nativeRecoveryCheckpoint(
   sessionId: string,
   manifestJson?: string
 ): Promise<NativeRecoveryCheckpointResult | null> {
-  if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   return invokeNative<NativeRecoveryCheckpointResult>('native_engine_recovery_checkpoint', {
     docId,
     sessionId,
@@ -3640,9 +3337,7 @@ export async function nativeRecoveryRestore(
 // ---------------------------------------------------------------------------
 
 function subscribeTauriEvent<T>(eventName: string, handler: (payload: T) => void): () => void {
-  // Web mode subscribes through the transport's window-event bus even before the
-  // engine is enabled (subscriptions happen at app mount; events flow later).
-  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return () => {};
+  if (!isTauriDesktopRuntime()) return () => {};
   let unlistenFn: (() => void) | null = null;
   let disposed = false;
 
@@ -3718,30 +3413,6 @@ export function subscribeNativeCollabLiveStrokeCancel(
   return subscribeTauriEvent<NativeCollabLiveStrokeCancelEvent>(EVENT_COLLAB_LIVE_STROKE_CANCEL, cb);
 }
 
-/** TASK-200: Xiaomi Focus Pen Pro vendor gesture (194 squeeze / 195 double-press / 196 slide-up / 197 slide-down). */
-export interface NativeStylusGestureEvent {
-  keyCode: number;
-  action: number;
-  repeatCount: number;
-}
-
-export function subscribeNativeStylusGesture(
-  cb: (ev: NativeStylusGestureEvent) => void
-): () => void {
-  return subscribeTauriEvent<NativeStylusGestureEvent>(EVENT_STYLUS_GESTURE, cb);
-}
-
-/** TASK-200: barrel roll in degrees (-180..180) from the vendor posture stream. */
-export interface NativeStylusRotationEvent {
-  degrees: number;
-}
-
-export function subscribeNativeStylusRotation(
-  cb: (ev: NativeStylusRotationEvent) => void
-): () => void {
-  return subscribeTauriEvent<NativeStylusRotationEvent>(EVENT_STYLUS_ROTATION, cb);
-}
-
 /** Document pixels changed without a local stroke / history entry (e.g. collaborators' tiles). */
 export interface NativeDocPixelsChangedEvent {
   docId: string;
@@ -3791,7 +3462,7 @@ export function subscribeNativeViewportInvalidated(cb: () => void): () => void {
  * initialization error (if any), and path to `engine.log`. Returns `null` outside Tauri desktop.
  */
 export async function getNativeEngineStatus(): Promise<NativeEngineStatus | null> {
-  if (!isEngineBackendActive()) return null;
+  if (!isTauriDesktopRuntime()) return null;
   try {
     const invoke = await getTauriInvoke();
     const status = await invoke<NativeEngineStatus>('native_engine_get_status');
@@ -3810,7 +3481,7 @@ export async function getNativeEngineStatus(): Promise<NativeEngineStatus | null
  * again instead of the CPU renderer. Returns an error message on failure.
  */
 export async function retryNativeEngineGpu(): Promise<string | null> {
-  if (!isEngineBackendActive()) return null;
+  if (!isTauriDesktopRuntime()) return null;
   try {
     const invoke = await getTauriInvoke();
     await invoke('native_engine_retry_gpu');
@@ -3861,7 +3532,7 @@ export function getNativeEngineCrashMessage(): string | null {
  * `ink:native-engine-crashed` (detail: message) for UI that wants to tell the user.
  */
 function installEngineCrashWatcher(): void {
-  if (engineCrashWatcherInstalled || !isEngineBackendActive()) return;
+  if (engineCrashWatcherInstalled || !isTauriDesktopRuntime()) return;
   engineCrashWatcherInstalled = true;
   subscribeTauriEvent<string[]>(EVENT_BRUSH_TEXTURES_EVICTED, (evictedHashes) => {
     if (Array.isArray(evictedHashes)) {
@@ -4049,11 +3720,13 @@ export async function nativeSelectionClearPixels(
   targetMask: boolean = false
 ): Promise<NativeSelectionFillResult | null> {
   if (!isTauriDesktopRuntime()) return null;
-  return invokeNative<NativeSelectionFillResult>('native_selection_clear_pixels', {
-    docId: docId ?? null,
-    layerId: layerId ?? null,
-    targetMask,
-  });
+  return inVectorRasterOrder(() =>
+    invokeNative<NativeSelectionFillResult>('native_selection_clear_pixels', {
+      docId: docId ?? null,
+      layerId: layerId ?? null,
+      targetMask,
+    })
+  );
 }
 
 export async function nativeSelectionClearOutside(
@@ -4062,11 +3735,13 @@ export async function nativeSelectionClearOutside(
   targetMask: boolean = false
 ): Promise<NativeSelectionFillResult | null> {
   if (!isTauriDesktopRuntime()) return null;
-  return invokeNative<NativeSelectionFillResult>('native_selection_clear_outside', {
-    docId: docId ?? null,
-    layerId: layerId ?? null,
-    targetMask,
-  });
+  return inVectorRasterOrder(() =>
+    invokeNative<NativeSelectionFillResult>('native_selection_clear_outside', {
+      docId: docId ?? null,
+      layerId: layerId ?? null,
+      targetMask,
+    })
+  );
 }
 
 export async function nativeSelectionFillColor(params: {
@@ -4077,13 +3752,15 @@ export async function nativeSelectionFillColor(params: {
   targetMask?: boolean;
 }): Promise<NativeSelectionFillResult | null> {
   if (!isTauriDesktopRuntime()) return null;
-  return invokeNative<NativeSelectionFillResult>('native_selection_fill_color', {
-    targetMask: params.targetMask ?? false,
-    docId: params.docId ?? null,
-    layerId: params.layerId ?? null,
-    color: params.color,
-    opacity: params.opacity ?? 1.0,
-  });
+  return inVectorRasterOrder(() =>
+    invokeNative<NativeSelectionFillResult>('native_selection_fill_color', {
+      targetMask: params.targetMask ?? false,
+      docId: params.docId ?? null,
+      layerId: params.layerId ?? null,
+      color: params.color,
+      opacity: params.opacity ?? 1.0,
+    })
+  );
 }
 
 export async function nativeSelectionCopy(
@@ -4113,10 +3790,12 @@ export async function nativeSelectionPaste(
   docId?: string | null
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!isTauriDesktopRuntime()) return null;
-  return invokeNative<NativeDocumentMetaSnapshot | null>('native_selection_paste', {
-    docId: docId ?? null,
-    newLayerId,
-  });
+  return makeLayerInEngine(newLayerId, () =>
+    invokeNative<NativeDocumentMetaSnapshot | null>('native_selection_paste', {
+      docId: docId ?? null,
+      newLayerId,
+    })
+  );
 }
 
 export async function nativeSelectionMoveToNewLayer(
@@ -4125,11 +3804,13 @@ export async function nativeSelectionMoveToNewLayer(
   docId?: string | null
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!isTauriDesktopRuntime()) return null;
-  return invokeNative<NativeDocumentMetaSnapshot | null>('native_selection_move_to_new_layer', {
-    docId: docId ?? null,
-    srcLayerId: srcLayerId ?? null,
-    newLayerId,
-  });
+  return makeLayerInEngine(newLayerId, () =>
+    invokeNative<NativeDocumentMetaSnapshot | null>('native_selection_move_to_new_layer', {
+      docId: docId ?? null,
+      srcLayerId: srcLayerId ?? null,
+      newLayerId,
+    })
+  );
 }
 
 export async function nativeSelectionLiftFloating(
@@ -4374,6 +4055,91 @@ export async function nativePaintUnfilledDoc(
       layerId: params.layerId ?? null,
     },
   });
+}
+
+export interface NativeEasyFillParams {
+  points: [number, number][];
+  brushRadius: number;
+  color: string;
+  tolerance: number;
+  closeGap: number;
+  areaScale: number;
+  detail: number;
+  antiAlias: boolean;
+  opacity: number;
+  referMode: NativeFillReferMode;
+  layerId: string;
+}
+
+const roundEasyFillParams = (params: NativeEasyFillParams): NativeEasyFillParams => ({
+  ...params,
+  tolerance: Math.round(params.tolerance),
+  closeGap: Math.max(0, Math.round(params.closeGap)),
+  areaScale: Math.round(params.areaScale),
+  detail: Math.max(0, Math.round(params.detail)),
+});
+
+export async function nativeEasyFillDoc(
+  params: NativeEasyFillParams,
+  docId?: string | null
+): Promise<NativeFillOutcome | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeFillOutcome>('native_easy_fill_doc', {
+    docId: docId ?? null,
+    params: roundEasyFillParams(params),
+  });
+}
+
+/** The areas an Easy Fill stroke is going to fill. */
+export interface NativeEasyFillPreview {
+  /** Changes with the areas, 0 = nothing gets filled */
+  serial: number;
+  /** The areas go on further than shown: ask again with `grow` */
+  partial: boolean;
+  /** Null when it is the preview passed as `knownSerial` */
+  mask: EasyFillMask | null;
+}
+
+export interface EasyFillMask {
+  /** Place on the canvas in document px */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Size of `data`: 0 = empty, up to 254 = filled, 255 = contour */
+  cols: number;
+  rows: number;
+  data: Uint8Array;
+}
+
+export function decodeEasyFillPreview(raw: ArrayBuffer | Uint8Array): NativeEasyFillPreview | null {
+  const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw;
+  if (bytes.byteLength < 32) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const [serial, partial, x, y, width, height, cols, rows] = Array.from({ length: 8 }, (_, i) =>
+    view.getInt32(i * 4, true)
+  );
+  if (bytes.byteLength !== 32 + cols * rows) return null;
+  const data = bytes.subarray(32);
+  return {
+    serial: serial >>> 0,
+    partial: partial !== 0,
+    mask: data.length > 0 ? { x, y, width, height, cols, rows, data } : null,
+  };
+}
+
+export async function nativeEasyFillPreview(
+  params: NativeEasyFillParams,
+  options: { grow: boolean; knownSerial: number; contour: number; maxSize: number },
+  docId?: string | null
+): Promise<NativeEasyFillPreview | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const raw = await invokeNative<ArrayBuffer | Uint8Array>('native_easy_fill_preview', {
+    docId: docId ?? null,
+    params: roundEasyFillParams(params),
+    options,
+  });
+  return raw ? decodeEasyFillPreview(raw) : null;
 }
 
 export async function nativePickColor(params: {
@@ -4804,13 +4570,15 @@ export async function nativeImageOpApply(
   docId?: string | null
 ): Promise<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 } | null> {
   if (!isTauriDesktopRuntime()) return null;
-  return invokeNative<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 }>(
-    'native_image_op_apply',
-    {
-      docId: docId ?? null,
-      layerId: layerId ?? null,
-      op,
-    }
+  return inVectorRasterOrder(() =>
+    invokeNative<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 }>(
+      'native_image_op_apply',
+      {
+        docId: docId ?? null,
+        layerId: layerId ?? null,
+        op,
+      }
+    )
   );
 }
 
@@ -4858,22 +4626,166 @@ export interface NativeVectorStrokePath {
   closed?: boolean;
 }
 
+let vectorRasterChain: Promise<unknown> = Promise.resolve();
+
+let rastersInOrder = 0;
+
+/**
+ * Runs `op` after every vector stroke drawn before it, and before every one drawn later. Only
+ * strokes make others wait: without one, `op` starts at once and nothing can overtake it.
+ */
+function inVectorRasterOrder<T>(op: () => Promise<T>, isRaster = false): Promise<T> {
+  const run = isRaster || rastersInOrder > 0 ? vectorRasterChain.then(op) : op();
+  const holds = isRaster || rastersInOrder > 0 ? 1 : 0;
+  rastersInOrder += holds;
+  const done = () => {
+    rastersInOrder -= holds;
+  };
+  vectorRasterChain = Promise.all([vectorRasterChain, run.then(done, done)]);
+  return run;
+}
+
+/** Resolves once no vector stroke is on its way to Rust: undo, saving and export wait for it. */
+export async function whenNativeVectorRasterIdle(): Promise<void> {
+  let settled: Promise<unknown> | null = null;
+  while (settled !== vectorRasterChain) {
+    settled = vectorRasterChain;
+    await settled;
+  }
+}
+
+/**
+ * Layers Rust makes itself. A layer list that was sent before the app had such a layer leaves it
+ * out, and Rust would delete it. `seenAt` is when the app took it over.
+ */
+interface EngineLayer {
+  layerId: string;
+  doc: NativeDocumentMetaSnapshot | null;
+  seenAt: number;
+}
+const engineLayers = new Set<EngineLayer>();
+let engineLayerClock = 0;
+
+/** Runs a command that makes a layer in Rust. Layer lists, undo and redo wait for it. */
+function makeLayerInEngine(
+  layerId: string,
+  make: () => Promise<NativeDocumentMetaSnapshot | null>
+): Promise<NativeDocumentMetaSnapshot | null> {
+  const made: EngineLayer = { layerId, doc: null, seenAt: Infinity };
+  return inVectorRasterOrder(async () => {
+    made.doc = await make();
+    if (made.doc) engineLayers.add(made);
+    return made.doc;
+  }, true);
+}
+
+/** Has to be called once the app has added a layer that Rust made to its own list. */
+export function markEngineLayerSeen(layerId: string): void {
+  engineLayerClock += 1;
+  for (const made of engineLayers) {
+    if (made.layerId !== layerId) continue;
+    made.seenAt = engineLayerClock;
+    // Everything sent before is in line by now
+    void vectorRasterChain.then(() => engineLayers.delete(made));
+  }
+}
+
+/**
+ * Sends a command about the order of the layers in line. `send` gets the layers that Rust has made
+ * and that the app did not know at the time of the call.
+ */
+function sendLayerOrder(
+  docId: string,
+  send: (unknown: EngineLayer[]) => Promise<NativeDocumentMetaSnapshot | null>
+): Promise<NativeDocumentMetaSnapshot | null> {
+  const sentAt = engineLayerClock;
+  return inVectorRasterOrder(async () => {
+    const unknown = [...engineLayers].filter((made) => made.doc?.id === docId && made.seenAt > sentAt);
+    const doc = await send(unknown);
+    // The next command counts from the new order
+    for (const made of unknown) if (doc && made.doc) made.doc = doc;
+    return doc;
+  });
+}
+
+const snapshotLayers = (made: EngineLayer) => (made.doc?.layers ?? []).map(fromNativeLayerNodeMeta);
+
+/** The ids of an order together with those of `unknown`. Rust puts layers without a place at the bottom. */
+function withUnknownIds(
+  unknown: EngineLayer[],
+  orderedIds: string[],
+  parentOverrides?: Record<string, string | null>
+): string[] {
+  return unknown.reduce((ids, made) => {
+    const snapshot = snapshotLayers(made);
+    const parents = new Map(snapshot.map((l) => [l.id, l.parentId]));
+    const layers = ids.map((id) => {
+      const moved = parentOverrides?.[id];
+      return { id, parentId: (moved === undefined ? parents.get(id) : moved) ?? null } as LayerItem;
+    });
+    return insertLayerFromSnapshot(layers, snapshot, made.layerId).map((l) => l.id);
+  }, orderedIds);
+}
+
+/** Stroke lists as Rust has them, for layers whose last drawing failed. */
+const strokesBeforeFailure = new Map<string, VectorStroke[]>();
+const strokeListKey = (docId: string | null | undefined, layerId: string) => `${docId}/${layerId}`;
+
+/** Runs an undo or redo in order and takes its stroke changes into the lists above. */
+function invokeHistoryStep(
+  cmd: string,
+  args: { docId: string } & Record<string, unknown>
+): Promise<NativeHistoryMutationResult> {
+  return inVectorRasterOrder(async () => {
+    const result = await invokeNative<NativeHistoryMutationResult>(cmd, args);
+    for (const made of engineLayers) {
+      const isUndone = result?.layersChanged && !result.doc.layers.some((l) => l.id === made.layerId);
+      if (made.doc?.id === args.docId && isUndone) engineLayers.delete(made);
+    }
+    for (const { layerId, change } of result?.strokeChanges ?? []) {
+      const key = strokeListKey(args.docId, layerId);
+      const list = strokesBeforeFailure.get(key);
+      if (list) strokesBeforeFailure.set(key, applyStrokeListChange(list, change));
+    }
+    return result;
+  });
+}
+
+/**
+ * Draws `strokes`, all strokes of a vector layer, one call after the other: an older call must not
+ * finish last. Pass `edit` whenever the stroke list of the layer changed: Rust saves, undoes and
+ * recovers the list together with the pixels. The change of a failed call goes with the next one.
+ */
 export async function nativeRasterizeVectorLayer(
   layerId: string,
   strokes: NativeVectorStrokePath[],
   recordHistory: boolean = true,
-  docId?: string | null
+  docId?: string | null,
+  edit?: { before: VectorStroke[]; after: VectorStroke[] }
 ): Promise<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 } | null> {
   if (!isTauriDesktopRuntime()) return null;
-  return invokeNative<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 }>(
-    'native_rasterize_vector_layer',
-    {
-      docId: docId ?? null,
-      layerId,
-      strokes,
-      recordHistory,
+  return inVectorRasterOrder(async () => {
+    const key = strokeListKey(docId, layerId);
+    const before = strokesBeforeFailure.get(key) ?? edit?.before;
+    try {
+      const result = await invokeNative<{
+        modified: boolean;
+        layerId: string;
+        dirtyRect: NativeRectI32;
+      }>('native_rasterize_vector_layer', {
+        docId: docId ?? null,
+        layerId,
+        strokes,
+        strokeChange: edit && before ? strokeListChange(before, edit.after) : null,
+        recordHistory,
+      });
+      if (edit) strokesBeforeFailure.delete(key);
+      return result;
+    } catch (err) {
+      if (edit && before) strokesBeforeFailure.set(key, before);
+      throw err;
     }
-  );
+  }, true);
 }
 
 export async function nativeRasterizeBezier(
@@ -4979,25 +4891,64 @@ export function nativeCollabRemotePeerDispose(peerId: string): Promise<void> {
   return invokeFireAndForget('native_collab_remote_peer_dispose', { peerId });
 }
 
+/** `versioned`: every packet starts with `[token u32][base u32]`, for `CODE_TILE_VERSIONED`. */
+export type EncodedTilePackets = Uint8Array[] & { versioned?: boolean };
+
+export type CollabShadowOp =
+  | 'host'
+  | 'stash'
+  | 'join'
+  | 'resume'
+  | 'reset'
+  | 'clear'
+  | 'end';
+
+/** Tiles of one layer that hold local work the room does not have yet. */
+export interface CollabDirtyLayer {
+  layerId: string;
+  coords: [number, number][];
+  /** The layer mask must be sent too. */
+  mask?: boolean;
+}
+
+/** Life cycle of the engine's record of what the room holds (see `native_collab_shadow`). */
+export async function nativeCollabShadow(
+  op: CollabShadowOp,
+  args: { layerId?: string; version?: number } = {}
+): Promise<CollabDirtyLayer[]> {
+  if (!isTauriDesktopRuntime()) return [];
+  const dirty = await invokeNative<CollabDirtyLayer[]>('native_collab_shadow', {
+    op,
+    docId: null,
+    layerId: args.layerId ?? null,
+    version: args.version ?? null,
+  });
+  return Array.isArray(dirty) ? dirty : [];
+}
+
 export async function nativeCollabEncodeTiles(
   layerId: string,
   coords?: { tx: number; ty: number }[] | null,
   docId?: string | null,
-  captureId?: number | null
-): Promise<Uint8Array[]> {
-  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return [];
+  captureId?: number | null,
+  tracked: boolean = false
+): Promise<EncodedTilePackets> {
+  if (!isTauriDesktopRuntime()) return [];
   const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_collab_encode_tiles', {
     docId: docId ?? null,
     layerId,
     coords: coords ?? null,
     captureId: captureId ?? null,
+    tracked,
   });
   const bytes = new Uint8Array(raw);
   if (bytes.byteLength < 4) return [];
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const count = view.getUint32(0, true);
-  const packets: Uint8Array[] = [];
+  const head = view.getUint32(0, true);
+  const count = head & 0x7fffffff;
+  const packets: EncodedTilePackets = [];
+  if (head >>> 31) packets.versioned = true;
   let offset = 4;
   for (let i = 0; i < count && offset + 4 <= bytes.byteLength; i++) {
     const len = view.getUint32(offset, true);
@@ -5015,7 +4966,7 @@ export async function nativeCollabApplyTileDelta(
   bumpEpoch: boolean = true,
   docId?: string | null
 ): Promise<{ layerId: string; tx: number; ty: number; codec: number; cleared: boolean } | null> {
-  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return null;
+  if (!isTauriDesktopRuntime()) return null;
   const invoke = await getTauriInvoke();
   const payload =
     packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
@@ -5031,26 +4982,27 @@ export async function nativeCollabApplyTileDelta(
 
 /**
  * Applies an ordered batch of remote `CODE_TILE_DELTA` tile packets in a single native call
- * (one document write lock, one re-sync, strict arrival order). Resolves to the applied count.
+ * (one document write lock, one re-sync, strict arrival order). Resolves to the tiles that now
+ * also hold local work the room lacks and must be sent back.
  *
  * `disposeStrokes` (`[peerId, strokeId]`): live drafts of finished strokes whose tiles are in
  * (or precede) this batch. They are dropped in the same engine step that shows the new tiles —
  * no flash, no double-darkening. May be sent with an empty batch (cancelled stroke).
  */
 export async function nativeCollabApplyTileDeltas(
-  entries: ReadonlyArray<{ layerId: string; packet: Uint8Array }>,
+  entries: ReadonlyArray<NativeTileBatchEntry>,
   bumpEpoch: boolean = true,
   docId?: string | null,
   disposeStrokes?: ReadonlyArray<readonly [string, string]> | null
-): Promise<number> {
+): Promise<CollabDirtyLayer[]> {
   const hasDisposals = !!disposeStrokes && disposeStrokes.length > 0;
-  if ((!isTauriDesktopRuntime() && !isWebEngineMode()) || (entries.length === 0 && !hasDisposals)) return 0;
+  if (!isTauriDesktopRuntime() || (entries.length === 0 && !hasDisposals)) return [];
   const encoded: Uint8Array[] = new Array(entries.length);
   let total = 4;
   for (let i = 0; i < entries.length; i++) {
     const idBytes = bridgeTextEncoder.encode(entries[i].layerId);
     encoded[i] = idBytes;
-    total += 2 + idBytes.byteLength + 4 + entries[i].packet.byteLength;
+    total += 5 + 2 + idBytes.byteLength + 4 + entries[i].packet.byteLength;
   }
   const body = new Uint8Array(total);
   const view = new DataView(body.buffer);
@@ -5059,6 +5011,9 @@ export async function nativeCollabApplyTileDeltas(
   for (let i = 0; i < entries.length; i++) {
     const idBytes = encoded[i];
     const pkt = entries[i].packet;
+    view.setUint8(off, entries[i].verdict ? 1 : entries[i].mask ? 2 : 0);
+    view.setUint32(off + 1, entries[i].seq ?? 0, true);
+    off += 5;
     view.setUint16(off, idBytes.byteLength, true);
     off += 2;
     body.set(idBytes, off);
@@ -5074,23 +5029,43 @@ export async function nativeCollabApplyTileDeltas(
   if (hasDisposals) {
     headers['x-dispose-strokes'] = encodeURIComponent(JSON.stringify(disposeStrokes));
   }
-  const applied = await invoke<number>('native_collab_apply_tile_deltas', body, { headers });
-  return typeof applied === 'number' ? applied : 0;
+  const result = await invoke<{ applied: number; resend?: CollabDirtyLayer[] } | null>(
+    'native_collab_apply_tile_deltas',
+    body,
+    { headers }
+  );
+  return result?.resend ?? [];
+}
+
+/** A tile that became room version `seq`, or (`verdict`) the room's answer to an own tile. */
+export interface NativeTileBatchEntry {
+  layerId: string;
+  packet: Uint8Array;
+  seq?: number;
+  verdict?: boolean;
+  /** `packet` is a layer mask: `[full u8][solid u8][x, y, width, height u32]` + pixels. */
+  mask?: boolean;
 }
 
 const bridgeTextEncoder = new TextEncoder();
 
+/** `versionPrefix` (`[token u32][base u32]`) is there when the room checks versions. */
 export async function nativeCollabEncodeMask(
   layerId: string,
-  docId?: string | null
-): Promise<Uint8Array | null> {
-  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return null;
+  docId?: string | null,
+  tracked: boolean = false
+): Promise<{ packet: Uint8Array; versionPrefix?: Uint8Array } | null> {
+  if (!isTauriDesktopRuntime()) return null;
   const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_collab_encode_mask', {
     docId: docId ?? null,
     layerId,
+    tracked,
   });
-  return new Uint8Array(raw);
+  const bytes = new Uint8Array(raw);
+  return bytes[0] === 0x81
+    ? { packet: bytes.subarray(9), versionPrefix: bytes.subarray(1, 9) }
+    : { packet: bytes };
 }
 
 export async function nativeCollabApplyMask(
@@ -5098,7 +5073,7 @@ export async function nativeCollabApplyMask(
   packet: Uint8Array,
   docId?: string | null
 ): Promise<void> {
-  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return;
+  if (!isTauriDesktopRuntime()) return;
   const invoke = await getTauriInvoke();
   const payload =
     packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
@@ -5112,7 +5087,7 @@ export async function nativeCollabApplyMask(
 }
 
 export async function nativeCollabChecksum(docId?: string | null): Promise<string | null> {
-  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return null;
+  if (!isTauriDesktopRuntime()) return null;
   return invokeNative<string>('native_collab_checksum', { docId: docId ?? null });
 }
 
@@ -5136,7 +5111,7 @@ export interface NativeDocumentStateChecksum {
 export async function nativeCollabStateChecksum(
   docId?: string | null
 ): Promise<NativeDocumentStateChecksum | null> {
-  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return null;
+  if (!isTauriDesktopRuntime()) return null;
   return invokeNative<NativeDocumentStateChecksum>('native_collab_state_checksum', {
     docId: docId ?? null,
   });
@@ -5182,12 +5157,28 @@ export async function exportNativeDocumentImage(params: {
   options?: NativeFlattenOptions;
 }): Promise<Uint8Array | null> {
   if (!isTauriDesktopRuntime()) return null;
+  await whenNativeVectorRasterIdle();
   const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_engine_export_image', {
     docId: params.docId ?? null,
     format: params.format,
     quality: params.quality ?? 0.92,
     options: params.options ?? null,
+  });
+  return new Uint8Array(raw);
+}
+
+/** Renders the document as a ProRes 4444 frame for `writeMov`. */
+export async function renderNativeProResFrame(
+  docId: string | null | undefined,
+  options: NativeFlattenOptions
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  await whenNativeVectorRasterIdle();
+  const invoke = await getTauriInvoke();
+  const raw = await invoke<ArrayBuffer>('native_engine_render_prores_frame', {
+    docId: docId ?? null,
+    options,
   });
   return new Uint8Array(raw);
 }
@@ -5204,6 +5195,7 @@ export async function exportNativeDocumentImageToPath(params: {
   options?: NativeFlattenOptions;
 }): Promise<number | null> {
   if (!isTauriDesktopRuntime()) return null;
+  await whenNativeVectorRasterIdle();
   const invoke = await getTauriInvoke();
   return invoke<number>('native_engine_export_image_to_path', {
     docId: params.docId ?? null,
@@ -5237,9 +5229,9 @@ export async function importNativeImageLayer(params: {
   if (params.docId) headers['x-doc-id'] = encodeURIComponent(params.docId);
   if (params.offsetX !== undefined) headers['x-offset-x'] = String(Math.round(params.offsetX));
   if (params.offsetY !== undefined) headers['x-offset-y'] = String(Math.round(params.offsetY));
-  return invoke<NativeDocumentMetaSnapshot>('native_engine_import_image_layer', payload, {
-    headers,
-  });
+  return makeLayerInEngine(params.layerId, () =>
+    invoke<NativeDocumentMetaSnapshot>('native_engine_import_image_layer', payload, { headers })
+  );
 }
 
 export async function readNativeLayerBoundsRgba(
@@ -5264,6 +5256,41 @@ export async function readNativeLayerBoundsRgba(
   return { x, y, width, height, rgba };
 }
 
+/** Smallest rectangle around everything painted on these layers, `null` when they are empty. */
+export async function getNativeLayerContentBounds(
+  layerIds: string[],
+  docId?: string | null
+): Promise<NativeRectI32 | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const invoke = await getTauriInvoke();
+  return invoke<NativeRectI32 | null>('native_engine_layer_content_bounds', {
+    docId: docId ?? null,
+    layerIds,
+  });
+}
+
+/** A place on a layer, in the pixels of the layer itself. */
+export interface NativeLayerPoint {
+  layerId: string;
+  x: number;
+  y: number;
+  /** How far away the paint may be */
+  radius: number;
+}
+
+/** Which of these layers are painted at their point. */
+export async function getPaintedNativeLayers(
+  points: NativeLayerPoint[],
+  docId?: string | null
+): Promise<string[]> {
+  if (points.length === 0 || !isTauriDesktopRuntime()) return [];
+  const invoke = await getTauriInvoke();
+  return invoke<string[]>('native_engine_painted_layers', {
+    docId: docId ?? null,
+    points,
+  });
+}
+
 export async function readNativeLayerMaskRgba(
   layerId: string,
   docId?: string | null
@@ -5284,3 +5311,28 @@ export async function readNativeLayerMaskRgba(
   rgba.set(bytes.subarray(10));
   return { width, height, defaultColor, rgba };
 }
+
+// ── NJN stubs (vector/PDF/stylus system not yet ported to v2.4.0) ──
+export const setNativeStylusOnly = (..._args: any[]): Promise<void> => Promise.resolve();
+export const subscribeNativeStylusGesture = (_cb: any): (() => void) => () => {};
+export const subscribeNativeStylusRotation = (_cb: any): (() => void) => () => {};
+export const clearNativeNeighborPageSlots = async (..._args: any[]): Promise<void> => {};
+export const clearNativeWorldLayout = async (..._args: any[]): Promise<void> => {};
+
+// ── NJN stubs continued ──
+export const setNativeNeighborPageSlots = async (..._args: any[]): Promise<void> => {};
+export const setNativeNeighborSlotTexture = async (..._args: any[]): Promise<void> => {};
+export const setNativeWorldLayout = async (..._args: any[]): Promise<void> => {};
+export const vectorAddStrokes = async (..._args: any[]): Promise<any> => null;
+export const vectorExportLayer = async (..._args: any[]): Promise<any> => null;
+
+// ── NJN vector stubs continued ──
+export const vectorStrokeBegin = async (..._args: any[]): Promise<any> => null;
+export const vectorStrokePushPoints = async (..._args: any[]): Promise<any> => null;
+export const vectorStrokeEnd = async (..._args: any[]): Promise<any> => null;
+export const vectorStrokeCancel = async (..._args: any[]): Promise<any> => null;
+export const vectorDeleteStroke = async (..._args: any[]): Promise<any> => null;
+
+// ── NJN PDF quad stubs ──
+export const setNativeLayerQuad = async (..._args: any[]): Promise<any> => null;
+export const clearNativeLayerQuad = async (..._args: any[]): Promise<void> => {};

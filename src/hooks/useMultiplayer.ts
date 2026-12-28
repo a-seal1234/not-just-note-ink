@@ -1566,12 +1566,15 @@ export function useMultiplayer({
               // Keep room-wide brush asset & tile dedupe caches intact for existing peers;
               // targeted snapshot streaming below passes `guestPeer.id` explicitly, and
               // newcomers fetch missing brush textures on demand via BRUSH_ASSET_REQUEST.
-              streamFullSnapshotToPeer(
-                guestPeer.id,
-                effectiveLayers,
+              const wireLayers = effectiveLayers.map(serializeLayerForWire);
+              const wireAnim = animationTimelineRef.current
+                ? { ...animationTimelineRef.current, isPlaying: false }
+                : null;
+              multiplayerService.sendMessage({
+                type: 'DOC_SYNC_RESPONSE',
+                targetPeerId: guestPeer.id,
+                roomName,
                 assignedLayerId,
-                Boolean(msg.isReconnect)
-              );
                 dimensions: dimensionsRef.current,
                 colorMode: colorModeRef.current,
                 layers: wireLayers,
@@ -2090,8 +2093,6 @@ export function useMultiplayer({
             return;
           }
           const isReconnectSync = Boolean(msg.isReconnect || pendingReconnectCatchUpRef.current);
-          // A resync inside a running session keeps the tab, the zoom and the active layer too.
-          const isReconnectSync = pendingReconnectCatchUpRef.current || hadDocSyncRef.current;
           pendingReconnectCatchUpRef.current = false;
           hadDocSyncRef.current = true;
           if (multiplayerService.hasTileVersioning()) queueShadowOp('stash');

@@ -554,7 +554,6 @@ export interface TileVerdictMessage extends BaseMultiplayerMessage {
   wholeLayer: boolean;
   /** Room version the tile became, 0 = refused: somebody else changed it first. */
   version: number;
->>>>>>> v2.4.0
 }
 
 export interface CanvasPingMessage extends BaseMultiplayerMessage {

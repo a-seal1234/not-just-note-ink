@@ -466,7 +466,6 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             label: t('Page Numbers...'),
             disabled: !hasProject,
             onClick: () => uiStoreActions.setPageNumbersModalOpen(true),
->>>>>>> v2.4.0
           },
           {
             id: 'file-timelapse-submenu',
