@@ -287,7 +287,7 @@ impl JournalWorker {
                 }
                 let stroke_lists: Vec<_> = stroke_layers
                     .into_iter()
-                    .filter_map(|id| Some((id.to_string(), doc.layer(id)?.meta.vector_strokes.clone()?)))
+                    .filter_map(|id| doc.layer(id).map(|l| (id.to_string(), l.meta.vector_strokes.clone())).and_then(|(id, vs)| vs.map(|v| (id, v))))
                     .collect();
                 if deltas.is_empty() && stroke_lists.is_empty() {
                     self.docs.insert(doc_id.clone(), current);
@@ -303,9 +303,10 @@ impl JournalWorker {
             self.docs.insert(doc_id, next_cursor);
         }
         for (doc_id, next_cursor, session_dir, mut doc_snap, watermark) in overflow_checkpoints {
-            let encoded = doc_snap
-                .settle_snapshot_before_lift(Some(scratch.as_ref()))
-                .and_then(|()| ink_engine::io::encode_document_checkpoint(&doc_snap, Some(scratch.as_ref())));
+            let encoded = {
+                doc_snap.settle_snapshot_before_lift(Some(scratch.as_ref()));
+                ink_engine::io::encode_document_checkpoint(&doc_snap, Some(scratch.as_ref()))
+            };
             match encoded {
                 Ok((manifest_json, snapshot, thumb)) => {
                     match recovery::write_checkpoint_blocking(
