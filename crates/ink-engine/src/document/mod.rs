@@ -1,10 +1,13 @@
 //! Document tree, layer metadata, and multi-tab `DocumentManager` — the single source of
 //! truth for all documents, layers, masks, raster tiles, and CoW history in Rust.
 
+pub mod cel_folder;
 pub mod doc;
 pub mod manager;
+pub mod merge_layers;
 pub mod types;
 
+pub use cel_folder::CelFolder;
 pub use doc::{
     Document, LayerNode, LayerQuadBuffer, LayerQuadSlot, LayerQuads, NeighborPageSlot,
     NeighborSlotTexture,

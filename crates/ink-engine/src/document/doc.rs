@@ -468,6 +468,8 @@ impl Document {
                 },
                 tile_deltas: Vec::new(),
                 layer_tree_delta: None,
+                content_delta: None,
+                stroke_list_delta: None,
                 canvas_resize_delta: None,
                 document_state_delta: Some(delta_val),
                 selection_delta: None,
@@ -622,6 +624,8 @@ impl Document {
                 after_grids,
                 coalesce_key,
             }),
+            content_delta: None,
+            stroke_list_delta: None,
             canvas_resize_delta: None,
             document_state_delta: None,
             selection_delta: None,
@@ -1136,6 +1140,8 @@ impl Document {
                 },
                 tile_deltas: deltas,
                 layer_tree_delta: None,
+                content_delta: None,
+                stroke_list_delta: None,
                 canvas_resize_delta: None,
                 document_state_delta: None,
                 selection_delta: None,
@@ -2250,6 +2256,8 @@ impl Document {
                 },
                 tile_deltas: deltas,
                 layer_tree_delta: None,
+                content_delta: None,
+                stroke_list_delta: None,
                 canvas_resize_delta: None,
                 document_state_delta: None,
                 selection_delta: None,
@@ -2290,6 +2298,8 @@ impl Document {
             },
             tile_deltas,
             layer_tree_delta: None,
+            content_delta: None,
+            stroke_list_delta: None,
             canvas_resize_delta: None,
             document_state_delta: None,
             selection_delta: None,
@@ -2377,11 +2387,14 @@ impl Document {
                 },
                 tile_deltas: Vec::new(),
                 layer_tree_delta: None,
+                content_delta: None,
+                stroke_list_delta: None,
                 canvas_resize_delta: Some(CanvasResizeDelta {
                     before_dimensions: old_dims,
                     after_dimensions: new_dims,
                     before_grids,
                     after_grids,
+                    contents: Vec::new(),
                 }),
                 document_state_delta: None,
                 selection_delta: None,
@@ -2871,7 +2884,7 @@ impl Document {
         change
     }
 
-    fn collect_subtree_ids(&self, root_id: &str) -> Vec<LayerId> {
+    pub fn collect_subtree_ids(&self, root_id: &str) -> Vec<LayerId> {
         let mut out = vec![root_id.to_string()];
         let mut idx = 0;
         while idx < out.len() {
@@ -2975,6 +2988,8 @@ impl Document {
                     dirty_lods: crate::tiles::per_lod(),
                     layer_version: l.grid.layer_version,
                     mask_version: l.grid.mask_version,
+                    live_clean: HashMap::new(),
+                    live_clean_mask: HashMap::new(),
                     remote_epochs: HashMap::new(),
                 },
             })
@@ -3125,4 +3140,14 @@ mod background_color_tests {
             .unwrap();
         assert_eq!(&px_transp[..4], &[0, 0, 0, 0]);
     }
+}
+
+// ── NJN stub methods (vector/PDF system not yet ported to v2.4.0) ──
+impl Document {
+    pub fn apply_stroke_list_delta(&mut self, _delta: &crate::history::StrokeListDelta, _is_undo: bool) -> bool { false }
+    pub fn record_layer_step(&mut self, _layer_id: &str, _action: &str, _label: &str, _deltas: Vec<crate::tiles::CowTileDelta>, _stroke_delta: Option<crate::history::StrokeListDelta>, _a: Option<()>, _b: Option<()>) {}
+    pub fn settle_snapshot_for_saving(&mut self, _scratch: Option<&dyn crate::memory::scratch::ScratchBackend>) -> Result<(), String> { Ok(()) }
+}
+impl LayerNode {
+    pub fn restore_stroke_list(&mut self) {}
 }

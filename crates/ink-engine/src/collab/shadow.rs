@@ -487,8 +487,7 @@ fn is_drawn_by_peers(layer: &LayerNode) -> bool {
             .meta
             .vector_strokes
             .as_ref()
-            .and_then(|s| s.as_array())
-            .is_some_and(|s| !s.is_empty()),
+            .is_some_and(|s| !s.order.is_empty()),
         _ => false,
     }
 }

@@ -2,6 +2,7 @@
 //! pure-Rust PNG thumbnail & preview encoding, software tile compositor (for
 //! thumbnails/previews/timelapse/merges), and in-process crash recovery WAL/checkpoint codecs.
 
+pub mod audio_sources;
 pub mod compositor_cpu;
 pub mod image_codec;
 pub mod ink_format;
@@ -10,9 +11,8 @@ pub mod wal;
 
 pub use image_codec::encode_rgba8_to_webp;
 pub use ink_format::{
-    extract_ink_preview, parse_ink_document, parse_noteink_document, serialize_ink_document,
-    serialize_noteink_document, NoteinkDocument, NoteinkPage, NoteinkPageDocument, NoteinkSource,
-    NoteinkSourceManifest, SerializedInkResult, SerializedNoteinkResult, StreamedInkSaveResult,
+    extract_ink_preview, parse_ink_document, serialize_ink_document,
+    SerializedInkResult, StreamedInkSaveResult,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use ink_format::write_ink_document_to_file;
