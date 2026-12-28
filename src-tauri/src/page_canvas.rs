@@ -97,18 +97,23 @@ fn move_content(meta: &mut LayerNodeMeta, dx: i32, dy: i32) {
             point.y += dy as f64;
         }
     }
-    for stroke in meta.vector_strokes.as_mut().and_then(Value::as_array_mut).into_iter().flatten() {
-        for knot in items(stroke, "knots") {
-            move_point(knot, dx, dy);
-            for handle in ["handleIn", "handleOut"] {
-                if let Some(handle) = knot.get_mut(handle) {
-                    move_point(handle, dx, dy);
+    if let Some(ref mut state) = meta.vector_strokes {
+        for (_num, stroke_arc) in &mut state.strokes {
+            // Convert to JSON for movement operations
+            if let Ok(mut val) = serde_json::to_value(stroke_arc.as_ref()) {
+                for knot in items(&mut val, "knots") {
+                    move_point(knot, dx, dy);
+                    for handle in ["handleIn", "handleOut"] {
+                        if let Some(handle) = knot.get_mut(handle) {
+                            move_point(handle, dx, dy);
+                        }
+                    }
                 }
-            }
-        }
-        if let Some(bounds) = stroke.get_mut("bounds") {
-            for (key, by) in [("minX", dx), ("maxX", dx), ("minY", dy), ("maxY", dy)] {
-                add(bounds, key, by);
+                if let Some(bounds) = val.get_mut("bounds") {
+                    for (key, by) in [("minX", dx), ("maxX", dx), ("minY", dy), ("maxY", dy)] {
+                        add(bounds, key, by);
+                    }
+                }
             }
         }
     }
@@ -202,10 +207,13 @@ fn make_ids_unique(doc: &mut Document, taken: &HashSet<String>) {
             frame.id.push_str(&suffix);
             frame.layer_id = id.clone();
         }
-        for stroke in meta.vector_strokes.as_mut().and_then(Value::as_array_mut).into_iter().flatten() {
-            if stroke.get("layerId").is_some() {
-                stroke["layerId"] = id.clone().into();
-            }
+        if let Some(ref mut state) = meta.vector_strokes {
+            let new_strokes: std::collections::BTreeMap<_, _> = state.strokes.iter().map(|(k, v)| {
+                let mut stroke = (**v).clone();
+                stroke.layer_id = id.clone();
+                (*k, std::sync::Arc::new(stroke))
+            }).collect();
+            state.strokes = new_strokes;
         }
         meta.id = id.clone();
     }

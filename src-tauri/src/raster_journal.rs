@@ -346,7 +346,8 @@ impl JournalWorker {
             // A lost stroke list does not hold back the cursor: every entry has the full list, so
             // the next stroke or checkpoint brings it, and the tiles would be written over and over
             for (layer_id, strokes) in &stroke_lists {
-                let appended = encode_vector_strokes_to_wal_payload(layer_id, strokes).and_then(|p| {
+                let strokes_json = serde_json::to_value(strokes).unwrap_or(serde_json::Value::Null);
+                let appended = encode_vector_strokes_to_wal_payload(layer_id, &strokes_json).and_then(|p| {
                     recovery::append_wal_entries_batch_blocking(&session_dir, WAL_ENTRY_VECTOR_STROKE, &[p])
                 });
                 if let Err(e) = appended {
