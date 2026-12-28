@@ -797,6 +797,7 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                     scale_content,
                     &bg_hex,
                     record_history,
+                    Vec::new(),
                     Some(scratch.as_ref()),
                 )
                 .map_err(|e| e.to_string())?;

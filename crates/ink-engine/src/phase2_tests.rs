@@ -382,6 +382,7 @@ fn test_cow_arc_sharing_undo_redo_coalescing_and_canvas_resize() {
         false,
         "#ffffff",
         true,
+        Vec::new(),
         None,
     )
     .unwrap();

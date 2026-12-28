@@ -492,7 +492,10 @@ fn ink(rect: RectI32) -> Vec<u8> {
 }
 
 fn commit_text(doc: &mut Document, text: &str, rects: &[RectI32]) {
-    doc.commit_text_layer("t", text, &serde_json::json!({ "text": text }), rects, None)
+    let pixels: Vec<Vec<u8>> = rects.iter().map(|r| ink(*r)).collect();
+    let rects: Vec<(RectI32, &[u8])> =
+        rects.iter().copied().zip(pixels.iter().map(Vec::as_slice)).collect();
+    doc.commit_text_layer("t", text, &serde_json::json!({ "text": text }), &rects, None)
         .unwrap();
 }
 
@@ -658,7 +661,7 @@ fn doc_with_placed_content() -> Document {
     commit_text(&mut doc, "first", &[RectI32::new(0, 0, 32, 32)]);
     let rect = RectI32::new(50, 50, 64, 64);
     let data = serde_json::json!({ "text": "words", "x": 50.0, "y": 50.0 });
-    doc.commit_text_layer("t", "words", &data, &[rect], None).unwrap();
+    doc.commit_text_layer("t", "words", &data, &[(rect, &ink(rect))], None).unwrap();
     let mut lines = LayerNodeMeta::new_raster("v", "Lines");
     lines.layer_type = LayerType::Vector;
     lines.vector_strokes = Some(crate::vector::layer::VectorLayerState::default());
@@ -680,7 +683,7 @@ fn frames_at(x: f32) -> Vec<crate::document::ComicFrame> {
 
 /// Extends the canvas by 512 px on the left, with the content as the app moves it.
 fn extend_to_the_left(doc: &mut Document) {
-    let contents: Vec<serde_json::Value> = serde_json::from_value(serde_json::json!([
+    let contents: Vec<crate::history::ResizedContent> = serde_json::from_value(serde_json::json!([
         { "layerId": "t", "textData": { "text": "words", "x": 562, "y": 50 } },
         { "layerId": "v", "vectorStrokes": [{ "id": "a", "x": 562 }, { "id": "b", "x": 563 }] },
         { "layerId": "f", "comicFrames": frames_at(562.0) },
@@ -688,7 +691,7 @@ fn extend_to_the_left(doc: &mut Document) {
     ]))
     .unwrap();
     let dims = CanvasDimensions { width: doc.dimensions.width + 512, ..doc.dimensions };
-    doc.resize_canvas(dims, 512, 0, false, "#ffffff", true, None).unwrap();
+    doc.resize_canvas(dims, 512, 0, false, "#ffffff", true, contents, None).unwrap();
 }
 
 type ContentState = (Vec<(Option<serde_json::Value>, Option<crate::vector::layer::VectorLayerState>, bool)>, Vec<u8>, Vec<u8>);
@@ -749,7 +752,7 @@ fn test_canvas_resize_moves_text_strokes_and_frames_in_one_step() {
     // Edits on both sides of the resize go back and forth with it
     let rect = RectI32::new(600, 50, 64, 64);
     let data = serde_json::json!({ "text": "later", "x": 600 });
-    doc.commit_text_layer("t", "later", &data, &[rect], None).unwrap();
+    doc.commit_text_layer("t", "later", &data, &[(rect, &ink(rect))], None).unwrap();
     let last = content_state(&doc);
     for _ in 0..3 {
         doc.undo();
@@ -905,7 +908,7 @@ fn test_failed_text_commit_changes_nothing() {
     let steps = doc.history.entries().len();
     let good = RectI32::new(256, 0, 64, 64);
     let pixels = ink(good);
-    let rects: &[RectI32] = &[good];
+    let rects = [(good, pixels.as_slice()), (good, &pixels[4..])];
     let text = serde_json::json!({ "text": "new" });
     assert!(doc.commit_text_layer("t", "new", &text, &rects, None).is_err());
     assert_eq!(text_state(&doc), old);

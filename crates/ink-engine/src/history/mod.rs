@@ -117,6 +117,8 @@ pub struct ResizedContentDelta {
     pub text: Option<(serde_json::Value, serde_json::Value)>,
     pub frames: Option<(Vec<ComicFrame>, Vec<ComicFrame>)>,
     pub strokes: Option<StrokeListDelta>,
+    /// Full typed vector state before/after the resize, for a wholesale swap on undo/redo.
+    pub strokes_state: Option<(Option<crate::vector::VectorLayerState>, Option<crate::vector::VectorLayerState>)>,
 }
 
 /// Selection mask before and after a step that moves it together with its pixels.
@@ -133,22 +135,29 @@ pub struct SelectionDelta {
 #[serde(rename_all = "camelCase")]
 pub struct StrokeListDelta {
     pub layer_id: LayerId,
-    change: StrokeListChange,
+    pub(crate) change: StrokeListChange,
+}
+
+impl StrokeListDelta {
+    /// The added/removed strokes of this delta.
+    pub fn change(&self) -> &StrokeListChange {
+        &self.change
+    }
 }
 
 /// The strokes of a [`StrokeListDelta`], as the app sends them (`strokeListChange` in
 /// `vectorEngine.ts`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrokeListChange {
-    removed: Vec<ListedStroke>,
-    added: Vec<ListedStroke>,
+    pub(crate) removed: Vec<ListedStroke>,
+    pub(crate) added: Vec<ListedStroke>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ListedStroke {
-    index: usize,
-    key: StrokeKey,
-    stroke: serde_json::Value,
+pub(crate) struct ListedStroke {
+    pub(crate) index: usize,
+    pub(crate) key: StrokeKey,
+    pub(crate) stroke: serde_json::Value,
 }
 
 /// Id of a stroke and how many strokes before it have the same one: ids can be missing or doubled.

@@ -524,9 +524,35 @@ pub fn rasterize_vector_layer(
         d
     };
 
-    let stroke_delta = stroke_change
-        .and_then(|change| StrokeListDelta::new(layer_id, change))
-        .filter(|delta| doc.apply_stroke_list_delta(delta, false));
+    let stroke_delta = {
+        // Carry each removed stroke's current vec_num so an undo can restore its identity.
+        let enriched = stroke_change.map(|mut change| {
+            for ls in &mut change.removed {
+                if ls.stroke.get("vecNum").is_none() {
+                    if let Some(id) = ls.stroke.get("id").and_then(|v| v.as_str()) {
+                        if let Some(state) = doc
+                            .layer(layer_id)
+                            .and_then(|n| n.meta.vector_strokes.as_ref())
+                        {
+                            if let Some((&n, _)) =
+                                state.strokes.iter().find(|(_, s)| s.name.as_deref() == Some(id))
+                            {
+                                ls.stroke["vecNum"] = serde_json::json!(n);
+                            }
+                        }
+                    }
+                }
+            }
+            change
+        });
+        enriched
+            .and_then(|change| StrokeListDelta::new(layer_id, change))
+            .map(|mut delta| {
+                doc.apply_stroke_list_delta(&mut delta, false);
+                delta
+            })
+            .filter(|delta| !delta.change().removed.is_empty() || !delta.change().added.is_empty())
+    };
     let modified = !deltas.is_empty() || stroke_delta.is_some();
     if modified && record_history {
         doc.record_layer_step(layer_id, "vector", "Vector Stroke", deltas, stroke_delta, None, None);

@@ -1385,6 +1385,7 @@ pub fn resize_canvas(
             scale_content,
             bg_hex,
             record_history,
+            Vec::new(),
             Some(scratch.as_ref()),
         )?;
         let _ = mgr.enforce_memory_budget();
@@ -1500,7 +1501,7 @@ pub fn commit_text_layer(
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
         let only = [layer_id.clone()];
         let probe = crate::native_tools::collab_probe(doc, Some(&only));
-        doc.commit_text_layer(&layer_id, &name, &text_data, &rects.iter().map(|(r, _)| *r).collect::<Vec<_>>(), Some(scratch.as_ref()))?;
+        doc.commit_text_layer(&layer_id, &name, &text_data, &rects, Some(scratch.as_ref()))?;
         let collab = crate::native_tools::collab_finish(&doc_id, doc, probe, None);
         let snap = doc.snapshot_meta();
         let _ = mgr.enforce_memory_budget();
