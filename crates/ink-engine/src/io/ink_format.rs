@@ -436,7 +436,7 @@ impl<W: Write> StreamingZipWriter<W> {
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedZipEntryRef<'a> {
     pub(crate) name: String,
-    compression_method: u16,
+    pub(crate) compression_method: u16,
     crc32: u32,
     uncompressed_len: usize,
     compressed_slice: &'a [u8],

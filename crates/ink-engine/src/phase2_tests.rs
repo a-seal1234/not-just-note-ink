@@ -1267,10 +1267,8 @@ fn test_pdf_linked_layer_ingests_transient_render_tiles() {
 #[test]
 fn test_pdf_linked_layer_quad_slots_transient_and_not_serialized() {
     use crate::document::LayerQuadSlot;
-    use crate::io::ink_format::{
-        parse_zip_directory, serialize_ink_document, serialize_noteink_document, NoteinkPage,
-        NoteinkSource,
-    };
+    use crate::io::ink_format::{parse_zip_directory, serialize_ink_document};
+    use crate::io::noteink_njn::{serialize_noteink_document, NoteinkPage, NoteinkSource};
 
     let mut doc = Document::new_blank(
         "doc-pdf-quad",

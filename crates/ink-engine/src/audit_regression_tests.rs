@@ -691,7 +691,7 @@ fn extend_to_the_left(doc: &mut Document) {
     ]))
     .unwrap();
     let dims = CanvasDimensions { width: doc.dimensions.width + 512, ..doc.dimensions };
-    doc.resize_canvas(dims, 512, 0, false, "#ffffff", true, None, contents, None).unwrap();
+    doc.resize_canvas(dims, 512, 0, false, "#ffffff", true, None).unwrap();
 }
 
 type ContentState = (Vec<(Option<serde_json::Value>, Option<serde_json::Value>, bool)>, Vec<u8>, Vec<u8>);

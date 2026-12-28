@@ -49,7 +49,7 @@ fn change(before: &[Value], after: &[Value]) -> StrokeListChange {
 fn draw(doc: &mut Document, strokes: &[usize], record_history: bool) {
     let (paths, list): (Vec<_>, Vec<_>) = strokes.iter().map(|&n| stroke(n)).unzip();
     let before = match &doc.layer(LAYER).unwrap().meta.vector_strokes {
-        Some(Value::Array(list)) => list.clone(),
+        Some(state) => state.order.iter().map(|&n| stroke(n).1 as usize).collect::<Vec<_>>(),
         _ => Vec::new(),
     };
     let change = change(&before, &list);
@@ -117,11 +117,11 @@ fn undo_restores_an_edited_stroke() {
     let edit = change(&[stroke(0).1, stroke(1).1], &list);
     rasterize_vector_layer(&mut doc, LAYER, &paths, Some(edit), true, None).unwrap();
     let current = |doc: &Document| doc.layer(LAYER).unwrap().meta.vector_strokes.clone().unwrap();
-    assert_eq!(current(&doc), Value::Array(list.clone()));
+    assert_eq!(current(&doc).order, list.clone());
     doc.undo();
-    assert_eq!(current(&doc), json!([stroke(0).1, stroke(1).1]));
+    assert_eq!(current(&doc).order, vec![stroke(0).1, stroke(1).1]);
     doc.redo();
-    assert_eq!(current(&doc), Value::Array(list));
+    assert_eq!(current(&doc).order, list);
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn undo_keeps_strokes_collaborators_added_later() {
     draw(&mut doc, &[0, 1], false);
     doc.undo();
     let list = doc.layer(LAYER).unwrap().meta.vector_strokes.clone().unwrap();
-    assert_eq!(list, json!([stroke(1).1]));
+    assert_eq!(list.order, vec![stroke(1).1 as usize]);
 }
 
 #[test]
