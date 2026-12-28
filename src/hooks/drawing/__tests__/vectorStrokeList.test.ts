@@ -43,7 +43,7 @@ import { commitVectorStrokeOrErase } from '../useVectorDrawing';
 
 const dims = { width: 200, height: 200, dpi: 300 };
 
-function stroke(id: string, y: number): VectorStroke {
+function stroke(_id: string, y: number): VectorStroke {
   const knot = (x: number) => ({ x, y, pressure: 1, width: 4, timestamp: 0 });
   return {
     vecNum: 0,

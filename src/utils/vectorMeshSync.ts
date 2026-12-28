@@ -28,7 +28,7 @@ export async function syncVectorMesh(
     const state = await vectorExportLayer(docId, layerId).catch(() => null);
     if (state) {
       await Promise.all(
-        state.order.map((vecNum) => vectorDeleteStroke({ docId, layerId, vecNum }).catch(() => {}))
+        state.order.map((vecNum: number) => vectorDeleteStroke({ docId, layerId, vecNum }).catch(() => {}))
       );
     }
     return;
@@ -91,7 +91,7 @@ export async function clearVectorMeshesForLayers(
       const state = await vectorExportLayer(docId, layerId).catch(() => null);
       if (!state) return;
       await Promise.all(
-        state.order.map((vecNum) => vectorDeleteStroke({ docId, layerId, vecNum }).catch(() => {}))
+        state.order.map((vecNum: number) => vectorDeleteStroke({ docId, layerId, vecNum }).catch(() => {}))
       );
     })
   );

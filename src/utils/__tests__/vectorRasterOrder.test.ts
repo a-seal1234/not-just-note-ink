@@ -81,7 +81,7 @@ it('sends the change of a failed stroke with the next one', async () => {
     native.finish[n].ok();
     await drawn;
   }
-  const ids = (list: { stroke: VectorStroke }[]) => list.map((s) => s.stroke.id);
+  const ids = (list: { stroke: VectorStroke }[]) => list.map((s) => String(s.stroke.vecNum));
   const [, second, third] = native.changes as StrokeListChange[];
   expect([ids(second.removed), ids(second.added)]).toEqual([[], ['b', 'c']]);
   expect([ids(third.removed), ids(third.added)]).toEqual([['c'], []]);
