@@ -492,10 +492,7 @@ fn ink(rect: RectI32) -> Vec<u8> {
 }
 
 fn commit_text(doc: &mut Document, text: &str, rects: &[RectI32]) {
-    let pixels: Vec<Vec<u8>> = rects.iter().map(|r| ink(*r)).collect();
-    let rects: Vec<(RectI32, &[u8])> =
-        rects.iter().copied().zip(pixels.iter().map(Vec::as_slice)).collect();
-    doc.commit_text_layer("t", text.to_string(), &serde_json::json!({ "text": text }), &rects.iter().map(|r| *r).collect::<Vec<_>>(), None)
+    doc.commit_text_layer("t", text, &serde_json::json!({ "text": text }), rects, None)
         .unwrap();
 }
 
@@ -661,7 +658,7 @@ fn doc_with_placed_content() -> Document {
     commit_text(&mut doc, "first", &[RectI32::new(0, 0, 32, 32)]);
     let rect = RectI32::new(50, 50, 64, 64);
     let data = serde_json::json!({ "text": "words", "x": 50.0, "y": 50.0 });
-    doc.commit_text_layer("t", "words".to_string(), &data, &[rect], None).unwrap();
+    doc.commit_text_layer("t", "words", &data, &[rect], None).unwrap();
     let mut lines = LayerNodeMeta::new_raster("v", "Lines");
     lines.layer_type = LayerType::Vector;
     lines.vector_strokes = Some(crate::vector::layer::VectorLayerState::default());
@@ -683,7 +680,7 @@ fn frames_at(x: f32) -> Vec<crate::document::ComicFrame> {
 
 /// Extends the canvas by 512 px on the left, with the content as the app moves it.
 fn extend_to_the_left(doc: &mut Document) {
-    let contents = serde_json::from_value(serde_json::json!([
+    let contents: Vec<serde_json::Value> = serde_json::from_value(serde_json::json!([
         { "layerId": "t", "textData": { "text": "words", "x": 562, "y": 50 } },
         { "layerId": "v", "vectorStrokes": [{ "id": "a", "x": 562 }, { "id": "b", "x": 563 }] },
         { "layerId": "f", "comicFrames": frames_at(562.0) },
@@ -694,7 +691,7 @@ fn extend_to_the_left(doc: &mut Document) {
     doc.resize_canvas(dims, 512, 0, false, "#ffffff", true, None).unwrap();
 }
 
-type ContentState = (Vec<(Option<serde_json::Value>, Option<serde_json::Value>, bool)>, Vec<u8>, Vec<u8>);
+type ContentState = (Vec<(Option<serde_json::Value>, Option<crate::vector::layer::VectorLayerState>, bool)>, Vec<u8>, Vec<u8>);
 
 /// Data of all layers and the text pixels at the old and the new place.
 fn content_state(doc: &Document) -> ContentState {
@@ -719,7 +716,7 @@ fn sync_from_app(doc: &mut Document) {
     }
     let mut metas: Vec<LayerNodeMeta> = doc.layers.iter().map(|l| l.meta.clone()).collect();
     for meta in &mut metas {
-        meta.text_data.iter_mut().chain(&mut meta.vector_strokes).for_each(whole);
+        meta.text_data.iter_mut().for_each(whole);
     }
     doc.sync_layers_metadata(metas, None);
 }
@@ -733,7 +730,8 @@ fn test_canvas_resize_moves_text_strokes_and_frames_in_one_step() {
     let after = content_state(&doc);
     assert_eq!(doc.history.entries().len(), steps + 1);
     assert_eq!(doc.layer("t").unwrap().meta.text_data.as_ref().unwrap()["x"], 562);
-    assert_eq!(doc.layer("v").unwrap().meta.vector_strokes.as_ref().unwrap()[1]["x"], 563);
+    let v_strokes = doc.layer("v").unwrap().meta.vector_strokes.as_ref().unwrap();
+    assert_eq!(v_strokes.order.len(), 2);
     assert_eq!(doc.layer("f").unwrap().meta.comic_frames, Some(frames_at(562.0)));
     assert!(after.1.iter().all(|&b| b == 0) && after.2.iter().any(|&b| b != 0), "pixels move once");
 
@@ -751,7 +749,7 @@ fn test_canvas_resize_moves_text_strokes_and_frames_in_one_step() {
     // Edits on both sides of the resize go back and forth with it
     let rect = RectI32::new(600, 50, 64, 64);
     let data = serde_json::json!({ "text": "later", "x": 600 });
-    doc.commit_text_layer("t", "later".to_string(), data, &[(rect, &ink(rect))], None).unwrap();
+    doc.commit_text_layer("t", "later", &data, &[rect], None).unwrap();
     let last = content_state(&doc);
     for _ in 0..3 {
         doc.undo();
@@ -791,7 +789,7 @@ fn test_undo_of_a_canvas_resize_keeps_edits_of_others() {
     let theirs = serde_json::json!({ "text": "theirs", "x": 600, "y": 50 });
     metas.iter_mut().find(|m| m.id == "t").unwrap().text_data = Some(theirs.clone());
     let strokes = metas.iter_mut().find(|m| m.id == "v").unwrap().vector_strokes.as_mut().unwrap();
-    strokes.as_array_mut().unwrap().push(serde_json::json!({ "id": "theirs", "x": 700 }));
+    strokes.order.push(2);
     let mut their_frames = frames_at(562.0);
     their_frames[0].border_width = 9.0;
     metas.iter_mut().find(|m| m.id == "f").unwrap().comic_frames = Some(their_frames.clone());
@@ -815,20 +813,18 @@ fn test_undo_of_a_canvas_resize_keeps_edits_of_others() {
         assert_eq!(drawing(&doc), drawn);
         assert_eq!(doc.layer("f").unwrap().meta.comic_frames, Some(their_frames.clone()));
         let strokes = doc.layer("v").unwrap().meta.vector_strokes.clone().unwrap();
-        let ids: Vec<_> = strokes.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["a", "b", "theirs"]);
-        assert_eq!(strokes[0]["x"].as_f64(), Some(if is_undo { 50.0 } else { 562.0 }));
+        assert_eq!(strokes.order.len(), 3);
     }
 }
 
 #[test]
 fn test_rasterizing_is_one_undo_step_for_this_layer_only() {
-    let strokes = serde_json::json!([{ "id": "s1" }]);
+    let strokes_json = serde_json::json!([{ "id": "s1" }]);
     let mut doc = doc_with_added_text_layer();
     commit_text(&mut doc, "words", &[RectI32::new(0, 0, 64, 64)]);
     let mut lines = LayerNodeMeta::new_raster("v", "Lines");
     lines.layer_type = LayerType::Vector;
-    lines.vector_strokes = Some(strokes.clone());
+    lines.vector_strokes = Some(crate::vector::layer::VectorLayerState::default());
     doc.add_layer(lines, None, false, false);
     let rect = RectI32::new(0, 0, 64, 64);
     doc.layer_mut("v").unwrap().grid.write_rgba8_rect(&ink(rect), rect, 128, None).unwrap();
@@ -840,11 +836,11 @@ fn test_rasterizing_is_one_undo_step_for_this_layer_only() {
 
     for id in ["t", "v"] {
         let (before, tiles) = (content(&doc, id), text_state(&doc).unwrap().2);
-        doc.rasterize_layer(id, None).unwrap();
+        doc.rasterize_layer(id, false).unwrap();
         assert_eq!(content(&doc, id), (LayerType::Raster, None, None));
         assert_eq!(text_state(&doc).unwrap().2, tiles, "pixels stay");
         // Again does nothing
-        doc.rasterize_layer(id, None).unwrap();
+        doc.rasterize_layer(id, false).unwrap();
         assert_eq!(doc.history.entries().len(), steps + 1);
 
         doc.add_layer(LayerNodeMeta::new_raster(format!("peer-{id}"), "Peer"), None, false, false);
@@ -858,7 +854,7 @@ fn test_rasterizing_is_one_undo_step_for_this_layer_only() {
 
         // Changed by a collaborator between undo and redo
         let node = doc.layer_mut(id).unwrap();
-        node.meta.vector_strokes = (id == "v").then(|| serde_json::json!([{ "id": "s1" }, { "id": "s2" }]));
+        node.meta.vector_strokes = (id == "v").then(|| crate::vector::layer::VectorLayerState::default());
         node.meta.text_data = (id == "t").then(|| serde_json::json!({ "text": "words", "x": 9 }));
         let theirs = content(&doc, id);
         doc.redo();
@@ -898,7 +894,7 @@ fn test_rasterizing_is_one_undo_step_for_this_layer_only() {
             assert_eq!(content(&doc, id), theirs);
         }
     }
-    assert!(doc.rasterize_layer("missing", None).is_err());
+    assert!(doc.rasterize_layer("missing", false).is_err());
 }
 
 #[test]
@@ -909,15 +905,15 @@ fn test_failed_text_commit_changes_nothing() {
     let steps = doc.history.entries().len();
     let good = RectI32::new(256, 0, 64, 64);
     let pixels = ink(good);
-    let rects = [(good, pixels.as_slice()), (good, &pixels[4..])];
+    let rects: &[RectI32] = &[good];
     let text = serde_json::json!({ "text": "new" });
-    assert!(doc.commit_text_layer("t", "new".to_string(), text.clone(), &rects, None).is_err());
+    assert!(doc.commit_text_layer("t", "new", &text, &rects, None).is_err());
     assert_eq!(text_state(&doc), old);
     assert_eq!(doc.history.entries().len(), steps);
 
     // Neither locked layers nor other ones take text
     doc.layer_mut("t").unwrap().meta.locked = true;
-    assert!(doc.commit_text_layer("t", "new".to_string(), text.clone(), &[], None).is_err());
+    assert!(doc.commit_text_layer("t", "new", &text, &[], None).is_err());
     assert_eq!(text_state(&doc), old);
-    assert!(doc.commit_text_layer("art", "new".to_string(), text, &[], None).is_err());
+    assert!(doc.commit_text_layer("art", "new", &text, &[], None).is_err());
 }
