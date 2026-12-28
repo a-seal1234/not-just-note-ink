@@ -597,6 +597,7 @@ export const ES_WORKSPACE: TranslationDictionary = {
   'Active ({count})': 'Activas ({count})',
   'Move left': 'Mover a la izquierda',
   'Move right': 'Mover a la derecha',
+  'Right Side Buttons': 'Botones de la derecha',
   'Available Commands': 'Comandos disponibles',
 
   // Focus Floating Color Card

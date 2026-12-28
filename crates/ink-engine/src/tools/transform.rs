@@ -15,6 +15,7 @@
 //! Live preview renders directly on DX12 via `TRANSFORM_MESH_WGSL` at 120+ FPS (zero `<canvas>`
 //! in WebView2!), while React `TransformOverlay.tsx` renders only lightweight SVG control handles!
 
+use crate::gpu_texture::EngineTextures;
 use crate::document::{Document, LayerId};
 use crate::memory::ScratchBackend;
 use crate::tiles::{CowTileDelta, RectI32, TILE_SIZE, TILE_SIZE_I32, TileCoord, TileData, TileKind};
@@ -1218,7 +1219,7 @@ impl GpuTransformEngine {
             (w, h, std::borrow::Cow::Borrowed(rgba))
         };
         let rgba: &[u8] = &rgba;
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-transform-src-rgba8"),
             size: wgpu::Extent3d {
                 width: w.max(1),

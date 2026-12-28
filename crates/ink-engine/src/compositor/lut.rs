@@ -6,6 +6,7 @@
 //! - `gradient-map`: sorted hex color stops with `linear` or `smooth` (Hermite smoothstep) interpolation
 //! - `color-balance`: shadows/midtones/highlights shifts + `preserveLuminosity`
 
+use crate::gpu_texture::EngineTextures;
 use crate::tiles::parse_hex_rgba8;
 use std::collections::HashMap;
 
@@ -488,7 +489,7 @@ impl AdjustmentLutCache {
         };
 
         if !self.entries.contains_key(layer_id) {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
+            let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
                 label: Some("ink-adj-lut-256x1"),
                 size: wgpu::Extent3d {
                     width: 256,

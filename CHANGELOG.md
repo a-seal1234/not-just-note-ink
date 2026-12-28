@@ -54,6 +54,83 @@ commit), web bake for collab-hydrated strokes, and bezier-handle fidelity in the
 outline pipeline (handles render as a smooth polyline — same as the PDF export). PNG
 export on web is still blocked on the window engine (deferred to the Parity Audit round;
 the error message now explains what works instead). The f64 Deep Zoom round follows.
+## v2.3.0
+
+### New
+- Ink Studio now runs on macOS (beta), available as a `.dmg` for Macs with Apple Silicon (M1 or newer) and macOS 12 or later. Intel Macs are not supported. It draws with Metal, so there is no CPU mode on Mac
+- On macOS, drawing tablets work with pen pressure, tilt, rotation, and the eraser end, and you can pan and pinch zoom on the trackpad
+- On macOS you also get the native menu bar, `Cmd` shortcuts shown everywhere in the app, native file dialogs, your installed system fonts in the `Text` tool, collab invite links, and `.ink` / `.inkb` file associations
+- The macOS beta is not notarized by Apple yet, so macOS blocks it the first time. After moving it to Applications, run `xattr -cr "/Applications/Ink Studio.app"` once in Terminal. New versions show a link to GitHub Releases instead of installing themselves
+- Added 11 new filters to the `Filter` menu: `Sharpen`, `HSV/HSL Adjustment` (with separate settings for reds, yellows, greens, cyans, blues, and magentas, plus `Colorize`), `Auto Contrast`, `Desaturate`, `Color to Alpha`, `Halftone` (one color, artwork colors, or CMYK print), `Oil Paint`, `Pixelize`, `Reduce Colors`, `Edge Detection`, and `Emboss`
+- `Tone Curves`, `Gradient Map`, and `Color Balance` can now be applied straight to a layer from `Filter` -> `Color Adjustments`, without creating an adjustment layer
+- Filters now show a live preview on the canvas while you change their settings, and their window can be dragged out of the way
+- Added everyday brushes: `Soft Airbrush`, `Hard Round`, `Soft Round`, and `Flat Color / Cel Shading` in the `Brush` section, `Maru Pen`, `Monoline Fineliner`, and `Fude Brush Pen` in the `Pen` section, and a texture-free `Simple Blender` in the `Blend` section
+- Added a new `Eraser` section with three erasers: `Hard Eraser`, `Soft Eraser`, and `Kneaded Eraser`, which lightens pencil a little with every pass. Each one keeps its own settings, and the `Eraser` tool remembers the last one you used
+- You can now save your own eraser presets from `Brush Studio`
+- You can now import Clip Studio tool groups (`.sutg`): every brush in the pack lands in its own sub tool group
+- Saved brush tips can now be renamed: hover a tip in the `Tip` tab of Brush Studio and click the pencil
+- Added an `Edit` mode to the `Frame` tool: click a comic panel, then drag its corners, edges, or inside. Neighboring panels follow, so the gutter stays the same, and the yellow triangles extend a panel to the next one or to the page edge. You can also change its border width, border color, and fill, or delete it
+- Hold `Shift` while dividing a comic frame to keep the dividing line straight, in 15° steps
+- Added `Tate-chu-yoko` (縦中横) for vertical text: short runs of digits, letters, or `!?` sit side by side in one cell. You can choose how many characters to combine, or turn it off
+- Text layers in Clip Studio files (`.clip`) now open as editable text with their position, size, and font. The text color is not read yet, so text turns black once you edit it
+- Clip Studio frame border folders that were saved without an image of their panels now open as editable frame folders
+- Added shortcut presets in `Preferences`: switch to `Photoshop`, `Clip Studio Paint`, or `Krita` keys in one click, or save your own. Presets and exported files also include modifier keys and the mouse wheel
+- Layer masks can now be made from a selection: select an area and add a mask, and only that area stays visible. `Alt+click` the mask button, or use `Add Inverted Layer Mask`, to hide it instead
+- You can now choose which buttons show on the right side of the top bar, under `Right Side Buttons` in the `Customize Command Bar` menu
+- Added a `Canvas Drop Shadow` setting in `Preferences`, off by default
+
+### Improvements
+- `Tool Property` now has the settings that were only in the tool options bar, so you can keep the bar hidden: `Source` and `Area` for the `Eyedropper`, `Opacity` for bucket fill, `Erase Ink` for brushes, `Lasso Erase` for the `Eraser`, `Free Transform`, brush sizes up to 1000 px, and your installed system fonts for `Text`
+- `Delete` and `Backspace` with nothing selected now clear the layer instead of deleting it
+- While a transform is active, the rest of the interface is locked so you can't switch tools by accident, and the tool options bar shows `Apply` and `Cancel`. Undo, zoom, rotate, and flip still work
+- With a layer mask selected, deleting, deleting outside, and filling a selection now change the mask instead of the picture
+- Dividing a comic frame now gives each half its own frame folder by default. To keep both panels in one folder, pick `Divide Frame Border (Same Folder)` in `Tool Property`
+- `Lasso` selection, `Lasso Fill`, and `Lasso Erase` now follow fast pen strokes smoothly instead of cutting corners, also when zoomed in, and the `Lasso` selection no longer drags a straight line back to its starting point while you draw
+- The `Lasso Fill` preview now matches the opacity of the layer, so it no longer hides the lineart you are tracing
+- `Selection Pen` and `Selection Eraser` now show the moving outline while you are still drawing
+- The expand, contract, and feather selection buttons now ask how many pixels to use instead of always applying 5 px
+- The `Filter` menu is now grouped into `Color Adjustments`, `Blur`, `Sharpen`, `Artistic`, and `Edges & Relief`
+- Textured brushes now have smooth edges at any angle, and flattened tips stay sharp instead of turning blurry. Ribbon brushes have smooth sides, closed corners, and soft ends
+- Layer masks now look smooth when you zoom out, without jagged or shimmering edges
+- Brush names in the `Sub Tool` list are bigger and no longer cut off, with the stroke preview below the name. Small windows switch to compact rows
+- Brush previews now follow the theme color, so they are easy to see on light themes too
+- The top bar is simpler by default: `Save`, `Undo`, `Redo`, and `Flip Horizontal`. A command bar you customized stays as it was, and the other right side buttons can be turned back on in `Customize Command Bar`. `Collaborative Session` can now also be opened from the `Window` menu
+- Removed the thin dark border and the shadow around the canvas, so the edges of your artwork are easier to judge
+- Quick P2P rooms are now safer: nobody can find and enter your room without the full code or link, and guests check that the host is real. Because of this, everyone in a Quick P2P room needs version 2.3.0 or newer
+- The shortcut list in `Preferences` no longer shows every brush: sub tools without a shortcut are tucked behind a button
+- The `Icons` color in `Appearance Studio` now really changes toolbar and panel icons, and dialog icons have their own `Dialog Icons` color
+- More of the app is now translated into Spanish and Japanese, including messages, import warnings, collab notices, new layer and folder names, and the 3D Studio
+
+### Bug Fixes
+- Fixed pen pressure disappearing in the middle of a session with Wintab, for example after switching to another app, and tablets plugged in after launch having no pressure until a restart
+- Fixed wrong pen pressure or tilt with Wintab when several tablets are connected, or when the tablet has no tilt
+- Fixed a palm resting on a touchscreen moving the canvas or triggering undo while you draw with a pen
+- Fixed faint square tints appearing around strokes, and staying in the layer, on Intel graphics
+- Fixed undoing a moved selection leaving a cloned copy of its pixels
+- Fixed not being able to draw on the canvas while a panel popover was open
+- Fixed creating and dividing comic frames not being undoable
+- Fixed dividing a comic frame only working on the selected frame folder, even when the line was drawn across another one
+- Fixed the `Vert Gutter` and `Horiz Gutter` sliders doing nothing when dividing a comic frame
+- Fixed layers inside nested folders missing from the second panel after dividing a frame into 2 folders
+- Fixed thin comic frame borders disappearing when zoomed out
+- Fixed some Clip Studio pages opening blank because the contents of their frame border folders were hidden
+- Fixed commas and full stops sitting in the wrong place in vertical text, and the middle dot (`・`) being off center
+- Fixed `Unsharp Mask` having almost no visible effect
+- Fixed gradients not drawing after picking some `Repeat` or blend mode options in the tool options bar
+- Fixed the `R`, `G`, and `B` channel buttons in `Level Correction` being ignored
+- Fixed raising the saturation in `Hue/Saturation/Luminosity` tinting grays red
+- Fixed the rest of the layer disappearing while previewing a tonal correction inside a selection
+- Fixed the `Brush Name` field in Brush Studio resetting while you type or paste, so only the first letter could be entered
+- Fixed deleted brushes sometimes coming back
+- Fixed the workspace and customize menus in the top bar getting cut off
+- Fixed document tabs being partly covered by the canvas area
+- Fixed Quick P2P rooms not working on Linux
+- Fixed menus, panels, and brush previews leaving trails and ghost copies over the canvas on Linux
+- Fixed blank or flickering windows with the `AppImage` on NVIDIA cards under Wayland
+
+### Other
+- Removed the two full-body Asaro models from the 3D Studio, which makes the app about 26 MB smaller. The male and female heads are still there
+
 ## v2.2.0
 
 ### New

@@ -43,6 +43,7 @@ export function renderTextLayerData(
     outlineWidth: textData.outlineWidth,
     lineHeightRatio: textData.lineSpacing,
     letterSpacing: textData.letterSpacing,
+    tateChuYoko: textData.tateChuYoko,
     opacity: textData.opacity,
     maxWidth: textData.maxWidth,
     anchorTopLeft: true,
@@ -68,6 +69,7 @@ export function getTextLayerBounds(textData: TextLayerData): {
     align: textData.align,
     lineHeightRatio: textData.lineSpacing,
     letterSpacing: textData.letterSpacing,
+    tateChuYoko: textData.tateChuYoko,
     maxWidth: textData.maxWidth,
     anchorTopLeft: true,
   });

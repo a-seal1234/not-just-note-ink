@@ -8,9 +8,11 @@
 //! - `shape`: Direct Rust + GPU Live Preview Shapes (8 kinds) + QuickShape auto-snap recognizer
 //! - `filters`: Direct Rust + Live GPU Preview Spatial Filters (Gaussian, Motion, Unsharp, Film Grain),
 //!   all 9 Tonal Corrections, and <2 ms Layer Histogram
+//! - `filter_effects`: Color, sharpening, artistic and edge filter algorithms used by `filters`
 //! - `vector`: Direct Rust Vector Layer & Cubic Bézier Pen rasterization
 
 pub mod fill;
+pub mod filter_effects;
 pub mod filters;
 pub mod gradient;
 pub mod liquify;
@@ -19,6 +21,7 @@ pub mod shape;
 pub mod transform;
 pub mod vector;
 
+use crate::gpu_texture::EngineTextures;
 use crate::tiles::RectI32;
 use crate::types::CameraState;
 use bytemuck::{Pod, Zeroable};
@@ -94,9 +97,9 @@ pub use fill::{
 };
 pub use filters::{
     apply_filter_rgba8, apply_image_op_to_document, apply_tonal_rgba8, compute_layer_histogram,
-    film_grain_rgba8, gaussian_blur_rgba8, motion_blur_rgba8, render_image_op_preview_rgba,
-    unsharp_mask_rgba8, CurvePoint, FilterApplyResult, FilterSpec, GradientMapStop, ImageOpSpec,
-    LayerHistogram, TonalSpec,
+    film_grain_rgba8, gaussian_blur_rgba8, motion_blur_rgba8, render_image_op_layer_preview_rgba,
+    render_image_op_preview_rgba, unsharp_mask_rgba8, CurvePoint, FilterApplyResult, FilterSpec,
+    GradientMapStop, ImageOpSpec, LayerHistogram, LevelChannel, TonalSpec,
 };
 pub use gradient::{
     commit_gradient_to_document, render_gradient_rgba8, GradientBlendMode, GradientCommitResult,
@@ -336,7 +339,7 @@ impl GpuToolPreviewOverlay {
             .get_or_insert_with(|| Self::init_gpu(device, surface_format));
         // The quad still covers `rect`; only the sampled texture shrinks past the GPU limit.
         let (tex_w, tex_h, rgba) = fit_preview_rgba8(device, rect.width, rect.height, rgba);
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-tool-preview-rgba8"),
             size: wgpu::Extent3d {
                 width: tex_w,

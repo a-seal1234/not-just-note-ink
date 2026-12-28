@@ -1,7 +1,7 @@
 name: CI
 
-# Guards both platforms on every push and pull request: the Windows build must stay exactly as it
-# is while the Linux port lands. Linux GPU tests run headless on Mesa lavapipe (software Vulkan).
+# Tests Windows, Linux and macOS (Apple Silicon) on every push and pull request. Linux GPU tests
+# run headless on Mesa lavapipe (software Vulkan), macOS ones on the runner's virtual Metal GPU.
 
 on:
   push:
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest, ubuntu-22.04]
+        platform: [windows-latest, ubuntu-22.04, macos-15]
 
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 120

@@ -3,6 +3,7 @@ import { buildShapeSvgPaths, isOpenShape, resolveShapeFillColor } from '../../ut
 import { SelectionOverlay } from '../SelectionOverlay';
 import { GradientOverlay } from '../GradientOverlay';
 import { PenPathOverlay } from '../PenPathOverlay';
+import { FrameEditOverlay } from '../FrameEditOverlay';
 import { QuickShapeOverlay } from '../QuickShapeOverlay';
 import { CanvasResizeOverlay } from '../CanvasResizeOverlay';
 import { RemotePeerCursorsOverlay } from './RemotePeerCursorsOverlay';
@@ -75,6 +76,7 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
     onDeleteText,
     textDragPreview = null,
     frameDragPreview = null,
+    frameEditOverlay = null,
     shapeDragPreview = null,
     quickShapePreview = null,
     lassoFillPreview = null,
@@ -318,6 +320,15 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
             </>
           )}
         </svg>
+      )}
+
+      {frameEditOverlay && (
+        <FrameEditOverlay
+          overlay={frameEditOverlay}
+          width={dimensions.width}
+          height={dimensions.height}
+          zoom={liveZoom}
+        />
       )}
 
       {/* Live Geometric Shape Placement Preview */}

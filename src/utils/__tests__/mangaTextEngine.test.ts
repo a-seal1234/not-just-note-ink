@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   computeMangaTextLayout,
   isLatinChar,
@@ -64,6 +64,149 @@ describe('Manga Text Engine (Tate-gaki & Yokogaki)', () => {
     expect(closeBracket!.rotateDeg).toBe(90);
     expect(dash!.rotateDeg).toBe(90);
     expect(kanji!.rotateDeg).toBe(0);
+  });
+
+  describe('vertical punctuation placement', () => {
+    type Ink = { left: number; right: number; top: number; bottom: number };
+    const FONT_SIZE = 100;
+    const KANJI: Ink = { left: -45, right: 45, top: -43, bottom: 47 };
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    });
+
+    /** Lays out 国<mark>国 with a font whose horizontal ink boxes are given, in px at 100px. */
+    async function layoutWithFont(mark: string, ink: Ink) {
+      const ctx = {
+        font: '',
+        textAlign: 'start',
+        textBaseline: 'alphabetic',
+        measureText: (text: string) => {
+          // The boxes only describe the anchor that the drawing pass uses
+          const anchored = ctx.textAlign === 'center' && ctx.textBaseline === 'middle';
+          const box = text === mark ? ink : KANJI;
+          return anchored
+            ? {
+                width: FONT_SIZE,
+                actualBoundingBoxLeft: -box.left,
+                actualBoundingBoxRight: box.right,
+                actualBoundingBoxAscent: -box.top,
+                actualBoundingBoxDescent: box.bottom,
+              }
+            : { width: FONT_SIZE, actualBoundingBoxAscent: 80, actualBoundingBoxDescent: 20 };
+        },
+      };
+      vi.stubGlobal('document', { createElement: () => ({ getContext: () => ctx }) });
+      vi.resetModules();
+      const engine = await import('../mangaTextEngine');
+      const { glyphs } = engine.computeMangaTextLayout(`国${mark}国`, {
+        fontSize: FONT_SIZE,
+        fontFamily: 'stub',
+        writingMode: 'vertical-rl',
+      });
+      expect([ctx.textAlign, ctx.textBaseline]).toEqual(['start', 'alphabetic']);
+      const cellY = (glyphs[0].y + glyphs[2].y) / 2;
+      return { dx: glyphs[1].x - glyphs[0].x, dy: glyphs[1].y - cellY };
+    }
+
+    it.each([
+      ['a full-width font', { left: -45, right: -21, top: 22, bottom: 46 }],
+      ['a proportional font', { left: -28, right: -3, top: 19, bottom: 43 }],
+    ])('puts 、 into the upper right corner of the cell in %s', async (_name, ink) => {
+      const { dx, dy } = await layoutWithFont('、', ink);
+      // The kanji box is centered at (0, 2): the ink ends 3px inside the 100px cell
+      expect(ink.right + dx).toBeCloseTo(47);
+      expect(ink.top + dy).toBeCloseTo(2 - 47);
+    });
+
+    it('leaves 。 in the middle for fonts that center it (Traditional Chinese)', async () => {
+      const { dx, dy } = await layoutWithFont('。', { left: -10, right: 10, top: -9, bottom: 12 });
+      expect(dx).toBeCloseTo(0);
+      expect(dy).toBeCloseTo(0);
+    });
+
+    it('moves commas and full stops up and right without measurements, and keeps ・ centered', () => {
+      const { glyphs, height } = computeMangaTextLayout('国、。，．・国', {
+        fontSize: 20,
+        fontFamily: 'sans-serif',
+        writingMode: 'vertical-rl',
+      });
+      const step = (glyphs[6].y - glyphs[0].y) / 6;
+      for (const i of [1, 2, 3, 4]) {
+        expect(glyphs[i].x - glyphs[0].x).toBeGreaterThan(20 * 0.5);
+        expect(glyphs[i].y - (glyphs[0].y + step * i)).toBeLessThan(-20 * 0.5);
+      }
+      expect(glyphs[5].x).toBe(glyphs[0].x);
+      expect(glyphs[5].y).toBeCloseTo(glyphs[0].y + step * 5);
+      // Marks never change the size of the text box
+      const plain = computeMangaTextLayout('国国国国国国国', {
+        fontSize: 20,
+        fontFamily: 'sans-serif',
+        writingMode: 'vertical-rl',
+      });
+      expect(height).toBe(plain.height);
+    });
+  });
+
+  describe('tate-chu-yoko (縦中横)', () => {
+    const cells = (text: string, tateChuYoko?: 0 | 2 | 3 | 4) =>
+      computeMangaTextLayout(text, {
+        fontSize: 20,
+        fontFamily: 'sans-serif',
+        writingMode: 'vertical-rl',
+        tateChuYoko,
+      }).glyphs;
+
+    it('sets a short half-width run upright in one cell, on the column axis', () => {
+      const glyphs = cells('第12話', 2);
+      expect(glyphs.map((g) => g.char)).toEqual(['第', '12', '話']);
+      expect(glyphs[1].rotateDeg).toBe(0);
+      expect(glyphs[1].x).toBe(glyphs[0].x);
+      // The run advances the column by exactly one character
+      expect(glyphs[2].y - glyphs[1].y).toBeCloseTo(glyphs[1].y - glyphs[0].y);
+    });
+
+    it('combines letters, digits and !? but never mixes the two groups', () => {
+      expect(cells('え!?', 2).map((g) => g.char)).toEqual(['え', '!?']);
+      expect(cells('3D版', 2).map((g) => g.char)).toEqual(['3D', '版']);
+      expect(cells('OK!!', 4).map((g) => g.char)).toEqual(['OK', '!!']);
+      expect(cells('10:30', 2).map((g) => g.char)).toEqual(['10', ':', '30']);
+    });
+
+    it('keeps runs longer than the limit stacked and leaves single characters alone', () => {
+      expect(cells('2026年', 2).map((g) => g.char)).toEqual(['2', '0', '2', '6', '年']);
+      expect(cells('2026年', 4).map((g) => g.char)).toEqual(['2026', '年']);
+      expect(cells('5月', 4).map((g) => g.char)).toEqual(['5', '月']);
+    });
+
+    it('does not touch full-width characters or emoji', () => {
+      expect(cells('１２！？😀', 4).map((g) => g.char)).toEqual(['１', '２', '！', '？', '😀']);
+      expect(cells('😀', 4)[0].scaleX).toBeUndefined();
+    });
+
+    it('is off without a value, so text saved by older versions keeps its look', () => {
+      expect(cells('第12話').map((g) => g.char)).toEqual(['第', '1', '2', '話']);
+      expect(cells('第12話', 0)).toEqual(cells('第12話'));
+    });
+
+    it('squeezes a wide run to one character and never stretches a narrow one', () => {
+      const [wide] = cells('2026', 4);
+      expect(wide.scaleX).toBeGreaterThan(0);
+      expect(wide.scaleX).toBeLessThan(1);
+      const [narrow] = cells('!!', 2);
+      expect(narrow.scaleX).toBeUndefined();
+    });
+
+    it('has no effect on horizontal text', () => {
+      const horizontal = computeMangaTextLayout('第12話', {
+        fontSize: 20,
+        fontFamily: 'sans-serif',
+        writingMode: 'horizontal-tb',
+        tateChuYoko: 2,
+      });
+      expect(horizontal.glyphs.map((g) => g.char)).toEqual(['第', '1', '2', '話']);
+    });
   });
 
   it('uses proportional character widths rather than fixed monospace spacing in horizontal mode', () => {

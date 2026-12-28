@@ -64,6 +64,30 @@ export function isWebKitGtkRuntime(): boolean {
   );
 }
 
+/**
+ * `true` inside the Tauri desktop app on macOS, where the page runs in WKWebView. Always
+ * `false` on Windows, Linux and plain browsers.
+ */
+export function isMacWkWebViewRuntime(): boolean {
+  if (!isTauriEnvironment() || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const platform = navigator.platform || '';
+  return (
+    (ua.includes('Macintosh') || platform.startsWith('Mac')) &&
+    ua.includes('AppleWebKit') &&
+    !ua.includes('Chrome') &&
+    !ua.includes('Edg')
+  );
+}
+
+/**
+ * WebKit page zoom does not reliably show in `window.devicePixelRatio` (WebKitGTK, WKWebView),
+ * so there the physical ratio comes from the window's own scale factor.
+ */
+function needsNativeDisplayScale(): boolean {
+  return isWebKitGtkRuntime() || isMacWkWebViewRuntime();
+}
+
 function recordBaselineDprIfUnzoomed(raw: number): void {
   if (
     Math.abs(activeNativeWebviewZoom - 1) <= 1e-4 &&
@@ -94,7 +118,7 @@ function applyNativeDisplayScaleChange(sf: unknown): void {
  * Safe to call repeatedly; concurrent and repeated calls share a single subscription.
  */
 export function ensureLinuxDisplayScaleSync(): Promise<void> {
-  if (!isWebKitGtkRuntime()) return Promise.resolve();
+  if (!needsNativeDisplayScale()) return Promise.resolve();
   if (linuxScaleSyncPromise) return linuxScaleSyncPromise;
 
   const gen = ++linuxScaleSyncGen;
@@ -166,6 +190,7 @@ export function ensureLinuxDisplayScaleSync(): Promise<void> {
  * Physical pixels per CSS pixel, for converting DOM coordinates into the native engine's
  * physical space (viewport, occluders, pen / touch samples).
  * - Windows / Chromium: `window.devicePixelRatio || 1`, which already includes the UI zoom.
+ * - macOS / WKWebView: the same treatment as WebKitGTK, with the window's backing scale.
  * - Linux / WebKitGTK: older WebKitGTK leaves `window.devicePixelRatio` at GTK's `scale_factor`
  *   when `setZoom` is active, whereas newer WebKitGTK (2.52+ / Safari 26.4 core) already folds
  *   `pageZoomFactor` into `window.devicePixelRatio`. Computing `GTK scale_factor * activeZoom`
@@ -174,7 +199,7 @@ export function ensureLinuxDisplayScaleSync(): Promise<void> {
  */
 export function getEffectivePhysicalDpr(): number {
   const raw = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-  if (!isWebKitGtkRuntime()) return raw;
+  if (!needsNativeDisplayScale()) return raw;
 
   const zoom = activeNativeWebviewZoom;
   const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
@@ -296,7 +321,7 @@ export async function applyInterfaceScale(percent: number): Promise<number> {
   }
 
   if (isTauriEnvironment()) {
-    if (isWebKitGtkRuntime()) {
+    if (needsNativeDisplayScale()) {
       if (typeof window !== 'undefined') {
         recordBaselineDprIfUnzoomed(window.devicePixelRatio || 1);
       }

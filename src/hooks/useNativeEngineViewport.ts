@@ -1567,7 +1567,8 @@ export function useNativeEngineViewport({
       wheelMode,
       textInputFocused,
       workspaceInteracting,
-      modalOpen: isModalOpen || Boolean(openPopover),
+      // A dock popover is not a modal: it only blocks the canvas under itself (occluder rects).
+      modalOpen: isModalOpen,
       modifierKeys: extractNativeModifierKeyBindings(modifierKeys),
     });
   }, [
@@ -1581,7 +1582,6 @@ export function useNativeEngineViewport({
     textInputFocused,
     workspaceInteracting,
     isModalOpen,
-    openPopover,
   ]);
 
   // Bidirectional camera sync between Rust 120–240Hz navigator and React useCanvasNavigation

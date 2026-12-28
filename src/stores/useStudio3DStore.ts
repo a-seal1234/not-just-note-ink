@@ -45,6 +45,7 @@ import {
   Studio3DSkyConfig,
   studioLightSphericalToCartesian,
 } from '../utils/studio3DTypes';
+import { t, td } from '../i18n';
 
 export const STUDIO_3D_STORAGE_KEY = 'ink_studio_3d_studio_v1';
 const MAX_HISTORY_STEPS = 50;
@@ -860,7 +861,7 @@ export const studio3DStoreActions = {
     const copy: Studio3DLight = {
       ...src,
       id: `light-${Date.now().toString(36)}-${prev.lighting.lights.length + 1}`,
-      name: `${src.name} Copy`.slice(0, 28),
+      name: t('{name} Copy', { name: td(src.name, 'studio3dLight') }).slice(0, 28),
       azimuth: ((src.azimuth + 45 + 180) % 360) - 180,
       castShadow: false,
     };
@@ -1097,7 +1098,7 @@ export const studio3DStoreActions = {
     const prev = useStudio3DStore.getState();
     savedLightSeq += 1;
     const name =
-      rawName.trim().slice(0, 40) || `Lighting Setup ${prev.savedLightingPresets.length + 1}`;
+      rawName.trim().slice(0, 40) || t('Lighting Setup {n}', { n: prev.savedLightingPresets.length + 1 });
     const preset: Studio3DSavedLightingPreset = {
       id: `saved-light-${Date.now().toString(36)}-${savedLightSeq}`,
       name,
@@ -1278,7 +1279,7 @@ export const studio3DStoreActions = {
   saveScene(rawName: string): Studio3DSavedScene {
     const prev = useStudio3DStore.getState();
     savedSceneSeq += 1;
-    const name = rawName.trim().slice(0, 48) || `Scene ${prev.savedScenes.length + 1}`;
+    const name = rawName.trim().slice(0, 48) || t('Scene {n}', { n: prev.savedScenes.length + 1 });
     const existing = prev.savedScenes.find(
       (s) => s.name.toLowerCase() === name.toLowerCase()
     );

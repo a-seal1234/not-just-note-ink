@@ -14,6 +14,7 @@ import {
   buildGradientMapLut,
 } from '../utils/toolConfigs';
 import { nativeLayerHistogram, type NativeLayerHistogram } from '../utils/nativeEngineBridge';
+import { useDraggableDialog } from '../hooks/useDraggableDialog';
 import { isImeComposing, useI18n } from '../i18n';
 
 export interface AdjustmentModalProps {
@@ -23,6 +24,11 @@ export interface AdjustmentModalProps {
   initialType?: 'curves' | 'gradient-map' | 'levels' | 'color-balance';
   initialData?: AdjustmentLayerData;
   editingLayerId?: string | null;
+  /**
+   * `layer` creates or edits an adjustment layer. `filter` changes the pixels of the active layer:
+   * only `initialType` is offered and the artwork stays visible for the live preview.
+   */
+  mode?: 'layer' | 'filter';
   onPreviewChange?: (data: AdjustmentLayerData | null, enabled: boolean) => void;
   histogramImageData?: ImageData | null;
 }
@@ -106,12 +112,15 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
   initialType = 'curves',
   initialData,
   editingLayerId,
+  mode = 'layer',
   onPreviewChange,
   histogramImageData: _histogramImageData,
 }) => {
   const { t, tc, td } = useI18n();
   const [activeTab, setActiveTab] = useState<'curves' | 'gradient-map' | 'levels' | 'color-balance'>(initialType);
   const [previewEnabled, setPreviewEnabled] = useState(true);
+  const isFilter = mode === 'filter';
+  const { handleProps, dialogStyle } = useDraggableDialog(isFilter);
 
   // Curves State
   const [curves, setCurves] = useState<ToneCurvePoints>(DEFAULT_CURVES);
@@ -482,33 +491,61 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
         e.preventDefault();
         e.stopPropagation();
         onClose();
+      } else if (
+        isFilter &&
+        e.key === 'Enter' &&
+        !(e.target as Element | null)?.closest?.('button')
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        onApply(activeTab, currentAdjustmentData);
+        onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isOpen, onClose]);
+  }, [isOpen, isFilter, activeTab, currentAdjustmentData, onApply, onClose]);
 
   if (!isOpen) return null;
 
   const channelColor =
     curveChannel === 'r' ? '#ef4444' : curveChannel === 'g' ? '#22c55e' : curveChannel === 'b' ? '#3b82f6' : 'var(--ui-text-primary)';
 
+  const filterTitles: Record<typeof activeTab, string> = {
+    curves: t('Tone Curves'),
+    'gradient-map': t('Gradient Map'),
+    levels: t('Levels'),
+    'color-balance': t('Color Balance'),
+  };
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-labelledby="adjustment-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ui-overlay p-4 select-none"
-      onClick={onClose}
+      className={`fixed inset-0 z-50 flex items-center justify-center p-4 select-none ${
+        isFilter ? '' : 'bg-ui-overlay'
+      }`}
+      onClick={isFilter ? undefined : onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
+        style={dialogStyle}
         className="bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover w-[480px] max-w-[95vw] overflow-hidden flex flex-col text-ui-primary text-xs"
       >
         {/* Header */}
-        <div className="h-10 flex items-center justify-between px-4 border-b border-ui-subtle bg-ui-header">
+        <div
+          {...handleProps}
+          className={`h-10 flex items-center justify-between px-4 border-b border-ui-subtle bg-ui-header ${
+            isFilter ? 'cursor-move' : ''
+          }`}
+        >
           <span id="adjustment-modal-title" className="font-medium text-ui-primary text-xs">
-            {editingLayerId ? t('Edit Adjustment Layer') : t('New Adjustment Layer')}
+            {isFilter
+              ? filterTitles[activeTab]
+              : editingLayerId
+                ? t('Edit Adjustment Layer')
+                : t('New Adjustment Layer')}
           </span>
           <button
             type="button"
@@ -522,52 +559,54 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
         </div>
 
         {/* Tab Selector */}
-        <div className="flex border-b border-ui-subtle bg-ui-header p-1.5 gap-1">
-          <button
-            type="button"
-            onClick={() => setActiveTab('curves')}
-            className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
-              activeTab === 'curves'
-                ? 'bg-ui-control text-ui-primary border-ui-default'
-                : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
-            }`}
-          >
-            {t('Tone Curves')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('gradient-map')}
-            className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
-              activeTab === 'gradient-map'
-                ? 'bg-ui-control text-ui-primary border-ui-default'
-                : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
-            }`}
-          >
-            {t('Gradient Map')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('levels')}
-            className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
-              activeTab === 'levels'
-                ? 'bg-ui-control text-ui-primary border-ui-default'
-                : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
-            }`}
-          >
-            {t('Levels')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('color-balance')}
-            className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
-              activeTab === 'color-balance'
-                ? 'bg-ui-control text-ui-primary border-ui-default'
-                : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
-            }`}
-          >
-            {t('Color Balance')}
-          </button>
-        </div>
+        {!isFilter && (
+          <div className="flex border-b border-ui-subtle bg-ui-header p-1.5 gap-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('curves')}
+              className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
+                activeTab === 'curves'
+                  ? 'bg-ui-control text-ui-primary border-ui-default'
+                  : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
+              }`}
+            >
+              {t('Tone Curves')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('gradient-map')}
+              className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
+                activeTab === 'gradient-map'
+                  ? 'bg-ui-control text-ui-primary border-ui-default'
+                  : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
+              }`}
+            >
+              {t('Gradient Map')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('levels')}
+              className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
+                activeTab === 'levels'
+                  ? 'bg-ui-control text-ui-primary border-ui-default'
+                  : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
+              }`}
+            >
+              {t('Levels')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('color-balance')}
+              className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
+                activeTab === 'color-balance'
+                  ? 'bg-ui-control text-ui-primary border-ui-default'
+                  : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
+              }`}
+            >
+              {t('Color Balance')}
+            </button>
+          </div>
+        )}
 
         {/* Body Content */}
         <div className="p-4 space-y-4 max-h-[75vh] overflow-y-auto">
@@ -1104,7 +1143,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               onClick={handleApply}
               className="px-4 py-1.5 text-xs bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium rounded-ui-sm transition-opacity cursor-pointer"
             >
-              {editingLayerId ? t('Update') : t('Create Layer')}
+              {isFilter ? t('Apply') : editingLayerId ? t('Update') : t('Create Layer')}
             </button>
           </div>
         </div>

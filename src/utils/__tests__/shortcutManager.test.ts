@@ -33,7 +33,8 @@ describe('Shortcut Parsing, Normalization & Matching', () => {
     expect(normalizeShortcut('del')).toBe('Delete');
     expect(normalizeShortcut('Control')).toBe('');
 
-    expect(formatShortcutLabel('Ctrl+Shift+S')).toBe('Ctrl + Shift + S');
+    expect(formatShortcutLabel('Ctrl+Shift+S', 'windows')).toBe('Ctrl + Shift + S');
+    expect(formatShortcutLabel('Ctrl+Shift+S', 'mac')).toBe('Cmd + Shift + S');
     expect(formatShortcutLabel('')).toBe('Unassigned');
 
     const parsed = parseShortcut('Ctrl+Alt+0');

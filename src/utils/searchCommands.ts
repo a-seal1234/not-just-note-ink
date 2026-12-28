@@ -198,6 +198,7 @@ const SKIPPED_MENU_ITEM_IDS = new Set<string>([
   'layer-remove-ruler',
   'view-toggle-ruler',
   'view-toggle-snap',
+  'filter-levels', // same dialog as edit-tonal-level-correction
 ]);
 
 // Extra discoverability synonyms keyed by menu item ID or command ID
@@ -230,6 +231,20 @@ const COMMAND_KEYWORDS: Record<string, string[]> = {
   'filter-gaussian-blur': ['soften', 'smooth', 'blur'],
   'filter-unsharp-mask': ['sharpen', 'crisp', 'detail'],
   'filter-film-grain': ['noise', 'texture'],
+  'filter-sharpen': ['crisp', 'detail', 'focus'],
+  'filter-tone-curve': ['curves', 'contrast'],
+  'filter-gradient-map': ['recolor', 'duotone', 'tint'],
+  'filter-color-balance': ['color adjustment', 'cast', 'cyan', 'magenta', 'yellow'],
+  'filter-hsl-adjust': ['hue', 'saturation', 'lightness', 'value', 'colorize', 'color range'],
+  'filter-desaturate': ['grayscale', 'black and white', 'gray'],
+  'filter-auto-contrast': ['normalize', 'auto levels', 'color cast'],
+  'filter-color-to-alpha': ['transparent', 'remove background', 'remove white'],
+  'filter-halftone': ['dots', 'comic', 'print', 'cmyk', 'screentone'],
+  'filter-oil-paint': ['painting', 'artistic', 'brush strokes'],
+  'filter-pixelize': ['mosaic', 'pixelate', 'censor', 'pixel art'],
+  'filter-reduce-colors': ['index colors', 'palettize', 'dither', 'palette'],
+  'filter-edge-detect': ['outline', 'sobel', 'lines', 'extract'],
+  'filter-emboss': ['relief', 'bump'],
   'layer-new-raster': ['add layer', 'create layer'],
   'layer-new-folder': ['group', 'directory'],
   'layer-styles': ['stroke', 'drop shadow', 'outer glow', 'effects', 'fx'],

@@ -58,6 +58,9 @@ impl CpuPresenter {
             #[cfg(not(windows))]
             SurfaceTarget::CompositionVisual { .. } => Self::Headless { frames: 0 },
             SurfaceTarget::Headless { .. } => Self::Headless { frames: 0 },
+            // Never reached by the engine: `SurfaceTarget::has_cpu_presenter` is false here.
+            #[cfg(target_os = "macos")]
+            SurfaceTarget::CoreAnimationLayer { .. } => Self::Headless { frames: 0 },
             #[cfg(target_os = "linux")]
             SurfaceTarget::RawWindow { handles, on_resize } => {
                 Self::Wayland(WaylandShmPresenter::new(*handles, Arc::clone(on_resize)))

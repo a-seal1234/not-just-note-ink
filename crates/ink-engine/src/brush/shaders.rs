@@ -472,6 +472,8 @@ fn vs_viewport(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
 
 {SUBPIXEL_FOOTPRINT_WGSL}
 
+{TIP_SAMPLE_WGSL}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     if (
@@ -495,15 +497,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
 
     if (u.flags0.x != 0u) {{
         // Textured tip (single or multi-subTip premultiplied mipmap array)
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {{
+        let edge_cov = tip_edge_coverage(in.local_unit, in.half_size, aa_level == 0u || mono_1bit);
+        if (edge_cov <= 0.0) {{
             discard;
         }}
         let max_layer = max(1u, u.flags2.y) - 1u;
         let layer_i = i32(clamp(u32(round(in.tip_params.x)), 0u, max_layer));
         let tip_dims = vec2<f32>(textureDimensions(tip_tex_array, 0));
         let dab_diam = max(vec2<f32>(0.5), in.half_size * 2.0);
-        let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
-        let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
+        let tex = sample_tip_filtered(tip_tex_array, tip_sampler, uv, layer_i, tip_dims, dab_diam);
         // flags0.x == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
         // flags0.x == 1u indicates a premultiplied Rgba8Unorm tip (color/dual-tone/non-white).
         // flags0.x == 3u is the same R8 alpha mask with black ink (Clip Studio alpha-only tips).
@@ -532,6 +534,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         }} else if (aa_level == 1u) {{
             shape_a = smoothstep(0.28, 0.72, shape_a);
         }}
+        shape_a *= edge_cov;
     }} else {{
         // Analytical circular / elliptical tip with exact ellipse SDF AA & C1 hardness
         shape_a = eval_analytical_ellipse_shape(
@@ -608,6 +611,56 @@ fn subpixel_footprint(half_size: vec2<f32>, enabled: bool) -> vec3<f32> {
 }
 "#;
 
+/// Shared WGSL helpers for textured tips: footprint-matched filtering and border coverage.
+///
+/// `sample_tip_filtered` averages up to 8 taps along the more minified tip axis, so a flattened
+/// dab (thickness < 100%) stays sharp along its long side instead of being blurred by the mip level
+/// its short side needs. Tips drawn at their own aspect ratio still cost one tap.
+///
+/// `tip_edge_coverage` is the exact box-filter coverage of the dab rectangle, so tips with ink up
+/// to the texture border get an anti-aliased outline at every angle and sub-pixel position.
+pub const TIP_SAMPLE_WGSL: &str = r#"
+fn sample_tip_filtered(
+    tex: texture_2d_array<f32>,
+    samp: sampler,
+    uv: vec2<f32>,
+    layer: i32,
+    tip_dims: vec2<f32>,
+    dab_diam: vec2<f32>,
+) -> vec4<f32> {
+    let texels_per_px = max(tip_dims / dab_diam, vec2<f32>(1e-4));
+    let major = max(texels_per_px.x, texels_per_px.y);
+    let minor = max(1.0, min(texels_per_px.x, texels_per_px.y));
+    let taps = i32(clamp(round(major / minor), 1.0, 8.0));
+    let lod = max(0.0, log2(max(major / f32(taps), minor)));
+    let step_uv = select(
+        vec2<f32>(0.0, 1.0 / dab_diam.y),
+        vec2<f32>(1.0 / dab_diam.x, 0.0),
+        texels_per_px.x >= texels_per_px.y,
+    );
+    var acc = vec4<f32>(0.0);
+    for (var i: i32 = 0; i < taps; i += 1) {
+        let t = (f32(i) + 0.5) / f32(taps) - 0.5;
+        acc += textureSampleLevel(tex, samp, uv + step_uv * t, layer, lod);
+    }
+    return acc / f32(taps);
+}
+
+fn tip_edge_coverage(local_unit: vec2<f32>, half_size: vec2<f32>, crisp: bool) -> f32 {
+    let lo = (vec2<f32>(1.0) + local_unit) * half_size;
+    let hi = (vec2<f32>(1.0) - local_unit) * half_size;
+    if (crisp) {
+        return select(0.0, 1.0, all(lo >= vec2<f32>(0.0)) && all(hi >= vec2<f32>(0.0)));
+    }
+    let c = clamp(
+        min(lo, vec2<f32>(0.5)) + min(hi, vec2<f32>(0.5)),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    return c.x * c.y;
+}
+"#;
+
 /// Programmable per-dab compute rasterizer into `256×256` `Rgba16Float` sparse stroke tiles.
 ///
 /// Uses flat dynamic-offset `DabComputeUniforms` (`dispatch_workgroups(16, 16, 1)`, no `wid.z`
@@ -671,6 +724,8 @@ struct GpuBrushDab {{
 
 {SUBPIXEL_FOOTPRINT_WGSL}
 
+{TIP_SAMPLE_WGSL}
+
 // 256-bit visibility mask of the current 256-dab chunk for this 16×16 workgroup.
 var<workgroup> wg_mask: array<atomic<u32>, 8>;
 var<workgroup> wg_dab_count: u32;
@@ -715,13 +770,14 @@ fn composite_dab(
     var rgb = dab.color_rgba.rgb;
     var shape_a = 0.0;
     if (u.flags0.x != 0u) {{
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {{
+        let edge_cov =
+            tip_edge_coverage(local_unit, vec2<f32>(hw, hh), aa_level == 0u || mono_1bit);
+        if (edge_cov <= 0.0) {{
             return acc;
         }}
         let layer_i = i32(clamp(u32(round(dab.rot_tip.z)), 0u, max_layer));
         let dab_diam = max(vec2<f32>(0.5), vec2<f32>(hw, hh) * 2.0);
-        let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
-        let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
+        let tex = sample_tip_filtered(tip_tex_array, tip_sampler, uv, layer_i, tip_dims, dab_diam);
         // flags0.x == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
         // flags0.x == 1u indicates a premultiplied Rgba8Unorm tip (color/dual-tone/non-white).
         // flags0.x == 3u is the same R8 alpha mask with black ink (Clip Studio alpha-only tips).
@@ -747,6 +803,7 @@ fn composite_dab(
         }} else if (aa_level == 1u) {{
             shape_a = smoothstep(0.28, 0.72, shape_a);
         }}
+        shape_a *= edge_cov;
     }} else {{
         shape_a = eval_analytical_ellipse_shape(
             local_unit,

@@ -1,4 +1,5 @@
-import { TextSettings } from '../types/editor';
+import { TateChuYokoMax, TextLayerData, TextSettings } from '../types/editor';
+import { hasTateChuYokoRun } from './mangaTextEngine';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from './safeStorage';
 import { isTauriEnvironment } from './tauriEnv';
 
@@ -125,9 +126,12 @@ export const DEFAULT_TEXT_SETTINGS: TextSettings = {
   outlineWidth: 3,
   color: '#ffffff',
   writingMode: 'horizontal-tb',
+  tateChuYoko: 2,
   opacity: 1,
   maxWidth: null,
 };
+
+export const TATE_CHU_YOKO_OPTIONS: ReadonlyArray<TateChuYokoMax> = [0, 2, 3, 4];
 
 function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
   const n = typeof value === 'number' ? value : Number(value);
@@ -190,6 +194,9 @@ export function extractPersistableTextStyle(
   if (settings.writingMode === 'horizontal-tb' || settings.writingMode === 'vertical-rl') {
     out.writingMode = settings.writingMode;
   }
+  if (settings.tateChuYoko !== undefined && TATE_CHU_YOKO_OPTIONS.includes(settings.tateChuYoko)) {
+    out.tateChuYoko = settings.tateChuYoko;
+  }
   if (settings.opacity !== undefined) {
     out.opacity = Number(clampFinite(settings.opacity, 0.05, 1, 1).toFixed(2));
   }
@@ -208,6 +215,25 @@ export function normalizeTextSettings(raw?: Partial<TextSettings> | null): TextS
     text: typeof raw?.text === 'string' ? raw.text : '',
     maxWidth,
   };
+}
+
+/**
+ * Normalizes a saved text layer for editing. A layer from before tate-chu-yoko existed has no
+ * value for it: opening such a layer must not change its look, so the option starts off when it
+ * would combine something, and otherwise follows the current tool setting.
+ */
+export function normalizeTextLayerForEditing(
+  textData: TextLayerData,
+  currentTateChuYoko: TateChuYokoMax = DEFAULT_TEXT_SETTINGS.tateChuYoko ?? 0
+): TextSettings {
+  if (textData.tateChuYoko !== undefined) return normalizeTextSettings(textData);
+  const wouldChangeLook =
+    textData.writingMode === 'vertical-rl' &&
+    hasTateChuYokoRun(textData.text ?? '', currentTateChuYoko);
+  return normalizeTextSettings({
+    ...textData,
+    tateChuYoko: wouldChangeLook ? 0 : currentTateChuYoko,
+  });
 }
 
 export function loadInitialTextSettings(): TextSettings {

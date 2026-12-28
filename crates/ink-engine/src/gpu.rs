@@ -5,6 +5,7 @@
 //! composition swapchain with `SetMaximumFrameLatency(1)` + waitable frame latency object.
 //! Also supports headless offscreen rendering for automated GPU tests.
 
+use crate::gpu_texture::EngineTextures;
 use crate::brush::{
     BrushTextureKind, CommittedTileBatch, GpuBrushDab, GpuBrushEngine, NativeBrushConfig,
     StrokeDabEmitter,
@@ -40,7 +41,7 @@ use crate::types::WasmCanvas;
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::HashMap;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -55,14 +56,28 @@ pub(crate) const SOFTWARE_ADAPTER_VRAM_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// GPU API name shown in diagnostics (`EngineDiagnostics::backend`, composition labels).
 #[cfg(target_os = "windows")]
 pub(crate) const GPU_BACKEND_LABEL: &str = "DX12";
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub(crate) const GPU_BACKEND_LABEL: &str = "Metal";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) const GPU_BACKEND_LABEL: &str = "Vulkan";
 
 /// Name of the OS software rasterizer the GPU path can fall back to (headless targets only).
 #[cfg(target_os = "windows")]
 const SOFTWARE_ADAPTER_LABEL: &str = "WARP";
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+const SOFTWARE_ADAPTER_LABEL: &str = "software";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const SOFTWARE_ADAPTER_LABEL: &str = "llvmpipe";
+
+/// Logs which shader compiler built the renderer. Only DX12 has a choice (DXC / FXC / Auto);
+/// Metal and Vulkan always use their single path, so there it just names the API.
+fn log_shader_compiler(compiler_label: &str) {
+    if cfg!(target_os = "windows") {
+        eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+    } else {
+        eprintln!("[ink-engine] GPU API: {GPU_BACKEND_LABEL}");
+    }
+}
 
 /// Swapchain frame latency. DX12 keeps 1 (DXGI waitable object, lowest input lag). On Linux
 /// Vulkan 2 avoids stalling the FIFO frame-callback chain on Mesa/Mutter/NVIDIA Wayland.
@@ -149,7 +164,7 @@ fn create_cursor_sdf_texture(
     height: u32,
     distances: &[f32],
 ) -> wgpu::Texture {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
         label: Some("ink-cursor-shape-sdf"),
         size: wgpu::Extent3d {
             width,
@@ -348,7 +363,7 @@ fn external_bytes_per_row(width: u32) -> u32 {
 
 #[cfg(target_os = "linux")]
 fn create_external_texture(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
         label: Some("ink-engine-external-frame"),
         size: wgpu::Extent3d {
             width,
@@ -781,7 +796,7 @@ impl GpuRenderer {
         let device = env.device.clone();
         let queue = env.queue.clone();
         let format = wgpu::TextureFormat::Bgra8Unorm;
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-engine-headless-target"),
             size: wgpu::Extent3d {
                 width,
@@ -935,7 +950,14 @@ impl GpuRenderer {
         // PCs that ended up there (issue #8). WARP stays available as an explicit debug choice
         // (`INK_ENGINE_BACKEND=warp`) and as the last resort for headless tests / exports.
         let allow_warp_fallback = !target.is_visual();
-        let software_passes: &[bool] = if preferences.force_software_adapter {
+        // Metal has no software adapter, so on macOS a forced software mode
+        // (`INK_ENGINE_BACKEND=warp`) uses the real GPU instead of failing to start.
+        let software_passes: &[bool] = if cfg!(target_os = "macos") {
+            if preferences.force_software_adapter {
+                eprintln!("[ink-engine] Metal has no software adapter; using the GPU");
+            }
+            &[false]
+        } else if preferences.force_software_adapter {
             &[true]
         } else if allow_warp_fallback {
             &[false, true]
@@ -945,7 +967,7 @@ impl GpuRenderer {
         for &software_pass in software_passes {
             if software_pass && !preferences.force_software_adapter {
                 eprintln!(
-                    "[ink-engine] No hardware DX12 adapter initialized ({}); falling back to WARP",
+                    "[ink-engine] No hardware {GPU_BACKEND_LABEL} adapter initialized ({}); falling back to {SOFTWARE_ADAPTER_LABEL}",
                     attempt_errors.join(" | ")
                 );
             }
@@ -998,6 +1020,18 @@ impl GpuRenderer {
                     SurfaceTarget::ExternalFrame { .. } => None,
                     #[cfg(target_arch = "wasm32")]
                     SurfaceTarget::Canvas { .. } => None,
+                    #[cfg(target_os = "macos")]
+                    SurfaceTarget::CoreAnimationLayer { layer_ptr } => unsafe {
+                        match Self::create_metal_layer_surface(&instance, *layer_ptr) {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                attempt_errors.push(format!(
+                                    "{compiler_label}: CAMetalLayer create_surface_unsafe failed: {e}"
+                                ));
+                                continue;
+                            }
+                        }
+                    },
                 };
 
                 // Fast path: probe the single OS/user-preferred DX12 adapter first via `request_adapter`
@@ -1046,7 +1080,7 @@ impl GpuRenderer {
                         false,
                     ) {
                         Ok(renderer) => {
-                            eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+                            log_shader_compiler(compiler_label);
                             return Ok(renderer);
                         }
                         Err(err) => {
@@ -1078,6 +1112,10 @@ impl GpuRenderer {
                         SurfaceTarget::ExternalFrame { .. } => None,
                         #[cfg(target_arch = "wasm32")]
                         SurfaceTarget::Canvas { .. } => None,
+                        #[cfg(target_os = "macos")]
+                        SurfaceTarget::CoreAnimationLayer { layer_ptr } => unsafe {
+                            Self::create_metal_layer_surface(&instance, *layer_ptr).ok()
+                        },
                     };
                     let mut adapters =
                         pollster::block_on(instance.enumerate_adapters(Self::active_backends()));
@@ -1150,8 +1188,8 @@ impl GpuRenderer {
 
                 if adapters.is_empty() {
                     attempt_errors.push(format!(
-                        "{compiler_label}: no compatible DX12 {} adapters found",
-                        if software_pass { "software (WARP)" } else { "hardware" }
+                        "{compiler_label}: no compatible {GPU_BACKEND_LABEL} {} adapters found",
+                        if software_pass { SOFTWARE_ADAPTER_LABEL } else { "hardware" }
                     ));
                     continue;
                 }
@@ -1180,7 +1218,7 @@ impl GpuRenderer {
                         false,
                     ) {
                         Ok(renderer) => {
-                            eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+                            log_shader_compiler(compiler_label);
                             return Ok(renderer);
                         }
                         Err(err) => {
@@ -1208,7 +1246,7 @@ impl GpuRenderer {
                         true,
                     ) {
                         Ok(renderer) => {
-                            eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+                            log_shader_compiler(compiler_label);
                             return Ok(renderer);
                         }
                         Err(err) => {
@@ -1351,6 +1389,12 @@ impl GpuRenderer {
                 SurfaceTarget::Canvas { canvas, .. } => {
                     let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.0.clone()))
                         .map_err(|e| format!("WASM create_surface failed: {e}"))?;
+                    (Some(surface), None, None, None, None)
+                }
+                #[cfg(target_os = "macos")]
+                SurfaceTarget::CoreAnimationLayer { layer_ptr } => {
+                    let surface = unsafe { Self::create_metal_layer_surface(&instance, layer_ptr) }
+                        .map_err(|e| format!("Failed to create wgpu Metal layer surface: {e}"))?;
                     (Some(surface), None, None, None, None)
                 }
             };
@@ -1506,6 +1550,9 @@ impl GpuRenderer {
 
                 let pm_label = format!("{present_mode:?}");
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                #[cfg(target_os = "macos")]
+                let comp_label = "CoreAnimation (Metal)".to_string();
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let comp_label = if is_software_adapter {
                     "DirectComposition (DX12 WARP Software)".to_string()
                 } else {
@@ -1578,7 +1625,7 @@ impl GpuRenderer {
             } else {
                 let (w, h) = headless_dims.unwrap_or((64, 64));
                 let format = wgpu::TextureFormat::Bgra8Unorm;
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
                     label: Some("ink-engine-headless-target"),
                     size: wgpu::Extent3d {
                         width: w,
@@ -2071,10 +2118,10 @@ impl GpuRenderer {
         compiler_order
     }
 
-    /// Vulkan compiles WGSL through Naga to SPIR-V: one pass, and the DX12 compiler value is unused.
+    /// Vulkan and Metal compile WGSL through Naga: one pass, and the DX12 compiler value is unused.
     #[cfg(not(target_os = "windows"))]
     fn shader_compiler_passes() -> Vec<(&'static str, wgpu::Dx12Compiler)> {
-        vec![("Vulkan", wgpu::Dx12Compiler::Auto)]
+        vec![(GPU_BACKEND_LABEL, wgpu::Dx12Compiler::Auto)]
     }
 
     /// GPU APIs the engine enumerates adapters on.
@@ -2083,7 +2130,12 @@ impl GpuRenderer {
         wgpu::Backends::DX12
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    fn active_backends() -> wgpu::Backends {
+        wgpu::Backends::METAL
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     fn active_backends() -> wgpu::Backends {
         wgpu::Backends::VULKAN
     }
@@ -2168,7 +2220,28 @@ impl GpuRenderer {
         .map_err(|e| e.to_string())
     }
 
+    /// Creates the Metal swapchain surface on the host's `CAMetalLayer`.
+    ///
+    /// # Safety
+    /// `layer_ptr` must be a live `CAMetalLayer*` (see `SurfaceTarget::CoreAnimationLayer`).
+    #[cfg(target_os = "macos")]
+    unsafe fn create_metal_layer_surface(
+        instance: &wgpu::Instance,
+        layer_ptr: usize,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        if layer_ptr == 0 {
+            return Err("null CAMetalLayer".to_string());
+        }
+        unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+                layer_ptr as *mut c_void,
+            ))
+        }
+        .map_err(|e| e.to_string())
+    }
+
     /// DirectComposition exists only on Windows; Linux hosts never build this target.
+    /// DirectComposition exists only on Windows; Linux and macOS hosts never build this target.
     #[cfg(not(target_os = "windows"))]
     unsafe fn create_visual_surface(
         _instance: &wgpu::Instance,
@@ -2268,7 +2341,7 @@ impl GpuRenderer {
         width: u32,
         height: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-poc-canvas-texture"),
             size: wgpu::Extent3d {
                 width: width.max(1),
@@ -2744,6 +2817,11 @@ impl GpuRenderer {
         self.brush_engine.set_selection_brush_stroke(active);
     }
 
+    pub fn set_selection_brush_stroke_mode(&mut self, active: bool, erase: bool) {
+        self.brush_engine
+            .set_selection_brush_stroke_mode(active, erase);
+    }
+
     /// Hands stroke pool pages (and oversized commit/dab staging buffers) back once they have sat
     /// unused for [`crate::brush::sparse_stroke::STROKE_POOL_IDLE_TTL`]. Cheap no-op otherwise;
     /// the engine calls it from its idle tick.
@@ -2756,6 +2834,7 @@ impl GpuRenderer {
             return false;
         }
         self.compositor.invalidate_live_stroke_bind_groups();
+        self.selection_overlay.clear_live_stroke_bind_group();
         let _ = self.device.poll(wgpu::PollType::Poll);
         let after = self.total_allocated_vram_bytes();
         self.uma_freed_bytes_since_flush = self
@@ -2779,6 +2858,7 @@ impl GpuRenderer {
     pub fn clear_live_stroke(&mut self) {
         let before = self.total_allocated_vram_bytes();
         self.compositor.clear_live_stroke();
+        self.selection_overlay.clear_live_stroke_bind_group();
         self.brush_engine.set_selection_brush_stroke(false);
         self.brush_engine.clear_stroke();
         if self
@@ -3412,14 +3492,13 @@ impl GpuRenderer {
         if preview_brush.size > max_prev_size {
             preview_brush.size = max_prev_size;
         }
-        // Use dark ink on transparent preview card for pure white / eraser brushes so shape is visible
+        // Brushes keep the ink colour the UI sent: it is the theme's text colour, so strokes stay
+        // readable on light and dark cards. Erasers get a neutral grey that works on both.
         if preview_brush.is_effective_eraser() {
             preview_brush.is_eraser = false;
             preview_brush.is_transparent_ink = false;
             preview_brush.brush_combine_mode = crate::brush::CspBrushCombineMode::Normal;
             preview_brush.fg_color = [0.42, 0.45, 0.52];
-        } else {
-            preview_brush.fg_color = [0.92, 0.93, 0.96];
         }
         // Always clean preview brush state and use a dedicated ephemeral preset key
         preview_brush.preset_key = Some("__preview__".to_string());
@@ -3471,6 +3550,14 @@ impl GpuRenderer {
             let mid_swab_y = h as f32 * 0.5;
             let wave_amp = (h as f32 * 0.14).max(2.0);
             let sigma_y = (h as f32 * 0.20).max(3.5);
+            // Dark ink means a light card: the pale half of the ribbon would vanish on it.
+            let [ink_r, ink_g, ink_b] = preview_brush.fg_color;
+            let light_card = ink_r * 0.2126 + ink_g * 0.7152 + ink_b * 0.0722 < 0.5;
+            let (warm, cool) = if light_card {
+                ([0.72_f32, 0.48, 0.28], [0.22_f32, 0.30, 0.48])
+            } else {
+                ([0.96_f32, 0.93, 0.88], [0.34_f32, 0.42, 0.56])
+            };
             let smooth01 = |e0: f32, e1: f32, x: f32| -> f32 {
                 let t = ((x - e0) / (e1 - e0).max(1e-5)).clamp(0.0, 1.0);
                 t * t * (3.0 - 2.0 * t)
@@ -3493,14 +3580,14 @@ impl GpuRenderer {
                     if a <= 0.008 {
                         continue;
                     }
-                    // High-contrast two-tone pigment seam (warm chalk cream <-> cool slate blue)
+                    // High-contrast two-tone pigment seam (warm <-> cool slate blue)
                     // sliced cleanly by the S-curve so chalk tooth drag, Gaussian sfumato melt,
                     // and directional bristle smears read immediately on the brush card!
                     let slant = u + (fy - mid_swab_y) / (w as f32).max(1.0) * 0.45;
                     let right_side = smooth01(0.45, 0.51, slant);
-                    let r = 0.96 + (0.34 - 0.96) * right_side;
-                    let g = 0.93 + (0.42 - 0.93) * right_side;
-                    let b = 0.88 + (0.56 - 0.88) * right_side;
+                    let r = warm[0] + (cool[0] - warm[0]) * right_side;
+                    let g = warm[1] + (cool[1] - warm[1]) * right_side;
+                    let b = warm[2] + (cool[2] - warm[2]) * right_side;
                     let off = ((py * w + px) * 4) as usize;
                     swab[off] = (r * 255.0 + 0.5) as u8;
                     swab[off + 1] = (g * 255.0 + 0.5) as u8;
@@ -4295,7 +4382,7 @@ impl GpuRenderer {
         if config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
             return None;
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = self.device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-viewport-capture-offscreen"),
             size: wgpu::Extent3d {
                 width,
@@ -4845,7 +4932,7 @@ impl GpuRenderer {
                 }
                 *cur_w = w;
                 *cur_h = h;
-                *texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                *texture = self.device.create_engine_texture(&wgpu::TextureDescriptor {
                     label: Some("ink-engine-headless-target"),
                     size: wgpu::Extent3d {
                         width: w,
@@ -5819,18 +5906,37 @@ impl GpuRenderer {
         crate::gpu_timing::ensure_installed(&self.device, &self.queue);
         crate::gpu_timing::begin(&mut encoder);
 
-        // Project sparse R8Unorm selection mask into viewport space before compositor so live strokes
-        // clip accurately to the active selection, then draw floating pixels & GPU Marching Ants after!
-        self.selection_overlay.encode_viewport_mask(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            doc.selection.as_ref(),
-            camera,
-            vp_w,
-            vp_h,
-            dpr,
-        );
+        // Project sparse R8Unorm selection mask (plus any live Select Pen / Select Eraser
+        // stroke tiles) into viewport space so live brush strokes clip accurately to the active
+        // selection AND animated GPU Marching Ants appear in real time while dragging!
+        let live_sel_stroke = if self.brush_engine.is_active()
+            && self.brush_engine.is_selection_brush_stroke()
+        {
+            let (pool_id, page_views, coord_to_slot) =
+                self.brush_engine.active_stroke_atlas_with_id();
+            Some(crate::selection::LiveSelectionStroke {
+                pool_id,
+                page_views,
+                coord_to_slot,
+                doc_width: doc.dimensions.width.max(1),
+                doc_height: doc.dimensions.height.max(1),
+                erase: self.brush_engine.is_selection_brush_erase(),
+            })
+        } else {
+            None
+        };
+        self.selection_overlay
+            .encode_viewport_mask_with_live_stroke(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                doc.selection.as_ref(),
+                live_sel_stroke.as_ref(),
+                camera,
+                vp_w,
+                vp_h,
+                dpr,
+            );
 
         let sel_vp_view_and_id =
             if self.selection_overlay.is_active() && !self.brush_engine.is_selection_brush_stroke()
@@ -5908,7 +6014,7 @@ impl GpuRenderer {
         self.last_composite_encode_ns = t_encode.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
         // Phase 6: Floating selection pixels + animated display-resolution GPU Marching Ants
-        if self.selection_overlay.is_active() {
+        if self.selection_overlay.has_visible_ants() {
             let ants_time = self.ants_start_instant.elapsed().as_secs_f32();
             self.selection_overlay.encode_floating_and_ants(
                 &self.device,
@@ -6305,8 +6411,16 @@ mod startup_resilience_tests {
             renderer.adapter_name(),
             renderer.composition_mode_label()
         );
+        // macOS: Metal has no software adapter, so the forced software mode starts on the GPU.
+        #[cfg(target_os = "macos")]
+        assert!(
+            !renderer.is_software_adapter(),
+            "Expected the Metal GPU, got '{}' ({})",
+            renderer.adapter_name(),
+            renderer.composition_mode_label()
+        );
         // Linux: Mesa lavapipe, the software Vulkan driver (adapter name "llvmpipe ...").
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         assert!(
             renderer.is_software_adapter(),
             "Expected a software Vulkan adapter (lavapipe), got '{}' ({})",

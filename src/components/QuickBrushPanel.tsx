@@ -15,12 +15,13 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { BrushPresetId, CspBrush, isPaintTool } from '../types/editor';
+import { BrushPresetId, CspBrush, isBrushLikeTool } from '../types/editor';
 import { QuickBrushTileSize } from '../types/workspace';
 import { migrateLegacyPresetId } from '../utils/brushPresetManager';
 import { subscribeDeletedBuiltinBrushesChanged } from '../utils/brushStorage';
 import {
   uiStoreActions,
+  selectActiveSubToolPresetId,
   useToolStore,
   useUiStore,
   useWorkspaceStore,
@@ -206,7 +207,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
   const showStatusBar = useWorkspaceStore((s) => s.showStatusBar);
   const leftHandedMode = useWorkspaceStore((s) => s.leftHandedMode);
   const activeTool = useToolStore((s) => s.tool);
-  const activePresetId = useToolStore((s) => s.activePresetId);
+  const activePresetId = useToolStore(selectActiveSubToolPresetId);
   const appearance = useUiStore((s) => s.appSettings.appearance);
   const isDrawingInFocus = useUiStore((s) => (autoFadeInFocus ? s.isDrawing : false));
 
@@ -715,10 +716,9 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
             {resolvedBrushes.map((brush, index) => {
               const displayName = td(brush.name, 'brushName');
               const displayDesc = brush.desc ? td(brush.desc) : '';
-              const isSelected = brush.isEraser
-                ? activeTool === 'eraser'
-                : isPaintTool(activeTool) &&
-                  migrateLegacyPresetId(brush.id) === activeNormalizedPreset;
+              const isSelected =
+                isBrushLikeTool(activeTool) &&
+                migrateLegacyPresetId(brush.id) === activeNormalizedPreset;
               const accent = config.showCategoryColors
                 ? getCategoryAccentStyle(brush.category)
                 : { barColor: null, cardTint: null, label: '' };
@@ -920,21 +920,19 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
             </div>
             <div className="my-0.5 border-t border-ui-subtle" />
 
-            {!tileContextMenu.brush.isEraser && (
-              <button
-                type="button"
-                onClick={async () => {
-                  const target = tileContextMenu.brush;
-                  setTileContextMenu(null);
-                  await activateQuickBrush(target, customBrushes);
-                  uiStoreActions.setBrushStudioModalOpen(true);
-                }}
-                className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover text-left cursor-pointer"
-              >
-                <Sliders className="w-3 h-3 text-ui-accent" />
-                <span>{t('Edit in Brush Studio')}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={async () => {
+                const target = tileContextMenu.brush;
+                setTileContextMenu(null);
+                await activateQuickBrush(target, customBrushes);
+                uiStoreActions.setBrushStudioModalOpen(true);
+              }}
+              className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover text-left cursor-pointer"
+            >
+              <Sliders className="w-3 h-3 text-ui-accent" />
+              <span>{t('Edit in Brush Studio')}</span>
+            </button>
 
             {!config.locked && (
               <>

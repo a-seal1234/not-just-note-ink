@@ -108,8 +108,6 @@ pub fn render_brush_preview_rgba8(
         b.is_transparent_ink = false;
         b.brush_combine_mode = crate::brush::CspBrushCombineMode::Normal;
         b.fg_color = [0.42, 0.45, 0.52];
-    } else {
-        b.fg_color = [0.92, 0.93, 0.96];
     }
     let lut = b.effective_pressure_curve().map(CompiledCurveLut::compile);
     let steps = 48usize;
@@ -252,5 +250,20 @@ mod tests {
         let (w, h, rgba) = render_brush_preview_rgba8(&mut tips, &brush, 300, 80);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         assert!(rgba.chunks_exact(4).any(|p| p[3] > 200), "S-curve must be painted");
+    }
+
+    #[test]
+    fn brush_preview_uses_the_ink_colour_of_the_theme() {
+        let mut tips = CpuTipStore::new();
+        let mut brush = NativeBrushConfig::from_basic_params(&crate::types::BrushParams::default());
+        for ink in [[0.1_f32, 0.1, 0.1], [0.9, 0.9, 0.9]] {
+            brush.fg_color = ink;
+            let (_, _, rgba) = render_brush_preview_rgba8(&mut tips, &brush, 300, 80);
+            let solid = rgba.chunks_exact(4).find(|p| p[3] > 200).expect("painted");
+            assert!(
+                (solid[0] as f32 / 255.0 - ink[0]).abs() < 0.1,
+                "preview ink {solid:?} does not follow {ink:?}"
+            );
+        }
     }
 }

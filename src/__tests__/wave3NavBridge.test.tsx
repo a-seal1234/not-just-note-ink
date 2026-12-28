@@ -12,6 +12,7 @@ import {
   useUpdaterStore,
   workspaceStoreActions,
 } from '../stores';
+import { useWorkspaceStore } from '../stores/useWorkspaceStore';
 
 const mockTauri = vi.hoisted(() => ({
   invoke: vi.fn(async (_cmd: string, _args?: any) => null as any),
@@ -1063,6 +1064,11 @@ describe('Wave 3: Frontend Bridge, Pro Engine Controls & Eyedropper Sync', () =>
       act(() => {
         vi.advanceTimersByTime(200);
       });
+      // An open popover is no modal: the canvas beside it keeps taking strokes (issue #25)
+      expect(useWorkspaceStore.getState().openPopover).not.toBeNull();
+      expect(mockBridge.setNativePolicy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ modalOpen: false, nativeStrokeEnabled: true })
+      );
       act(() => {
         workspaceStoreActions.closePopover();
       });

@@ -2,6 +2,7 @@
 //! document-level mask cache, and per-layer styled-surface LRU cache.
 
 use super::stack_cache::ScissorRect;
+use crate::gpu_texture::EngineTextures;
 use crate::document::LayerNode;
 use std::collections::{HashMap, HashSet};
 
@@ -37,7 +38,7 @@ impl SurfaceRgba16F {
     ) -> Self {
         let w = width.max(1);
         let h = height.max(1);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: w,
@@ -140,7 +141,7 @@ impl SurfaceRgba8 {
     pub fn new(device: &wgpu::Device, label: &str, width: u32, height: u32) -> Self {
         let w = width.max(1);
         let h = height.max(1);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: w,
@@ -196,7 +197,7 @@ impl SurfaceR16F {
     pub fn new(device: &wgpu::Device, label: &str, width: u32, height: u32) -> Self {
         let w = width.max(1);
         let h = height.max(1);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: w,
@@ -410,7 +411,7 @@ impl DocMaskCache {
             } else {
                 self.entries.entry(doc_id.to_string()).or_default()
             };
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
+            let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
                 label: Some("ink-vp-doc-mask-r8"),
                 size: wgpu::Extent3d {
                     width: tex_w,
@@ -1390,7 +1391,7 @@ fn create_1x1_rgba16f(
     label: &str,
     rgba: [f32; 4],
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
             width: 1,
@@ -1439,7 +1440,7 @@ fn create_1x1_r8(
     label: &str,
     val: u8,
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
             width: 1,
@@ -1480,7 +1481,7 @@ fn create_identity_lut_rgba8(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
         label: Some("ink-dummy-identity-lut"),
         size: wgpu::Extent3d {
             width: 256,

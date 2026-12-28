@@ -10,6 +10,12 @@ import {
 } from '../../stores';
 import { ConfirmDialogModal } from '../../components/ConfirmDialogModal';
 import { FilterModal } from '../../components/FilterModal';
+import {
+  FILTER_CONTROLS,
+  FILTER_LABELS,
+  getDefaultFilterParams,
+  type ControlFilterType,
+} from '../filterDefinitions';
 
 interface MiniNode {
   nodeType: number;
@@ -396,6 +402,7 @@ describe('ConfirmDialogModal & FilterModal', () => {
 
   it('opens FilterModal, marks modal open in store, and applies default Gaussian Blur params', () => {
     const onApply = vi.fn();
+    const onPreviewChange = vi.fn();
     const onClose = vi.fn(() => uiStoreActions.closeFilterModal());
 
     act(() => {
@@ -403,7 +410,8 @@ describe('ConfirmDialogModal & FilterModal', () => {
       root.render(
         <FilterModal
           isOpen={useUiStore.getState().filterModalState.isOpen}
-          type={useUiStore.getState().filterModalState.type}
+          type="gaussian-blur"
+          onPreviewChange={onPreviewChange}
           onClose={onClose}
           onApply={onApply}
         />
@@ -412,6 +420,7 @@ describe('ConfirmDialogModal & FilterModal', () => {
 
     expect(selectIsAnyModalOpen(useUiStore.getState())).toBe(true);
     expect(container.textContent).toContain('Gaussian Blur');
+    expect(onPreviewChange).toHaveBeenLastCalledWith('gaussian-blur', { radius: 5 }, true);
 
     const applyBtn = findButtonByText(container, 'Apply');
     expect(applyBtn).toBeDefined();
@@ -422,5 +431,23 @@ describe('ConfirmDialogModal & FilterModal', () => {
     expect(onApply).toHaveBeenCalledWith('gaussian-blur', { radius: 5 });
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(selectIsAnyModalOpen(useUiStore.getState())).toBe(false);
+  });
+
+  it('renders the controls of every filter', () => {
+    for (const type of Object.keys(FILTER_CONTROLS) as ControlFilterType[]) {
+      act(() => {
+        root.render(
+          <FilterModal key={type} isOpen type={type} onClose={vi.fn()} onApply={vi.fn()} />
+        );
+      });
+      expect(container.textContent).toContain(FILTER_LABELS[type]);
+      for (const control of FILTER_CONTROLS[type]) {
+        if (control.kind === 'hue-ranges') {
+          expect(container.textContent).toContain('Magentas');
+        } else if (!control.visibleWhen || control.visibleWhen(getDefaultFilterParams(type))) {
+          expect(container.textContent).toContain(control.label);
+        }
+      }
+    }
   });
 });

@@ -605,7 +605,11 @@ function deriveDesktopGpuInfo(
   osPlatform?: string
 ): ActiveWebGlInfo {
   const isWin = isWindowsPlatform(osPlatform);
-  const nativeApiLabel = isWin ? 'DirectX 12 (Native)' : 'Native GPU';
+  const nativeApiLabel = isWin
+    ? 'DirectX 12 (Native)'
+    : osPlatform?.trim().toLowerCase() === 'macos'
+      ? 'Metal (Native)'
+      : 'Native GPU';
   const safeGpus = Array.isArray(gpus) ? gpus : [];
   const preferredHwGpu =
     safeGpus.find((g) => g.kind === 'discrete' && g.isPrimary) ??

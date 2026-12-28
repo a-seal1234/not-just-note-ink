@@ -693,9 +693,43 @@ fn detect_gpus() -> Vec<GpuAdapterInfo> {
     adapters
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux"), not(target_os = "macos")))]
 fn detect_gpus() -> Vec<GpuAdapterInfo> {
     Vec::new()
+}
+
+/// macOS: the Metal devices. Apple Silicon has unified memory, so an integrated GPU reports the
+/// machine's RAM (`hw.memsize`) as its device memory.
+#[cfg(target_os = "macos")]
+fn detect_gpus() -> Vec<GpuAdapterInfo> {
+    static CACHE: std::sync::OnceLock<Vec<GpuAdapterInfo>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            ink_engine::enumerate_gpu_adapters()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, a)| {
+                    let vendor = infer_vendor_from_name(&a.name);
+                    let kind = match a.kind {
+                        ink_engine::GpuAdapterKind::Discrete => "discrete".to_string(),
+                        ink_engine::GpuAdapterKind::Integrated => "integrated".to_string(),
+                        ink_engine::GpuAdapterKind::Cpu => "software".to_string(),
+                        ink_engine::GpuAdapterKind::Virtual | ink_engine::GpuAdapterKind::Other => {
+                            classify_gpu_kind(&a.name, &vendor)
+                        }
+                    };
+                    GpuAdapterInfo {
+                        id: format!("mtl-{idx}"),
+                        name: a.name,
+                        vendor,
+                        vram_mb: a.device_local_bytes / (1024 * 1024),
+                        kind,
+                        is_primary: idx == 0,
+                    }
+                })
+                .collect()
+        })
+        .clone()
 }
 
 /// Linux: Vulkan adapters from `ink-engine` (no window, no device), enriched from
@@ -899,13 +933,13 @@ pub fn query_disk_space_mb(path: &Path) -> (u64, u64) {
     (0, 0)
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux"), not(target_os = "macos")))]
 pub fn query_disk_space_mb(_path: &Path) -> (u64, u64) {
     (0, 0)
 }
 
-/// Linux: `statvfs` on the nearest existing ancestor (the scratch folder may not exist yet).
-#[cfg(target_os = "linux")]
+/// Linux / macOS: `statvfs` on the nearest existing ancestor (the scratch folder may not exist yet).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn query_disk_space_mb(path: &Path) -> (u64, u64) {
     use std::os::unix::ffi::OsStrExt;
     let target = path
@@ -920,11 +954,12 @@ pub fn query_disk_space_mb(path: &Path) -> (u64, u64) {
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
         return (0, 0);
     }
+    #[allow(clippy::unnecessary_cast)]
     statvfs_to_mb(st.f_bavail as u64, st.f_blocks as u64, st.f_frsize as u64)
 }
 
 /// `(free for unprivileged users, total)` in MiB; `f_bavail` excludes root-reserved blocks.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn statvfs_to_mb(bavail: u64, blocks: u64, frsize: u64) -> (u64, u64) {
     const MB: u128 = 1024 * 1024;
     let free = (bavail as u128 * frsize as u128 / MB) as u64;

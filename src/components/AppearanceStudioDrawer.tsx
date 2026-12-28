@@ -130,7 +130,8 @@ const COLOR_TOKEN_GROUPS: ReadonlyArray<{
       { key: '--ui-text-primary', label: 'Primary Text', hint: 'Labels and values' },
       { key: '--ui-text-secondary', label: 'Secondary Text', hint: 'Section titles' },
       { key: '--ui-text-muted', label: 'Muted Text', hint: 'Hints and captions' },
-      { key: '--ui-icon-default', label: 'Icons', hint: 'Toolbar and panel icons' },
+      { key: '--ui-icon-muted', label: 'Icons', hint: 'Toolbar and panel icons' },
+      { key: '--ui-icon-default', label: 'Dialog Icons', hint: 'Icons in dialogs and prompts' },
     ],
   },
   {

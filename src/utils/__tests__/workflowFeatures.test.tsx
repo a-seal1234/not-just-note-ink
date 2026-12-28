@@ -11,7 +11,11 @@ import {
 } from '../../types/settings';
 import { LayerItem } from '../../types/editor';
 import { COMMAND_CATALOG } from '../../types/workspace';
-import { DEFAULT_COMMAND_BAR_IDS } from '../workspacePresets';
+import {
+  DEFAULT_COMMAND_BAR_IDS,
+  loadWorkspaceState,
+  WORKSPACE_STORAGE_KEY,
+} from '../workspacePresets';
 import {
   buildNextIncrementalFileName,
   buildNextIncrementalStem,
@@ -267,7 +271,7 @@ describe('Workflow Features: Background Color, Startup Mode, Incremental Save & 
       expect(conflicts).toEqual([]);
 
       expect(COMMAND_CATALOG.some((c) => c.id === 'save-incremental')).toBe(true);
-      expect(DEFAULT_COMMAND_BAR_IDS).toContain('save-incremental');
+      expect(DEFAULT_COMMAND_BAR_IDS).toEqual(['save', 'undo', 'redo']);
 
       const onSaveIncremental = vi.fn();
       const handlers: WorkspaceCommandHandlers = {
@@ -280,6 +284,31 @@ describe('Workflow Features: Background Color, Startup Mode, Incremental Save & 
       };
       executeWorkspaceCommand('save-incremental', handlers);
       expect(onSaveIncremental).toHaveBeenCalledTimes(1);
+    });
+
+    it('moves an untouched command bar to the short default and keeps a customized one', () => {
+      const oldDefault = [
+        'save', 'save-incremental', 'undo', 'redo', 'flip-h', 'flip-v',
+        'clear-layer', 'merge-down', 'toggle-palettes', 'toggle-quick-brushes',
+      ];
+      const stored = new Map<string, string>();
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => stored.get(key) ?? null,
+        setItem: (key: string, value: string) => void stored.set(key, value),
+        removeItem: (key: string) => void stored.delete(key),
+      });
+      const load = (commandBarIds: string[]) => {
+        stored.set(
+          WORKSPACE_STORAGE_KEY,
+          JSON.stringify({ commandBarIds, migratedCommandBarSaveIncremental: true })
+        );
+        return loadWorkspaceState();
+      };
+
+      expect(load(oldDefault).commandBarIds).toEqual(['save', 'undo', 'redo']);
+      expect(load(['undo', 'merge-down']).commandBarIds).toEqual(['undo', 'merge-down']);
+      expect(load(oldDefault).headerButtonIds).toEqual(['flip-h']);
+      vi.unstubAllGlobals();
     });
 
     it('defaults Startup Mode to home and persists/sanitizes Startup Mode & Quick Palette config', () => {

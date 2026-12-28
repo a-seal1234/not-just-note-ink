@@ -10,12 +10,16 @@ import {
   encodeTransportFrames,
 } from '../../services/collabTransport';
 import {
+  computeP2pAuthProof,
+  computeRoomAuthKey,
   computeRoomTopicHash,
   decodeMqttPackets,
   encodeMqttConnect,
   encodeMqttPublish,
   encodeMqttSubscribe,
+  extractDtlsFingerprint,
   generateP2pRoomCredentials,
+  hmacSha256Hex,
   sha256HexSync,
   validateSignalingMessage,
   ISignalingClient,
@@ -44,6 +48,7 @@ import {
 import { WebRtcGuestClient } from '../../services/webrtcGuestClient';
 import type { CollabPeer, MultiplayerMessage } from '../../types/multiplayer';
 import type { WireTilePayload } from '../collabTileCodec';
+import { ANSWER_FP_LINE, OFFER_FP_LINE, TEST_ROOM_AUTH_KEY, sendTestP2pAuth, testP2pAuthText } from './p2pAuthTestUtils';
 
 describe('WebRTC Framing & Chunking (collabTransport.ts)', () => {
   it('round-trips small text and binary messages in a single frame', () => {
@@ -626,7 +631,7 @@ describe('Binary & JSON Wire Compatibility over ICollabTransport & WebRTC Hub/Gu
         return dc;
       }
       async createOffer() {
-        return { type: 'offer' as const, sdp: 'v=0\r\noffer\r\n' };
+        return { type: 'offer' as const, sdp: 'v=0\r\noffer\r\n' + OFFER_FP_LINE };
       }
       async setLocalDescription(desc: RTCSessionDescriptionInit) {
         this.localDescription = desc;
@@ -647,7 +652,7 @@ describe('Binary & JSON Wire Compatibility over ICollabTransport & WebRTC Hub/Gu
         hostDc.readyState = 'open';
         this.connectionState = 'connected';
         this.ondatachannel?.({ channel: hostDc });
-        return { type: 'answer' as const, sdp: 'v=0\r\nanswer\r\n' };
+        return { type: 'answer' as const, sdp: 'v=0\r\nanswer\r\n' + ANSWER_FP_LINE };
       }
       async addIceCandidate() {}
       close() {
@@ -659,6 +664,7 @@ describe('Binary & JSON Wire Compatibility over ICollabTransport & WebRTC Hub/Gu
 
     const hub = new WebRtcHostHub({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       hostPeerId: 'android-host',
       signalingClient: createMockSignaling('android-host'),
     });
@@ -670,6 +676,7 @@ describe('Binary & JSON Wire Compatibility over ICollabTransport & WebRTC Hub/Gu
 
     const guest = new WebRtcGuestClient({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       peerId: 'desktop-guest',
       signalingClient: createMockSignaling('desktop-guest'),
     });
@@ -771,7 +778,7 @@ describe('Binary & JSON Wire Compatibility over ICollabTransport & WebRTC Hub/Gu
       }
       async setRemoteDescription() {}
       async createAnswer() {
-        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' };
+        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' + ANSWER_FP_LINE };
       }
       async setLocalDescription() {}
       async addIceCandidate() {}
@@ -784,6 +791,7 @@ describe('Binary & JSON Wire Compatibility over ICollabTransport & WebRTC Hub/Gu
 
     const hub = new WebRtcHostHub({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       hostPeerId: 'host-1',
       signalingClient: mockSignaling,
     });
@@ -799,7 +807,7 @@ describe('Binary & JSON Wire Compatibility over ICollabTransport & WebRTC Hub/Gu
           roomHash,
           type: 'offer',
           fromPeerId: gid,
-          sdp: 'v=0\r\noffer\r\n',
+          sdp: 'v=0\r\noffer\r\n' + OFFER_FP_LINE,
           ts: Date.now(),
         });
       }
@@ -810,6 +818,8 @@ describe('Binary & JSON Wire Compatibility over ICollabTransport & WebRTC Hub/Gu
     const dcB = createdPcs[1].dc;
     createdPcs[0].ondatachannel?.({ channel: dcA });
     createdPcs[1].ondatachannel?.({ channel: dcB });
+    sendTestP2pAuth(dcA);
+    sendTestP2pAuth(dcB);
 
     const sendText = (dc: FakeDataChannel, id: number, payload: object) => {
       for (const f of encodeTransportFrames('text', JSON.stringify(payload), id)) {
@@ -1117,7 +1127,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
       }
 
       async createOffer() {
-        return { type: 'offer' as const, sdp: 'v=0\r\na=ice-ufrag:guest1\r\n' };
+        return { type: 'offer' as const, sdp: 'v=0\r\na=ice-ufrag:guest1\r\n' + OFFER_FP_LINE };
       }
       async setLocalDescription(desc: RTCSessionDescriptionInit) {
         this.localDescription = desc;
@@ -1146,7 +1156,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
             this.ondatachannel?.({ channel: hostDc });
           }
         }
-        return { type: 'answer' as const, sdp: 'v=0\r\na=ice-ufrag:host1\r\n' };
+        return { type: 'answer' as const, sdp: 'v=0\r\na=ice-ufrag:host1\r\n' + ANSWER_FP_LINE };
       }
       async addIceCandidate() {}
       close() {
@@ -1158,6 +1168,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
 
     const hub = new WebRtcHostHub({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       hostPeerId: 'host-1',
       signalingClient: createMockSignaling('host-1'),
     });
@@ -1169,6 +1180,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
 
     const guest = new WebRtcGuestClient({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       peerId: 'guest-1',
       signalingClient: createMockSignaling('guest-1'),
     });
@@ -1324,7 +1336,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
       }
       async setRemoteDescription() {}
       async createAnswer() {
-        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' };
+        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' + ANSWER_FP_LINE };
       }
       async setLocalDescription() {}
       async addIceCandidate() {}
@@ -1337,6 +1349,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
 
     const hub = new WebRtcHostHub({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       hostPeerId: 'host-bp',
       signalingClient: mockSignaling,
       reliableQueueHardLimit: 4096, // small hard cap to also test wedged-guest eviction cleanly
@@ -1351,7 +1364,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
           roomHash,
           type: 'offer',
           fromPeerId: gid,
-          sdp: `v=0\r\na=ice-ufrag:${gid}\r\n`,
+          sdp: `v=0\r\na=ice-ufrag:${gid}\r\n${OFFER_FP_LINE}`,
           ts: Date.now(),
         });
       }
@@ -1362,6 +1375,8 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
     const fastDc = createdPcs[1].dc;
     createdPcs[0].ondatachannel?.({ channel: slowDc });
     createdPcs[1].ondatachannel?.({ channel: fastDc });
+    sendTestP2pAuth(slowDc);
+    sendTestP2pAuth(fastDc);
 
     expect(slowDc.bufferedAmountLowThreshold).toBe(DC_BUFFERED_AMOUNT_LOW_THRESHOLD);
 
@@ -1488,7 +1503,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
       }
       async setRemoteDescription() {}
       async createAnswer() {
-        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' };
+        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' + ANSWER_FP_LINE };
       }
       async setLocalDescription() {}
       async addIceCandidate() {}
@@ -1499,6 +1514,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
 
     const hub = new WebRtcHostHub({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       hostPeerId: 'host-fan',
       signalingClient: mockSignaling,
     });
@@ -1512,7 +1528,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
           roomHash,
           type: 'offer',
           fromPeerId: gid,
-          sdp: `v=0\r\na=ice-ufrag:${gid}\r\n`,
+          sdp: `v=0\r\na=ice-ufrag:${gid}\r\n${OFFER_FP_LINE}`,
           ts: Date.now(),
         });
       }
@@ -1521,6 +1537,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
 
     pcs.forEach((p, idx) => {
       p.ondatachannel?.({ channel: p.dc });
+      sendTestP2pAuth(p.dc);
       for (const f of encodeTransportFrames(
         'text',
         JSON.stringify({ type: 'JOIN_REQUEST', peer: { id: `g${idx + 1}`, name: `G${idx + 1}`, color: '#fff' } }),
@@ -1605,7 +1622,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
       }
       async setRemoteDescription() {}
       async createAnswer() {
-        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' };
+        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' + ANSWER_FP_LINE };
       }
       async setLocalDescription() {}
       async addIceCandidate() {}
@@ -1618,6 +1635,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
 
     const hub = new WebRtcHostHub({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       hostPeerId: 'host-op',
       signalingClient: mockSignaling,
       opLogMaxEntries: 16,
@@ -1637,13 +1655,14 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
           roomHash,
           type: 'offer',
           fromPeerId: gid,
-          sdp: `v=0\r\na=ice-ufrag:${ufrag}\r\n`,
+          sdp: `v=0\r\na=ice-ufrag:${ufrag}\r\n${OFFER_FP_LINE}`,
           ts: Date.now(),
         });
       }
       await new Promise((r) => setTimeout(r, 0));
       const dc = pcs[idx].dc;
       pcs[idx].ondatachannel?.({ channel: dc });
+      sendTestP2pAuth(dc);
       return dc;
     };
 
@@ -1807,7 +1826,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
       }
       async setRemoteDescription() {}
       async createAnswer() {
-        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' };
+        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' + ANSWER_FP_LINE };
       }
       async setLocalDescription() {}
       async addIceCandidate() {}
@@ -1818,6 +1837,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
 
     const hub = new WebRtcHostHub({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       hostPeerId: 'host-snap',
       signalingClient: mockSignaling,
     });
@@ -1831,7 +1851,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
           roomHash,
           type: 'offer',
           fromPeerId: gid,
-          sdp: `v=0\r\na=ice-ufrag:${gid}\r\n`,
+          sdp: `v=0\r\na=ice-ufrag:${gid}\r\n${OFFER_FP_LINE}`,
           ts: Date.now(),
         });
       }
@@ -1842,6 +1862,8 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
     const dcJoining = pcs[1].dc;
     pcs[0].ondatachannel?.({ channel: dcLive });
     pcs[1].ondatachannel?.({ channel: dcJoining });
+    sendTestP2pAuth(dcLive);
+    sendTestP2pAuth(dcJoining);
 
     const sendJson = (dc: CaptureDataChannel, id: number, obj: object) => {
       for (const f of encodeTransportFrames('text', JSON.stringify(obj), id)) {
@@ -1979,7 +2001,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
                 type: 'answer',
                 fromPeerId: 'legacy-host',
                 toPeerId: env.fromPeerId,
-                sdp: 'v=0\r\nanswer\r\n',
+                sdp: 'v=0\r\nanswer\r\n' + ANSWER_FP_LINE,
                 sdpType: 'answer',
                 ts: Date.now(),
               });
@@ -2034,7 +2056,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
         return dc;
       }
       async createOffer() {
-        return { type: 'offer' as const, sdp: 'v=0\r\noffer\r\n' };
+        return { type: 'offer' as const, sdp: 'v=0\r\noffer\r\n' + OFFER_FP_LINE };
       }
       async setLocalDescription(d: RTCSessionDescriptionInit) {
         this.localDescription = d;
@@ -2044,6 +2066,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
         if (reliableDcRef) {
           reliableDcRef.readyState = 'open';
           reliableDcRef.onopen?.();
+          sendTestP2pAuth(reliableDcRef, 'host');
         }
       }
       async addIceCandidate() {}
@@ -2054,6 +2077,7 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
 
     const guest = new WebRtcGuestClient({
       roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
       peerId: 'guest-bp',
       signalingClient: mockSignaling,
     });
@@ -2062,6 +2086,12 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
     expect(guest.isOpen()).toBe(true);
     expect(guest.hasOpenEphemeralChannel()).toBe(false);
     expect(reliableDcRef!.bufferedAmountLowThreshold).toBe(DC_BUFFERED_AMOUNT_LOW_THRESHOLD);
+
+    // The join proof goes out first on the reliable channel
+    const authMsgs = decodeAllFrames(reliableDcRef!.sent);
+    expect(authMsgs).toHaveLength(1);
+    expect(authMsgs[0].kind === 'text' && JSON.parse(authMsgs[0].text).type).toBe('P2P_AUTH');
+    reliableDcRef!.sent.length = 0;
 
     // 1. Single-channel fallback: CURSOR_MOVE routes over reliable channel when uncongested
     guest.sendBinary(makeCursorBin('guest-bp', 1, 2));
@@ -2091,5 +2121,440 @@ describe('WebRTC Production Parity: Dual Channels, Backpressure, Single-Encode, 
     }
 
     guest.close();
+  });
+});
+
+describe('P2P room join proof (webrtcSignaling.ts + WebRtcHostHub)', () => {
+  const origRTCPeerConnection = globalThis.RTCPeerConnection;
+
+  afterEach(() => {
+    vi.useRealTimers();
+    if (origRTCPeerConnection === undefined) {
+      delete (globalThis as Record<string, unknown>).RTCPeerConnection;
+    } else {
+      globalThis.RTCPeerConnection = origRTCPeerConnection;
+    }
+  });
+
+  it('computes HMAC-SHA256 per RFC 4231 test case 2', () => {
+    expect(hmacSha256Hex(new TextEncoder().encode('Jefe'), 'what do ya want for nothing?')).toBe(
+      '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843'
+    );
+  });
+
+  it('derives the public topic and the secret auth key independently', () => {
+    const topic = computeRoomTopicHash('INK-4242', 'ABCDEF');
+    const key = computeRoomAuthKey('INK-4242', 'ABCDEF');
+    expect(key).toMatch(/^[0-9a-f]{64}$/);
+    expect(key).not.toBe(topic);
+    expect(computeRoomAuthKey('INK-4242', 'ABCDEG')).not.toBe(key);
+  });
+
+  it('extracts DTLS fingerprints and binds the proof to both of them', () => {
+    const offerFp = extractDtlsFingerprint(`v=0\r\n${OFFER_FP_LINE}`)!;
+    const answerFp = extractDtlsFingerprint(ANSWER_FP_LINE.toLowerCase())!;
+    expect(offerFp).toMatch(/^sha-256 (0A:){31}0A$/);
+    expect(answerFp).toMatch(/^sha-256 (0B:){31}0B$/);
+    expect(extractDtlsFingerprint('v=0\r\na=ice-ufrag:x\r\n')).toBeNull();
+
+    const proof = computeP2pAuthProof('guest', TEST_ROOM_AUTH_KEY, offerFp, answerFp);
+    expect(computeP2pAuthProof('guest', TEST_ROOM_AUTH_KEY, answerFp, offerFp)).not.toBe(proof);
+    expect(computeP2pAuthProof('guest', computeRoomAuthKey('INK-1', 'X'), offerFp, answerFp)).not.toBe(proof);
+  });
+
+  // A decoy fingerprint next to the real one: the browser may verify the peer against either
+  const DECOY_FP_LINE = OFFER_FP_LINE.replace(/0A/g, 'EE');
+  const MEDIA = 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
+  const ambiguousSdps = (real: string): Array<[string, string]> => [
+    ['decoy at session level', `v=0\r\n${DECOY_FP_LINE}${MEDIA}${real}`],
+    ['two lines in one media section', `v=0\r\n${MEDIA}${DECOY_FP_LINE}${real}`],
+    ['decoy after the real one', `v=0\r\n${MEDIA}${real}${DECOY_FP_LINE}`],
+    ['malformed extra line', `v=0\r\n${MEDIA}${real}a=fingerprint:sha-256\r\n`],
+  ];
+
+  it('accepts repeated equal fingerprints and rejects ambiguous ones', () => {
+    const single = extractDtlsFingerprint(OFFER_FP_LINE);
+    const repeated = `v=0\r\n${OFFER_FP_LINE}${MEDIA}${OFFER_FP_LINE.toLowerCase()}`;
+    expect(extractDtlsFingerprint(repeated)).toBe(single);
+    for (const [name, sdp] of ambiguousSdps(OFFER_FP_LINE)) {
+      expect(extractDtlsFingerprint(sdp), name).toBeNull();
+    }
+  });
+
+  /** A guest whose offer is out; `answer` delivers an SDP answer, after which its channels open. */
+  async function startGuest() {
+    const listeners = new Set<(env: SignalingEnvelope) => void>();
+    const signaling: ISignalingClient = {
+      connect: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn(),
+      onMessage: (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      onError: () => () => {},
+      close: vi.fn(),
+    };
+    interface FakeChannel {
+      sent: Uint8Array[];
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: ArrayBuffer }) => void) | null;
+    }
+    const channels = new Map<string, FakeChannel>();
+    const applied: string[] = [];
+    class FakeGuestPC {
+      connectionState: RTCPeerConnectionState = 'new';
+      localDescription: RTCSessionDescriptionInit | null = null;
+      createDataChannel(label: string) {
+        const sent: Uint8Array[] = [];
+        const dc = {
+          label,
+          readyState: 'open',
+          bufferedAmount: 0,
+          sent,
+          onopen: null,
+          onmessage: null,
+          send: (d: Uint8Array) => sent.push(d),
+          close() {},
+        };
+        channels.set(label, dc);
+        return dc;
+      }
+      async createOffer() {
+        return { type: 'offer' as const, sdp: 'v=0\r\n' + OFFER_FP_LINE };
+      }
+      async setLocalDescription(d: RTCSessionDescriptionInit) {
+        this.localDescription = d;
+      }
+      async setRemoteDescription(d: RTCSessionDescriptionInit) {
+        applied.push(d.sdp!);
+        channels.get(WEBRTC_DATACHANNEL_LABEL)!.onopen?.();
+      }
+      async addIceCandidate() {}
+      close() {}
+    }
+    (globalThis as Record<string, unknown>).RTCPeerConnection = FakeGuestPC;
+
+    const roomHash = computeRoomTopicHash('INK-5555', 'AUTH00');
+    const guest = new WebRtcGuestClient({
+      roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
+      peerId: 'g1',
+      signalingClient: signaling,
+    });
+    const received: unknown[] = [];
+    guest.onTextMessage((t) => received.push(t));
+    guest.onBinaryMessage((b) => received.push(b));
+    let outcome = 'pending';
+    const connected = guest.connect().then(
+      () => (outcome = 'connected'),
+      (err: Error) => (outcome = err.message)
+    );
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    await tick();
+    return {
+      guest,
+      connected,
+      applied,
+      received,
+      outcome: () => outcome,
+      reliable: channels.get(WEBRTC_DATACHANNEL_LABEL)!,
+      ephemeral: channels.get(WEBRTC_EPHEMERAL_DATACHANNEL_LABEL)!,
+      answer: async (sdp: string) => {
+        for (const l of listeners) {
+          l({ v: 1, mid: sdp, roomHash, type: 'answer', fromPeerId: 'host-1', sdp, ts: Date.now() });
+        }
+        await tick();
+      },
+      tick,
+    };
+  }
+
+  const decodeSent = (frames: ArrayBuffer[]): string[] => {
+    const reassembler = new ChunkReassembler();
+    return frames.flatMap((f) => {
+      const msg = reassembler.pushFrame(f);
+      return msg?.kind === 'text' ? [msg.text] : [];
+    });
+  };
+  const HOST_ANSWER = `v=0\r\n${MEDIA}${ANSWER_FP_LINE}`;
+  const sendTextTo = (dc: { onmessage: ((ev: { data: ArrayBuffer }) => void) | null }, text: string) => {
+    for (const f of encodeTransportFrames('text', text, 1)) {
+      dc.onmessage?.({ data: f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength) as ArrayBuffer });
+    }
+  };
+
+  it('ignores answers with ambiguous fingerprints and still accepts the real one', async () => {
+    const g = await startGuest();
+    for (const [, sdp] of ambiguousSdps(ANSWER_FP_LINE)) await g.answer(sdp);
+    expect(g.applied).toHaveLength(0);
+
+    await g.answer(HOST_ANSWER);
+    sendTestP2pAuth(g.reliable, 'host');
+    await g.connected;
+    expect(g.outcome()).toBe('connected');
+    expect(g.applied).toEqual([HOST_ANSWER]);
+    g.guest.close();
+  });
+
+  it('keeps a second answer from replacing the fingerprint of the first', async () => {
+    const g = await startGuest();
+    // The second one arrives while the browser still applies the first
+    await Promise.all([g.answer(HOST_ANSWER), g.answer(`v=0\r\n${MEDIA}${DECOY_FP_LINE}`)]);
+    sendTestP2pAuth(g.reliable, 'host');
+    await g.connected;
+    expect(g.outcome()).toBe('connected');
+    expect(g.applied).toEqual([HOST_ANSWER]);
+    g.guest.close();
+  });
+
+  it('is connected only after the host has proven the room secret', async () => {
+    const g = await startGuest();
+    await g.answer(HOST_ANSWER);
+    expect(g.reliable.sent).toHaveLength(1);
+
+    // Neither channel delivers anything before the proof, and the proof counts only on the reliable one
+    sendTextTo(g.ephemeral, JSON.stringify({ type: 'CHAT_MESSAGE', text: 'fake' }));
+    sendTestP2pAuth(g.ephemeral, 'host');
+    await g.tick();
+    expect(g.outcome()).toBe('pending');
+
+    sendTestP2pAuth(g.reliable, 'host');
+    await g.connected;
+    expect(g.outcome()).toBe('connected');
+    expect(g.received).toHaveLength(0);
+    sendTextTo(g.reliable, 'after');
+    expect(g.received).toEqual(['after']);
+    g.guest.close();
+  });
+
+  it.each([
+    ['sends app messages right away', JSON.stringify({ type: 'JOIN_ACCEPTED', targetPeerId: 'g1' })],
+    ['sends a wrong proof', JSON.stringify({ type: 'P2P_AUTH', proof: 'f'.repeat(64) })],
+    ["echoes the guest's proof", testP2pAuthText('guest')],
+    ['sends an oversized first message', 'x'.repeat(5_000)],
+  ])('refuses a fake host that %s', async (_name, first) => {
+    const g = await startGuest();
+    await g.answer(HOST_ANSWER);
+    sendTextTo(g.reliable, first);
+    await g.connected;
+    expect(g.outcome()).toMatch(/could not prove/);
+    expect(g.received).toHaveLength(0);
+    expect(g.guest.isOpen()).toBe(false);
+  });
+
+  it('refuses a host proof made for another connection', async () => {
+    const g = await startGuest();
+    // A relay answers with its own certificate and forwards the real host's proof
+    await g.answer(`v=0\r\n${MEDIA}${DECOY_FP_LINE}`);
+    sendTestP2pAuth(g.reliable, 'host');
+    await g.connected;
+    expect(g.outcome()).toMatch(/could not prove/);
+  });
+
+  async function startHubWithGuest(offerSdp: string, openChannel = true) {
+    const listeners = new Set<(env: SignalingEnvelope) => void>();
+    const signaling: ISignalingClient = {
+      connect: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn(),
+      onMessage: (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      onError: () => () => {},
+      close: vi.fn(),
+    };
+    class FakeDataChannel {
+      readyState: RTCDataChannelState = 'open';
+      binaryType: BinaryType = 'arraybuffer';
+      bufferedAmount = 0;
+      label = WEBRTC_DATACHANNEL_LABEL;
+      sent: ArrayBuffer[] = [];
+      onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      send(data: ArrayBuffer) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = 'closed';
+      }
+    }
+    const pcs: Array<{ dc: FakeDataChannel; connectionState: RTCPeerConnectionState; ondatachannel: ((ev: { channel: FakeDataChannel }) => void) | null }> = [];
+    class FakePeerConnection {
+      connectionState: RTCPeerConnectionState = 'connected';
+      onicecandidate = null;
+      onconnectionstatechange = null;
+      ondatachannel: ((ev: { channel: FakeDataChannel }) => void) | null = null;
+      dc = new FakeDataChannel();
+      constructor() {
+        pcs.push(this);
+      }
+      async setRemoteDescription() {}
+      async createAnswer() {
+        return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' + ANSWER_FP_LINE };
+      }
+      async setLocalDescription() {}
+      async addIceCandidate() {}
+      close() {
+        this.connectionState = 'closed';
+      }
+    }
+    (globalThis as Record<string, unknown>).RTCPeerConnection = FakePeerConnection;
+
+    const roomHash = computeRoomTopicHash('INK-5555', 'AUTH00');
+    const hub = new WebRtcHostHub({
+      roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
+      hostPeerId: 'host-1',
+      signalingClient: signaling,
+    });
+    const hostTexts: string[] = [];
+    hub.onTextMessage((t) => hostTexts.push(t));
+    await hub.start();
+    for (const l of listeners) {
+      l({ v: 1, mid: 'offer-1', roomHash, type: 'offer', fromPeerId: 'g1', sdp: offerSdp, ts: Date.now() });
+    }
+    await new Promise((r) => setTimeout(r, 0));
+    const dc = pcs[0]?.dc ?? null;
+    if (dc && openChannel) pcs[0].ondatachannel?.({ channel: dc });
+    const sendJson = (obj: object, id: number) => {
+      for (const f of encodeTransportFrames('text', JSON.stringify(obj), id)) {
+        dc!.onmessage?.({ data: f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength) as ArrayBuffer });
+      }
+    };
+    return { hub, dc, pcs, hostTexts, sendJson };
+  }
+
+  const joinRequest = { type: 'JOIN_REQUEST', peer: { id: 'g1', name: 'G', color: '#111' } };
+
+  it('ignores offers that carry no DTLS fingerprint', async () => {
+    const { hub, pcs } = await startHubWithGuest('v=0\r\noffer\r\n');
+    expect(pcs).toHaveLength(0);
+    hub.close();
+  });
+
+  it('ignores offers with ambiguous DTLS fingerprints', async () => {
+    for (const [name, sdp] of ambiguousSdps(OFFER_FP_LINE)) {
+      const { hub, pcs } = await startHubWithGuest(sdp);
+      expect(pcs, name).toHaveLength(0);
+      hub.close();
+    }
+  });
+
+  it('accepts a guest only after a valid proof, and never forwards the proof', async () => {
+    const { hub, dc, hostTexts, sendJson } = await startHubWithGuest('v=0\r\n' + OFFER_FP_LINE);
+    sendTestP2pAuth(dc!);
+    sendJson(joinRequest, 1);
+    expect(hostTexts.map((t) => JSON.parse(t).type)).toEqual(['JOIN_REQUEST']);
+    expect(hub.getConnectedGuestCount()).toBe(1);
+
+    // The host answers with its own proof, ahead of everything else
+    const [reply] = decodeSent(dc!.sent);
+    expect(reply).toBe(testP2pAuthText('host'));
+    hub.close();
+  });
+
+  it('drops a guest whose first message is not a valid proof', async () => {
+    // Knows the public topic but not the secret: joins straight away
+    const direct = await startHubWithGuest('v=0\r\n' + OFFER_FP_LINE);
+    direct.sendJson(joinRequest, 1);
+    expect(direct.hostTexts).toHaveLength(0);
+    expect(direct.dc!.readyState).toBe('closed');
+    expect(direct.hub.getConnectedGuestCount()).toBe(0);
+    direct.hub.close();
+
+    // Proof made with a different key
+    const wrong = await startHubWithGuest('v=0\r\n' + OFFER_FP_LINE);
+    wrong.sendJson({ type: 'P2P_AUTH', proof: 'f'.repeat(64) }, 1);
+    wrong.sendJson(joinRequest, 2);
+    expect(wrong.hostTexts).toHaveLength(0);
+    expect(wrong.dc!.readyState).toBe('closed');
+    wrong.hub.close();
+  });
+
+  it('never sends targeted messages to a peer that only claims a guest id', async () => {
+    const { hub, dc } = await startHubWithGuest('v=0\r\n' + OFFER_FP_LINE);
+    hub.sendBinaryTo('g1', new Uint8Array(64));
+    hub.sendText(JSON.stringify({ type: 'JOIN_ACCEPTED', targetPeerId: 'g1' }));
+    expect(dc!.sent).toHaveLength(0);
+
+    sendTestP2pAuth(dc!);
+    dc!.sent.length = 0;
+    hub.sendBinaryTo('g1', new Uint8Array(64));
+    expect(dc!.sent).toHaveLength(1);
+    hub.close();
+  });
+
+  it('drops an unverified guest that sends a partial or oversized first message', async () => {
+    const big = JSON.stringify({ type: 'P2P_AUTH', proof: 'x'.repeat(200_000) });
+    const [partial] = encodeTransportFrames('text', big, 1);
+    const [oversized] = encodeTransportFrames('text', big.slice(0, 5_000), 1);
+    for (const f of [partial.slice(0, 200), partial, oversized]) {
+      const { hub, dc } = await startHubWithGuest('v=0\r\n' + OFFER_FP_LINE);
+      dc!.onmessage?.({ data: f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength) as ArrayBuffer });
+      expect(dc!.readyState).toBe('closed');
+      hub.close();
+    }
+  });
+
+  it('ignores the ephemeral channel until the proof arrived on the reliable one', async () => {
+    const { hub, dc, pcs, hostTexts, sendJson } = await startHubWithGuest('v=0\r\n' + OFFER_FP_LINE);
+    const ephemeral = Object.assign(Object.create(Object.getPrototypeOf(dc)), dc, {
+      label: WEBRTC_EPHEMERAL_DATACHANNEL_LABEL,
+      sent: [],
+    });
+    pcs[0].ondatachannel?.({ channel: ephemeral });
+    sendTestP2pAuth(ephemeral);
+    for (const f of encodeTransportFrames('text', JSON.stringify(joinRequest), 1)) {
+      ephemeral.onmessage?.({ data: f.buffer.slice(f.byteOffset, f.byteOffset + f.byteLength) });
+    }
+    hub.sendText(JSON.stringify({ type: 'CHAT_MESSAGE', id: 'c1', text: 'hi' }));
+    expect(hostTexts).toHaveLength(0);
+    expect(ephemeral.sent).toHaveLength(0);
+    expect(dc!.readyState).toBe('open');
+
+    sendTestP2pAuth(dc!);
+    sendJson(joinRequest, 2);
+    expect(hostTexts).toHaveLength(1);
+    hub.close();
+  });
+
+  it('kicks a guest that is still reconnecting', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pending = startHubWithGuest('v=0\r\n' + OFFER_FP_LINE);
+    await vi.advanceTimersByTimeAsync(0);
+    const { hub, dc } = await pending;
+    hub.sendText(JSON.stringify({ type: 'PEER_KICK', targetPeerId: 'g1' }));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(dc!.sent).toHaveLength(0);
+    expect(dc!.readyState).toBe('closed');
+    hub.close();
+  });
+
+  it('frees the room slot of a peer that never opens a channel', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pending = startHubWithGuest('v=0\r\n' + OFFER_FP_LINE, false);
+    await vi.advanceTimersByTimeAsync(0);
+    const { hub, pcs } = await pending;
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(pcs[0].connectionState).toBe('connected');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(pcs[0].connectionState).toBe('closed');
+    hub.close();
+  });
+
+  it('keeps room traffic from unauthenticated guests and drops them after the auth timeout', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pending = startHubWithGuest('v=0\r\n' + OFFER_FP_LINE);
+    await vi.advanceTimersByTimeAsync(0);
+    const { hub, dc } = await pending;
+
+    hub.sendText(JSON.stringify({ type: 'CHAT_MESSAGE', id: 'c1', text: 'hi' }));
+    expect(dc!.sent).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(dc!.readyState).toBe('closed');
+    expect(hub.getConnectedGuestCount()).toBe(0);
+    hub.close();
   });
 });

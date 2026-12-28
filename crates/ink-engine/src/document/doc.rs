@@ -470,6 +470,7 @@ impl Document {
                 layer_tree_delta: None,
                 canvas_resize_delta: None,
                 document_state_delta: Some(delta_val),
+                selection_delta: None,
                 peer_id: None,
                 stroke_id: None,
                 is_mask_edit: false,
@@ -623,6 +624,7 @@ impl Document {
             }),
             canvas_resize_delta: None,
             document_state_delta: None,
+            selection_delta: None,
             peer_id: None,
             stroke_id: None,
             is_mask_edit: false,
@@ -1136,6 +1138,7 @@ impl Document {
                 layer_tree_delta: None,
                 canvas_resize_delta: None,
                 document_state_delta: None,
+                selection_delta: None,
                 peer_id: None,
                 stroke_id: None,
                 is_mask_edit: false,
@@ -1227,6 +1230,44 @@ impl Document {
         default_value: u8,
         record_history: bool,
     ) -> Result<LayerNodeMeta, String> {
+        self.add_layer_mask_with(layer_id, default_value, None, record_history, None)
+    }
+
+    /// Attaches a layer mask that reveals the active selection and hides the rest (the other way
+    /// round when `invert`). Without a selection the mask is uniform: reveal all, or hide all
+    /// when `invert`.
+    pub fn add_layer_mask_from_selection(
+        &mut self,
+        layer_id: &str,
+        invert: bool,
+        record_history: bool,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<LayerNodeMeta, String> {
+        let doc_rect = RectI32::new(0, 0, self.dimensions.width, self.dimensions.height);
+        let content = self.selection.as_ref().and_then(|sel| {
+            let rect = sel.bounds.intersect(doc_rect);
+            if rect.is_empty() {
+                return None;
+            }
+            let mut mask8 = sel.read_rect(rect);
+            if invert {
+                mask8.iter_mut().for_each(|m| *m = 255 - *m);
+            }
+            Some((rect, mask8))
+        });
+        // Outside the selection: hidden, unless inverted. No selection: revealed, unless inverted.
+        let default_value = if content.is_some() == invert { 255 } else { 0 };
+        self.add_layer_mask_with(layer_id, default_value, content, record_history, scratch)
+    }
+
+    fn add_layer_mask_with(
+        &mut self,
+        layer_id: &str,
+        default_value: u8,
+        content: Option<(RectI32, Vec<u8>)>,
+        record_history: bool,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<LayerNodeMeta, String> {
         let before_layers: Vec<LayerNodeMeta> =
             self.layers.iter().map(|l| l.meta.clone()).collect();
         let before_active = self.active_layer_id.clone();
@@ -1236,6 +1277,9 @@ impl Document {
         };
         let before_grid = (layer_id.to_string(), node.grid.clone_cow());
         node.grid.init_mask(default_value);
+        if let Some((rect, mask8)) = content {
+            node.grid.write_mask8_rect(&mask8, rect, scratch)?;
+        }
         node.meta.has_mask = true;
         node.meta.mask_enabled = Some(true);
         node.meta.mask_linked = Some(true);
@@ -2208,6 +2252,7 @@ impl Document {
                 layer_tree_delta: None,
                 canvas_resize_delta: None,
                 document_state_delta: None,
+                selection_delta: None,
                 peer_id,
                 stroke_id,
                 is_mask_edit: is_mask,
@@ -2247,6 +2292,7 @@ impl Document {
             layer_tree_delta: None,
             canvas_resize_delta: None,
             document_state_delta: None,
+            selection_delta: None,
             peer_id,
             stroke_id,
             is_mask_edit: false,
@@ -2338,6 +2384,7 @@ impl Document {
                     after_grids,
                 }),
                 document_state_delta: None,
+                selection_delta: None,
                 peer_id: None,
                 stroke_id: None,
                 is_mask_edit: false,
@@ -2354,11 +2401,12 @@ impl Document {
 
     /// Linear Undo by 1 step; `scratch` lets contested tiles that are paged to disk be merged.
     pub fn undo_with_scratch(&mut self, scratch: Option<&dyn ScratchBackend>) -> AppliedHistoryChange {
+        let settled = self.settle_floating_selection(scratch);
         let cur = self.history.index();
         if cur <= 0 {
-            return AppliedHistoryChange::default();
+            return settled.finalize();
         }
-        self.jump_to_history_with_scratch((cur - 1) as usize, scratch)
+        self.jump_from_settled(settled, (cur - 1) as usize, scratch)
     }
 
     /// Performs linear Redo by 1 step.
@@ -2368,11 +2416,12 @@ impl Document {
 
     /// Linear Redo by 1 step (see [`Self::undo_with_scratch`]).
     pub fn redo_with_scratch(&mut self, scratch: Option<&dyn ScratchBackend>) -> AppliedHistoryChange {
+        let settled = self.settle_floating_selection(scratch);
         let cur = self.history.index();
         if cur < 0 || ((cur + 1) as usize) >= self.history.len() {
-            return AppliedHistoryChange::default();
+            return settled.finalize();
         }
-        self.jump_to_history_with_scratch((cur + 1) as usize, scratch)
+        self.jump_from_settled(settled, (cur + 1) as usize, scratch)
     }
 
     /// Jumps to an arbitrary history index applying CoW tile & layer tree deltas in O(touched tiles).
@@ -2388,8 +2437,66 @@ impl Document {
         target_index: usize,
         scratch: Option<&dyn ScratchBackend>,
     ) -> AppliedHistoryChange {
+        let settled = self.settle_floating_selection(scratch);
+        self.jump_from_settled(settled, target_index, scratch)
+    }
+
+    /// Ends a floating selection before the history moves. Its pixels are cut out of the layer
+    /// without a history step, so stepping over it would bring the cut pixels back from older
+    /// tiles while the lifted copy still floats on top. A moved one becomes a regular
+    /// "Move Selection" step (undo then returns it, redo moves it again); an unmoved one is
+    /// put back with no step at all.
+    fn settle_floating_selection(&mut self, scratch: Option<&dyn ScratchBackend>) -> AppliedHistoryChange {
+        let Some(fl) = self.selection.as_ref().and_then(|s| s.floating.as_ref()) else {
+            return AppliedHistoryChange::default();
+        };
+        // Someone painted on the hole meanwhile: only a commit keeps that.
+        let hole_intact = self.layer(&fl.layer_id).is_some_and(|node| {
+            fl.lift_deltas.iter().all(|d| match (node.grid.tiles.get(&d.coord), &d.after) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            })
+        });
+        let mut change = AppliedHistoryChange { selection_changed: true, ..Default::default() };
+
+        if (fl.x, fl.y) == (fl.orig_x, fl.orig_y) && hole_intact {
+            let Some(fl) = self.selection.as_mut().and_then(|s| {
+                let fl = s.floating.take()?;
+                s.version = fl.mask_version;
+                Some(fl)
+            }) else {
+                return change;
+            };
+            if let Some(node) = self.layer_mut(&fl.layer_id) {
+                for delta in &fl.lift_deltas {
+                    node.grid.apply_delta(delta, true);
+                    Self::record_delta_change(&mut change, delta);
+                }
+            }
+        } else {
+            let last_id = self.history.entries().last().map(|e| e.meta.id.clone());
+            if let Err(err) = crate::selection::ops::commit_floating_selection(self, scratch) {
+                eprintln!("[history] floating selection commit failed: {err}");
+            }
+            if let Some(entry) = self.history.entries().last().filter(|e| Some(&e.meta.id) != last_id.as_ref()) {
+                for delta in &entry.tile_deltas {
+                    Self::record_delta_change(&mut change, delta);
+                }
+            }
+        }
+        self.dirty_for_render = true;
+        change
+    }
+
+    fn jump_from_settled(
+        &mut self,
+        settled: AppliedHistoryChange,
+        target_index: usize,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> AppliedHistoryChange {
         let steps = self.history.plan_jump(target_index);
-        let mut change = AppliedHistoryChange::default();
+        let mut change = settled;
 
         for (entry_idx, is_undo) in steps {
             let entry = self.history.entries()[entry_idx].clone();
@@ -2420,6 +2527,7 @@ impl Document {
         stroke_id: Option<&str>,
         scratch: Option<&dyn ScratchBackend>,
     ) -> SelectiveUndoOutcome {
+        let mut change = self.settle_floating_selection(scratch);
         let Some(idx) = self.history.find_and_mark_selective_undo(peer_id, stroke_id) else {
             return SelectiveUndoOutcome {
                 applied: false,
@@ -2428,12 +2536,13 @@ impl Document {
                 contested_tile_count: 0,
                 preserved_peer_edits: false,
                 history: self.history.snapshot(),
-                change: AppliedHistoryChange::default(),
+                change: change.finalize(),
             };
         };
 
         let entry = self.history.entries()[idx].clone();
-        let change = self.apply_history_entry(&entry, true, true, scratch).finalize();
+        change.merge(self.apply_history_entry(&entry, true, true, scratch));
+        let change = change.finalize();
         self.dirty_for_render = true;
         let contested = change.contested_tile_count;
 
@@ -2459,6 +2568,7 @@ impl Document {
         peer_id: Option<&str>,
         scratch: Option<&dyn ScratchBackend>,
     ) -> SelectiveUndoOutcome {
+        let mut change = self.settle_floating_selection(scratch);
         let Some(idx) = self.history.find_and_unmark_selective_redo(peer_id) else {
             return SelectiveUndoOutcome {
                 applied: false,
@@ -2467,12 +2577,13 @@ impl Document {
                 contested_tile_count: 0,
                 preserved_peer_edits: false,
                 history: self.history.snapshot(),
-                change: AppliedHistoryChange::default(),
+                change: change.finalize(),
             };
         };
 
         let entry = self.history.entries()[idx].clone();
-        let change = self.apply_history_entry(&entry, false, true, scratch).finalize();
+        change.merge(self.apply_history_entry(&entry, false, true, scratch));
+        let change = change.finalize();
         self.dirty_for_render = true;
         let contested = change.contested_tile_count;
 
@@ -2735,6 +2846,25 @@ impl Document {
                     }
                     self.dirty_for_render = true;
                 }
+            }
+        }
+
+        // 5. The selection that moved with its pixels. Only while it is still the current one:
+        // selecting is not a history step, so a newer selection belongs to the user.
+        if let Some(ref sd) = entry.selection_delta {
+            let (expected, target) = if is_undo {
+                (&sd.after, &sd.before)
+            } else {
+                (&sd.before, &sd.after)
+            };
+            let version = |s: &Option<crate::selection::SparseSelectionMask>| s.as_ref().map(|m| m.version);
+            let fits = target.as_ref().is_none_or(|m| {
+                (m.doc_width, m.doc_height) == (self.dimensions.width, self.dimensions.height)
+            });
+            if fits && version(&self.selection) == version(expected) {
+                self.selection = target.clone();
+                self.dirty_for_render = true;
+                change.selection_changed = true;
             }
         }
 

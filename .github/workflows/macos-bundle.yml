@@ -1,0 +1,121 @@
+name: macOS beta
+
+# Builds the Apple Silicon .app and .dmg with the release config (updater signature with a
+# throwaway key) without publishing anything. They are kept as run artifacts for the beta tester.
+#
+# The beta is ad-hoc signed and not notarized, so macOS quarantines the download. After copying
+# the app to Applications, the tester runs once in Terminal:
+#
+#   xattr -cr "/Applications/Ink Studio.app"
+#
+# Manual only (Actions -> macOS beta -> Run workflow): a test build for the beta tester.
+# Releases build the macOS bundle in release.yml; macOS tests run in ci.yml on every push.
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_lto:
+        description: 'Build with the full release optimisation (fat LTO, 1 codegen unit; much slower)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bundle:
+    name: bundle (macos-15, arm64)
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    env:
+      # The beta builds with thin LTO and parallel codegen: the release profile's fat LTO with a
+      # single codegen unit re-optimises the whole program in one thread and is most of the
+      # build time. Thin LTO keeps nearly all of the run-time speed. `full_lto` (manual run)
+      # builds exactly like a release.
+      CARGO_PROFILE_RELEASE_LTO: ${{ inputs.full_lto && 'true' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.full_lto && '1' || '16' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          key: macos-bundle-${{ inputs.full_lto && 'fat' || 'thin' }}
+          cache-on-failure: true
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # The key is generated per run and never leaves the runner.
+      - name: Generate a throwaway updater signing key
+        run: |
+          npx tauri signer generate --ci -p "" -w "$RUNNER_TEMP/ci-updater.key"
+          echo "TAURI_SIGNING_PRIVATE_KEY=$RUNNER_TEMP/ci-updater.key" >> "$GITHUB_ENV"
+          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=" >> "$GITHUB_ENV"
+
+      # The runner is arm64 already, so no `--target`: the output lands in target/release.
+      # `tauri build` runs `npm run build` itself (beforeBuildCommand).
+      - name: Build macOS bundles
+        id: build
+        run: npx tauri build --ci --config src-tauri/tauri.release.conf.json
+
+      - name: Check bundle contents
+        run: |
+          bundle=target/release/bundle
+          app="$bundle/macos/Ink Studio.app"
+          test -d "$app" || { echo "::error::missing $app"; exit 1; }
+          ls "$bundle"/dmg/*.dmg
+          plist="$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$plist" | grep -w inkstudio
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes' "$plist" | grep -w inkb
+          file "$app/Contents/MacOS/"* | grep arm64
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+      # Catches crashes at start-up (missing symbols, AppKit main-thread violations). The runner's
+      # virtual GPU is not an M1, so the canvas itself still needs a test on real hardware.
+      - name: Smoke-start the app
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          app="target/release/bundle/macos/Ink Studio.app"
+          "$app/Contents/MacOS/"* > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 30
+          alive=no
+          kill -0 "$pid" 2>/dev/null && alive=yes
+          kill "$pid" 2>/dev/null || true
+          echo "--- app output (tail)"; tail -n 40 "$RUNNER_TEMP/app.log"
+          echo "--- engine log"
+          cat "$HOME/Library/Application Support/com.inkstudio.app/engine.log" || echo "<no engine log>"
+          [ "$alive" = yes ] || { echo "::error::the app exited within 30 s"; exit 1; }
+
+      # Uploaded even when a check above failed, so the build can still be looked at by hand.
+      - name: Upload macOS beta
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-studio-macos-arm64-beta
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            target/release/bundle/dmg/*.dmg
+            target/release/bundle/macos/*.app.tar.gz

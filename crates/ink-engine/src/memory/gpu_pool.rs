@@ -9,6 +9,7 @@
 //! already 8-bit on the CPU). Active-stroke surfaces stay `Rgba16Float` (see `sparse_stroke.rs`);
 //! stroke commits bake into 8 bits with the same ordered dither the CPU copy gets.
 
+use crate::gpu_texture::EngineTextures;
 use crate::memory::ScratchBackend;
 use crate::tiles::{
     SparseLayerGrid, TileCoord, TileData, TileFormat, BYTES_32BIT, BYTES_R16F, TILE_SIZE,
@@ -724,7 +725,7 @@ impl GpuTilePool {
         layers: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
         let layers = layers.max(1);
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-mipmap-scratch-rgba8"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32 * layers,
@@ -959,7 +960,7 @@ impl GpuTilePool {
     }
 
     fn create_dummy_impasto_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-dummy-impasto-r16f"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -982,7 +983,7 @@ impl GpuTilePool {
     }
 
     fn create_impasto_atlas(device: &wgpu::Device, capacity: u32) -> ImpastoGpuAtlas {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-l1-impasto-atlas-r16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1024,7 +1025,7 @@ impl GpuTilePool {
         device: &wgpu::Device,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-l1-tile-atlas-rgba8"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1050,7 +1051,7 @@ impl GpuTilePool {
     }
 
     fn create_dummy_mask_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-dummy-mask-r8"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -1094,7 +1095,7 @@ impl GpuTilePool {
         device: &wgpu::Device,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-l1-mask-atlas-r8"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1791,7 +1792,7 @@ impl GpuTilePool {
         if new_cap <= old_cap {
             return false;
         }
-        let new_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let new_atlas_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-l1-impasto-atlas-r16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,

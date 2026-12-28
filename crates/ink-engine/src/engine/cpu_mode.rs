@@ -652,6 +652,7 @@ impl EngineCore {
         mono_layer: bool,
         is_mask_stroke: bool,
         is_selection_stroke: bool,
+        is_selection_erase: bool,
         brush: &NativeBrushConfig,
     ) {
         let (alpha_locked, selection, mask_default) = {
@@ -681,7 +682,7 @@ impl EngineCore {
         };
         if let Some(cpu) = self.cpu.as_mut() {
             let tips = cpu.tips.resolve(brush);
-            cpu.stroke = Some(CpuStroke::new(
+            let mut stroke = CpuStroke::new(
                 brush,
                 tips,
                 target,
@@ -691,7 +692,9 @@ impl EngineCore {
                 mask_default,
                 doc_w,
                 doc_h,
-            ));
+            );
+            stroke.set_selection_erase(is_selection_erase);
+            cpu.stroke = Some(stroke);
         }
     }
 
@@ -1181,7 +1184,12 @@ impl EngineCore {
                 self.dirty = false;
                 self.skipped_retry_after_ms = 0.0;
                 self.consecutive_failed_rebuilds = 0;
-                if self.has_selection_cache.load(Ordering::Relaxed) {
+                if self.has_selection_cache.load(Ordering::Relaxed)
+                    || self
+                        .active_gpu_stroke
+                        .as_ref()
+                        .is_some_and(|s| s.is_selection_stroke)
+                {
                     if let Some(cpu) = self.cpu.as_mut() {
                         cpu.mark_marching_ants_rendered(clock::now_ms());
                     }

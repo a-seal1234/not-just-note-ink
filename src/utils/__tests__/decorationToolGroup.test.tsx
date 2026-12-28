@@ -362,9 +362,9 @@ describe('Decoration tool group (CSP-style)', () => {
     container = null;
   });
 
-  it('keeps all 50 built-in brushes across 5 categories and zero built-in decoration brushes', () => {
+  it('keeps all 61 built-in brushes across 6 categories and zero built-in decoration brushes', () => {
     expect(BUILTIN_BRUSHES.map((b) => b.id)).toEqual([
-      // Pen (10)
+      // Pen (13)
       'g-pen',
       'real-g-pen',
       'textured-pen',
@@ -375,6 +375,9 @@ describe('Decoration tool group (CSP-style)', () => {
       'blender-ink-rough',
       'blender-marker-chisel',
       'blender-marker-bold',
+      'maru-pen',
+      'monoline-fineliner',
+      'fude-brush-pen',
       // Sketch (12)
       'mechanical-pencil-03',
       'hb-graphite-pencil',
@@ -388,7 +391,11 @@ describe('Decoration tool group (CSP-style)', () => {
       'square-conte-chalk',
       'textured-chalk-layin',
       'toned-chalk-scumble',
-      // Brush (8)
+      // Brush (12)
+      'soft-airbrush',
+      'hard-round',
+      'soft-round-brush',
+      'flat-cel-color',
       'alla-prima-portrait-flat',
       'classical-impasto-filbert',
       'comfy-flat-gouache',
@@ -397,7 +404,8 @@ describe('Decoration tool group (CSP-style)', () => {
       'lost-and-found-wedge',
       'splash-speed-rake',
       'kolinsky-detail-sable',
-      // Blend (6)
+      // Blend (7)
+      'simple-blender',
       'chalk-grain-blender',
       'charcoal-paper-tortillon',
       'chamois-soft-blush',
@@ -419,6 +427,10 @@ describe('Decoration tool group (CSP-style)', () => {
       'sumi-ink-wash-natural',
       'matte-casein-tempera',
       'gilded-trowel-knife',
+      // Eraser (3)
+      'tool-eraser',
+      'soft-eraser',
+      'kneaded-eraser',
     ]);
     expect(DECORATION_BRUSH_SECTIONS.map((s) => s.label)).toEqual([
       'Background',

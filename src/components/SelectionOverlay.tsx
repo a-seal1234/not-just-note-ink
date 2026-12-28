@@ -36,9 +36,9 @@ interface SelectionOverlayProps {
   onPasteSelection?: () => void;
   onMoveSelectionToNewLayer?: () => void;
   onInvertSelection: () => void;
-  onExpandSelection?: (pixels: number) => void;
-  onContractSelection?: (pixels: number) => void;
-  onFeatherSelection?: (radius: number) => void;
+  onExpandSelection?: () => void;
+  onContractSelection?: () => void;
+  onFeatherSelection?: () => void;
 }
 
 /**
@@ -132,13 +132,13 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
       return `M ${bounds.x} ${bounds.y} H ${bounds.x + bounds.width} V ${bounds.y + bounds.height} H ${bounds.x} Z`;
     }
     if (type === 'lasso' && polygon && polygon.length > 1) {
+      // Left open while drawing: a closing line back to the start would drag along like an anchor.
       return (
         `M ${polygon[0].x} ${polygon[0].y} ` +
         polygon
           .slice(1)
           .map((p) => `L ${p.x} ${p.y}`)
-          .join(' ') +
-        (polygon.length > 2 ? ' Z' : '')
+          .join(' ')
       );
     }
     return '';
@@ -221,8 +221,8 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 
             <button
               type="button"
-              onClick={() => onExpandSelection?.(5)}
-              title={t('Expand Selection (+5px)')}
+              onClick={() => onExpandSelection?.()}
+              title={t('Expand Selection...')}
               className="p-1 text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
             >
               <Maximize2 className="w-3.5 h-3.5" />
@@ -230,8 +230,8 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 
             <button
               type="button"
-              onClick={() => onContractSelection?.(5)}
-              title={t('Contract Selection (-5px)')}
+              onClick={() => onContractSelection?.()}
+              title={t('Contract Selection...')}
               className="p-1 text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
             >
               <Minimize2 className="w-3.5 h-3.5" />
@@ -239,8 +239,8 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 
             <button
               type="button"
-              onClick={() => onFeatherSelection?.(5)}
-              title={t('Feather Selection (5px)')}
+              onClick={() => onFeatherSelection?.()}
+              title={t('Feather Selection...')}
               className="p-1 text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
             >
               <Feather className="w-3.5 h-3.5" />

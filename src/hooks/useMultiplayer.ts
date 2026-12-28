@@ -43,6 +43,7 @@ import {
 } from '../services/multiplayerService';
 import type { WebRtcTurnConfig } from '../services/webrtcHostHub';
 import {
+  computeRoomAuthKey,
   computeRoomTopicHash,
   generateP2pRoomCredentials,
   normalizeRoomCode,
@@ -55,6 +56,7 @@ import {
 import { serializeLayerForWire } from '../utils/collabSyncUtils';
 import { shouldHostAnswerDocSyncRequest } from '../utils/collabResync';
 import {
+  localizeCollabMessage,
   normalizeRole,
   peerIdEquals,
   validateIncomingRemoteMutation,
@@ -1071,6 +1073,7 @@ export function useMultiplayer({
                 const { WebRtcGuestClient } = await import('../services/webrtcGuestClient');
                 const guestClient = new WebRtcGuestClient({
                   roomHash: targetParams.roomHash,
+                  roomAuthKey: computeRoomAuthKey(targetParams.roomCode, targetParams.roomSecret),
                   peerId: String(reconnectPeer.id),
                   customSignalingUrl,
                   turnConfig,
@@ -1321,7 +1324,7 @@ export function useMultiplayer({
             multiplayerService.disconnect();
             resetSessionState();
           }
-          showToastRef.current(denied.reason ? td(denied.reason) : t('Access denied'));
+          showToastRef.current(denied.reason ? localizeCollabMessage(denied.reason) : t('Access denied'));
           break;
         }
 
@@ -1364,7 +1367,7 @@ export function useMultiplayer({
             resetSessionState();
             showToastRef.current(
               modMsg.reason
-                ? td(modMsg.reason)
+                ? localizeCollabMessage(modMsg.reason)
                 : isBan
                   ? t('You have been banned from this room by the host')
                   : t('You were removed from this room by the host')
@@ -2402,7 +2405,7 @@ export function useMultiplayer({
         console.error('Failed to start host session:', err);
         resetSessionState();
         const errMsg = err?.message || (typeof err === 'string' ? err : t('Connection error'));
-        showToast(t('Failed to start host: {error}', { error: errMsg }));
+        showToast(t('Failed to start host: {error}', { error: localizeCollabMessage(errMsg) }));
         throw err;
       }
     },
@@ -2444,6 +2447,7 @@ export function useMultiplayer({
         const { WebRtcHostHub } = await import('../services/webrtcHostHub');
         const hub = new WebRtcHostHub({
           roomHash: creds.roomHash,
+          roomAuthKey: creds.roomAuthKey,
           hostPeerId: String(hostPeer.id),
           customSignalingUrl,
           turnConfig,
@@ -2517,7 +2521,7 @@ export function useMultiplayer({
         console.error('Failed to start WebRTC P2P host session:', err);
         resetSessionState();
         const errMsg = err?.message || (typeof err === 'string' ? err : t('P2P connection error'));
-        showToast(t('Failed to start P2P room: {error}', { error: errMsg }));
+        showToast(t('Failed to start P2P room: {error}', { error: localizeCollabMessage(errMsg) }));
         throw err;
       }
     },
@@ -2635,7 +2639,7 @@ export function useMultiplayer({
         return true;
       } catch (err: any) {
         resetSessionState();
-        showToast(t('Failed to connect: {error}', { error: err?.message || String(err) }));
+        showToast(t('Failed to connect: {error}', { error: localizeCollabMessage(err?.message || String(err)) }));
         return false;
       }
     },
@@ -2652,6 +2656,12 @@ export function useMultiplayer({
       persistName: boolean = false,
       roomNameOverride?: string
     ): Promise<boolean> => {
+      const roomSecret = normalizeRoomSecret(rawRoomSecret);
+      if (!roomSecret) {
+        // Every room has a secret. Without it, anyone who guesses the 4-digit code could pose as host
+        showToast(t('Enter the Room Passcode to join this room'));
+        return false;
+      }
       try {
         clearReconnectTimer();
         intentionalDisconnectRef.current = false;
@@ -2660,7 +2670,6 @@ export function useMultiplayer({
         setConnectionStatus('connecting');
 
         const roomCode = normalizeRoomCode(rawRoomCode);
-        const roomSecret = normalizeRoomSecret(rawRoomSecret);
         const roomHash = computeRoomTopicHash(roomCode, roomSecret);
         const joinCode = roomSecret ? `${roomCode}-${roomSecret}` : roomCode;
         const resolvedRoomName = (roomNameOverride || roomCode).trim() || roomCode;
@@ -2708,6 +2717,7 @@ export function useMultiplayer({
         const { WebRtcGuestClient } = await import('../services/webrtcGuestClient');
         const guestClient = new WebRtcGuestClient({
           roomHash,
+          roomAuthKey: computeRoomAuthKey(roomCode, roomSecret),
           peerId: String(guestPeer.id),
           customSignalingUrl,
           turnConfig,
@@ -2744,7 +2754,7 @@ export function useMultiplayer({
         return true;
       } catch (err: any) {
         resetSessionState();
-        showToast(t('Failed to join P2P room: {error}', { error: err?.message || String(err) }));
+        showToast(t('Failed to join P2P room: {error}', { error: localizeCollabMessage(err?.message || String(err)) }));
         return false;
       }
     },

@@ -2,8 +2,10 @@
  * Zero-Cost Pluggable WebRTC Signaling Client.
  *
  * Exchanges ONLY small SDP offer/answer and ICE candidate envelopes (zero drawing traffic).
- * Every room channel is scoped and authenticated by a SHA-256 hash of
- * `"inkstudio-p2p-v1:" + roomCode + ":" + roomSecret` so unrelated peers cannot hijack a room.
+ * Every room channel is scoped by a SHA-256 topic hash of the room code and secret. The topic
+ * is public on shared relays, so it only routes envelopes: a guest proves the secret to the host
+ * over the encrypted DataChannel with `computeP2pAuthProof`, keyed by a separately derived key
+ * and bound to both DTLS fingerprints.
  */
 
 export type SignalingMessageType = 'offer' | 'answer' | 'ice' | 'room-full' | 'bye';
@@ -32,6 +34,7 @@ export interface P2pRoomCredentials {
   roomSecret: string; // e.g. "K8P2M9"
   joinCode: string; // e.g. "INK-7429-K8P2M9"
   roomHash: string; // 64-char SHA-256 hex
+  roomAuthKey: string; // 64-char SHA-256 hex
 }
 
 export interface ISignalingClient {
@@ -106,7 +109,10 @@ const SHA256_K = new Uint32Array([
 ]);
 
 export function sha256HexSync(input: string): string {
-  const bytes = new TextEncoder().encode(input);
+  return sha256HexBytes(new TextEncoder().encode(input));
+}
+
+function sha256HexBytes(bytes: Uint8Array): string {
   const bitLen = bytes.length * 8;
   const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
   const padded = new Uint8Array(paddedLen);
@@ -187,10 +193,100 @@ export function sha256HexSync(input: string): string {
     .join('');
 }
 
-export function computeRoomTopicHash(roomCode: string, roomSecret: string = ''): string {
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length >>> 1);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/** HMAC-SHA256 (RFC 2104) returning 64-char lowercase hex. */
+export function hmacSha256Hex(key: Uint8Array, message: string): string {
+  const block = new Uint8Array(64);
+  block.set(key.length > 64 ? hexToBytes(sha256HexBytes(key)) : key);
+  const msg = new TextEncoder().encode(message);
+  const inner = new Uint8Array(64 + msg.length);
+  const outer = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i++) {
+    inner[i] = block[i] ^ 0x36;
+    outer[i] = block[i] ^ 0x5c;
+  }
+  inner.set(msg, 64);
+  outer.set(hexToBytes(sha256HexBytes(inner)), 64);
+  return sha256HexBytes(outer);
+}
+
+function deriveRoomValue(label: 'topic' | 'auth', roomCode: string, roomSecret: string): string {
   const normalizedCode = normalizeRoomCode(roomCode);
   const normalizedSecret = normalizeRoomSecret(roomSecret);
-  return sha256HexSync(`inkstudio-p2p-v1:${normalizedCode}:${normalizedSecret}`);
+  return sha256HexSync(`inkstudio-p2p-v2:${label}:${normalizedCode}:${normalizedSecret}`);
+}
+
+export function computeRoomTopicHash(roomCode: string, roomSecret: string = ''): string {
+  return deriveRoomValue('topic', roomCode, roomSecret);
+}
+
+/** Key for the DataChannel join proof; never sent anywhere. */
+export function computeRoomAuthKey(roomCode: string, roomSecret: string = ''): string {
+  return deriveRoomValue('auth', roomCode, roomSecret);
+}
+
+/**
+ * The single DTLS certificate fingerprint of an SDP (`sha-256 AB:CD:…`). Returns null if there is
+ * none, or if any session or media level line is malformed or differs: the browser may verify the
+ * peer against any of them, so the join proof could be bound to the wrong certificate.
+ */
+export function extractDtlsFingerprint(sdp: string): string | null {
+  let fingerprint: string | null = null;
+  for (const line of sdp.split(/[\r\n]+/)) {
+    if (!/^\s*a\s*=\s*fingerprint/i.test(line)) continue;
+    const m = line.match(/^a=fingerprint:(\S+)\s+([0-9A-Fa-f:]+)\s*$/);
+    if (!m) return null;
+    const value = `${m[1].toLowerCase()} ${m[2].toUpperCase()}`;
+    if (fingerprint !== null && fingerprint !== value) return null;
+    fingerprint = value;
+  }
+  return fingerprint;
+}
+
+/**
+ * Proof of the room secret, the first DataChannel message in each direction: the guest sends its
+ * own on open, the host answers a valid one with its own. Binding it to the offer and answer DTLS
+ * fingerprints makes it useless on any other connection, so a relay in the middle cannot forward
+ * it. The role keeps a fake host from echoing the guest's proof.
+ */
+export function computeP2pAuthProof(
+  role: 'guest' | 'host',
+  roomAuthKey: string,
+  offerFingerprint: string,
+  answerFingerprint: string
+): string {
+  return hmacSha256Hex(
+    hexToBytes(roomAuthKey),
+    `inkstudio-p2p-auth-v2:${role}\n${offerFingerprint}\n${answerFingerprint}`
+  );
+}
+
+export const P2P_AUTH_MESSAGE_TYPE = 'P2P_AUTH';
+/** Largest first frame of an unverified peer; a P2P_AUTH message is about 120 bytes. */
+export const MAX_P2P_AUTH_FRAME_BYTES = 1024;
+
+export function encodeP2pAuthMessage(proof: string): string {
+  return JSON.stringify({ type: P2P_AUTH_MESSAGE_TYPE, proof });
+}
+
+export function isP2pAuthMessage(text: string, expectedProof: string): boolean {
+  try {
+    const parsed = JSON.parse(text) as { type?: unknown; proof?: unknown } | null;
+    return (
+      parsed?.type === P2P_AUTH_MESSAGE_TYPE &&
+      typeof parsed.proof === 'string' &&
+      constantTimeStrEqual(parsed.proof, expectedProof)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function generateP2pRoomCredentials(): P2pRoomCredentials {
@@ -205,10 +301,11 @@ export function generateP2pRoomCredentials(): P2pRoomCredentials {
   }
   const joinCode = `${roomCode}-${roomSecret}`;
   const roomHash = computeRoomTopicHash(roomCode, roomSecret);
-  return { roomCode, roomSecret, joinCode, roomHash };
+  const roomAuthKey = computeRoomAuthKey(roomCode, roomSecret);
+  return { roomCode, roomSecret, joinCode, roomHash, roomAuthKey };
 }
 
-function constantTimeStrEqual(a: string, b: string): boolean {
+export function constantTimeStrEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) {
@@ -471,7 +568,7 @@ export class PublicMultiRelaySignalingClient implements ISignalingClient {
         ? options.relayUrls
         : DEFAULT_PUBLIC_SIGNALING_RELAYS;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 12_000;
-    this.topic = `inkstudio/sig/v1/${this.roomHash}`;
+    this.topic = `inkstudio/sig/v2/${this.roomHash}`;
   }
 
   private scheduleRelayReconnect(relayUrl: string): void {

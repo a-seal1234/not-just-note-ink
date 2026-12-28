@@ -703,7 +703,51 @@ describe('Pass 6: Focus Mode & Customizable Floating Micro-HUDs', () => {
     expect(JSON.stringify(useWorkspaceStore.getState().layout)).toBe(snapshotBeforeTab);
   });
 
+  it('keeps a collapsed dock popover open while the canvas is pressed (issue #25)', async () => {
+    const col = useWorkspaceStore.getState().layout.leftDocks[0];
+    workspaceStoreActions.toggleColumnCollapsed(col.id, true);
+    await act(async () => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <DockWorkspace
+          themePreset="modern"
+          colorMode="color"
+          commandHandlers={makeHandlers()}
+          layerSidebarProps={
+            {
+              historyList: [],
+              historyIndex: -1,
+              layers: SAMPLE_LAYERS,
+              activeLayerId: 'layer-1',
+            } as unknown as React.ComponentProps<typeof DockWorkspace>['layerSidebarProps']
+          }
+        >
+          <div data-testid="canvas-stage-placeholder" />
+        </DockWorkspace>
+      );
+      await Promise.resolve();
+    });
+    act(() => {
+      workspaceStoreActions.togglePopover(col.id, col.groups[0].panelIds[0]);
+    });
+    const open = useWorkspaceStore.getState().openPopover;
+    expect(open).not.toBeNull();
+
+    const canvas = dom.container.findByAttr('data-testid', 'canvas-stage-placeholder');
+    expect(canvas).not.toBeNull();
+    act(() => {
+      canvas!.dispatchEvent(new Event('mousedown', { bubbles: true, cancelable: true }));
+    });
+    expect(useWorkspaceStore.getState().openPopover).toEqual(open);
+
+    act(() => {
+      fireKey(dom.winTarget, 'Escape', 'Escape');
+    });
+    expect(useWorkspaceStore.getState().openPopover).toBeNull();
+  });
+
   it('exposes a 1-click Focus Mode toggle button in Header', () => {
+    workspaceStoreActions.toggleHeaderButton('focus-mode');
     const onToggleFocusMode = vi.fn(() => {
       workspaceStoreActions.togglePalettesHidden();
     });

@@ -18,11 +18,12 @@ pub mod cpu;
 pub mod document;
 pub mod engine;
 pub mod gpu;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod gpu_adapters;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use gpu_adapters::{enumerate_gpu_adapters, GpuAdapterKind, GpuAdapterSummary};
 pub mod gpu_sync;
+mod gpu_texture;
 pub mod gpu_timing;
 pub mod vector;
 pub mod vector_mesh;
@@ -56,6 +57,8 @@ mod regression_dx12_tests;
 mod brush_parity_dx12_tests;
 #[cfg(test)]
 mod brush_quality_perf_tests;
+#[cfg(test)]
+mod visual_quality_tests;
 #[cfg(test)]
 mod engine_frame_profile_tests;
 #[cfg(test)]
@@ -94,7 +97,7 @@ pub use document::{
 pub use engine::{EngineConfig, EngineCore, EngineHandle, EnginePerfSnapshot, EnginePerfStages};
 pub use history::{
     AppliedHistoryChange, CanvasResizeDelta, HistoryEntry, HistoryItemMeta, HistoryStack,
-    HistoryStateSnapshot, LayerTreeMutation, SelectiveUndoOutcome,
+    HistoryStateSnapshot, LayerTreeMutation, SelectionDelta, SelectiveUndoOutcome,
 };
 pub use hit_test::{HitTestState, SharedHitTest};
 pub use memory::{
@@ -147,6 +150,14 @@ pub(crate) fn lock_dx12_test() -> std::sync::MutexGuard<'static, ()> {
         std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
     DX12_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// How long GPU tests wait for a result that may have to compile its shaders first. Test binaries
+/// usually run without the bundled DXC, and FXC needs over 3 s for the live-stroke pipelines alone
+/// on Iris Xe (~11 s for Natural Paint). Headless engines skip the background prewarm, so the
+/// first test in a process pays for that. Waits end as soon as the result arrives: only a real
+/// failure takes this long.
+#[cfg(test)]
+pub(crate) const COLD_SHADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(test)]
 mod tests {

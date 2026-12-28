@@ -67,6 +67,11 @@ let _cachedDbPromise: Promise<IDBDatabase> | null = null;
 // In-memory registry of loaded custom brushes so tool switches (E -> B) never lose .sut presets
 let _cachedCustomBrushes: CspBrush[] = [];
 let _hasLoadedCustomBrushes = false;
+/**
+ * Brushes deleted this session. Loads, saves and preview jobs are async, so one that started
+ * before a delete could otherwise write the brush back after it.
+ */
+const _deletedCustomBrushIds = new Set<string>();
 const _debouncedBrushSaves = new Map<string, ReturnType<typeof setTimeout>>();
 
 // Cached deleted built-in brush IDs synced against raw localStorage value so test resets
@@ -349,6 +354,7 @@ async function readBrushRecord(brushId: string): Promise<CspBrush | null> {
 
 async function putBrushRecord(record: CspBrush): Promise<void> {
   const db = await openDB();
+  if (_deletedCustomBrushIds.has(record.id)) return;
   await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction([STORE_NAME], 'readwrite');
     const request = transaction.objectStore(STORE_NAME).put(record);
@@ -578,6 +584,7 @@ export function resetBrushStorageCache(): void {
   _previewJobs.clear();
   _cachedCustomBrushes = [];
   _hasLoadedCustomBrushes = false;
+  _deletedCustomBrushIds.clear();
   _cachedDbFactory = null;
   _cachedDbPromise = null;
 }
@@ -736,6 +743,7 @@ export function loadCustomBrushes(): Promise<CspBrush[]> {
       const toMigrate: CspBrush[] = [];
       for (const legacy of rawLegacy) {
         const normalizedLegacy = normalizePersistedBrushCategory(legacy);
+        if (_deletedCustomBrushIds.has(normalizedLegacy.id)) continue;
         if (!byId.has(normalizedLegacy.id)) {
           byId.set(normalizedLegacy.id, toDeferredBrush(normalizedLegacy));
           toMigrate.push(normalizedLegacy);
@@ -749,6 +757,7 @@ export function loadCustomBrushes(): Promise<CspBrush[]> {
             const tx = db.transaction([STORE_NAME], 'readwrite');
             const store = tx.objectStore(STORE_NAME);
             for (const b of toMigrate) {
+              if (_deletedCustomBrushIds.has(b.id)) continue;
               store.put(b);
             }
             tx.oncomplete = () => resolve();
@@ -788,6 +797,8 @@ export function loadCustomBrushes(): Promise<CspBrush[]> {
           byId.set(id, live);
         }
       }
+
+      for (const id of _deletedCustomBrushIds) byId.delete(id);
 
       const brushes = Array.from(byId.values());
       if (hasLegacyHeavy || toMigrate.length > 0) {
@@ -834,6 +845,7 @@ export async function saveCustomBrush(brush: CspBrush): Promise<void> {
   // merged back from that IndexedDB record so saving metadata never drops them.
   const deferredFrom = brush.deferredAssetsId;
   const cleanBrush = sanitizeBrushForIndexedDb(brush);
+  _deletedCustomBrushIds.delete(cleanBrush.id);
   const existingIdx = _cachedCustomBrushes.findIndex((b) => b.id === cleanBrush.id);
   if (existingIdx >= 0) {
     _cachedCustomBrushes = [
@@ -867,6 +879,7 @@ export async function saveCustomBrush(brush: CspBrush): Promise<void> {
     handleIndexedDbError(err, `custom brush "${cleanBrush.name}"`);
   }
 
+  if (_deletedCustomBrushIds.has(cleanBrush.id)) return; // deleted while saving
   syncLightweightIndexToLocalStorage(cleanBrush);
   emitCustomBrushesChanged();
   if (!record.previewTipDataUrl && firstTipUrl(record)) {
@@ -903,6 +916,9 @@ export function saveCustomBrushDebounced(brush: CspBrush, delayMs: number = 350)
  * Deletes a Clip Studio Paint brush from persistent storage.
  */
 export async function deleteCustomBrush(brushId: string): Promise<void> {
+  _deletedCustomBrushIds.add(brushId);
+  // Before the async IndexedDB delete, so a concurrent load cannot "migrate" the entry back.
+  removeFromLightweightIndex(brushId);
   const pending = _debouncedBrushSaves.get(brushId);
   if (pending) {
     clearTimeout(pending);
@@ -941,7 +957,6 @@ export async function deleteCustomBrush(brushId: string): Promise<void> {
   } catch {
     // Ignore IDB failure during delete
   }
-  removeFromLightweightIndex(brushId);
   emitCustomBrushesChanged();
 }
 

@@ -65,6 +65,7 @@ import {
 } from '../hooks/drawing/useShapeAndFillTools';
 import { extractPersistableTextStyle } from '../utils/textSettings';
 import type { GradientMeshMarqueeRect } from '../hooks/drawing/useGradientTool';
+import type { FrameEditOverlay } from '../utils/frameEditGeometry';
 import { AutoAction } from '../utils/autoActionEngine';
 import {
   ExternalFileDropPayloadKind,
@@ -235,9 +236,9 @@ interface CanvasAreaContainerProps {
   onPasteSelection: () => void;
   onMoveSelectionToNewLayer: () => void;
   onInvertSelection: () => void;
-  onExpandSelection: (pixels?: number) => void;
-  onContractSelection: (pixels?: number) => void;
-  onFeatherSelection: (radius?: number) => void;
+  onExpandSelection: () => void;
+  onContractSelection: () => void;
+  onFeatherSelection: () => void;
   transformSession: TransformSession | null;
   setTransformSession: React.Dispatch<React.SetStateAction<TransformSession | null>>;
   onApplyTransform: () => void;
@@ -250,6 +251,7 @@ interface CanvasAreaContainerProps {
   onDeleteText?: () => void;
   onInsertRasterLayer: (layer: LayerItem, canvas: HTMLCanvasElement) => void;
   frameDragPreview?: FrameDragPreview | null;
+  frameEditOverlay?: FrameEditOverlay | null;
   shapeDragPreview?: ShapeDragPreview | null;
   quickShapePreview?: QuickShapePreviewState | null;
   lassoFillPreview?: LassoFillPreview | null;
@@ -301,6 +303,7 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
   const valueCheckEnabled = useDocumentStore((s) => s.valueCheckEnabled);
 
   const showCheckerboard = useUiStore((s) => s.appSettings.showCheckerboard);
+  const showCanvasShadow = useUiStore((s) => s.appSettings.showCanvasShadow);
   const showCursorCoordinates = useUiStore((s) => s.appSettings.showCursorCoordinates);
   const showPressureInStatusBar = useUiStore((s) => s.appSettings.showPressureInStatusBar);
   const is3DLayerOpen = useUiStore((s) => s.is3DLayerOpen);
@@ -402,6 +405,7 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
       isLayerEffectivelyVisible={effectiveCanvasLayerVisibility}
       interactionRef={props.interactionRef}
       showCheckerboard={showCheckerboard}
+      showCanvasShadow={showCanvasShadow}
       showCursorCoordinates={showCursorCoordinates}
       showPressureInStatusBar={showPressureInStatusBar}
       hasOpenDocument={hasOpenDocument}
@@ -455,6 +459,7 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
       onClose3DLayer={handleClose3DLayer}
       onInsertRasterLayer={props.onInsertRasterLayer}
       frameDragPreview={props.frameDragPreview}
+      frameEditOverlay={props.frameEditOverlay}
       shapeDragPreview={props.shapeDragPreview}
       quickShapePreview={props.quickShapePreview}
       lassoFillPreview={props.lassoFillPreview}
@@ -640,7 +645,7 @@ export interface AppShellProps {
   setLayerMonoExpressMode: (id: string, expressBlack: boolean, expressWhite: boolean) => void;
   handleApplyExpressionColor: (id: string) => void;
   handleApplyLayerColor: (id: string) => void;
-  addLayerMask: (layerId: string) => void;
+  addLayerMask: (layerId: string, options?: { invert?: boolean }) => void;
   removeLayerMask: (layerId: string, apply?: boolean) => void;
   toggleLayerMask: (layerId: string) => void;
   toggleMaskLinked: (layerId: string) => void;
@@ -1599,6 +1604,30 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
       ]
     );
 
+    const isTransformActive = Boolean(canvasProps.transformSession?.active);
+    const lastTransformBlockedToastRef = useRef<number>(0);
+
+    const handleTransformBlockedInteraction = useCallback(() => {
+      const now = Date.now();
+      if (now - lastTransformBlockedToastRef.current > 350) {
+        lastTransformBlockedToastRef.current = now;
+        showToast(t('Finish or cancel the current transform first'));
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ink:transform-attention'));
+      }
+    }, [showToast, t]);
+
+    const handleBlockedBarEvent = useCallback(
+      (e: React.SyntheticEvent) => {
+        if (!isTransformActive) return;
+        e.preventDefault();
+        e.stopPropagation();
+        handleTransformBlockedInteraction();
+      },
+      [isTransformActive, handleTransformBlockedInteraction]
+    );
+
     const autoActionProps = useMemo(
       () =>
         onPlayAutoAction
@@ -1622,7 +1651,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         <input
           ref={fileInputRef}
           type="file"
-          accept=".ink,.psd,.psb,.clip,.csp,.lip,.png,.jpg,.jpeg,.webp,.bmp,.gif,.svg,.inkb,.sut,.sora"
+          accept=".ink,.psd,.psb,.clip,.csp,.lip,.png,.jpg,.jpeg,.webp,.bmp,.gif,.svg,.inkb,.sut,.sutg,.sora"
           onChange={handleFileInputChange}
           className="hidden"
         />
@@ -1643,6 +1672,11 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
 
         <AppearanceRootSync />
         <LinuxWindowIntegration />
+        <MacNativeMenuSync
+          menuSections={menuSections}
+          isTransformActive={isTransformActive}
+          onTransformBlocked={handleTransformBlockedInteraction}
+        />
 
         {/* Consolidated Single Slim 36px Header Bar (retracted in Focus Mode when hideHeaderInFocus is on) */}
         {!hideHeaderNow && (
@@ -1692,6 +1726,8 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
             softProofSettings={softProofSettings}
             appView={appView}
             onSelectAppView={handleSelectAppView}
+            isTransformActive={isTransformActive}
+            onTransformBlocked={handleTransformBlockedInteraction}
           />
         )}
 
@@ -1707,6 +1743,9 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
             onFlipHorizontal={toggleFlipHorizontal}
             onFlipVertical={toggleFlipVertical}
             onResetRotation={resetRotation}
+            isTransformActive={isTransformActive}
+            onApplyTransform={canvasProps.onApplyTransform}
+            onCancelTransform={canvasProps.onCancelTransform}
           />
         )}
 
@@ -1851,25 +1890,43 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
               }
               statusBar={
                 showStatusBar && !palettesHidden ? (
-                  <StatusBarContainer
-                    zoom={zoom}
-                    rotation={rotation}
-                    onResetRotation={resetRotation}
-                    onResetZoomTo100={handleZoomActualSize}
-                  />
+                  <div
+                    aria-disabled={isTransformActive || undefined}
+                    onPointerDownCapture={isTransformActive ? handleBlockedBarEvent : undefined}
+                    onClickCapture={isTransformActive ? handleBlockedBarEvent : undefined}
+                    className={`transition-opacity ${
+                      isTransformActive ? 'opacity-45 cursor-not-allowed' : ''
+                    }`}
+                  >
+                    <StatusBarContainer
+                      zoom={zoom}
+                      rotation={rotation}
+                      onResetRotation={resetRotation}
+                      onResetZoomTo100={handleZoomActualSize}
+                    />
+                  </div>
                 ) : null
               }
             >
               {showDocumentTabs && !palettesHidden && (
-                <DocumentTabBar
-                  documents={documents}
-                  activeDocumentId={activeDocumentId}
-                  onSelectDocument={handleSelectDocument}
-                  onCloseDocument={handleCloseDocument}
-                  onNewDocument={handleOpenNewCanvas}
-                  onRenameDocument={handleRenameDocument}
-                  themePreset={themePreset}
-                />
+                <div
+                  aria-disabled={isTransformActive || undefined}
+                  onPointerDownCapture={isTransformActive ? handleBlockedBarEvent : undefined}
+                  onClickCapture={isTransformActive ? handleBlockedBarEvent : undefined}
+                  className={`transition-opacity ${
+                    isTransformActive ? 'opacity-45 cursor-not-allowed' : ''
+                  }`}
+                >
+                  <DocumentTabBar
+                    documents={documents}
+                    activeDocumentId={activeDocumentId}
+                    onSelectDocument={handleSelectDocument}
+                    onCloseDocument={handleCloseDocument}
+                    onNewDocument={handleOpenNewCanvas}
+                    onRenameDocument={handleRenameDocument}
+                    themePreset={themePreset}
+                  />
+                </div>
               )}
 
               <div

@@ -10,6 +10,7 @@
 //!    heavy DOM SVG marching ants!
 
 use super::mask::SparseSelectionMask;
+use crate::gpu_texture::EngineTextures;
 use crate::tiles::{TileCoord, TILE_SIZE};
 use crate::types::CameraState;
 use bytemuck::{Pod, Zeroable};
@@ -95,6 +96,104 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(a, 0.0, 0.0, 1.0);
 }
 "#;
+
+/// Builds the WGSL shader that projects live sparse `Rgba16Float` selection brush stroke tiles
+/// (from `SparseStrokeEngine`'s paged stroke pool) directly into the viewport `R8Unorm` mask.
+fn live_sel_stroke_project_wgsl() -> String {
+    let pool_wgsl = crate::brush::stroke_pages::paged_pool_wgsl("stroke_pool", 0, 1, 2);
+    format!(
+        r#"
+struct SelProjectUniforms {{
+    viewport_size_phys: vec2<f32>,
+    doc_size: vec2<f32>,
+    pan_css: vec2<f32>,
+    zoom: f32,
+    rotation_rad: f32,
+    flip: vec2<f32>,
+    dpr: f32,
+    default_val: f32,
+}};
+
+@group(0) @binding(0) var<uniform> u: SelProjectUniforms;
+{pool_wgsl}
+
+struct SelTileInst {{
+    @location(0) tile_origin_doc: vec2<f32>,
+    @location(1) slot_f: f32,
+    @location(2) _pad: f32,
+}};
+
+struct VsOut {{
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) doc_coord: vec2<f32>,
+    @location(2) @interpolate(flat) slot_i: i32,
+}};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: SelTileInst) -> VsOut {{
+    var uv: vec2<f32>;
+    switch (vid) {{
+        case 0u: {{ uv = vec2<f32>(0.0, 0.0); }}
+        case 1u: {{ uv = vec2<f32>(1.0, 0.0); }}
+        case 2u: {{ uv = vec2<f32>(0.0, 1.0); }}
+        case 3u: {{ uv = vec2<f32>(0.0, 1.0); }}
+        case 4u: {{ uv = vec2<f32>(1.0, 0.0); }}
+        default: {{ uv = vec2<f32>(1.0, 1.0); }}
+    }}
+    let doc_pos = inst.tile_origin_doc + uv * 256.0;
+    let centered = (doc_pos - u.doc_size * 0.5) * u.flip;
+    let c = cos(u.rotation_rad);
+    let s = sin(u.rotation_rad);
+    let rotated = vec2<f32>(
+        centered.x * c - centered.y * s,
+        centered.x * s + centered.y * c,
+    );
+    let screen_phys = (u.pan_css + rotated * u.zoom) * u.dpr;
+    let ndc = vec2<f32>(
+        (2.0 * screen_phys.x / max(1.0, u.viewport_size_phys.x)) - 1.0,
+        1.0 - (2.0 * screen_phys.y / max(1.0, u.viewport_size_phys.y)),
+    );
+    var out: VsOut;
+    out.pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = uv;
+    out.doc_coord = doc_pos;
+    out.slot_i = i32(round(inst.slot_f));
+    return out;
+}}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
+    if (
+        in.doc_coord.x < 0.0 ||
+        in.doc_coord.y < 0.0 ||
+        in.doc_coord.x >= u.doc_size.x ||
+        in.doc_coord.y >= u.doc_size.y ||
+        in.slot_i < 0
+    ) {{
+        discard;
+    }}
+    let px = clamp(vec2<i32>(floor(in.uv * 256.0)), vec2<i32>(0), vec2<i32>(255));
+    let a = clamp(stroke_pool_load(px, in.slot_i).a, 0.0, 1.0);
+    if (a <= 0.0001) {{
+        discard;
+    }}
+    return vec4<f32>(a, 0.0, 0.0, a);
+}}
+"#
+    )
+}
+
+/// Borrowed view of an active Select Pen / Select Eraser sparse GPU stroke so
+/// [`GpuSelectionOverlay`] can composite live marching ants into the viewport mask in real time.
+pub struct LiveSelectionStroke<'a> {
+    pub pool_id: (u8, u64),
+    pub page_views: [&'a wgpu::TextureView; crate::brush::stroke_pages::STROKE_POOL_PAGES],
+    pub coord_to_slot: &'a HashMap<TileCoord, u32>,
+    pub doc_width: u32,
+    pub doc_height: u32,
+    pub erase: bool,
+}
 
 /// Animated display-resolution GPU Marching Ants shader.
 /// Performs crisp 4-neighbor edge detection on the viewport `R8Unorm` selection mask and
@@ -317,6 +416,10 @@ struct SelectionOverlayPipelines {
     project_pipeline: wgpu::RenderPipeline,
     project_uniform_buf: wgpu::Buffer,
 
+    live_stroke_bgl: wgpu::BindGroupLayout,
+    live_stroke_add_pipeline: wgpu::RenderPipeline,
+    live_stroke_erase_pipeline: wgpu::RenderPipeline,
+
     ants_bgl: wgpu::BindGroupLayout,
     ants_pipeline: wgpu::RenderPipeline,
     ants_uniform_buf: wgpu::Buffer,
@@ -343,9 +446,12 @@ struct SelectionOverlayTargets {
     vp_alloc_height: u32,
 
     project_bg: Option<wgpu::BindGroup>,
+    live_stroke_bg: Option<((u8, u64), wgpu::BindGroup)>,
     ants_bg: Option<wgpu::BindGroup>,
     inst_buf: wgpu::Buffer,
     inst_cap: usize,
+    live_inst_buf: wgpu::Buffer,
+    live_inst_cap: usize,
 
     // Floating selection GPU texture (allocated strictly while floating move is active)
     floating_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
@@ -362,6 +468,7 @@ pub struct GpuSelectionOverlay {
     coord_to_slot: HashMap<TileCoord, u32>,
     synced_version: u64,
     active: bool,
+    live_preview_active: bool,
     default_value: u8,
     doc_width: u32,
     doc_height: u32,
@@ -384,6 +491,7 @@ impl GpuSelectionOverlay {
             coord_to_slot: HashMap::new(),
             synced_version: 0,
             active: false,
+            live_preview_active: false,
             default_value: 0,
             doc_width: 1,
             doc_height: 1,
@@ -461,7 +569,7 @@ impl GpuSelectionOverlay {
             vertex: wgpu::VertexState {
                 module: &project_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[Some(inst_layout)],
+                buffers: &[Some(inst_layout.clone())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -487,6 +595,95 @@ impl GpuSelectionOverlay {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        let live_stroke_entries = crate::brush::stroke_pages::with_extra_page_layouts(
+            vec![
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+            &[(1, 2)],
+        );
+        let live_stroke_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-sel-live-stroke-bgl"),
+            entries: &live_stroke_entries,
+        });
+        let live_stroke_wgsl = live_sel_stroke_project_wgsl();
+        let live_stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-sel-live-stroke-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(live_stroke_wgsl)),
+        });
+        let live_stroke_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-sel-live-stroke-pl"),
+            bind_group_layouts: &[Some(&live_stroke_bgl)],
+            immediate_size: 0,
+        });
+        let make_live_stroke_pipeline = |label: &str, blend: wgpu::BlendState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&live_stroke_pl),
+                vertex: wgpu::VertexState {
+                    module: &live_stroke_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(inst_layout.clone())],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &live_stroke_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R8Unorm,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let live_stroke_add_pipeline = make_live_stroke_pipeline(
+            "ink-sel-live-stroke-add-pipeline",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::REPLACE,
+            },
+        );
+        let live_stroke_erase_pipeline = make_live_stroke_pipeline(
+            "ink-sel-live-stroke-erase-pipeline",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::ReverseSubtract,
+                },
+                alpha: wgpu::BlendComponent::REPLACE,
+            },
+        );
 
         let ants_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-marching-ants-bgl"),
@@ -636,6 +833,9 @@ impl GpuSelectionOverlay {
             project_bgl,
             project_pipeline,
             project_uniform_buf,
+            live_stroke_bgl,
+            live_stroke_add_pipeline,
+            live_stroke_erase_pipeline,
             ants_bgl,
             ants_pipeline,
             ants_uniform_buf,
@@ -656,6 +856,13 @@ impl GpuSelectionOverlay {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let live_inst_cap = 64usize;
+        let live_inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-sel-live-tile-insts"),
+            size: (live_inst_cap * std::mem::size_of::<SelTileInst>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         SelectionOverlayTargets {
             atlas_tex,
             atlas_view,
@@ -667,9 +874,12 @@ impl GpuSelectionOverlay {
             vp_alloc_width: 1,
             vp_alloc_height: 1,
             project_bg: None,
+            live_stroke_bg: None,
             ants_bg: None,
             inst_buf,
             inst_cap,
+            live_inst_buf,
+            live_inst_cap,
             floating_tex: None,
             floating_bg: None,
         }
@@ -677,7 +887,7 @@ impl GpuSelectionOverlay {
 
     fn alloc_atlas(device: &wgpu::Device, capacity: u32) -> (wgpu::Texture, wgpu::TextureView, u32) {
         let cap = capacity.clamp(4, device.limits().max_texture_array_layers.max(4));
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-sel-mask-atlas-r8"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -702,7 +912,7 @@ impl GpuSelectionOverlay {
     }
 
     fn alloc_vp_mask(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-sel-vp-mask-r8"),
             size: wgpu::Extent3d {
                 width: w.max(1),
@@ -736,6 +946,7 @@ impl GpuSelectionOverlay {
     /// `sync_from_mask` cleanly recreates all GPU resources lazily on demand.
     pub fn release_gpu_resources(&mut self) {
         self.active = false;
+        self.live_preview_active = false;
         self.coord_to_slot.clear();
         self.synced_version = 0;
         self.vp_mask_cache_key = None;
@@ -748,11 +959,20 @@ impl GpuSelectionOverlay {
         }
     }
 
+    /// Drops the cached bind group referencing `SparseStrokeEngine` pool pages so freed stroke
+    /// pools are never retained across idle trims.
+    pub fn clear_live_stroke_bind_group(&mut self) {
+        self.live_preview_active = false;
+        if let Some(ref mut targets) = self.targets {
+            targets.live_stroke_bg = None;
+        }
+    }
+
     /// Releases selection GPU resources strictly when no selection is currently active (safe for
     /// idle VRAM trim ticks). Returns `true` if any GPU resources were freed; leaves visible
     /// active selections untouched.
     pub fn release_gpu_if_inactive(&mut self) -> bool {
-        if self.active {
+        if self.active || self.live_preview_active {
             return false;
         }
         let had_any = self.targets.is_some() || self.pipelines.is_some();
@@ -783,6 +1003,13 @@ impl GpuSelectionOverlay {
     #[inline]
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Returns `true` when either a committed selection or a live Select Pen / Select Eraser
+    /// stroke preview should render marching ants.
+    #[inline]
+    pub fn has_visible_ants(&self) -> bool {
+        self.active || self.live_preview_active
     }
 
     #[inline]
@@ -847,10 +1074,12 @@ impl GpuSelectionOverlay {
         (clamped * Self::ANTS_IDLE_HZ).floor() / Self::ANTS_IDLE_HZ
     }
 
-    /// Returns true if an active selection needs an idle marching-ants redraw tick at `now_ms`.
+    /// Returns true if an active selection (or live selection brush stroke) needs an idle
+    /// marching-ants redraw tick at `now_ms`.
     #[inline]
     pub fn should_redraw_ants_idle(&self, now_ms: f64) -> bool {
-        self.active && (now_ms - self.last_ants_render_ms) >= Self::ANTS_IDLE_INTERVAL_MS
+        (self.active || self.live_preview_active)
+            && (now_ms - self.last_ants_render_ms) >= Self::ANTS_IDLE_INTERVAL_MS
     }
 
     /// Records that a marching-ants frame was presented at `now_ms`.
@@ -909,7 +1138,7 @@ impl GpuSelectionOverlay {
                 } else {
                     (fl.width, fl.height, std::borrow::Cow::Borrowed(&fl.rgba[..]))
                 };
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
                     label: Some("ink-sel-floating-rgba8"),
                     size: wgpu::Extent3d {
                         width: tex_w,
@@ -1241,6 +1470,230 @@ impl GpuSelectionOverlay {
         self.vp_mask_rebuilds = self.vp_mask_rebuilds.saturating_add(1);
     }
 
+    /// Projects `mask_opt` AND an optional live Select Pen / Select Eraser sparse GPU stroke into
+    /// `self.vp_view` in a single `CommandEncoder` so animated GPU Marching Ants appear in real
+    /// time while dragging (before mouse-up commit!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_viewport_mask_with_live_stroke(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        mask_opt: Option<&SparseSelectionMask>,
+        live_stroke: Option<&LiveSelectionStroke<'_>>,
+        camera: &CameraState,
+        vp_w: u32,
+        vp_h: u32,
+        dpr: f32,
+    ) {
+        let has_base_mask = mask_opt.is_some_and(|m| !m.is_empty());
+        let active_live = live_stroke.filter(|live| {
+            !live.coord_to_slot.is_empty() && (!live.erase || has_base_mask)
+        });
+        let Some(live) = active_live else {
+            self.clear_live_stroke_bind_group();
+            self.encode_viewport_mask(device, queue, encoder, mask_opt, camera, vp_w, vp_h, dpr);
+            return;
+        };
+        if vp_w == 0 || vp_h == 0 {
+            self.live_preview_active = false;
+            return;
+        }
+
+        let max_dim = device.limits().max_texture_dimension_2d.min(16384).max(1);
+        let vp_w = vp_w.min(max_dim);
+        let vp_h = vp_h.min(max_dim);
+        let safe_dpr = dpr.max(0.05);
+
+        let load_op = if has_base_mask {
+            // Re-project the clean committed mask first (previous frame's `vp_tex` had live stroke
+            // dabs blended into it), then keep `vp_mask_cache_key = None` so post-stroke frames
+            // also re-project cleanly.
+            self.vp_mask_cache_key = None;
+            self.encode_viewport_mask(device, queue, encoder, mask_opt, camera, vp_w, vp_h, dpr);
+            self.vp_mask_cache_key = None;
+            wgpu::LoadOp::Load
+        } else {
+            let surface_format = self.surface_format;
+            let _ = self
+                .pipelines
+                .get_or_insert_with(|| Self::init_pipelines(device, surface_format));
+            let targets = self
+                .targets
+                .get_or_insert_with(|| Self::init_targets(device, 4));
+            self.active = false;
+            self.coord_to_slot.clear();
+            self.synced_version = 0;
+            self.vp_mask_cache_key = None;
+            self.doc_width = live.doc_width.max(1);
+            self.doc_height = live.doc_height.max(1);
+            self.default_value = 0;
+
+            let target_alloc_w = round_up_vp_slack(vp_w, max_dim);
+            let target_alloc_h = round_up_vp_slack(vp_h, max_dim);
+            let need_grow = vp_w > targets.vp_alloc_width || vp_h > targets.vp_alloc_height;
+            let need_shrink = targets.vp_alloc_width
+                > target_alloc_w.saturating_add(SEL_VP_SLACK_STEP.saturating_mul(2))
+                || targets.vp_alloc_height
+                    > target_alloc_h.saturating_add(SEL_VP_SLACK_STEP.saturating_mul(2));
+            if need_grow || need_shrink {
+                let next_w = if need_grow {
+                    target_alloc_w.max(targets.vp_alloc_width)
+                } else {
+                    target_alloc_w
+                };
+                let next_h = if need_grow {
+                    target_alloc_h.max(targets.vp_alloc_height)
+                } else {
+                    target_alloc_h
+                };
+                let (t, v) = Self::alloc_vp_mask(device, next_w, next_h);
+                targets.vp_tex = t;
+                targets.vp_view = v;
+                targets.vp_alloc_width = next_w;
+                targets.vp_alloc_height = next_h;
+                self.vp_mask_view_id = self.vp_mask_view_id.saturating_add(1);
+                targets.ants_bg = None;
+                self.last_ants_uniform_key = None;
+            }
+            targets.vp_width = vp_w;
+            targets.vp_height = vp_h;
+
+            if let Some(ref pipelines) = self.pipelines {
+                let proj_u = SelProjectUniforms {
+                    viewport_size_phys: [vp_w as f32, vp_h as f32],
+                    doc_size: [self.doc_width as f32, self.doc_height as f32],
+                    pan_css: [camera.pan_x, camera.pan_y],
+                    zoom: camera.zoom.max(0.01),
+                    rotation_rad: camera.rotation.to_radians(),
+                    flip: [
+                        if camera.flip_x { -1.0 } else { 1.0 },
+                        if camera.flip_y { -1.0 } else { 1.0 },
+                    ],
+                    dpr: safe_dpr,
+                    default_val: 0.0,
+                };
+                queue.write_buffer(&pipelines.project_uniform_buf, 0, bytemuck::bytes_of(&proj_u));
+            }
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        };
+
+        let (Some(ref pipelines), Some(ref mut targets)) = (&self.pipelines, &mut self.targets)
+        else {
+            self.live_preview_active = false;
+            return;
+        };
+
+        let frustum = crate::compositor::calculate_visible_doc_bounds(
+            vp_w as f32 / safe_dpr,
+            vp_h as f32 / safe_dpr,
+            camera,
+            self.doc_width,
+            self.doc_height,
+        );
+        let mut live_insts = Vec::with_capacity(live.coord_to_slot.len().min(64).max(8));
+        if !frustum.is_empty() {
+            let vis_min_tx = frustum.min_x.div_euclid(TILE_SIZE as i32) - 1;
+            let vis_max_tx = frustum.max_x.div_euclid(TILE_SIZE as i32) + 1;
+            let vis_min_ty = frustum.min_y.div_euclid(TILE_SIZE as i32) - 1;
+            let vis_max_ty = frustum.max_y.div_euclid(TILE_SIZE as i32) + 1;
+            for (&coord, &slot) in live.coord_to_slot {
+                if coord.tx < vis_min_tx
+                    || coord.tx > vis_max_tx
+                    || coord.ty < vis_min_ty
+                    || coord.ty > vis_max_ty
+                {
+                    continue;
+                }
+                live_insts.push(SelTileInst {
+                    tile_origin_doc: [
+                        (coord.tx * TILE_SIZE as i32) as f32,
+                        (coord.ty * TILE_SIZE as i32) as f32,
+                    ],
+                    slot_f: slot as f32,
+                    _pad: 0.0,
+                });
+            }
+        }
+
+        if live_insts.len() > targets.live_inst_cap {
+            targets.live_inst_cap = live_insts.len().next_power_of_two();
+            targets.live_inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-sel-live-tile-insts"),
+                size: (targets.live_inst_cap * std::mem::size_of::<SelTileInst>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !live_insts.is_empty() {
+            queue.write_buffer(&targets.live_inst_buf, 0, bytemuck::cast_slice(&live_insts));
+        }
+
+        let need_bg = targets
+            .live_stroke_bg
+            .as_ref()
+            .is_none_or(|(id, _)| *id != live.pool_id);
+        if need_bg {
+            let entries = crate::brush::stroke_pages::with_extra_page_views(
+                vec![
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: pipelines.project_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(live.page_views[0]),
+                    },
+                ],
+                1,
+                2,
+                &live.page_views,
+            );
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-sel-live-stroke-bg"),
+                layout: &pipelines.live_stroke_bgl,
+                entries: &entries,
+            });
+            targets.live_stroke_bg = Some((live.pool_id, bg));
+        }
+        let Some((_, ref live_bg)) = targets.live_stroke_bg else {
+            return;
+        };
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ink-sel-live-stroke-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.vp_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: load_op,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, vp_w, vp_h);
+            if !live_insts.is_empty() {
+                let pipeline = if live.erase {
+                    &pipelines.live_stroke_erase_pipeline
+                } else {
+                    &pipelines.live_stroke_add_pipeline
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, live_bg, &[]);
+                pass.set_vertex_buffer(0, targets.live_inst_buf.slice(..));
+                pass.draw(0..6, 0..live_insts.len() as u32);
+            }
+        }
+        self.live_preview_active = true;
+    }
+
     /// Projects sparse `R8Unorm` selection tiles into viewport-resolution `self.vp_view`
     /// so both `WgpuCompositor` (live stroke clipping) and `render_floating_and_ants` can read it.
     #[allow(clippy::too_many_arguments)]
@@ -1281,12 +1734,9 @@ impl GpuSelectionOverlay {
         time_sec: f32,
         target_view: &wgpu::TextureView,
     ) {
-        if !self.active || vp_w == 0 || vp_h == 0 {
+        if !self.has_visible_ants() || vp_w == 0 || vp_h == 0 {
             return;
         }
-        let Some(mask) = mask_opt else {
-            return;
-        };
         let (Some(ref pipelines), Some(ref mut targets)) = (&self.pipelines, &mut self.targets)
         else {
             return;
@@ -1331,9 +1781,8 @@ impl GpuSelectionOverlay {
         });
 
         // Pass 1: Draw optional floating selection pixels directly onto swapchain target
-        if let (Some(ref fl), Some((_, ref fl_view, _, _, _))) =
-            (&mask.floating, &targets.floating_tex)
-        {
+        if let (Some(mask), Some((_, ref fl_view, _, _, _))) = (mask_opt, &targets.floating_tex) {
+          if let Some(ref fl) = mask.floating {
             let fl_u = FloatingQuadUniforms {
                 viewport_size_phys: [vp_w as f32, vp_h as f32],
                 doc_size: [self.doc_width as f32, self.doc_height as f32],
@@ -1391,6 +1840,7 @@ impl GpuSelectionOverlay {
             pass.set_pipeline(&pipelines.floating_pipeline);
             pass.set_bind_group(0, &*fl_bg, &[]);
             pass.draw(0..6, 0..1);
+          }
         }
 
         // Pass 2: Animated Display-Resolution GPU Marching Ants
@@ -1545,6 +1995,227 @@ mod tests {
         // Explicit full release drops everything unconditionally.
         overlay.release_gpu_resources();
         assert!(!overlay.is_active());
+        assert_eq!(overlay.allocated_vram_bytes(), 0);
+    }
+
+    #[test]
+    fn live_pen_selection_and_eraser_render_marching_ants_before_commit() {
+        let _dx12_guard = crate::lock_dx12_test();
+        let Ok(renderer) = GpuRenderer::new_with_vram(
+            SurfaceTarget::Headless {
+                width: 256,
+                height: 256,
+            },
+            256,
+            256,
+            32 * 1024 * 1024,
+        ) else {
+            return;
+        };
+        let device = renderer.device();
+        let queue = renderer.queue();
+
+        let mut stroke_engine = crate::brush::GpuBrushEngine::new(device, queue);
+        let mut brush = crate::brush::NativeBrushConfig::default();
+        brush.size = 60.0;
+        brush.hardness = 1.0;
+        brush.opacity = 0.55;
+        brush.fg_color = [0.18, 0.78, 0.45];
+
+        stroke_engine.begin_stroke(256, 256, false, brush.clone(), [0.0, 0.0]);
+        stroke_engine.set_selection_brush_stroke_mode(true, false);
+        let dab = crate::brush::GpuBrushDab {
+            pos_size: [128.0, 128.0, 30.0, 30.0],
+            rot_tip: [1.0, 0.0, 0.0, 1.0],
+            color_rgba: [0.18, 0.78, 0.45, 1.0],
+            bg_grain: [1.0, 1.0, 1.0, 0.0],
+            extra: [1.0, 1.0, 1.0, 0.0],
+        };
+        let touched = stroke_engine.stamp_dabs(device, queue, &[dab], &[]);
+        assert!(!touched.is_empty(), "select-pen dab must touch at least one tile");
+
+        let mut overlay = GpuSelectionOverlay::new(device, wgpu::TextureFormat::Bgra8Unorm);
+        let cam = CameraState {
+            pan_x: 128.0,
+            pan_y: 128.0,
+            zoom: 1.0,
+            ..CameraState::default()
+        };
+
+        let render_and_readback =
+            |overlay: &mut GpuSelectionOverlay,
+             mask_opt: Option<&SparseSelectionMask>,
+             live_opt: Option<&LiveSelectionStroke<'_>>|
+             -> Vec<u8> {
+                let target_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
+                    label: Some("test-sel-ants-target"),
+                    size: wgpu::Extent3d {
+                        width: 256,
+                        height: 256,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("test-sel-ants-enc"),
+                });
+                overlay.encode_viewport_mask_with_live_stroke(
+                    device,
+                    queue,
+                    &mut encoder,
+                    mask_opt,
+                    live_opt,
+                    &cam,
+                    256,
+                    256,
+                    1.0,
+                );
+                {
+                    let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("test-clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.5,
+                                    g: 0.5,
+                                    b: 0.5,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+                overlay.encode_floating_and_ants(
+                    device,
+                    queue,
+                    &mut encoder,
+                    mask_opt,
+                    &cam,
+                    256,
+                    256,
+                    1.0,
+                    0.0,
+                    &target_view,
+                );
+                let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("test-sel-ants-staging"),
+                    size: 256 * 256 * 4,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &target_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(256 * 4),
+                            rows_per_image: Some(256),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: 256,
+                        height: 256,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(Some(encoder.finish()));
+                let slice = staging.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                rx.recv().unwrap().unwrap();
+                let data = slice.get_mapped_range().unwrap().to_vec();
+                staging.unmap();
+                data
+            };
+
+        // 1. Live Select Pen with NO committed selection yet (`mask_opt = None`):
+        let (pool_id, page_views, coord_to_slot) = stroke_engine.active_stroke_atlas_with_id();
+        let live_add = LiveSelectionStroke {
+            pool_id,
+            page_views,
+            coord_to_slot,
+            doc_width: 256,
+            doc_height: 256,
+            erase: false,
+        };
+        let pixels = render_and_readback(&mut overlay, None, Some(&live_add));
+        assert!(!overlay.is_active(), "committed selection is still None");
+        assert!(
+            overlay.has_visible_ants(),
+            "live Pen Selection stroke must enable marching ants before mouse release"
+        );
+        // Far corner (10, 10) must remain mid-gray (~128).
+        let corner_off = (10 * 256 + 10) * 4;
+        assert!(
+            (pixels[corner_off] as i32 - 128).abs() <= 2,
+            "outside stroke must remain untouched"
+        );
+        // Count pixels drawn as marching ants (strongly white or dark, far from 128).
+        let ants_pixels = pixels
+            .chunks_exact(4)
+            .filter(|px| (px[0] as i32 - 128).abs() > 80)
+            .count();
+        assert!(
+            ants_pixels > 100,
+            "live Pen Selection dab perimeter must render visible marching ants, got {ants_pixels}"
+        );
+
+        // 2. Live Select Eraser cutting a hole in an existing full selection:
+        let mut full_mask = SparseSelectionMask::new_empty(256, 256);
+        full_mask.set_tile_raw(TileCoord::new(0, 0), vec![255u8; TILE_SIZE * TILE_SIZE]);
+        full_mask.recompute_bounds();
+        full_mask.bump_version();
+        let live_erase = LiveSelectionStroke {
+            pool_id,
+            page_views,
+            coord_to_slot,
+            doc_width: 256,
+            doc_height: 256,
+            erase: true,
+        };
+        let erase_pixels = render_and_readback(&mut overlay, Some(&full_mask), Some(&live_erase));
+        // Interior box [80..176, 80..176] has NO ants on a full-canvas selection, so any ants
+        // inside that box MUST come from the live Select Eraser cutout perimeter!
+        let mut hole_ants = 0usize;
+        for y in 80..176 {
+            for x in 80..176 {
+                let o = (y * 256 + x) * 4;
+                if (erase_pixels[o] as i32 - 128).abs() > 80 {
+                    hole_ants += 1;
+                }
+            }
+        }
+        assert!(
+            hole_ants > 100,
+            "live Select Eraser cutout must render real-time marching ants, got {hole_ants}"
+        );
+
+        // 3. Clearing the live stroke with no committed selection releases resources cleanly:
+        let _ = render_and_readback(&mut overlay, None, None);
+        assert!(!overlay.has_visible_ants());
         assert_eq!(overlay.allocated_vram_bytes(), 0);
     }
 }

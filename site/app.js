@@ -40,7 +40,7 @@
     if (!iso) return '';
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return '';
-    return d.toISOString().slice(0, 10);
+    return d.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' });
   }
 
   function detectVisitorOS() {
@@ -86,12 +86,11 @@
     if (lower.endsWith('.exe')) {
       if (lower.includes('portable')) {
         const isArm = lower.includes('arm64') || lower.includes('aarch64');
-        const arch = isArm ? 'ARM64' : 'x64';
         return {
           os: 'windows',
           priority: 3,
-          label: `Windows Portable (${arch})`,
-          badge: 'Portable (.exe)',
+          label: isArm ? 'Portable version (ARM)' : 'Portable version',
+          badge: 'Nothing to install, just run it. Good for a USB stick.',
           recommended: false,
           name,
           url,
@@ -102,8 +101,8 @@
       return {
         os: 'windows',
         priority: 1,
-        label: 'Windows Installer (NSIS)',
-        badge: 'Recommended (.exe)',
+        label: 'Installer',
+        badge: 'Get this one if you’re not sure. It updates itself.',
         recommended: true,
         name,
         url,
@@ -115,8 +114,8 @@
       return {
         os: 'windows',
         priority: 2,
-        label: 'Windows Installer (MSI)',
-        badge: 'MSI (x64)',
+        label: 'MSI installer',
+        badge: 'For school and office computers.',
         recommended: false,
         name,
         url,
@@ -126,12 +125,11 @@
     }
     if (lower.endsWith('.zip') && lower.includes('portable')) {
       const isArm = lower.includes('arm64') || lower.includes('aarch64');
-      const arch = isArm ? 'ARM64' : 'x64';
       return {
         os: 'windows',
         priority: 3,
-        label: `Windows Portable (${arch})`,
-        badge: 'Portable (.zip)',
+        label: isArm ? 'Portable version (ARM)' : 'Portable version',
+        badge: 'Nothing to install: unzip and run. Good for a USB stick.',
         recommended: false,
         name,
         url,
@@ -142,12 +140,12 @@
     if (lower.endsWith('.dmg')) {
       const isArm = lower.includes('aarch64') || lower.includes('arm64');
       const isIntel = lower.includes('x64') || lower.includes('x86_64');
-      const arch = isArm ? 'Apple Silicon' : isIntel ? 'Intel x64' : 'Universal';
+      const badge = isArm ? 'For M1 and newer.' : isIntel ? 'For older Intel Macs.' : 'For any Mac.';
       return {
         os: 'macos',
         priority: isArm ? 1 : 2,
-        label: `macOS Disk Image (${arch})`,
-        badge: `${arch} (.dmg)`,
+        label: isArm ? 'Apple Silicon' : isIntel ? 'Intel' : 'Mac',
+        badge,
         recommended: isArm || (!isArm && !isIntel),
         name,
         url,
@@ -159,8 +157,8 @@
       return {
         os: 'linux',
         priority: 1,
-        label: 'Linux AppImage',
-        badge: 'Portable (.AppImage)',
+        label: 'AppImage',
+        badge: 'Works on any distro and updates itself.',
         recommended: true,
         name,
         url,
@@ -172,8 +170,8 @@
       return {
         os: 'linux',
         priority: 2,
-        label: 'Debian / Ubuntu Package',
-        badge: '.deb',
+        label: 'deb package',
+        badge: 'For Ubuntu, Debian and Mint.',
         recommended: false,
         name,
         url,
@@ -185,8 +183,8 @@
       return {
         os: 'linux',
         priority: 3,
-        label: 'Fedora / RHEL Package',
-        badge: '.rpm',
+        label: 'rpm package',
+        badge: 'For Fedora.',
         recommended: false,
         name,
         url,
@@ -295,60 +293,50 @@
     );
   }
 
+  function versionOf(release) {
+    return release.tag.replace(/^v/i, '');
+  }
+
   function renderHeaderAndHero() {
     const latest = getLatestStable();
-    const heroPill = document.getElementById('hero-release-pill');
     const heroMeta = document.getElementById('hero-download-meta');
     const syncStatus = document.getElementById('sync-status');
 
     // The visitor's own system gets the solid button, the other one stays outlined.
     const highlighted = detectVisitorOS() === 'linux' ? 'linux' : 'windows';
-    const found = [];
-    for (const [os, fileKind] of [['windows', 'Windows installer'], ['linux', 'Linux AppImage']]) {
+    let size = '';
+    for (const os of ['windows', 'linux']) {
       const btn = document.getElementById(`hero-download-${os}`);
       if (!btn) continue;
       // Assets are sorted by priority, so the first match is the recommended file.
       const asset = latest ? latest.assets.find((a) => a.os === os) : null;
       btn.href = asset ? asset.url : RELEASES_PAGE_URL;
-      btn.classList.toggle('btn-ghost', os !== highlighted);
-      if (asset) {
-        found.push(asset.size ? `${fileKind} ${formatBytes(asset.size)}` : fileKind);
-      }
+      btn.classList.toggle('btn-line', os !== highlighted);
+      if (asset && os === highlighted) size = formatBytes(asset.size);
     }
 
     if (!latest) {
-      if (heroPill) heroPill.textContent = 'GPL-3.0';
-      if (syncStatus) syncStatus.textContent = 'Waiting for first published release';
+      if (syncStatus) syncStatus.textContent = 'Pick your system.';
       return;
     }
-
-    if (heroPill) heroPill.textContent = latest.tag;
     if (syncStatus) {
-      syncStatus.textContent = `Latest release: ${latest.tag}, ${formatDate(latest.publishedAt)}`;
+      syncStatus.textContent = `The latest version is ${versionOf(latest)}, from ${formatDate(latest.publishedAt)}.`;
     }
-    if (heroMeta && found.length) {
-      heroMeta.textContent = `${latest.tag}: ${found.join(', ')}.`;
+    if (heroMeta) {
+      heroMeta.textContent = `Version ${versionOf(latest)}${size ? `, ${size}` : ''}.`;
     }
   }
 
   function renderBuildFromSource(container, introText) {
-    const wrap = el('div', 'download-empty');
-    wrap.appendChild(el('p', 'muted', introText));
-
-    const pre = el('pre', 'code-block');
+    container.appendChild(el('p', '', introText));
+    const pre = el('pre', 'build');
     pre.textContent =
       'git clone https://github.com/praisesora/inkstudio.git\n' +
       'cd inkstudio\n' +
-      'npm install && npm run tauri build';
-    wrap.appendChild(pre);
-
-    const req = el(
-      'p',
-      'muted',
-      'Requires Node.js 22+, stable Rust toolchain, and Tauri v2 OS prerequisites.'
-    );
-    wrap.appendChild(req);
-    container.appendChild(wrap);
+      'npm install\n' +
+      'npm run tauri build';
+    container.appendChild(pre);
+    container.appendChild(el('p', 'small', 'You’ll need Node.js 22, Rust and the Tauri prerequisites.'));
   }
 
   function renderDownloadTab(osKey) {
@@ -363,79 +351,41 @@
     if (!container) return;
     container.textContent = '';
 
-    if (osKey === 'source') {
-      renderBuildFromSource(
-        container,
-        'Compile native Windows, macOS, or Linux binaries directly from source:'
-      );
-      return;
-    }
-
     const latest = getLatestStable();
     if (!latest) {
-      const empty = el('div', 'download-empty');
-      empty.appendChild(
-        el(
-          'p',
-          'muted',
-          'No published release artifacts found yet. Once a GitHub Release is published, installers appear here automatically.'
-        )
-      );
-      const link = el('a', 'btn btn-subtle btn-sm', 'Open GitHub Releases');
-      link.href = RELEASES_PAGE_URL;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      link.style.alignSelf = 'flex-start';
-      empty.appendChild(link);
-      container.appendChild(empty);
+      container.appendChild(el('p', '', 'Couldn’t load the files right now. You can get them from GitHub:'));
+      const link = el('a', 'btn', 'Open the download page');
+      link.href = `${RELEASES_PAGE_URL}/latest`;
+      link.style.marginTop = '16px';
+      container.appendChild(link);
       return;
     }
 
     const matching = latest.assets.filter((a) => a.os === osKey);
     if (matching.length === 0) {
-      const osLabel = osKey === 'macos' ? 'macOS' : osKey === 'linux' ? 'Linux' : 'Windows';
+      const osLabel = osKey === 'macos' ? 'Mac' : osKey === 'linux' ? 'Linux' : 'Windows';
       renderBuildFromSource(
         container,
-        `Prebuilt ${osLabel} binaries are not attached to ${latest.tag} yet. Build locally from source or check GitHub Releases:`
+        `There’s no ready ${osLabel} version in ${versionOf(latest)}. If you’re comfortable with a terminal, you can build it yourself:`
       );
       return;
     }
 
-    const list = el('div', 'asset-list');
     for (const asset of matching) {
-      const row = el('div', `asset-row${asset.recommended ? ' recommended' : ''}`);
+      const row = el('div', 'file');
+      const text = el('div', 'file-text');
+      text.appendChild(el('span', 'file-name', asset.label));
+      text.appendChild(el('span', '', asset.badge));
+      row.appendChild(text);
+      if (asset.size) row.appendChild(el('span', 'file-size', formatBytes(asset.size)));
 
-      const info = el('div', 'asset-info');
-      const titleLine = el('div', 'asset-title-line');
-      titleLine.appendChild(el('span', 'asset-title', asset.label));
-      titleLine.appendChild(
-        el('span', `badge${asset.recommended ? ' badge-accent' : ''}`, asset.badge)
-      );
-      info.appendChild(titleLine);
-      info.appendChild(el('span', 'asset-filename mono', asset.name));
-
-      const actions = el('div', 'asset-actions');
-      const metaParts = [];
-      if (asset.size) metaParts.push(formatBytes(asset.size));
-      if (asset.downloads > 0) metaParts.push(`${asset.downloads.toLocaleString()} dl`);
-      if (metaParts.length) {
-        actions.appendChild(el('span', 'asset-size mono', metaParts.join(', ')));
-      }
-
-      const btn = el(
-        'a',
-        `btn ${asset.recommended ? 'btn-accent' : 'btn-subtle'} btn-sm`,
-        'Download'
-      );
+      const btn = el('a', `btn${asset.recommended ? '' : ' btn-line'}`, 'Download');
       btn.href = asset.url;
-      actions.appendChild(btn);
-
-      row.appendChild(info);
-      row.appendChild(actions);
-      list.appendChild(row);
+      btn.title = asset.name;
+      btn.setAttribute('aria-label', `Download ${asset.label}`);
+      row.appendChild(btn);
+      container.appendChild(row);
     }
-
-    container.appendChild(list);
   }
 
   function appendInlineFormattedText(parent, text) {
@@ -443,7 +393,7 @@
     for (const token of tokens) {
       if (!token) continue;
       if (token.length >= 2 && token.startsWith('`') && token.endsWith('`')) {
-        parent.appendChild(el('code', 'release-notes-code mono', token.slice(1, -1)));
+        parent.appendChild(el('code', 'release-notes-code', token.slice(1, -1)));
       } else if (token.length >= 4 && token.startsWith('**') && token.endsWith('**')) {
         parent.appendChild(el('strong', 'release-notes-strong', token.slice(2, -2)));
       } else {
@@ -455,13 +405,6 @@
   function renderReleaseNotesBody(body) {
     const container = el('div', 'release-notes');
     const lines = String(body || '').replace(/\r\n/g, '\n').split('\n');
-    const headingToneMap = {
-      new: 'new',
-      improvements: 'improvements',
-      'bug fixes': 'fixes',
-      other: 'other',
-    };
-
     let currentSection = null;
     let currentList = null;
 
@@ -483,10 +426,9 @@
       const headingMatch = /^#{2,4}\s+(.+)$/.exec(trimmed);
       if (headingMatch) {
         const title = headingMatch[1].trim();
-        const tone = headingToneMap[title.toLowerCase()] || 'default';
         currentSection = el('div', 'release-notes-section');
         currentSection.appendChild(
-          el('div', `release-notes-heading release-notes-heading--${tone}`, title)
+          el('div', 'release-notes-heading', title)
         );
         container.appendChild(currentSection);
         currentList = null;
@@ -517,60 +459,26 @@
 
   function renderReleaseHistory() {
     const host = document.getElementById('release-history');
-    if (!host) return;
+    if (!host || releaseState.releases.length === 0) return;
     host.textContent = '';
 
-    if (releaseState.releases.length === 0) {
-      const card = el('div', 'release-item');
-      card.appendChild(
-        el(
-          'p',
-          'muted',
-          'No published releases yet. Tag a release (v*) and publish it on GitHub to populate this feed automatically.'
-        )
-      );
-      host.appendChild(card);
-      return;
-    }
-
     for (const rel of releaseState.releases.slice(0, 5)) {
-      const card = el('article', 'release-item');
-      const top = el('div', 'release-top');
+      const item = el('details', 'release');
+      const summary = el('summary', '', `Version ${versionOf(rel)}`);
+      summary.appendChild(el('span', '', formatDate(rel.publishedAt)));
+      item.appendChild(summary);
 
-      const titleGroup = el('div', 'release-title-group');
-      const link = el('a', 'release-name', rel.name);
+      const notes = renderReleaseNotesBody(rel.body);
+      const link = el('a', '', 'This version on GitHub');
       link.href = rel.url;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
-      titleGroup.appendChild(link);
-      titleGroup.appendChild(el('span', 'badge', rel.tag));
-      if (rel.prerelease) {
-        titleGroup.appendChild(el('span', 'badge', 'Pre-release'));
-      }
-
-      top.appendChild(titleGroup);
-      top.appendChild(el('span', 'mono muted', formatDate(rel.publishedAt)));
-      card.appendChild(top);
-
-      if (rel.body) {
-        card.appendChild(renderReleaseNotesBody(rel.body));
-      }
-
-      if (rel.assets.length > 0) {
-        const assetsBar = el('div', 'release-assets-inline');
-        for (const asset of rel.assets) {
-          const pill = el('a', 'asset-pill mono');
-          pill.href = asset.url;
-          pill.appendChild(el('span', '', asset.name));
-          if (asset.size) {
-            pill.appendChild(el('span', 'muted', formatBytes(asset.size)));
-          }
-          assetsBar.appendChild(pill);
-        }
-        card.appendChild(assetsBar);
-      }
-
-      host.appendChild(card);
+      const p = el('p', '');
+      p.style.marginTop = '16px';
+      p.appendChild(link);
+      notes.appendChild(p);
+      item.appendChild(notes);
+      host.appendChild(item);
     }
   }
 
@@ -606,7 +514,7 @@
   }
 
   /* --------------------------------------------------------------------------
-   * Workspace Tour, Mini Feature Switchers & Lightbox Inspection
+   * Layout switcher & full size pictures
    * -------------------------------------------------------------------------- */
   function initGalleryAndLightbox() {
     const dialog = document.getElementById('art-lightbox');
@@ -678,34 +586,6 @@
         );
       });
     }
-
-    // Inline Mini Feature Switchers (Color tools & Comic/Perspective tools)
-    document.querySelectorAll('[data-switcher]').forEach((group) => {
-      const img = group.querySelector('[data-switcher-img]');
-      const zoomBtn = group.querySelector('[data-switcher-zoom]');
-      const pills = group.querySelectorAll('.mini-pill');
-
-      pills.forEach((pill) => {
-        pill.addEventListener('click', () => {
-          const src = pill.dataset.src;
-          const alt = pill.dataset.alt || '';
-          const caption = pill.dataset.caption || '';
-          if (img && src) {
-            img.src = src;
-            img.alt = alt;
-          }
-          if (zoomBtn && src) {
-            zoomBtn.dataset.lightboxSrc = src;
-            zoomBtn.dataset.lightboxCaption = caption;
-          }
-          pills.forEach((p) => {
-            const active = p === pill;
-            p.classList.toggle('active', active);
-            p.setAttribute('aria-selected', String(active));
-          });
-        });
-      });
-    });
 
     // Any zoomable gallery or feature frame
     document.querySelectorAll('[data-lightbox-src]').forEach((btn) => {

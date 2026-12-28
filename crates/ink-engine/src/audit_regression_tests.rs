@@ -423,6 +423,7 @@ fn test_history_plan_jump_skips_selectively_undone_tombstones() {
             layer_tree_delta: None,
             canvas_resize_delta: None,
             document_state_delta: None,
+            selection_delta: None,
             peer_id: Some("peer-a".to_string()),
             stroke_id: Some(format!("stroke-{i}")),
             is_mask_edit: false,

@@ -192,11 +192,11 @@ pub fn engine_log_path() -> PathBuf {
     }
     // Linux: next to `performance.json` in the XDG data folder, so the log and the GPU crash
     // guard (`gpu_guard::guard_dir`) survive reboots and are never shared through `/tmp`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         crate::system_perf::get_startup_config_path().with_file_name("engine.log")
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         std::env::temp_dir()
             .join("inkstudio_config")
@@ -204,8 +204,8 @@ pub fn engine_log_path() -> PathBuf {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod linux_log_path_tests {
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod unix_log_path_tests {
     #[test]
     fn engine_log_and_gpu_guard_live_next_to_performance_json() {
         let config_dir = crate::system_perf::get_startup_config_path()
@@ -391,6 +391,8 @@ mod win_host {
     const WM_APP_RESET_MOUSE_STATE: u32 = WM_APP + 1;
     const WM_DWMCOMPOSITIONCHANGED_MSG: u32 = 0x031E;
     const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+    const WM_DEVICECHANGE_MSG: u32 = 0x0219;
+    const DBT_DEVNODES_CHANGED_PARAM: usize = 0x0007;
     const PBT_APMRESUMESUSPEND_PARAM: usize = 0x0007;
     const PBT_APMRESUMEAUTOMATIC_PARAM: usize = 0x0012;
     const MI_WP_SIGNATURE: usize = 0xFF51_5700;
@@ -1353,6 +1355,10 @@ mod win_host {
                         {
                             let _ = tablet_input::try_release_stale_stylus_contact_nonblocking();
                         }
+                        if (ms.dwExtraInfo & MI_WP_MASK) != MI_WP_SIGNATURE {
+                            // May be a pen whose WinTab stream stalled, not a mouse.
+                            tablet_input::note_canvas_click_for_wintab();
+                        }
                         if is_pen_or_touch_synthesized(ms.dwExtraInfo, ms.flags) {
                             return false;
                         }
@@ -1658,6 +1664,9 @@ mod win_host {
                 refresh_cached_client_screen_rect(hwnd);
                 tablet_input::notify_display_metrics_changed();
                 enqueue_lifecycle_signal(LIFECYCLE_BIT_SURFACE_INVALIDATED, None);
+            }
+            WM_DEVICECHANGE_MSG if wparam == DBT_DEVNODES_CHANGED_PARAM => {
+                tablet_input::notify_devices_changed();
             }
             WM_POWERBROADCAST_MSG => {
                 if wparam == PBT_APMRESUMESUSPEND_PARAM || wparam == PBT_APMRESUMEAUTOMATIC_PARAM {
@@ -3314,6 +3323,7 @@ mod win_host {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 mod win_host {
     use super::*;
     pub fn init_for_main_window<F>(
@@ -3508,6 +3518,7 @@ mod win_host {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[allow(unused_imports)]
 pub use win_host::{
     barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,
@@ -3532,10 +3543,40 @@ pub use win_host::{
 #[path = "linux_host/mod.rs"]
 mod linux_host;
 
+#[cfg(target_os = "macos")]
+#[path = "macos_host/mod.rs"]
+mod macos_host;
+
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)]
+pub use macos_host::{
+    barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,
+    flush_gpu_pool, get_diagnostics, gpu_pool_stats, init_for_main_window,
+    invalidate_compositor_cache, invalidate_document, is_active, is_stroke_active, liquify_begin, liquify_cancel,
+    liquify_commit, liquify_step, notify_window_activated, notify_window_deactivated,
+    notify_window_resized, notify_window_shown,
+    remote_drafts_clear, remote_layer_dispose, remote_strokes_handoff,
+    remote_peer_dispose,
+    remote_stroke_chunk, remote_stroke_dispose, remote_stroke_finish, remote_stroke_start,
+    render_brush_preview, render_document_flattened, render_layer_thumbnail_gpu,
+    render_scratchpad_preview, retouch_session, set_appearance, set_brush, set_camera,
+    set_collab_points_enabled, set_cursor, set_cursor_pro_options, set_cursor_shape,
+    set_display_config, set_document, set_full_brush, set_mask_mode, set_occluded_rects,
+    set_policy, set_pressure_curve, set_rulers, set_stabilizer_mode, set_symmetry_ruler,
+    set_tool_preview_rgba8, set_viewport, set_vram_budget, shutdown, sync_active_document,
+    transform_begin, transform_cancel, transform_commit, transform_switch_mode, transform_update,
+    upload_brush_texture,
+};
+
 #[cfg(all(test, not(target_os = "linux")))]
 #[allow(dead_code)]
 #[path = "linux_host/geometry.rs"]
 mod linux_host_geometry_tests;
+
+#[cfg(all(test, not(target_os = "linux")))]
+#[allow(dead_code)]
+#[path = "linux_host/webkit.rs"]
+mod linux_host_webkit_tests;
 
 #[cfg(target_os = "linux")]
 pub use linux_host::webkit::prepare_environment as prepare_linux_webkit_environment;
@@ -3593,6 +3634,31 @@ pub use android_host::{
 
 /// `tauri.linux.conf.json` is merged over `tauri.conf.json` as an RFC 7396 merge patch, which
 /// replaces arrays whole: it must carry full copies of both windows. Runs on every OS.
+#[cfg(test)]
+mod macos_config_tests {
+    use serde_json::Value;
+
+    #[test]
+    fn macos_config_keeps_both_windows_and_makes_only_main_transparent() {
+        let base: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let mac: Value = serde_json::from_str(include_str!("../tauri.macos.conf.json")).unwrap();
+        let base_windows = base["app"]["windows"].as_array().unwrap();
+        let mac_windows = mac["app"]["windows"].as_array().unwrap();
+        assert_eq!(base_windows.len(), mac_windows.len());
+        for (b, m) in base_windows.iter().zip(mac_windows) {
+            let (b, m) = (b.as_object().unwrap(), m.as_object().unwrap());
+            // The platform file replaces the whole array: every shared setting must be copied.
+            for (k, v) in b.iter().filter(|(k, _)| *k != "additionalBrowserArgs" && *k != "transparent") {
+                assert_eq!(m.get(k), Some(v), "window {:?} key {k}", b["label"]);
+            }
+            assert_eq!(m.len(), b.len() - usize::from(b.contains_key("additionalBrowserArgs")));
+            assert_eq!(m["transparent"], Value::Bool(b["label"] == "main"));
+        }
+        // Cargo enables `tauri/macos-private-api`, and tauri-build wants the config to agree.
+        assert_eq!(base["app"]["macOSPrivateApi"], Value::Bool(true));
+    }
+}
+
 #[cfg(test)]
 mod linux_config_tests {
     use serde_json::Value;

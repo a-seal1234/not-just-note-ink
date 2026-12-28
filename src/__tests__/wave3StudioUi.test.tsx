@@ -37,6 +37,7 @@ import {
   EYEDROPPER_OPTIONS_STORAGE_KEY,
   ToolOptionsBar,
 } from '../components/ToolOptionsBar';
+import { ToolPropertyInspector } from '../components/ToolPropertyInspector';
 
 class MiniText {
   nodeType = 3;
@@ -603,7 +604,7 @@ describe('Wave 3 Studio UI Pro Controls', () => {
         toggleLayerColor: vi.fn(),
         handleConvertLayer: vi.fn(),
         deleteLayer: vi.fn(),
-        handleApplyFilter: vi.fn(),
+        handleOpenFilter: vi.fn(),
         zoomIn: vi.fn(),
         zoomOut: vi.fn(),
         resetZoomAndCenter: vi.fn(),
@@ -1257,6 +1258,39 @@ describe('Wave 3 Studio UI Pro Controls', () => {
     });
     expect(currentLayerBtn.getAttribute('aria-pressed')).toBe('true');
     expect(radius5Btn.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('Tool Property exposes Eyedropper Source and Area without the options bar, and stays in sync with it', () => {
+    toolStoreActions.selectTool('pipette');
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <>
+          <ToolPropertyInspector width={220} customBrushes={[]} setCustomBrushes={vi.fn()} />
+          <ToolOptionsBar forceVisible />
+        </>
+      );
+    });
+    const get = (id: string) => dom.container.findByAttr('data-testid', id)!;
+
+    act(() => {
+      get('tool-property-eyedropper-current-layer').dispatchEvent(
+        new Event('click', { bubbles: true })
+      );
+      get('tool-property-eyedropper-radius-2').dispatchEvent(new Event('click', { bubbles: true }));
+    });
+
+    expect(JSON.parse(dom.storage[EYEDROPPER_OPTIONS_STORAGE_KEY])).toEqual({
+      sampleAllLayers: false,
+      sampleRadius: 2,
+    });
+    expect(get('tool-options-eyedropper-current-layer').getAttribute('aria-pressed')).toBe('true');
+    expect(get('tool-options-eyedropper-radius-2').getAttribute('aria-pressed')).toBe('true');
+
+    act(() => {
+      get('tool-options-eyedropper-radius-5').dispatchEvent(new Event('click', { bubbles: true }));
+    });
+    expect(get('tool-property-eyedropper-radius-5').getAttribute('aria-checked')).toBe('true');
   });
 
   it('Opt-in NativeGpuPerfHud surfaces Wave 2B diagnostics counters while remaining hidden by default, pointer-events-none, zero occluder, and zero buttons', () => {

@@ -21,11 +21,14 @@ Ink Studio operates offline by default and only initiates network connections in
 | **Update Check** | `github.com/praisesora/inkstudio` (`releases/latest/download/latest.json`) | Checks for newer releases and downloads signed update packages if you choose to update | Automatic check / manual update |
 | **LAN Collaboration** | Local network (`localhost` / LAN IP) | Hosts or joins a local WebSocket drawing session directly between peers | Only when explicitly started by the user |
 | **Public Collaboration Tunnel** | `trycloudflare.com` (Cloudflare) | Exposes your local collaboration session via a temporary invite link for remote peers | Only when explicitly enabled by the user |
+| **Quick P2P Room Signaling** | Public MQTT brokers `broker.emqx.io`, `broker.hivemq.com`, `test.mosquitto.org` (or a signaling server you set in `Settings`) | Exchanges WebRTC connection offers, which include your local and public IP addresses, so peers can connect directly. No drawing data passes through them | Only while hosting or joining a Quick P2P room |
+| **Quick P2P Connectivity Check** | STUN servers `stun.l.google.com`, `stun1.l.google.com`, `stun.cloudflare.com` (plus a TURN server, if you set one) | Discovers your public address so peers behind NAT can reach each other | Only while hosting or joining a Quick P2P room |
 | **Cloudflare Tunnel Binary Download** | `github.com/cloudflare/cloudflared` | Downloads an official, SHA-256-verified `cloudflared` binary if it is not already installed | Only when explicitly confirmed by the user |
 
 ### Third-Party Services
 
 - **GitHub**: Checking for updates or downloading releases and `cloudflared` involves standard HTTP requests to GitHub, subject to the [GitHub Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+- **Public MQTT brokers and STUN servers**: Quick P2P rooms use free public services run by EMQX, HiveMQ, the Eclipse Mosquitto project, Google and Cloudflare, subject to their own policies. Anyone connected to the same public broker can see the connection offers, so they are treated as public: the room secret itself is never sent there, and guests prove it to the host only over the encrypted peer connection.
 - **Cloudflare**: If you opt in to public collaboration links, encrypted session traffic is routed through Cloudflare Quick Tunnels (`trycloudflare.com`), subject to the [Cloudflare Privacy Policy](https://www.cloudflare.com/privacypolicy/). Ink Studio does not operate any relay servers and never receives your session traffic or drawings.
 
 ## Data Sharing & Tracking

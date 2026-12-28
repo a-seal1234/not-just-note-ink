@@ -49,7 +49,13 @@ import {
   saveRecentDocument,
 } from '../utils/recentDocumentsManager';
 import { enforceColorMode } from '../utils/colorUtils';
-import { importBrushFile, isSupportedBrushFileName } from '../utils/inkbBrushFormat';
+import {
+  describeBrushPackImport,
+  importBrushFile,
+  importBrushPack,
+  isBrushPackFileName,
+  isSupportedBrushFileName,
+} from '../utils/inkbBrushFormat';
 import { documentStore } from '../utils/documentStore';
 import {
   computeRecommendedSettings,
@@ -145,6 +151,7 @@ import {
   vramBudgetMbFromPreset,
 } from '../utils/nativeEngineBridge';
 import { t } from '../i18n';
+import { localizeCspImportWarning } from '../utils/cspImportWarnings';
 import { guardCollabEdit } from '../utils/collabEditGuard';
 
 // TASK-210 — replay uncheckpointed WAL frames (already inflated by
@@ -344,6 +351,7 @@ const OPEN_FILE_DIALOG_FILTERS = [
       'svg',
       'inkb',
       'sut',
+      'sutg',
       'cls',
       'sora',
     ],
@@ -352,7 +360,7 @@ const OPEN_FILE_DIALOG_FILTERS = [
   { name: 'Photoshop Document', extensions: ['psd', 'psb'] },
   { name: 'Clip Studio Paint', extensions: ['clip', 'csp', 'lip'] },
   { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'svg'] },
-  { name: 'Brushes & Color Sets', extensions: ['inkb', 'sut', 'cls'] },
+  { name: 'Brushes & Color Sets', extensions: ['inkb', 'sut', 'sutg', 'cls'] },
 ];
 
 function resolveRecentFallbackMatch(
@@ -409,6 +417,7 @@ const OPEN_FILE_PICKER_TYPES = [
         '.lip',
         '.inkb',
         '.sut',
+        '.sutg',
         '.sora',
       ],
       'image/png': ['.png'],
@@ -1222,6 +1231,10 @@ export function useDocumentLifecycle({
       if (isSupportedBrushFileName(file.name)) {
         try {
           uiStoreActions.setLoading(true, t('Importing Brush: {name}...', { name: file.name }));
+          if (isBrushPackFileName(file.name)) {
+            showToast(describeBrushPackImport(await importBrushPack(file)));
+            return;
+          }
           const parsedBrush = await importBrushFile(file);
           if (parsedBrush.importWarnings && parsedBrush.importWarnings.length > 0) {
             const count = parsedBrush.importWarnings.length;
@@ -1229,7 +1242,7 @@ export function useDocumentLifecycle({
               count === 1
                 ? t('Imported "{name}" (Notice: {notice})', {
                     name: parsedBrush.name,
-                    notice: parsedBrush.importWarnings[0],
+                    notice: localizeCspImportWarning(parsedBrush.importWarnings[0]),
                   })
                 : t('Imported "{name}" with {count} CSP import notices — check inspector', {
                     name: parsedBrush.name,

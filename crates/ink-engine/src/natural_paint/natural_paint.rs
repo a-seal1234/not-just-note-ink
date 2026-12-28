@@ -14,8 +14,10 @@
 //! - Pass 3 (`cs_color_mix_pickup` + `cs_color_mix_stamp`): Zero-readback GPU 16×16 oriented
 //!   `SpatialTipMixer` for non-bristle CSP `colorMixing` / blender / blur brushes.
 
+use crate::gpu_texture::EngineTextures;
 use crate::brush::shaders::{
     ANALYTICAL_ELLIPSE_SDF_WGSL, DUAL_BRUSH_COMBINE_WGSL, OKLAB_WET_EDGE_WGSL, PAPER_GRAIN_WGSL,
+    TIP_SAMPLE_WGSL,
 };
 use crate::brush::{
     evaluate_csp_sensor, CompiledSensorLuts, DabPaintTelemetry, DualBrushCompositeMode,
@@ -1063,7 +1065,10 @@ fn cs_raster_natural_paint(
                     let rel = (doc_pos - p0) / max(rad, 1.0);
                     let rot_rel = vec2<f32>(rel.x * ca - rel.y * sa, rel.x * sa + rel.y * ca);
                     let tip_uv = rot_rel * 0.5 + vec2<f32>(0.5);
-                    if (tip_uv.x < 0.0 || tip_uv.x > 1.0 || tip_uv.y < 0.0 || tip_uv.y > 1.0) {{
+                    // Anti-aliased tip border (the capsule itself only rounds its two end caps)
+                    let tip_in_px = (vec2<f32>(1.0) - abs(rot_rel)) * max(rad, 1.0);
+                    let tip_edge = clamp(tip_in_px + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+                    if (tip_edge.x * tip_edge.y <= 0.0) {{
                         continue;
                     }}
                     let tdims = max(vec2<f32>(textureDimensions(tip_array, 0)), vec2<f32>(1.0));
@@ -1072,7 +1077,7 @@ fn cs_raster_natural_paint(
                     let tip_lod = max(0.0, log2(max(tdims.x, tdims.y) / max(rad * 2.0, 1.0)));
                     let tip_tex = textureSampleLevel(tip_array, surface_sampler, tip_uv_c, 0, tip_lod);
                     let tip_a = select(tip_tex.a, tip_tex.r, u.flags1.z >= 2u);
-                    base_alpha = base_alpha * tip_a;
+                    base_alpha = base_alpha * tip_a * tip_edge.x * tip_edge.y;
                 }} else {{
                     base_alpha = base_alpha * (1.0 - smoothstep(0.35, 1.0, norm_d));
                 }}
@@ -1609,6 +1614,8 @@ fn build_color_mix_stamp_wgsl() -> String {
 
 {ANALYTICAL_ELLIPSE_SDF_WGSL}
 
+{TIP_SAMPLE_WGSL}
+
 {DUAL_BRUSH_COMBINE_WGSL}
 
 struct SpatialTipCell {{
@@ -1818,7 +1825,7 @@ fn cs_color_mix_stamp(
         let aa_level = u.flags0.w;
         let inside = select(
             abs(local.x) <= safe_half.x + 2.5 && abs(local.y) <= safe_half.y + 2.5,
-            abs(norm.x) <= 1.0 && abs(norm.y) <= 1.0,
+            abs(local.x) <= safe_half.x + 0.5 && abs(local.y) <= safe_half.y + 0.5,
             has_tip
         );
 
@@ -1836,8 +1843,7 @@ fn cs_color_mix_stamp(
                 let layer_i = i32(clamp(u32(round(u.fx1.y)), 0u, max_layer));
                 let tdims = max(vec2<f32>(textureDimensions(tip_array, 0)), vec2<f32>(1.0));
                 let dab_diam = max(safe_half * 2.0, vec2<f32>(1.0));
-                let tip_lod = max(0.0, log2(max(tdims.x / dab_diam.x, tdims.y / dab_diam.y)));
-                let tex = textureSampleLevel(tip_array, tip_sampler, tip_uv, layer_i, tip_lod);
+                let tex = sample_tip_filtered(tip_array, tip_sampler, tip_uv, layer_i, tdims, dab_diam);
                 let is_r8_tip = (u.flags0.x >= 2u);
                 mask_a = select(tex.a, tex.r, is_r8_tip);
                 // Tips are stored premultiplied for bleed-free mipmapping (or R8 alpha mask with
@@ -1856,6 +1862,7 @@ fn cs_color_mix_stamp(
                 }} else if (aa_level == 1u) {{
                     mask_a = smoothstep(0.28, 0.72, mask_a);
                 }}
+                mask_a *= tip_edge_coverage(norm, safe_half, aa_level == 0u);
             }} else {{
                 mask_a = eval_analytical_ellipse_shape(norm, safe_half, u.geom.y, aa_level, false);
             }}
@@ -2671,7 +2678,7 @@ impl GpuNaturalPaintEngine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let cmix_wet_padded_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let cmix_wet_padded_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-cmix-wet-padded"),
             size: wgpu::Extent3d {
                 width: 320,
@@ -2687,7 +2694,7 @@ impl GpuNaturalPaintEngine {
         });
         let cmix_wet_padded_view =
             cmix_wet_padded_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let dummy_2d_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let dummy_2d_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-dummy-2d-rgba16f"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -2703,7 +2710,7 @@ impl GpuNaturalPaintEngine {
         });
         let dummy_2d_view = dummy_2d_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let dummy_sel_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let dummy_sel_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-dummy-sel-r8-array"),
             size: wgpu::Extent3d {
                 width: 1,

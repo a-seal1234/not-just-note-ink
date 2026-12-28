@@ -28,6 +28,9 @@ const RIBBON_UNIFORM_STRIDE: u64 = 256;
 
 pub const MAX_MITER_RATIO: f32 = 1.45;
 pub const BEVEL_ANGLE_THRESHOLD_RAD: f32 = 0.22;
+/// Ribbon meshes reach this many pixels past the nominal half width, with the cross UV running
+/// past `0..1` to match, so the fragment shader can compute exact coverage of the two long edges.
+const RIBBON_EDGE_PAD_PX: f32 = 0.5;
 
 /// Single vertex of a continuous UV-mapped ribbon triangle (`48` bytes).
 #[repr(C)]
@@ -54,7 +57,7 @@ struct RibbonTileUniforms {
     paper0: [f32; 4],
     /// `[paper_offset_x, paper_offset_y, paper_brightness, paper_contrast]`
     paper1: [f32; 4],
-    /// `[paper_invert, emphasize_density, tip_tex_w, tip_tex_h]`
+    /// `[paper_invert, emphasize_density, cross_axis_is_u, _pad]`
     paper2: [f32; 4],
 }
 
@@ -168,19 +171,38 @@ fn eval_paper_grain(doc_pos: vec2<f32>, base_alpha: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // Compute screen-space UV derivatives unconditionally in uniform control flow for trilinear mip LOD
+    // Compute screen-space UV derivatives unconditionally in uniform control flow
     let duv_dx = dpdx(in.uv);
     let duv_dy = dpdy(in.uv);
+    // Exact pixel coverage of the two long ribbon edges (the along-stroke axis is seamless)
+    let cross_is_u = u.paper2.z > 0.5;
+    let cross_t = select(in.uv.y, in.uv.x, cross_is_u);
+    let cross_grad = select(
+        vec2<f32>(duv_dx.y, duv_dy.y),
+        vec2<f32>(duv_dx.x, duv_dy.x),
+        cross_is_u,
+    );
+    let width_px = 1.0 / max(length(cross_grad), 1e-5);
+    let from_edges_px = vec2<f32>(cross_t, 1.0 - cross_t) * width_px;
+    var edge_cov = clamp(
+        min(from_edges_px.x, 0.5) + min(from_edges_px.y, 0.5),
+        0.0,
+        1.0,
+    );
+    if (u.tile_rect.w < 0.5) {
+        edge_cov = select(0.0, 1.0, cross_t >= 0.0 && cross_t <= 1.0);
+    }
+    if (edge_cov <= 0.0) {
+        discard;
+    }
     let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     var out_rgb = in.fg_alpha.rgb;
     var mask_a = 1.0;
 
     if (u.flags.z != 0u) {
         let slice = i32(in.sub_bg.x + 0.5);
-        let tdims = max(vec2<f32>(textureDimensions(tip_array, 0)), vec2<f32>(1.0));
-        let rho = max(length(duv_dx * tdims), length(duv_dy * tdims));
-        let tip_lod = max(0.0, log2(max(rho, 1e-4)));
-        let tex = textureSampleLevel(tip_array, lin_sampler, uv, slice, tip_lod);
+        // Anisotropic: tips squeezed by ribbon thickness stay sharp along their long side
+        let tex = textureSampleGrad(tip_array, lin_sampler, uv, slice, duv_dx, duv_dy);
         // flags.z == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
         // flags.z == 1u indicates a premultiplied Rgba8Unorm tip (unpremultiplied for color/dual-tone).
         let is_r8_tip = (u.flags.z >= 2u);
@@ -209,11 +231,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     } else {
         // Analytical soft-edge ribbon strip when no custom tip texture is bound
-        let edge_dist = abs(uv.y - 0.5) * 2.0;
+        let edge_dist = abs(clamp(cross_t, 0.0, 1.0) - 0.5) * 2.0;
         mask_a = 1.0 - smoothstep(0.82, 1.0, edge_dist);
     }
 
-    var final_a = clamp(mask_a * in.fg_alpha.a, 0.0, 1.0);
+    var final_a = clamp(mask_a * edge_cov * in.fg_alpha.a, 0.0, 1.0);
     final_a = eval_paper_grain(in.doc_pos, final_a);
 
     // Binary 1-bit manga ink threshold when anti_alias == 0
@@ -793,10 +815,11 @@ impl RibbonMeshBuilder {
     ) -> ((f32, f32), (f32, f32), bool, (f32, f32)) {
         let n = nodes.len();
         let node = nodes[idx];
+        let half_width = node.half_width + RIBBON_EDGE_PAD_PX;
         let norm = (-seg_dir.1, seg_dir.0);
         if idx == 0 || idx + 1 >= n {
-            let left = (node.x + norm.0 * node.half_width, node.y + norm.1 * node.half_width);
-            let right = (node.x - norm.0 * node.half_width, node.y - norm.1 * node.half_width);
+            let left = (node.x + norm.0 * half_width, node.y + norm.1 * half_width);
+            let right = (node.x - norm.0 * half_width, node.y - norm.1 * half_width);
             return (left, right, false, norm);
         }
         let d0 = dirs[idx - 1];
@@ -807,8 +830,8 @@ impl RibbonMeshBuilder {
         let turn_angle = dot.acos();
 
         if turn_angle > BEVEL_ANGLE_THRESHOLD_RAD || dot < -0.5 {
-            let left = (node.x + norm.0 * node.half_width, node.y + norm.1 * node.half_width);
-            let right = (node.x - norm.0 * node.half_width, node.y - norm.1 * node.half_width);
+            let left = (node.x + norm.0 * half_width, node.y + norm.1 * half_width);
+            let right = (node.x - norm.0 * half_width, node.y - norm.1 * half_width);
             return (left, right, true, norm);
         }
 
@@ -816,13 +839,13 @@ impl RibbonMeshBuilder {
         let my = n0.1 + n1.1;
         let mlen = (mx * mx + my * my).sqrt();
         if mlen < 1e-4 {
-            let left = (node.x + norm.0 * node.half_width, node.y + norm.1 * node.half_width);
-            let right = (node.x - norm.0 * node.half_width, node.y - norm.1 * node.half_width);
+            let left = (node.x + norm.0 * half_width, node.y + norm.1 * half_width);
+            let right = (node.x - norm.0 * half_width, node.y - norm.1 * half_width);
             return (left, right, true, norm);
         }
         let miter_dir = (mx / mlen, my / mlen);
         let cos_half = (miter_dir.0 * n0.0 + miter_dir.1 * n0.1).max(0.25);
-        let miter_len = (node.half_width / cos_half).min(node.half_width * MAX_MITER_RATIO);
+        let miter_len = (half_width / cos_half).min(half_width * MAX_MITER_RATIO);
         let left = (node.x + miter_dir.0 * miter_len, node.y + miter_dir.1 * miter_len);
         let right = (node.x - miter_dir.0 * miter_len, node.y - miter_dir.1 * miter_len);
         (left, right, false, miter_dir)
@@ -847,6 +870,7 @@ impl RibbonMeshBuilder {
             let a = self.nodes[seg];
             let b = self.nodes[seg + 1];
             let d = self.dirs[seg];
+            let (pad_a, pad_b) = (cross_uv_pad(a.half_width), cross_uv_pad(b.half_width));
             let (mut l0, mut r0, _bev0, _) =
                 Self::compute_node_edges(&self.nodes, &self.dirs, seg, d);
             let (mut l1, mut r1, bev1, _) =
@@ -926,7 +950,9 @@ impl RibbonMeshBuilder {
                     lu0 = 1.0 - lu0;
                     lu1 = 1.0 - lu1;
                 }
-                let (v_left, v_right) = if flip_v { (1.0, 0.0) } else { (0.0, 1.0) };
+                let cross_uv = |pad: f32| if flip_v { (1.0 + pad, -pad) } else { (-pad, 1.0 + pad) };
+                let (v_left0, v_right0) = cross_uv(pad_a + (pad_b - pad_a) * t0);
+                let (v_left1, v_right1) = cross_uv(pad_a + (pad_b - pad_a) * t1);
 
                 let pl0 = lerp2(l0, l1, t0);
                 let pr0 = lerp2(r0, r1, t0);
@@ -950,10 +976,10 @@ impl RibbonMeshBuilder {
                     config.bg_color[2],
                 ];
 
-                let uv_l0 = if swap_uv { [v_left, lu0] } else { [lu0, v_left] };
-                let uv_r0 = if swap_uv { [v_right, lu0] } else { [lu0, v_right] };
-                let uv_l1 = if swap_uv { [v_left, lu1] } else { [lu1, v_left] };
-                let uv_r1 = if swap_uv { [v_right, lu1] } else { [lu1, v_right] };
+                let uv_l0 = if swap_uv { [v_left0, lu0] } else { [lu0, v_left0] };
+                let uv_r0 = if swap_uv { [v_right0, lu0] } else { [lu0, v_right0] };
+                let uv_l1 = if swap_uv { [v_left1, lu1] } else { [lu1, v_left1] };
+                let uv_r1 = if swap_uv { [v_right1, lu1] } else { [lu1, v_right1] };
 
                 push_quad(
                     out_verts,
@@ -969,6 +995,48 @@ impl RibbonMeshBuilder {
                 }
             }
 
+            // Soft start and end caps: a one-pixel opacity ramp instead of a stair-stepped cut
+            let start_cap = (seg == 0).then_some((a, l0, r0, pad_a, u0_raw, -1.0f32));
+            let end_cap = (seg + 1 == self.dirs.len()).then_some((b, l1, r1, pad_b, u1_raw, 1.0f32));
+            for (node, l, r, pad, u, outward) in [start_cap, end_cap].into_iter().flatten() {
+                if config.anti_alias == 0 {
+                    break;
+                }
+                // The cap continues the tip repeat it is attached to
+                let tile_idx = (u - 1e-5 * outward).floor().max(0.0) as usize;
+                let angle = (d.1 as f64).atan2(d.0 as f64);
+                let (sub_tip, flip_h, flip_v) = self.tile_meta_for(tile_idx, angle, config);
+                let mut lu = (u - tile_idx as f32).clamp(0.0, 1.0);
+                if config.ribbon_repeat_mode == RibbonRepeatMode::Reverse && (tile_idx & 1) == 1 {
+                    lu = 1.0 - lu;
+                }
+                if flip_h {
+                    lu = 1.0 - lu;
+                }
+                let (v_left, v_right) = if flip_v { (1.0 + pad, -pad) } else { (-pad, 1.0 + pad) };
+                let vertex = |p: (f32, f32), v: f32, along: f32, opacity: f32| RibbonVertex {
+                    doc_pos: [p.0 + d.0 * along, p.1 + d.1 * along],
+                    uv: if swap_uv { [v, lu] } else { [lu, v] },
+                    fg_alpha: [node.fg_rgb[0], node.fg_rgb[1], node.fg_rgb[2], opacity],
+                    sub_bg: [
+                        sub_tip as f32,
+                        config.bg_color[0],
+                        config.bg_color[1],
+                        config.bg_color[2],
+                    ],
+                };
+                push_quad(
+                    out_verts,
+                    vertex(l, v_left, 0.0, node.opacity),
+                    vertex(r, v_right, 0.0, node.opacity),
+                    vertex(l, v_left, outward, 0.0),
+                    vertex(r, v_right, outward, 0.0),
+                );
+                if let Some(arcs) = out_arcs.as_deref_mut() {
+                    arcs.extend_from_slice(&[node.arc_len; 6]);
+                }
+            }
+
             // Emit bevel fan bridge on sharp corners (`seg + 1` joining `dirs[seg]` -> `dirs[seg + 1]`)
             if bev1 && seg + 1 < self.dirs.len() {
                 let d0 = self.dirs[seg];
@@ -977,8 +1045,8 @@ impl RibbonMeshBuilder {
                 if cross.abs() > 1e-4 {
                     let n0 = (-d0.1, d0.0);
                     let n1 = (-d1.1, d1.0);
-                    // Outer corner is on left if turning right (cross > 0), else on right
-                    let outer_sign = if cross > 0.0 { 1.0 } else { -1.0 };
+                    // `cross > 0` turns towards the left normal, so the gap opens on the right
+                    let outer_sign = if cross > 0.0 { -1.0 } else { 1.0 };
                     let a0 = (n0.1 * outer_sign).atan2(n0.0 * outer_sign);
                     let a1 = (n1.1 * outer_sign).atan2(n1.0 * outer_sign);
                     let raw_delta = a1 - a0;
@@ -999,7 +1067,8 @@ impl RibbonMeshBuilder {
                     if flip_h {
                         u_corner = 1.0 - u_corner;
                     }
-                    let v_outer = if (outer_sign > 0.0) ^ flip_v { 0.0 } else { 1.0 };
+                    let v_outer = if (outer_sign > 0.0) ^ flip_v { -pad_b } else { 1.0 + pad_b };
+                    let half_width = b.half_width + RIBBON_EDGE_PAD_PX;
                     let v_center = 0.5;
                     let uv_c = if swap_uv { [v_center, u_corner] } else { [u_corner, v_center] };
                     let uv_o = if swap_uv { [v_outer, u_corner] } else { [u_corner, v_outer] };
@@ -1019,8 +1088,8 @@ impl RibbonMeshBuilder {
                     for k in 0..steps {
                         let ang_a = a0 + delta * (k as f32 / steps as f32);
                         let ang_b = a0 + delta * ((k + 1) as f32 / steps as f32);
-                        let pa = [b.x + ang_a.cos() * b.half_width, b.y + ang_a.sin() * b.half_width];
-                        let pb = [b.x + ang_b.cos() * b.half_width, b.y + ang_b.sin() * b.half_width];
+                        let pa = [b.x + ang_a.cos() * half_width, b.y + ang_a.sin() * half_width];
+                        let pb = [b.x + ang_b.cos() * half_width, b.y + ang_b.sin() * half_width];
                         out_verts.push(center_v);
                         out_verts.push(RibbonVertex {
                             doc_pos: pa,
@@ -1042,6 +1111,12 @@ impl RibbonMeshBuilder {
             }
         }
     }
+}
+
+/// Cross-UV overshoot matching [`RIBBON_EDGE_PAD_PX`] for a ribbon of this half width.
+#[inline]
+fn cross_uv_pad(half_width: f32) -> f32 {
+    RIBBON_EDGE_PAD_PX * 0.5 / half_width.max(1e-3)
 }
 
 #[inline]
@@ -1221,6 +1296,7 @@ impl GpuRibbonPipeline {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
             ..Default::default()
         });
         let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1509,16 +1585,19 @@ impl GpuRibbonPipeline {
             CspPaperTextureMode::Normal => 7.0,
             CspPaperTextureMode::ColorBurn => 8.0,
         };
-        let (tip_view, tip_id, has_tip, tip_w, tip_h) = match tip_arr {
-            Some(t) => (
-                &t.view,
-                t.id,
-                t.tip_mode(),
-                t.width as f32,
-                t.height as f32,
-            ),
-            None => (dummy_tip_view, 0u64, 0u32, 64.0, 64.0),
+        let (tip_view, tip_id, has_tip) = match tip_arr {
+            Some(t) => (&t.view, t.id, t.tip_mode()),
+            None => (dummy_tip_view, 0u64, 0u32),
         };
+        let cross_axis_is_u = compute_ribbon_metrics(
+            1.0,
+            config.thickness,
+            config.thickness_vertical,
+            config.custom_tip_angle,
+            1,
+            1,
+        )
+        .swap_uv_axes;
         let (paper_view, paper_id, has_paper) = match paper_tex {
             Some(p) if config.effective_grain_strength() > 1e-4 => (&p.view, p.id, 1u32),
             _ => (dummy_paper_view, 0u64, 0u32),
@@ -1556,8 +1635,8 @@ impl GpuRibbonPipeline {
                 paper2: [
                     if config.paper_texture_invert { 1.0 } else { 0.0 },
                     if config.emphasize_density { 1.0 } else { 0.0 },
-                    tip_w,
-                    tip_h,
+                    if cross_axis_is_u { 1.0 } else { 0.0 },
+                    0.0,
                 ],
             };
             let src = bytemuck::bytes_of(&uniforms);

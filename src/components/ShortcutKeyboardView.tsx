@@ -664,7 +664,7 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
             slots.primary
               ? `${ariaKeyName}: ${td(slots.primary.command.label)}`
               : slots.ctrlSecondary
-                ? `${ariaKeyName}: Ctrl+${ariaKeyName} ${td(slots.ctrlSecondary.command.label)}`
+                ? `${ariaKeyName}: ${platform === 'mac' ? 'Cmd' : 'Ctrl'}+${ariaKeyName} ${td(slots.ctrlSecondary.command.label)}`
                 : ariaKeyName
           }
           disabled={!isClickable}
@@ -828,8 +828,8 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
             <span className="w-2 h-2 rounded-full bg-ui-accent inline-block" />
             <span>
               {activeLayer === 'plain'
-                ? `Ctrl + ${tc('shortcut', 'Key')}`
-                : `Ctrl + ${layerOptions.find((o) => o.id === activeLayer)?.label} + ${tc('shortcut', 'Key')}`}
+                ? `${platform === 'mac' ? 'Cmd' : 'Ctrl'} + ${tc('shortcut', 'Key')}`
+                : `${platform === 'mac' ? 'Cmd' : 'Ctrl'} + ${layerOptions.find((o) => o.id === activeLayer)?.label} + ${tc('shortcut', 'Key')}`}
             </span>
           </span>
         </div>
@@ -1047,7 +1047,12 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
                   <span className="text-[11px] text-ui-muted">{t('Target shortcut:')}</span>
                   {(
                     [
-                      { key: 'ctrl', label: 'Ctrl', active: assignCtrl, toggle: () => setAssignCtrl((v) => !v) },
+                      {
+                        key: 'ctrl',
+                        label: platform === 'mac' ? 'Cmd' : 'Ctrl',
+                        active: assignCtrl,
+                        toggle: () => setAssignCtrl((v) => !v),
+                      },
                       { key: 'shift', label: 'Shift', active: assignShift, toggle: () => setAssignShift((v) => !v) },
                       {
                         key: 'alt',
@@ -1055,7 +1060,9 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
                         active: assignAlt,
                         toggle: () => setAssignAlt((v) => !v),
                       },
-                      { key: 'os', label: osKeyLabel, active: assignOs, toggle: () => setAssignOs((v) => !v) },
+                      ...(platform === 'mac'
+                        ? []
+                        : [{ key: 'os', label: osKeyLabel, active: assignOs, toggle: () => setAssignOs((v) => !v) }]),
                     ] as const
                   ).map((m) => (
                     <button
@@ -1206,7 +1213,7 @@ export const ShortcutKeyboardView: React.FC<ShortcutKeyboardViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-ui-subtle/70 text-[10.5px] text-ui-muted">
         <div>
           {platform === 'mac'
-            ? t('⌘ Command = Ctrl, ⌥ Option = Alt · Click any key to inspect or rebind')
+            ? t('⌘ Cmd, ⌥ Option = Alt · Click any key to inspect or rebind')
             : t('Click any key to inspect or assign · Click Shift, Alt, or {osKey} to preview layers', {
                 osKey: osKeyLabel,
               })}

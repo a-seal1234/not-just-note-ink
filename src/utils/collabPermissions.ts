@@ -1,5 +1,33 @@
 import { LayerItem } from '../types/editor';
 import { CollabPeer, CollabRole, MultiplayerMessage } from '../types/multiplayer';
+import { tMessage } from '../i18n';
+
+/**
+ * Denial and connection messages that carry values. Peers and the collab server send them as
+ * finished English text, so each client translates what it receives. Exact wordings come first.
+ */
+const COLLAB_MESSAGE_TEMPLATES: readonly string[] = [
+  'Layer is locked by its owner',
+  'Layer is locked by {name}',
+  'Only the lock owner or the Host can unlock this layer',
+  'Only {name} or the Host can unlock this layer',
+  'Only the layer owner or the Host can lock this layer',
+  'Only the layer owner or Host can lock this layer',
+  'Only {name} or the Host can lock this layer',
+  'Cannot delete "{layer}" — locked by another user',
+  'Cannot delete "{layer}" — locked by {name}',
+  'Cannot delete "{layer}" — owned by another user',
+  'Cannot delete "{layer}" — owned by {name}',
+  'Room is full (maximum {count} guests)',
+  'Connection timed out ({url})',
+  'Failed to connect to socket server ({url})',
+  'Failed to bind to port {port}: {reason}',
+  'Worldwide tunnel failed: {reason}',
+];
+
+export function localizeCollabMessage(message: string): string {
+  return tMessage(message, COLLAB_MESSAGE_TEMPLATES);
+}
 
 export interface PermissionResult {
   allowed: boolean;

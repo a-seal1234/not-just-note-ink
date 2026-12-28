@@ -18,9 +18,9 @@ use ink_engine::selection::ops::{
 };
 use ink_engine::selection::{
     clear_outside_selection, clear_selection_pixels, copy_selection, cut_selection,
-    fill_selection_color, move_selection_to_new_layer, paste_selection, select_lasso,
-    select_layer_alpha, select_magic_wand, select_rect, SelectionCombineMode, SelectionFillResult,
-    SelectionMetaSnapshot, SparseSelectionMask, WandReferMode,
+    fill_selection_color, fill_selection_mask, move_selection_to_new_layer, paste_selection,
+    select_lasso, select_layer_alpha, select_magic_wand, select_rect, MaskFillRegion,
+    SelectionCombineMode, SelectionFillResult, SelectionMetaSnapshot, SparseSelectionMask, WandReferMode,
 };
 use ink_engine::tiles::{parse_hex_rgba8, RectI32, TileCoord};
 use ink_engine::tools::{
@@ -28,7 +28,7 @@ use ink_engine::tools::{
     compute_layer_histogram, enclose_and_fill_document, flood_fill_document, lasso_fill_document,
     paint_unfilled_document, pick_color_document_for_layer_with_radius, rasterize_bezier_path,
     rasterize_vector_layer,
-    recognize_quick_shape, render_gradient_rgba8, render_image_op_preview_rgba, render_shape_rgba8,
+    recognize_quick_shape, render_gradient_rgba8, render_image_op_layer_preview_rgba, render_shape_rgba8,
     shape_bounds, BezierPathParams, EncloseFillParams, FillOutcome, FilterApplyResult,
     FloodFillParams, GradientCommitResult, GradientParams, ImageOpSpec, LassoFillParams,
     LayerHistogram, LiquifyStepParams, PaintUnfilledParams, PickedColorDto, QuickShapeResult,
@@ -75,6 +75,16 @@ fn emit_selection_event(app: &tauri::AppHandle, doc_id: String, selection: &Sele
             selection: selection.clone(),
         },
     );
+}
+
+/// Tells the UI about the selection a history step (undo, redo, jump) left behind.
+pub(crate) fn emit_history_selection(
+    app: &tauri::AppHandle,
+    res: &native_docs::NativeHistoryMutationResult,
+) {
+    if let Some(selection) = &res.selection {
+        emit_selection_event(app, res.doc.id.clone(), selection);
+    }
 }
 
 /// Tells previews (Navigator) that `doc_id`'s pixels changed without a local history entry.
@@ -782,6 +792,7 @@ pub async fn native_selection_clear_pixels(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     layer_id: Option<String>,
+    target_mask: Option<bool>,
 ) -> Result<SelectionFillResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
         native_engine::barrier_flush_active_stroke(true);
@@ -797,7 +808,19 @@ pub async fn native_selection_clear_pixels(
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
             let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
-            let r = clear_selection_pixels(doc, &lid, Some(scratch.as_ref()))?;
+            let r = if target_mask.unwrap_or(false) {
+                fill_selection_mask(
+                    doc,
+                    &lid,
+                    0,
+                    1.0,
+                    MaskFillRegion::Inside,
+                    "Clear Selection",
+                    Some(scratch.as_ref()),
+                )?
+            } else {
+                clear_selection_pixels(doc, &lid, Some(scratch.as_ref()))?
+            };
             let collab = collab_finish(&did, doc, probe, None);
             (r, lid, collab)
         };
@@ -816,6 +839,7 @@ pub async fn native_selection_clear_outside(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     layer_id: Option<String>,
+    target_mask: Option<bool>,
 ) -> Result<SelectionFillResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
         native_engine::barrier_flush_active_stroke(true);
@@ -831,7 +855,19 @@ pub async fn native_selection_clear_outside(
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
             let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
-            let r = clear_outside_selection(doc, &lid, Some(scratch.as_ref()))?;
+            let r = if target_mask.unwrap_or(false) {
+                fill_selection_mask(
+                    doc,
+                    &lid,
+                    0,
+                    1.0,
+                    MaskFillRegion::Outside,
+                    "Delete Outside Selection",
+                    Some(scratch.as_ref()),
+                )?
+            } else {
+                clear_outside_selection(doc, &lid, Some(scratch.as_ref()))?
+            };
             let collab = collab_finish(&did, doc, probe, None);
             (r, lid, collab)
         };
@@ -852,6 +888,7 @@ pub async fn native_selection_fill_color(
     layer_id: Option<String>,
     color: String,
     opacity: Option<f32>,
+    target_mask: Option<bool>,
 ) -> Result<SelectionFillResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
         native_engine::barrier_flush_active_stroke(true);
@@ -868,13 +905,31 @@ pub async fn native_selection_fill_color(
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
             let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
-            let r = fill_selection_color(
-                doc,
-                &lid,
-                rgba8,
-                opacity.unwrap_or(1.0),
-                Some(scratch.as_ref()),
-            )?;
+            let r = if target_mask.unwrap_or(false) {
+                // Masks store luminance, like brush strokes painted on them.
+                let mut value = [0u8; 1];
+                ink_engine::tiles::pack_rgba8_to_mask8(
+                    &[rgba8[0], rgba8[1], rgba8[2], 255],
+                    &mut value,
+                );
+                fill_selection_mask(
+                    doc,
+                    &lid,
+                    value[0],
+                    opacity.unwrap_or(1.0) * f32::from(rgba8[3]) / 255.0,
+                    MaskFillRegion::Inside,
+                    "Fill Selection",
+                    Some(scratch.as_ref()),
+                )?
+            } else {
+                fill_selection_color(
+                    doc,
+                    &lid,
+                    rgba8,
+                    opacity.unwrap_or(1.0),
+                    Some(scratch.as_ref()),
+                )?
+            };
             let collab = collab_finish(&did, doc, probe, None);
             (r, lid, collab)
         };
@@ -1685,7 +1740,7 @@ pub async fn native_image_op_preview(
                 (doc.clone_cow_snapshot_for_tool(), scratch)
             };
             let (lid, rect, rgba) = crate::system_perf::run_on_worker_pool(|| {
-                render_image_op_preview_rgba(
+                render_image_op_layer_preview_rgba(
                     &doc_snap,
                     layer_id.as_deref(),
                     &op,

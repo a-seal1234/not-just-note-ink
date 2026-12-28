@@ -1669,7 +1669,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         </div>
 
         {/* Compact Control Bar */}
-        <div className="shrink-0 px-1.5 py-1 flex flex-col gap-1 border-t bg-ui-header border-ui-subtle">
+        <div className="shrink-0 px-2 py-1 flex flex-col gap-1 border-t bg-ui-header border-ui-subtle">
           {/* Row 1: Zoom Controls */}
           <div className="flex items-center gap-1">
             <IconButton
@@ -1784,7 +1784,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           </div>
 
           {/* Row 3: Navigator Tone Preview Mode (Color / Split / B/W) + 1-Click Main Canvas Value Check */}
-          <div className="flex items-center justify-between gap-1 pt-0.5 border-t border-ui-subtle">
+          <div className="flex items-center justify-between gap-1 pt-0.5">
             <SegmentedControl<NavigatorPreviewMode>
               size="xs"
               selectionRole="button"

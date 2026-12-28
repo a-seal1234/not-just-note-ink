@@ -35,7 +35,7 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
 
   it('routes 100% of built-in brush presets natively on raster layers and mask mode', () => {
     expect(BUILTIN_BRUSHES.map((b) => b.id)).toEqual([
-      // Pen (10)
+      // Pen (13)
       'g-pen',
       'real-g-pen',
       'textured-pen',
@@ -46,6 +46,9 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
       'blender-ink-rough',
       'blender-marker-chisel',
       'blender-marker-bold',
+      'maru-pen',
+      'monoline-fineliner',
+      'fude-brush-pen',
       // Sketch (12)
       'mechanical-pencil-03',
       'hb-graphite-pencil',
@@ -59,7 +62,11 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
       'square-conte-chalk',
       'textured-chalk-layin',
       'toned-chalk-scumble',
-      // Brush (8)
+      // Brush (12)
+      'soft-airbrush',
+      'hard-round',
+      'soft-round-brush',
+      'flat-cel-color',
       'alla-prima-portrait-flat',
       'classical-impasto-filbert',
       'comfy-flat-gouache',
@@ -68,7 +75,8 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
       'lost-and-found-wedge',
       'splash-speed-rake',
       'kolinsky-detail-sable',
-      // Blend (6)
+      // Blend (7)
+      'simple-blender',
       'chalk-grain-blender',
       'charcoal-paper-tortillon',
       'chamois-soft-blush',
@@ -77,6 +85,10 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
       'hair-fur-rake-smudge',
       // Natural Paint (14)
       ...NATURAL_PAINT_PRESET_IDS,
+      // Eraser (3)
+      'tool-eraser',
+      'soft-eraser',
+      'kneaded-eraser',
     ]);
     for (const preset of BUILTIN_BRUSHES) {
       const cfg = getBuiltinBrushConfig(preset.id);
@@ -94,7 +106,7 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
         preset: preset.id,
         ...cfg,
       };
-      const tool = preset.id.startsWith('eraser') ? 'eraser' : 'brush';
+      const tool = preset.category === 'eraser' ? 'eraser' : 'brush';
       expect(canNativeEngineHandleBrush(tool, bs, rasterLayer, false)).toBe(true);
       expect(canNativeEngineHandleBrush(tool, bs, rasterLayer, true)).toBe(true);
       expect(canNativeEngineHandleBrush(tool, bs, vectorLayer, false)).toBe(false);

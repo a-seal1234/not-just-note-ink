@@ -46,7 +46,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
       data-testid="document-tab-bar"
       data-chrome-bar="tabs"
       data-theme-preset="modern"
-      className="h-7 flex items-center px-1.5 select-none z-20 shrink-0 overflow-x-auto no-scrollbar bg-ui-header border-b border-ui-subtle"
+      className="relative h-7 flex items-center px-1.5 select-none z-20 shrink-0 overflow-x-auto no-scrollbar bg-ui-header border-b border-ui-subtle"
     >
       <div className="flex items-center space-x-1 h-full py-0.5">
         {documents.map((doc) => {

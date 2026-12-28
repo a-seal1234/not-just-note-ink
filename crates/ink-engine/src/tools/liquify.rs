@@ -11,6 +11,7 @@
 //!    into sparse live preview `Rgba16Float` tiles composited in-stack at 120+ FPS, plus
 //!    single-submit GPU-to-GPU CoW tile commit across single or multiple layers!
 
+use crate::gpu_texture::EngineTextures;
 use crate::document::{Document, LayerId};
 use crate::memory::{GpuTileKey, GpuTilePool, ScratchBackend};
 use crate::selection::GpuSelectionOverlay;
@@ -528,7 +529,7 @@ impl LayerWarpState {
 
     fn alloc_rgba16f_array(device: &wgpu::Device, cap: u32) -> (wgpu::Texture, wgpu::TextureView) {
         let layers = cap.clamp(4, device.limits().max_texture_array_layers.max(4));
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-warped-rgba16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -778,7 +779,7 @@ impl GpuLiquifyEngine {
         let (disp_scratch_tex, disp_scratch_slice_views) =
             Self::alloc_disp_scratch_array(device, disp_scratch_cap);
 
-        let dummy_sel_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let dummy_sel_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-dummy-sel"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -897,7 +898,7 @@ impl GpuLiquifyEngine {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let warp_scratch_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let warp_scratch_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-warp-scratch-16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -967,7 +968,7 @@ impl GpuLiquifyEngine {
         cap: u32,
     ) -> (wgpu::Texture, Vec<wgpu::TextureView>) {
         let layers = cap.clamp(4, device.limits().max_texture_array_layers.max(4));
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-disp-scratch-array"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1041,7 +1042,7 @@ impl GpuLiquifyEngine {
 
     fn alloc_disp_atlas(device: &wgpu::Device, cap: u32) -> (wgpu::Texture, wgpu::TextureView) {
         let layers = cap.clamp(4, device.limits().max_texture_array_layers.max(4));
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-disp-atlas-rg16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,

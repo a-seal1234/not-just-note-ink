@@ -1269,6 +1269,16 @@ pub enum SurfaceTarget {
         width: u32,
         height: u32,
     },
+    /// macOS: the host's own `CAMetalLayer`, placed below the transparent `WKWebView`. The GPU
+    /// renderer creates its Metal swapchain on it. There is no CPU presenter for this target.
+    ///
+    /// # Safety Contract
+    /// - `layer_ptr` must be a live `CAMetalLayer*` that stays valid until
+    ///   `EngineHandle::shutdown()` has joined the render thread.
+    /// - The host owns the layer's frame and `contentsScale`; the renderer sets its drawable
+    ///   size when it configures the surface.
+    #[cfg(target_os = "macos")]
+    CoreAnimationLayer { layer_ptr: usize },
 }
 
 /// Raw Wayland pointers of the canvas surface (`wl_display*`, `wl_surface*`) stored as
@@ -1348,6 +1358,19 @@ impl SurfaceTarget {
             Self::AndroidNdk { .. } => true,
             #[cfg(target_arch = "wasm32")]
             Self::Canvas { .. } => true,
+            #[cfg(target_os = "macos")]
+            Self::CoreAnimationLayer { .. } => true,
+        }
+    }
+
+    /// `false` when the CPU renderer cannot show frames on this target, so a GPU failure must
+    /// be reported instead of falling back to it (which would leave the canvas blank).
+    #[inline]
+    pub fn has_cpu_presenter(&self) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::CoreAnimationLayer { .. } => false,
+            _ => true,
         }
     }
 

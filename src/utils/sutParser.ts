@@ -22,8 +22,12 @@ import {
   CspExpressionColor,
   isNativeRustAvailable,
   NativeSutExtract,
+  NativeSutGroupExtract,
   parseSutSqliteNative,
+  parseSutgSqliteNative,
 } from './nativeBackend';
+import { interpolate } from '../i18n';
+import { CSP_IMPORT_WARNINGS } from './cspImportWarnings';
 
 const MAX_DECOMPRESSED_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_COMPRESSED_BLOB_BYTES = 16 * 1024 * 1024;
@@ -1607,13 +1611,62 @@ export async function parseSutFile(
   return parseSutExtractedData(extracted, fileName);
 }
 
+export interface ParsedSutGroup {
+  groupName: string;
+  brushes: CspBrush[];
+  /** Sub tools that are not brushes (fill, selection, text...) and were left out. */
+  skippedCount: number;
+}
+
+/**
+ * Parses a Clip Studio Paint .sutg (Sub Tool Group) file: every brush inside it.
+ */
+export async function parseSutgFile(
+  fileBuffer: ArrayBuffer | Uint8Array,
+  fileName: string = 'Brushes.sutg'
+): Promise<ParsedSutGroup> {
+  const rawBytes = fileBuffer instanceof Uint8Array ? fileBuffer : new Uint8Array(fileBuffer);
+  if (!isNativeRustAvailable()) {
+    throw new Error('Parsing .sutg files requires the native desktop Rust SQLite backend.');
+  }
+  return parseSutgExtractedData(await parseSutgSqliteNative(rawBytes), fileName);
+}
+
+/** Pure mapper behind `parseSutgFile`, exported for unit testing without Tauri IPC. */
+export async function parseSutgExtractedData(
+  extracted: NativeSutGroupExtract,
+  fileName: string = 'Brushes.sutg'
+): Promise<ParsedSutGroup> {
+  const groupName = extracted.groupName?.trim() || fileName.replace(/\.sutg$/i, '').trim();
+  const brushes: CspBrush[] = [];
+  let skippedCount = 0;
+  for (const entry of extracted.brushes) {
+    if (!hasCoreBrushParams(entry.variantValues)) {
+      skippedCount++;
+      continue;
+    }
+    brushes.push(await parseSutExtractedData(entry, `${groupName}.sut`, { sharedMaterials: true }));
+  }
+  return { groupName, brushes, skippedCount };
+}
+
+function hasCoreBrushParams(variantValues: Map<string, unknown>): boolean {
+  return ['brushsize', 'brushdensity', 'brushinterval', 'brushhardness'].some((key) =>
+    variantValues.has(key)
+  );
+}
+
 /**
  * Pure mapper from extracted SQLite rows (Node/Variant/MaterialFile) to CspBrush.
  * Exported directly for deterministic unit testing without Tauri IPC.
+ *
+ * `sharedMaterials`: the materials belong to a whole tool group, so a brush that names no tip must
+ * not adopt whatever tips happen to be in the file.
  */
 export async function parseSutExtractedData(
   extracted: NativeSutExtract,
-  fileName: string = 'Brush.sut'
+  fileName: string = 'Brush.sut',
+  options: { sharedMaterials?: boolean } = {}
 ): Promise<CspBrush> {
   let brushName = extracted.nodeName || fileName.replace(/\.sut$/i, '').trim();
 
@@ -1749,11 +1802,7 @@ export async function parseSutExtractedData(
         keys: ['rulertype', 'perspectiverulertype', 'symmetryrulerlines'],
       },
     ];
-    const hasCoreBrushParam =
-      extracted.variantValues.has('brushsize') ||
-      extracted.variantValues.has('brushdensity') ||
-      extracted.variantValues.has('brushinterval') ||
-      extracted.variantValues.has('brushhardness');
+    const hasCoreBrushParam = hasCoreBrushParams(extracted.variantValues);
 
     for (const cat of nonBrushCategories) {
       const matched = cat.keys.some((k) => {
@@ -1762,7 +1811,7 @@ export async function parseSutExtractedData(
       });
       if (matched && (cat.label === 'Liquify' || !hasCoreBrushParam)) {
         importWarnings.push(
-          `Unsupported CSP non-brush sub-tool detected (${cat.label}): imported with fallback brush parameters.`
+          interpolate(CSP_IMPORT_WARNINGS.unsupportedCategory, { category: cat.label })
         );
         break;
       }
@@ -2603,7 +2652,7 @@ export async function parseSutExtractedData(
     }
     if (!paperTexture && texIds.length > 0) {
       importWarnings.push(
-        `Missing external paper texture material (${texIds[0]}): not embedded in MaterialFile; paper grain disabled.`
+        interpolate(CSP_IMPORT_WARNINGS.missingPaperTexture, { materials: texIds[0] })
       );
     }
   }
@@ -2632,12 +2681,13 @@ export async function parseSutExtractedData(
       }
       if (missingTipRefs.length > 0) {
         importWarnings.push(
-          `Missing external brush tip material (${missingTipRefs.join(', ')}): not embedded in MaterialFile; using procedural tip fallback.`
+          interpolate(CSP_IMPORT_WARNINGS.missingBrushTip, { materials: missingTipRefs.join(', ') })
         );
       }
     }
 
     if (
+      !options.sharedMaterials &&
       tipPngEntries.length === 0 &&
       referencedPatternIds.length === 0 &&
       allMaterialsList.length > 0 &&
@@ -2730,7 +2780,7 @@ export async function parseSutExtractedData(
     }
     if (missingDualRefs.length > 0) {
       importWarnings.push(
-        `Missing external dual brush tip material (${missingDualRefs.join(', ')}): not embedded in MaterialFile; using procedural fallback.`
+        interpolate(CSP_IMPORT_WARNINGS.missingDualTip, { materials: missingDualRefs.join(', ') })
       );
     }
   }

@@ -4,6 +4,7 @@
 //! IPC command by executing directly on `Document`'s sparse tile grids with Rayon parallelism:
 //! - Spatial Filters: `GaussianBlur` (separable premultiplied), `MotionBlur`, `UnsharpMask`,
 //!   `FilmGrain` (deterministic value/hash grain + monochrome/color + roughness).
+//! - Color, sharpening, artistic and edge filters: algorithms live in `filter_effects.rs`.
 //! - Tonal Corrections: `BrightnessContrast`, `Binarization`, `HueSaturation`, `Posterization`,
 //!   `LevelCorrection`, `ReverseGradient`, `Curves` (per-channel monotone cubic spline),
 //!   `GradientMap`, `ColorBalance` (shadows / midtones / highlights with luminosity preservation).
@@ -13,6 +14,10 @@
 use crate::document::{Document, LayerId};
 use crate::memory::ScratchBackend;
 use crate::tiles::{parse_hex_rgba8, CowTileDelta, RectI32, TileKind};
+use crate::tools::filter_effects::{
+    self as fx, DesaturateMethod, EdgeOutput, HalftoneMode, HalftoneParams, HalftonePattern,
+    HueColorModel, HueRangeAdjust,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -41,6 +46,118 @@ pub enum FilterSpec {
         #[serde(default)]
         seed: u32,
     },
+    Sharpen {
+        strength: f32, // 0..100
+    },
+    HslAdjust {
+        #[serde(default)]
+        model: HueColorModel,
+        #[serde(default)]
+        colorize: bool,
+        #[serde(default)]
+        master: HueRangeAdjust,
+        /// Reds, yellows, greens, cyans, blues, magentas.
+        #[serde(default)]
+        ranges: Vec<HueRangeAdjust>,
+    },
+    Desaturate {
+        #[serde(default)]
+        method: DesaturateMethod,
+    },
+    AutoContrast {
+        clip: f32, // percent of pixels ignored at each end
+        #[serde(default)]
+        per_channel: bool,
+    },
+    ColorToAlpha {
+        color: String,
+        #[serde(default)]
+        tolerance: f32, // 0..100
+    },
+    Halftone {
+        #[serde(default)]
+        mode: HalftoneMode,
+        #[serde(default)]
+        pattern: HalftonePattern,
+        size: f32,
+        #[serde(default)]
+        angle: f32,
+        #[serde(default)]
+        ink_color: String,
+        #[serde(default)]
+        transparent: bool,
+    },
+    OilPaint {
+        radius: u32,
+        detail: u32,
+    },
+    Pixelize {
+        size: u32,
+    },
+    ReduceColors {
+        colors: u32,
+        #[serde(default)]
+        dither: bool,
+    },
+    EdgeDetect {
+        strength: f32, // percent
+        #[serde(default)]
+        output: EdgeOutput,
+    },
+    Emboss {
+        angle: f32,
+        height: f32,
+        amount: f32, // percent
+        #[serde(default)]
+        keep_color: bool,
+    },
+}
+
+impl FilterSpec {
+    /// Name shown in the undo history.
+    fn label(&self) -> &'static str {
+        match self {
+            FilterSpec::GaussianBlur { .. } => "Gaussian Blur",
+            FilterSpec::MotionBlur { .. } => "Motion Blur",
+            FilterSpec::UnsharpMask { .. } => "Unsharp Mask",
+            FilterSpec::FilmGrain { .. } => "Film Grain",
+            FilterSpec::Sharpen { .. } => "Sharpen",
+            FilterSpec::HslAdjust { .. } => "HSV/HSL Adjustment",
+            FilterSpec::Desaturate { .. } => "Desaturate",
+            FilterSpec::AutoContrast { .. } => "Auto Contrast",
+            FilterSpec::ColorToAlpha { .. } => "Color to Alpha",
+            FilterSpec::Halftone { .. } => "Halftone",
+            FilterSpec::OilPaint { .. } => "Oil Paint",
+            FilterSpec::Pixelize { .. } => "Pixelize",
+            FilterSpec::ReduceColors { .. } => "Reduce Colors",
+            FilterSpec::EdgeDetect { .. } => "Edge Detection",
+            FilterSpec::Emboss { .. } => "Emboss",
+        }
+    }
+
+    /// How far (px) the filter can paint outside the existing pixels.
+    fn spill(&self) -> i32 {
+        match self {
+            FilterSpec::GaussianBlur { radius } | FilterSpec::UnsharpMask { radius, .. } => {
+                (radius * 2.5).ceil() as i32 + 4
+            }
+            FilterSpec::MotionBlur { distance, .. } => distance.ceil() as i32 + 4,
+            FilterSpec::Pixelize { size } => *size as i32,
+            FilterSpec::EdgeDetect { output: EdgeOutput::TransparentLines, .. } => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// Which channels a `LevelCorrection` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LevelChannel {
+    #[default]
+    Rgb,
+    R,
+    G,
+    B,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +198,8 @@ pub enum TonalSpec {
         gamma: f32,
         out_black: u8,
         out_white: u8,
+        #[serde(default)]
+        channel: LevelChannel,
     },
     ReverseGradient,
     Curves {
@@ -95,6 +214,9 @@ pub enum TonalSpec {
     },
     GradientMap {
         stops: Vec<GradientMapStop>,
+        /// Eases between stops (smoothstep) like the gradient map adjustment layer.
+        #[serde(default)]
+        smooth: bool,
     },
     ColorBalance {
         shadows: [f32; 3],    // [cyan-red, magenta-green, yellow-blue] in -100..100
@@ -426,6 +548,21 @@ pub fn film_grain_rgba8(
 }
 
 pub fn apply_filter_rgba8(src: &[u8], w: usize, h: usize, spec: &FilterSpec) -> Vec<u8> {
+    apply_filter_rgba8_at(src, w, h, (0, 0), spec)
+}
+
+/// Same as [`apply_filter_rgba8`] for a buffer whose top-left pixel sits at `origin` in the
+/// document, which pattern filters need to line their grid up.
+fn apply_filter_rgba8_at(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    origin: (i32, i32),
+    spec: &FilterSpec,
+) -> Vec<u8> {
+    let rgb = |hex: &str, fallback: [u8; 3]| {
+        parse_hex_rgba8(hex).map_or(fallback, |c| [c[0], c[1], c[2]])
+    };
     match spec {
         FilterSpec::GaussianBlur { radius } => gaussian_blur_rgba8(src, w, h, *radius),
         FilterSpec::MotionBlur { distance, angle } => motion_blur_rgba8(src, w, h, *distance, *angle),
@@ -440,6 +577,55 @@ pub fn apply_filter_rgba8(src: &[u8], w: usize, h: usize, spec: &FilterSpec) -> 
             monochrome,
             seed,
         } => film_grain_rgba8(src, w, h, *intensity, *size, *monochrome, *seed),
+        FilterSpec::Sharpen { strength } => fx::sharpen_rgba8(src, w, h, *strength),
+        FilterSpec::HslAdjust {
+            model,
+            colorize,
+            master,
+            ranges,
+        } => fx::hsl_adjust_rgba8(src, *model, *colorize, *master, ranges),
+        FilterSpec::Desaturate { method } => fx::desaturate_rgba8(src, *method),
+        FilterSpec::AutoContrast { clip, per_channel } => {
+            fx::auto_contrast_rgba8(src, *clip, *per_channel)
+        }
+        FilterSpec::ColorToAlpha { color, tolerance } => {
+            fx::color_to_alpha_rgba8(src, rgb(color, [255; 3]), *tolerance)
+        }
+        FilterSpec::Halftone {
+            mode,
+            pattern,
+            size,
+            angle,
+            ink_color,
+            transparent,
+        } => fx::halftone_rgba8(
+            src,
+            w,
+            h,
+            origin,
+            &HalftoneParams {
+                mode: *mode,
+                pattern: *pattern,
+                size: *size,
+                angle: *angle,
+                ink: rgb(ink_color, [0; 3]),
+                transparent: *transparent,
+            },
+        ),
+        FilterSpec::OilPaint { radius, detail } => fx::oil_paint_rgba8(src, w, h, *radius, *detail),
+        FilterSpec::Pixelize { size } => fx::pixelize_rgba8(src, w, h, origin, *size),
+        FilterSpec::ReduceColors { colors, dither } => {
+            fx::reduce_colors_rgba8(src, w, origin, *colors, *dither)
+        }
+        FilterSpec::EdgeDetect { strength, output } => {
+            fx::edge_detect_rgba8(src, w, h, *strength, *output)
+        }
+        FilterSpec::Emboss {
+            angle,
+            height,
+            amount,
+            keep_color,
+        } => fx::emboss_rgba8(src, w, h, *angle, *height, *amount, *keep_color),
     }
 }
 
@@ -528,7 +714,7 @@ fn build_curve_lut(points: &[CurvePoint]) -> [u8; 256] {
     lut
 }
 
-fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+pub(super) fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let l = 0.5 * (max + min);
@@ -552,7 +738,7 @@ fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     (h, s, l)
 }
 
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+pub(super) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
     if s <= 1e-5 {
         return (l, l, l);
     }
@@ -628,7 +814,9 @@ pub fn apply_tonal_rgba8(src: &[u8], w: usize, h: usize, spec: &TonalSpec) -> Ve
                         px[2] as f32 / 255.0,
                     );
                     h0 = (h0 + dh).rem_euclid(1.0);
-                    s0 = if ds >= 0.0 {
+                    s0 = if s0 <= 0.0 {
+                        0.0 // Grays have no hue to strengthen; raising it would tint them red.
+                    } else if ds >= 0.0 {
                         (s0 + (1.0 - s0) * ds).clamp(0.0, 1.0)
                     } else {
                         (s0 * (1.0 + ds)).clamp(0.0, 1.0)
@@ -667,6 +855,7 @@ pub fn apply_tonal_rgba8(src: &[u8], w: usize, h: usize, spec: &TonalSpec) -> Ve
             gamma,
             out_black,
             out_white,
+            channel,
         } => {
             let ib = *in_black as f32;
             let iw = (*in_white as f32).max(ib + 1.0);
@@ -678,11 +867,17 @@ pub fn apply_tonal_rgba8(src: &[u8], w: usize, h: usize, spec: &TonalSpec) -> Ve
                 let t = ((i as f32 - ib) / (iw - ib)).clamp(0.0, 1.0).powf(inv_g);
                 *v = (ob + t * (ow - ob)).round().clamp(0.0, 255.0) as u8;
             }
+            let channels = match channel {
+                LevelChannel::Rgb => 0..3,
+                LevelChannel::R => 0..1,
+                LevelChannel::G => 1..2,
+                LevelChannel::B => 2..3,
+            };
             out.par_chunks_mut(4).for_each(|px| {
                 if px[3] > 0 {
-                    px[0] = lut[px[0] as usize];
-                    px[1] = lut[px[1] as usize];
-                    px[2] = lut[px[2] as usize];
+                    for v in &mut px[channels.clone()] {
+                        *v = lut[*v as usize];
+                    }
                 }
             });
         }
@@ -708,7 +903,7 @@ pub fn apply_tonal_rgba8(src: &[u8], w: usize, h: usize, spec: &TonalSpec) -> Ve
                 }
             });
         }
-        TonalSpec::GradientMap { stops } => {
+        TonalSpec::GradientMap { stops, smooth } => {
             let mut parsed: Vec<(f32, [u8; 3])> = stops
                 .iter()
                 .map(|s| {
@@ -735,7 +930,10 @@ pub fn apply_tonal_rgba8(src: &[u8], w: usize, h: usize, spec: &TonalSpec) -> Ve
                     }
                     let (p0, c0) = parsed[idx];
                     let (p1, c1) = parsed[idx + 1];
-                    let f = ((t - p0) / (p1 - p0).max(1e-6)).clamp(0.0, 1.0);
+                    let mut f = ((t - p0) / (p1 - p0).max(1e-6)).clamp(0.0, 1.0);
+                    if *smooth {
+                        f = f * f * (3.0 - 2.0 * f);
+                    }
                     *entry = [
                         (c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * f).round() as u8,
                         (c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * f).round() as u8,
@@ -813,16 +1011,8 @@ pub fn render_image_op_preview_rgba(
 
     let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
     let pad = match op {
-        ImageOpSpec::Filter {
-            filter: FilterSpec::GaussianBlur { radius },
-        }
-        | ImageOpSpec::Filter {
-            filter: FilterSpec::UnsharpMask { radius, .. },
-        } => (radius * 2.5).ceil() as i32 + 4,
-        ImageOpSpec::Filter {
-            filter: FilterSpec::MotionBlur { distance, .. },
-        } => distance.ceil() as i32 + 4,
-        _ => 0,
+        ImageOpSpec::Filter { filter } => filter.spill(),
+        ImageOpSpec::Tonal { .. } => 0,
     };
 
     let base_bounds = if let Some(sel) = doc.selection.as_ref().filter(|s| !s.is_empty()) {
@@ -846,7 +1036,9 @@ pub fn render_image_op_preview_rgba(
     let w = base_bounds.width as usize;
     let h = base_bounds.height as usize;
     let mut processed = match op {
-        ImageOpSpec::Filter { filter } => apply_filter_rgba8(&orig, w, h, filter),
+        ImageOpSpec::Filter { filter } => {
+            apply_filter_rgba8_at(&orig, w, h, (base_bounds.x, base_bounds.y), filter)
+        }
         ImageOpSpec::Tonal { tonal } => apply_tonal_rgba8(&orig, w, h, tonal),
     };
 
@@ -865,10 +1057,17 @@ pub fn render_image_op_preview_rgba(
                 .map(|sm| sm[i] as f32 / 255.0)
                 .unwrap_or(1.0);
             if m < 0.999 {
-                for c in 0..4 {
-                    let v = orig[o + c] as f32 * (1.0 - m) + processed[o + c] as f32 * m;
-                    processed[o + c] = v.round().clamp(0.0, 255.0) as u8;
+                // Weighted by opacity, so a side that is (nearly) transparent adds no color.
+                let before = orig[o + 3] as f32 * (1.0 - m);
+                let after = processed[o + 3] as f32 * m;
+                let alpha = before + after;
+                if alpha > 0.0 {
+                    for c in 0..3 {
+                        let v = orig[o + c] as f32 * before + processed[o + c] as f32 * after;
+                        processed[o + c] = (v / alpha).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
+                processed[o + 3] = alpha.round().clamp(0.0, 255.0) as u8;
             }
             if alpha_locked {
                 processed[o + 3] = orig[o + 3];
@@ -877,6 +1076,42 @@ pub fn render_image_op_preview_rgba(
     }
 
     Ok((lid, base_bounds, processed))
+}
+
+/// Renders the preview image for the GPU overlay. The overlay replaces the whole layer, so with a
+/// selection the rest of the layer is included around the changed area.
+pub fn render_image_op_layer_preview_rgba(
+    doc: &Document,
+    layer_id: Option<&str>,
+    op: &ImageOpSpec,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<(LayerId, RectI32, Vec<u8>), String> {
+    let (lid, rect, processed) = render_image_op_preview_rgba(doc, layer_id, op, scratch)?;
+    let layer = doc
+        .layer(&lid)
+        .ok_or_else(|| format!("Layer not found: {lid}"))?;
+    let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
+    let content = layer
+        .grid
+        .tile_bounds()
+        .map_or(RectI32::empty(), |tb| tb.intersect(doc_rect));
+    let covered = content.is_empty() || rect.intersect(content) == content;
+    if rect.is_empty() || covered {
+        return Ok((lid, rect, processed));
+    }
+    let x0 = rect.x.min(content.x);
+    let y0 = rect.y.min(content.y);
+    let x1 = (rect.x + rect.width as i32).max(content.x + content.width as i32);
+    let y1 = (rect.y + rect.height as i32).max(content.y + content.height as i32);
+    let full = RectI32::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
+    let mut image = layer.grid.read_rgba8_rect(full, false, scratch)?;
+    let row_len = rect.width as usize * 4;
+    for (y, row) in processed.chunks_exact(row_len).enumerate() {
+        let start =
+            ((rect.y - y0) as usize + y) * full.width as usize * 4 + (rect.x - x0) as usize * 4;
+        image[start..start + row_len].copy_from_slice(row);
+    }
+    Ok((lid, full, image))
 }
 
 /// Applies a Filter or Tonal Correction directly to `Document`'s sparse tile grid with CoW Undo!
@@ -939,15 +1174,7 @@ pub fn apply_image_op_to_document(
     let modified = !deltas.is_empty();
     if modified {
         let (action_type, label) = match op {
-            ImageOpSpec::Filter { filter } => (
-                "filter",
-                match filter {
-                    FilterSpec::GaussianBlur { .. } => "Gaussian Blur",
-                    FilterSpec::MotionBlur { .. } => "Motion Blur",
-                    FilterSpec::UnsharpMask { .. } => "Unsharp Mask",
-                    FilterSpec::FilmGrain { .. } => "Film Grain",
-                },
-            ),
+            ImageOpSpec::Filter { filter } => ("filter", filter.label()),
             ImageOpSpec::Tonal { tonal } => (
                 "tonal",
                 match tonal {

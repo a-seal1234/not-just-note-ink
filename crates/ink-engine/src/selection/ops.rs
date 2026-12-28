@@ -895,6 +895,98 @@ pub fn fill_selection_color(
     })
 }
 
+/// Which part of the canvas [`fill_selection_mask`] writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskFillRegion {
+    /// The active selection (the whole canvas when there is none).
+    Inside,
+    /// Everything but the active selection (no-op when there is none).
+    Outside,
+}
+
+/// Fills the layer's mask with `value` (`0` = hide, `255` = reveal) with CoW Undo. The layer's
+/// own pixels are untouched.
+pub fn fill_selection_mask(
+    doc: &mut Document,
+    layer_id: &str,
+    value: u8,
+    opacity: f32,
+    region: MaskFillRegion,
+    label: &str,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<SelectionFillResult, String> {
+    let unmodified = SelectionFillResult {
+        modified: false,
+        dirty_rect: RectI32::empty(),
+    };
+    let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
+    let sel = doc.selection.clone();
+    let target_rect = match (region, sel.as_ref()) {
+        (MaskFillRegion::Inside, Some(s)) => s.bounds.intersect(doc_rect),
+        (MaskFillRegion::Outside, None) => return Ok(unmodified),
+        _ => doc_rect,
+    };
+    let node = doc
+        .layer_mut(layer_id)
+        .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+    if target_rect.is_empty() || node.meta.locked || !node.grid.has_mask {
+        return Ok(unmodified);
+    }
+
+    let before_snap = node.grid.snapshot_all_cow(TileKind::Mask);
+    let opacity = opacity.clamp(0.0, 1.0);
+    let mut dirty = RectI32::empty();
+    let min_tx = pixel_to_tile_coord(target_rect.x, 0);
+    let min_ty = pixel_to_tile_coord(target_rect.y, 0);
+    let max_tx = pixel_to_tile_coord(target_rect.right() - 1, 0);
+    let max_ty = pixel_to_tile_coord(target_rect.bottom() - 1, 0);
+    for ty in min_ty..=max_ty {
+        for tx in min_tx..=max_tx {
+            let tile_rect = RectI32::new(
+                tx * TILE_SIZE_I32,
+                ty * TILE_SIZE_I32,
+                TILE_SIZE as u32,
+                TILE_SIZE as u32,
+            )
+            .intersect(target_rect);
+            if tile_rect.is_empty() {
+                continue;
+            }
+            let coverage = sel.as_ref().map(|s| s.read_rect(tile_rect));
+            let mut mask8 = node.grid.read_mask8_rect(tile_rect, scratch)?;
+            let mut changed = false;
+            for (i, px) in mask8.iter_mut().enumerate() {
+                let inside = coverage.as_ref().map_or(255, |c| c[i]);
+                let cover = match region {
+                    MaskFillRegion::Inside => inside,
+                    MaskFillRegion::Outside => 255 - inside,
+                };
+                let a = opacity * f32::from(cover) / 255.0;
+                let next = (f32::from(*px) * (1.0 - a) + f32::from(value) * a).round() as u8;
+                changed |= next != *px;
+                *px = next;
+            }
+            if changed {
+                node.grid.write_mask8_rect(&mask8, tile_rect, scratch)?;
+                dirty = dirty.union(tile_rect);
+            }
+        }
+    }
+
+    let deltas = node
+        .grid
+        .diff_from_full_snapshot(layer_id, TileKind::Mask, &before_snap);
+    if deltas.is_empty() {
+        return Ok(unmodified);
+    }
+    node.meta.mask_version = Some(node.grid.mask_version);
+    doc.record_stroke_deltas(layer_id, "mask", label, deltas, None, None);
+    Ok(SelectionFillResult {
+        modified: true,
+        dirty_rect: dirty,
+    })
+}
+
 /// Extracts masked RGBA8 pixels inside the active selection (or whole layer if no selection).
 pub fn copy_selection(
     doc: &Document,
@@ -1122,7 +1214,7 @@ pub fn lift_floating_selection(
     };
 
     // Snapshot source layer tiles before clearing so cancel/commit builds exact CoW deltas
-    let before_tiles = {
+    let before_tiles: std::collections::HashMap<TileCoord, Option<Arc<crate::tiles::TileData>>> = {
         let Some(node) = doc.layer(layer_id) else {
             return Err(format!("Layer not found: {layer_id}"));
         };
@@ -1136,6 +1228,7 @@ pub fn lift_floating_selection(
     // Clear selected pixels from base layer without recording a separate undo step yet
     let rect = RectI32::new(clip.x, clip.y, clip.width, clip.height);
     let mask = sel.read_rect(rect);
+    let mut lift_deltas = Vec::new();
     if let Some(node) = doc.layer_mut(layer_id) {
         let mut rgba = node.grid.read_rgba8_rect(rect, false, scratch)?;
         for (px, &m) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
@@ -1147,7 +1240,18 @@ pub fn lift_floating_selection(
             }
         }
         let thresh = node.meta.mono_threshold.unwrap_or(128);
-        let _ = node.grid.write_rgba8_rect(&rgba, rect, thresh, scratch);
+        let touched = node.grid.write_rgba8_rect(&rgba, rect, thresh, scratch).unwrap_or_default();
+        lift_deltas = touched
+            .into_iter()
+            .map(|coord| crate::tiles::CowTileDelta {
+                layer_id: layer_id.to_string(),
+                kind: TileKind::Raster,
+                coord,
+                before: before_tiles.get(&coord).cloned().flatten(),
+                after: node.grid.tiles.get(&coord).cloned(),
+                remote_epoch: node.grid.remote_epochs.get(&coord).copied().unwrap_or(0),
+            })
+            .collect();
     }
 
     if let Some(ref mut s) = doc.selection {
@@ -1161,6 +1265,8 @@ pub fn lift_floating_selection(
             height: clip.height,
             rgba: Arc::from(clip.rgba),
             before_tiles,
+            lift_deltas,
+            mask_version: sel.version,
             version: crate::tiles::allocate_tile_version(),
         });
         s.bump_version();
@@ -1200,6 +1306,10 @@ pub fn commit_floating_selection(
     let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
     let fl_rect = RectI32::new(fl.x, fl.y, fl.width, fl.height);
     let clipped = fl_rect.intersect(doc_rect);
+    // The mask has not moved yet: with its pre-lift version it is the selection to return to.
+    sel.version = fl.mask_version;
+    let mask_before = sel.clone();
+    let mut history_id = None;
 
     if let Some(node) = doc.layer_mut(&fl.layer_id) {
         if !clipped.is_empty() {
@@ -1263,7 +1373,7 @@ pub fn commit_floating_selection(
                 });
             }
         }
-        doc.record_stroke_deltas(
+        history_id = doc.record_stroke_deltas(
             &fl.layer_id,
             "selection-move",
             "Move Selection",
@@ -1288,12 +1398,18 @@ pub fn commit_floating_selection(
         sel.combine_rect(shifted_rect, &old_buf, SelectionCombineMode::Replace);
     }
 
-    if sel.is_empty() {
-        doc.selection = None;
-        Ok(SelectionMetaSnapshot::empty())
+    let (after, meta) = if sel.is_empty() {
+        (None, SelectionMetaSnapshot::empty())
     } else {
         let meta = sel.snapshot_meta();
-        doc.selection = Some(sel);
-        Ok(meta)
+        (Some(sel), meta)
+    };
+    if let Some(entry) = doc.history.entries_mut().last_mut().filter(|e| Some(&e.meta.id) == history_id.as_ref()) {
+        entry.selection_delta = Some(crate::history::SelectionDelta {
+            before: Some(mask_before),
+            after: after.clone(),
+        });
     }
+    doc.selection = after;
+    Ok(meta)
 }

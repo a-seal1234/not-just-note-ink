@@ -4,11 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_TEXT_SETTINGS,
   loadInitialTextSettings,
+  normalizeTextLayerForEditing,
   TEXT_SETTINGS_STORAGE_KEY,
 } from '../textSettings';
 import { toolStoreActions, useToolStore } from '../../stores/useToolStore';
 import { TextEditorOverlay } from '../../components/TextEditorOverlay';
-import { TextSettings } from '../../types/editor';
+import { TextLayerData, TextSettings } from '../../types/editor';
 
 interface MiniNode {
   nodeType: number;
@@ -371,6 +372,38 @@ describe('Text Tool Defaults, Persistence & WYSIWYG Editor', () => {
     expect(useToolStore.getState().textSettings.outline).toBe(false);
     expect(loadInitialTextSettings().color).toBe('#ffffff');
     expect(loadInitialTextSettings().outline).toBe(false);
+  });
+
+  it('keeps the look of vertical layers saved before tate-chu-yoko existed', () => {
+    const legacy: TextLayerData = {
+      ...DEFAULT_TEXT_SETTINGS,
+      text: '第12話',
+      writingMode: 'vertical-rl',
+      x: 0,
+      y: 0,
+    };
+    delete legacy.tateChuYoko;
+
+    // Combining "12" would change the saved look, so editing starts with the option off
+    expect(normalizeTextLayerForEditing(legacy, 2).tateChuYoko).toBe(0);
+    // Nothing to combine: follow the current tool setting instead of silently turning it off
+    expect(normalizeTextLayerForEditing({ ...legacy, text: '縦書き' }, 2).tateChuYoko).toBe(2);
+    expect(
+      normalizeTextLayerForEditing({ ...legacy, writingMode: 'horizontal-tb' }, 2).tateChuYoko
+    ).toBe(2);
+    // A layer with its own value always wins
+    expect(normalizeTextLayerForEditing({ ...legacy, tateChuYoko: 4 }, 2).tateChuYoko).toBe(4);
+    expect(normalizeTextLayerForEditing({ ...legacy, tateChuYoko: 0 }, 2).tateChuYoko).toBe(0);
+  });
+
+  it('turns tate-chu-yoko on for new text and persists the chosen limit', () => {
+    expect(DEFAULT_TEXT_SETTINGS.tateChuYoko).toBe(2);
+    toolStoreActions.updateTextSettings({ tateChuYoko: 4 });
+    expect(loadInitialTextSettings().tateChuYoko).toBe(4);
+    toolStoreActions.updateTextSettings({ tateChuYoko: 7 as never });
+    expect(useToolStore.getState().textSettings.tateChuYoko).toBe(4);
+    toolStoreActions.resetTextSettings();
+    expect(loadInitialTextSettings().tateChuYoko).toBe(2);
   });
 
   it('supports WYSIWYG on-canvas keyboard shortcuts (Ctrl+B, Ctrl+U, Alt+Arrow nudge, Ctrl+Enter) and delete button', () => {

@@ -51,10 +51,10 @@ const IconButtonInner: React.FC<IconButtonProps> = ({
     toneClass =
       variant === 'warning'
         ? 'bg-ui-warning/15 text-ui-warning border-ui-warning/40 cursor-pointer'
-        : 'bg-ui-accent-subtle text-ui-accent border-ui-accent-border cursor-pointer';
+        : 'bg-ui-accent-subtle text-ui-accent border-transparent cursor-pointer';
   } else if (variant === 'subtle') {
     toneClass =
-      'bg-ui-control text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover border-ui-subtle cursor-pointer';
+      'bg-ui-control text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover border-transparent cursor-pointer';
   } else if (variant === 'danger') {
     toneClass =
       'text-ui-icon-muted hover:text-ui-danger hover:bg-ui-control-hover border-transparent cursor-pointer';

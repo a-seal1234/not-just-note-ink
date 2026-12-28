@@ -17,6 +17,7 @@
 //! out-of-order chunks never produce NaN or spacing jumps: points are sanitized and the spacing
 //! carry is clamped.
 
+use crate::gpu_texture::EngineTextures;
 use crate::document::LayerId;
 use crate::stroke::{SymmetryBranch, SymmetryRulerConfig};
 use crate::tiles::{parse_hex_rgba8, TileCoord, TILE_SIZE};
@@ -1235,7 +1236,7 @@ fn is_stale(finished_at: Option<Instant>, last_activity: Instant, now: Instant) 
 
 impl DraftPage {
     fn new(device: &wgpu::Device, gpu: &DraftGpu) -> Self {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-collab-draft-page"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1448,7 +1449,7 @@ impl DraftGpu {
             "ink-collab-draft-dab-insts",
             dab_inst_cap * std::mem::size_of::<DabInst>(),
         );
-        let fallback_tip = device.create_texture(&wgpu::TextureDescriptor {
+        let fallback_tip = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-collab-draft-fallback-tip"),
             size: wgpu::Extent3d {
                 width: 1,

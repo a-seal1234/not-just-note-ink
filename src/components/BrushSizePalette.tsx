@@ -197,15 +197,15 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
             </span>
           </div>
 
-          <span className="text-[10px] font-ui-mono tabular-nums px-1.5 py-0.5 rounded-ui-xs shrink-0 bg-ui-input border border-ui-subtle text-ui-accent">
+          <span className="text-[10px] font-ui-mono tabular-nums px-1.5 py-0.5 rounded-ui-xs shrink-0 bg-ui-input text-ui-accent">
             {currentSize}px
           </span>
         </div>
       )}
 
       {/* Responsive CSP-style grid of brush size presets */}
-      <div className="p-1 flex-1 min-h-0 overflow-y-auto">
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(32px,1fr))] border-t border-l border-ui-subtle bg-ui-void">
+      <div className="px-2 py-1 flex-1 min-h-0 overflow-y-auto">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(32px,1fr))] gap-px">
           {BRUSH_SIZE_PRESETS.map((preset) => {
             const isSelected = Math.abs(currentSize - preset) < 0.05;
 
@@ -216,10 +216,10 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
                 onClick={() => onSelectSize(preset)}
                 title={`${preset} px`}
                 aria-pressed={isSelected}
-                className={`h-10 flex flex-col items-center justify-between py-1 px-0.5 border-r border-b transition-colors cursor-pointer relative ${
+                className={`h-10 flex flex-col items-center justify-between py-1 px-0.5 rounded-ui-xs transition-colors cursor-pointer relative ${
                   isSelected
-                    ? 'bg-ui-accent-subtle border-ui-accent-border text-ui-accent font-semibold z-10'
-                    : 'bg-ui-panel hover:bg-ui-control-hover border-ui-subtle text-ui-muted hover:text-ui-primary'
+                    ? 'bg-ui-accent-subtle text-ui-accent font-semibold'
+                    : 'hover:bg-ui-control-hover text-ui-muted hover:text-ui-primary'
                 }`}
               >
                 <div className="w-full h-4 flex items-center justify-center overflow-hidden">

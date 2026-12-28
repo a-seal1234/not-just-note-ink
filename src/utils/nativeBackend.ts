@@ -1,5 +1,5 @@
 /**
- * Lightweight Tauri v2 IPC bridge for `.sut` SQLite brush extraction and raw flate helpers.
+ * Lightweight Tauri v2 IPC bridge for `.sut` / `.sutg` SQLite brush extraction and raw flate helpers.
  *
  * All raster operations (filters, tonal corrections, flood/smart fill, liquify, transform,
  * retouch, gradients, shapes, and tile LZ4 sync) execute directly in-process inside
@@ -67,77 +67,92 @@ function normalizeExpressionColor(val: unknown): CspExpressionColor | undefined 
   return undefined;
 }
 
-export async function parseSutSqliteNative(bytes: Uint8Array): Promise<NativeSutExtract> {
-  const invoke = await getInvoke();
-  const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('parse_sut_sqlite', bytes);
+interface WireBlobRef {
+  offset: number;
+  len: number;
+}
+
+interface WireSutBrush {
+  nodeName: string | null;
+  nodeUuid?: string | null;
+  variantId: number | null;
+  nodeInitVariantId?: number | null;
+  variantScalars: Record<string, unknown>;
+  variantBlobs: Record<string, WireBlobRef>;
+  dualVariantScalars?: Record<string, unknown>;
+  dualVariantBlobs?: Record<string, WireBlobRef>;
+}
+
+interface WireSutMaterial {
+  pwId: string;
+  originalPath: string;
+  catalogPath: string;
+  fileDataOffset: number;
+  fileDataLen: number;
+  decodedPngOffset?: number;
+  decodedPngLen?: number;
+  width?: number;
+  height?: number;
+  expressionColor?: string;
+  isPaperTexture?: boolean;
+  hasSubColor?: boolean;
+  decodedFromLayer?: boolean;
+}
+
+/** Splits `[magic][meta_len: u32 LE][meta_json][blobs]` into its parsed metadata and blobs. */
+function readSutWire<T>(
+  raw: ArrayBuffer | Uint8Array | number[],
+  magic: 'SUTD' | 'SUTG'
+): { meta: T; blobs: Uint8Array } {
   const wire = toUint8Array(raw);
-  if (
-    wire.byteLength < 8 ||
-    wire[0] !== 0x53 ||
-    wire[1] !== 0x55 ||
-    wire[2] !== 0x54 ||
-    wire[3] !== 0x44
-  ) {
-    throw new Error('Invalid SUTD binary response from Rust backend');
+  if (wire.byteLength < 8 || utf8Decoder.decode(wire.subarray(0, 4)) !== magic) {
+    throw new Error(`Invalid ${magic} binary response from Rust backend`);
   }
   const view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
   const metaLen = view.getUint32(4, true);
   if (8 + metaLen > wire.byteLength) {
-    throw new Error('Truncated SUTD metadata header');
+    throw new Error(`Truncated ${magic} metadata header`);
   }
-  const meta = JSON.parse(utf8Decoder.decode(wire.subarray(8, 8 + metaLen))) as {
-    nodeName: string | null;
-    nodeUuid?: string | null;
-    variantId: number | null;
-    nodeInitVariantId?: number | null;
-    variantScalars: Record<string, unknown>;
-    variantBlobs: Record<string, { offset: number; len: number }>;
-    dualVariantScalars?: Record<string, unknown>;
-    dualVariantBlobs?: Record<string, { offset: number; len: number }>;
-    materials: Array<{
-      pwId: string;
-      originalPath: string;
-      catalogPath: string;
-      fileDataOffset: number;
-      fileDataLen: number;
-      decodedPngOffset?: number;
-      decodedPngLen?: number;
-      width?: number;
-      height?: number;
-      expressionColor?: string;
-      isPaperTexture?: boolean;
-      hasSubColor?: boolean;
-      decodedFromLayer?: boolean;
-    }>;
+  return {
+    meta: JSON.parse(utf8Decoder.decode(wire.subarray(8, 8 + metaLen))) as T,
+    blobs: wire.subarray(8 + metaLen),
   };
-  const blobs = wire.subarray(8 + metaLen);
-  const variantValues = new Map<string, unknown>();
-  for (const [k, v] of Object.entries(meta.variantScalars)) {
-    variantValues.set(k.toLowerCase(), v);
-  }
-  for (const [k, ref] of Object.entries(meta.variantBlobs)) {
-    variantValues.set(k.toLowerCase(), blobs.subarray(ref.offset, ref.offset + ref.len));
-  }
+}
 
-  let dualVariantValues: Map<string, unknown> | undefined = undefined;
-  if (meta.dualVariantScalars || meta.dualVariantBlobs) {
-    const dualMap = new Map<string, unknown>();
-    if (meta.dualVariantScalars) {
-      for (const [k, v] of Object.entries(meta.dualVariantScalars)) {
-        dualMap.set(k.toLowerCase(), v);
-      }
-    }
-    if (meta.dualVariantBlobs) {
-      for (const [k, ref] of Object.entries(meta.dualVariantBlobs)) {
-        dualMap.set(k.toLowerCase(), blobs.subarray(ref.offset, ref.offset + ref.len));
-      }
-    }
-    if (dualMap.size > 0) {
-      dualVariantValues = dualMap;
-    }
+function readVariantValues(
+  scalars: Record<string, unknown> | undefined,
+  refs: Record<string, WireBlobRef> | undefined,
+  blobs: Uint8Array
+): Map<string, unknown> {
+  const values = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(scalars ?? {})) {
+    values.set(k.toLowerCase(), v);
   }
+  for (const [k, ref] of Object.entries(refs ?? {})) {
+    values.set(k.toLowerCase(), blobs.subarray(ref.offset, ref.offset + ref.len));
+  }
+  return values;
+}
 
-  const materials: NativeSutMaterial[] = meta.materials.map((m) => ({
+function readSutBrush(
+  brush: WireSutBrush,
+  blobs: Uint8Array,
+  materials: NativeSutMaterial[]
+): NativeSutExtract {
+  const dual = readVariantValues(brush.dualVariantScalars, brush.dualVariantBlobs, blobs);
+  return {
+    nodeName: brush.nodeName,
+    nodeUuid: brush.nodeUuid ?? null,
+    variantId: brush.variantId,
+    nodeInitVariantId: brush.nodeInitVariantId ?? null,
+    variantValues: readVariantValues(brush.variantScalars, brush.variantBlobs, blobs),
+    dualVariantValues: dual.size > 0 ? dual : undefined,
+    materials,
+  };
+}
+
+function readSutMaterials(materials: WireSutMaterial[], blobs: Uint8Array): NativeSutMaterial[] {
+  return materials.map((m) => ({
     pwId: m.pwId,
     originalPath: m.originalPath,
     catalogPath: m.catalogPath,
@@ -155,14 +170,33 @@ export async function parseSutSqliteNative(bytes: Uint8Array): Promise<NativeSut
     hasSubColor: m.hasSubColor,
     decodedFromLayer: m.decodedFromLayer,
   }));
+}
+
+export async function parseSutSqliteNative(bytes: Uint8Array): Promise<NativeSutExtract> {
+  const invoke = await getInvoke();
+  const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('parse_sut_sqlite', bytes);
+  const { meta, blobs } = readSutWire<WireSutBrush & { materials: WireSutMaterial[] }>(raw, 'SUTD');
+  return readSutBrush(meta, blobs, readSutMaterials(meta.materials, blobs));
+}
+
+export interface NativeSutGroupExtract {
+  groupName: string | null;
+  /** One entry per sub tool, in palette order. All of them share the same `materials` array. */
+  brushes: NativeSutExtract[];
+}
+
+export async function parseSutgSqliteNative(bytes: Uint8Array): Promise<NativeSutGroupExtract> {
+  const invoke = await getInvoke();
+  const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('parse_sutg_sqlite', bytes);
+  const { meta, blobs } = readSutWire<{
+    groupName: string | null;
+    brushes: WireSutBrush[];
+    materials: WireSutMaterial[];
+  }>(raw, 'SUTG');
+  const materials = readSutMaterials(meta.materials, blobs);
   return {
-    nodeName: meta.nodeName,
-    nodeUuid: meta.nodeUuid ?? null,
-    variantId: meta.variantId,
-    nodeInitVariantId: meta.nodeInitVariantId ?? null,
-    variantValues,
-    dualVariantValues,
-    materials,
+    groupName: meta.groupName,
+    brushes: meta.brushes.map((brush) => readSutBrush(brush, blobs, materials)),
   };
 }
 

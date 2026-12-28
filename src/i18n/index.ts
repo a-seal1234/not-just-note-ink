@@ -308,7 +308,18 @@ export function tc(
   if (lang === 'en') {
     return interpolate(key, params);
   }
-  return interpolate(lookup(lang, key, context), params);
+  return adaptPlatformDisplayShortcuts(interpolate(lookup(lang, key, context), params));
+}
+
+function isMacDisplayPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const info = `${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+  return info.includes('mac') || info.includes('darwin');
+}
+
+function adaptPlatformDisplayShortcuts(text: string): string {
+  if (!text || !text.includes('Ctrl') || !isMacDisplayPlatform()) return text;
+  return text.replace(/\bCtrl\s*\/\s*Cmd\b/g, 'Cmd').replace(/\bCtrl\b/g, 'Cmd');
 }
 
 /**
@@ -318,8 +329,37 @@ export function tc(
 export function td(value: string, context?: string, langOverride?: ResolvedLanguage): string {
   if (!value) return value;
   const lang = langOverride ?? currentState.resolved;
-  if (lang === 'en') return value;
-  return lookup(lang, value, context);
+  if (lang === 'en') return adaptPlatformDisplayShortcuts(value);
+  return adaptPlatformDisplayShortcuts(lookup(lang, value, context));
+}
+
+/**
+ * Translates a finished English message that may carry values, such as a reason sent by another
+ * peer or a notice stored with a brush. The first template that matches wins; a message that
+ * matches none is looked up as a whole and otherwise shown as it is.
+ */
+export function tMessage(
+  message: string,
+  templates: readonly string[],
+  langOverride?: ResolvedLanguage
+): string {
+  const lang = langOverride ?? currentState.resolved;
+  if (!message || lang === 'en') return message;
+  for (const template of templates) {
+    const names: string[] = [];
+    const pattern = template
+      .split(/(\{[a-zA-Z0-9_]+\})/)
+      .map((part, i) => {
+        if (i % 2 === 0) return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        names.push(part.slice(1, -1));
+        return '(.+?)';
+      })
+      .join('');
+    const match = message.match(new RegExp(`^${pattern}$`, 's'));
+    if (!match) continue;
+    return t(template, Object.fromEntries(names.map((name, i) => [name, match[i + 1]])), lang);
+  }
+  return td(message, undefined, lang);
 }
 
 export function getLocaleTag(lang: ResolvedLanguage = currentState.resolved): string {

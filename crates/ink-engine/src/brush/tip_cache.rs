@@ -7,9 +7,11 @@
 //!   entire multi-tip stroke binds ONE `texture_2d_array<f32>` with zero draw-call breaks.
 //! - Manages seamless 512×512 surface heightfields & custom paper grain textures with repeat sampling.
 
+use super::mipmap::halve_mip;
 use super::procedural_tips::{
     cached_builtin_paper_mip_pyramid_r8, cached_builtin_tip_r8, canonical_paper_id,
 };
+use crate::gpu_texture::EngineTextures;
 use crate::io::png_codec::decode_png_rgba8;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1068,7 +1070,7 @@ impl TipTextureCache {
     ) -> GpuTipArray {
         let layer_count = alpha_layers.len().max(1) as u32;
         let mip_level_count = compute_mip_levels(width, height);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-brush-tip-array-r8"),
             size: wgpu::Extent3d {
                 width,
@@ -1112,8 +1114,7 @@ impl TipTextureCache {
                     },
                 );
                 if mip + 1 < mip_level_count {
-                    let (nw, nh, next_pixels) =
-                        downsample_2x2_r8(&cur_pixels, cur_w, cur_h, false);
+                    let (nw, nh, next_pixels) = halve_mip(&cur_pixels, cur_w, cur_h, 1);
                     cur_w = nw;
                     cur_h = nh;
                     cur_pixels = next_pixels;
@@ -1152,7 +1153,7 @@ impl TipTextureCache {
     ) -> GpuTipArray {
         let layer_count = premul_layers.len().max(1) as u32;
         let mip_level_count = compute_mip_levels(width, height);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-brush-tip-array"),
             size: wgpu::Extent3d {
                 width,
@@ -1196,8 +1197,7 @@ impl TipTextureCache {
                     },
                 );
                 if mip + 1 < mip_level_count {
-                    let (nw, nh, next_pixels) =
-                        downsample_2x2_rgba8(&cur_pixels, cur_w, cur_h, false);
+                    let (nw, nh, next_pixels) = halve_mip(&cur_pixels, cur_w, cur_h, 4);
                     cur_w = nw;
                     cur_h = nh;
                     cur_pixels = next_pixels;
@@ -1234,7 +1234,7 @@ impl TipTextureCache {
     ) -> GpuPaperTexture {
         let (width, height, _) = mips[0];
         let mip_level_count = mips.len() as u32;
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-paper-grain-tex-r8"),
             size: wgpu::Extent3d {
                 width,
@@ -1290,7 +1290,7 @@ impl TipTextureCache {
         r8: &[u8],
     ) -> GpuPaperTexture {
         let mip_level_count = compute_mip_levels(width, height);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-paper-grain-tex-r8"),
             size: wgpu::Extent3d {
                 width,
@@ -1329,7 +1329,7 @@ impl TipTextureCache {
                 },
             );
             if mip + 1 < mip_level_count {
-                let (nw, nh, next_pixels) = downsample_2x2_r8(&cur_pixels, cur_w, cur_h, true);
+                let (nw, nh, next_pixels) = halve_mip(&cur_pixels, cur_w, cur_h, 1);
                 cur_w = nw;
                 cur_h = nh;
                 cur_pixels = next_pixels;
@@ -1407,37 +1407,6 @@ fn expand_r8_alpha_to_premul_rgba8(r8: &[u8]) -> Vec<u8> {
         d[3] = a;
     }
     dst
-}
-
-fn downsample_2x2_r8(src: &[u8], sw: u32, sh: u32, wrap: bool) -> (u32, u32, Vec<u8>) {
-    let dw = (sw / 2).max(1);
-    let dh = (sh / 2).max(1);
-    let mut dst = vec![0u8; (dw as usize) * (dh as usize)];
-    for y in 0..dh {
-        let sy0 = (y * 2).min(sh - 1);
-        let sy1 = if wrap {
-            (y * 2 + 1) % sh
-        } else {
-            (y * 2 + 1).min(sh - 1)
-        };
-        let r0 = (sy0 * sw) as usize;
-        let r1 = (sy1 * sw) as usize;
-        let dr = (y * dw) as usize;
-        for x in 0..dw {
-            let sx0 = (x * 2).min(sw - 1) as usize;
-            let sx1 = if wrap {
-                ((x * 2 + 1) % sw) as usize
-            } else {
-                (x * 2 + 1).min(sw - 1) as usize
-            };
-            let sum = src[r0 + sx0] as u32
-                + src[r0 + sx1] as u32
-                + src[r1 + sx0] as u32
-                + src[r1 + sx1] as u32;
-            dst[dr + x as usize] = ((sum + 2) >> 2) as u8;
-        }
-    }
-    (dw, dh, dst)
 }
 
 fn resize_r8_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
@@ -1549,41 +1518,6 @@ fn premultiply_rgba8(src: &[u8]) -> Vec<u8> {
         }
     }
     dst
-}
-
-fn downsample_2x2_rgba8(src: &[u8], sw: u32, sh: u32, wrap: bool) -> (u32, u32, Vec<u8>) {
-    let dw = (sw / 2).max(1);
-    let dh = (sh / 2).max(1);
-    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
-    for y in 0..dh {
-        let sy0 = (y * 2).min(sh - 1);
-        let sy1 = if wrap {
-            (y * 2 + 1) % sh
-        } else {
-            (y * 2 + 1).min(sh - 1)
-        };
-        for x in 0..dw {
-            let sx0 = (x * 2).min(sw - 1);
-            let sx1 = if wrap {
-                (x * 2 + 1) % sw
-            } else {
-                (x * 2 + 1).min(sw - 1)
-            };
-            let i00 = ((sy0 * sw + sx0) * 4) as usize;
-            let i10 = ((sy0 * sw + sx1) * 4) as usize;
-            let i01 = ((sy1 * sw + sx0) * 4) as usize;
-            let i11 = ((sy1 * sw + sx1) * 4) as usize;
-            let di = ((y * dw + x) * 4) as usize;
-            for c in 0..4 {
-                let sum = src[i00 + c] as u32
-                    + src[i10 + c] as u32
-                    + src[i01 + c] as u32
-                    + src[i11 + c] as u32;
-                dst[di + c] = ((sum + 2) >> 2) as u8;
-            }
-        }
-    }
-    (dw, dh, dst)
 }
 
 fn resize_rgba8_bilinear(

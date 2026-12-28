@@ -269,15 +269,18 @@ describe('getEffectivePhysicalDpr (setZoom vs devicePixelRatio)', () => {
     expect(isWebKitGtkRuntime()).toBe(true);
   });
 
+  it('macOS WKWebView: the UI zoom multiplies the backing scale', async () => {
+    stubRuntime({ ua: UA.macWkWebView, platform: 'MacIntel', dpr: 2 });
+    await applyInterfaceScale(125);
+    expect(getEffectivePhysicalDpr()).toBeCloseTo(2.5, 10);
+  });
+
   it('is never WebKitGTK for Chromium on Linux, macOS WKWebView, or a plain browser', async () => {
     stubRuntime({ ua: UA.linuxChrome, platform: 'Linux x86_64', dpr: 1 });
     expect(isWebKitGtkRuntime()).toBe(false);
 
     stubRuntime({ ua: UA.macWkWebView, platform: 'MacIntel', dpr: 2 });
     expect(isWebKitGtkRuntime()).toBe(false);
-    await applyInterfaceScale(125);
-    expect(getEffectivePhysicalDpr()).toBe(2);
-
     resetInterfaceScaleState();
     stubRuntime({ ua: UA.webkitGtk, platform: 'Linux x86_64', dpr: 1, tauri: false });
     expect(isWebKitGtkRuntime()).toBe(false);

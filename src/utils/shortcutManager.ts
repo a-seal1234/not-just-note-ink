@@ -1,4 +1,4 @@
-import { BrushPresetId, CspBrush, ToolType } from '../types/editor';
+import { BrushPresetId, CspBrush, ToolType, isBrushLikeTool } from '../types/editor';
 import {
   DEFAULT_MODIFIER_KEY_SETTINGS,
   ModifierAction,
@@ -42,6 +42,26 @@ export function getOsModifierDisplayName(
   if (platform === 'mac') return 'Cmd';
   if (platform === 'windows') return 'Win';
   return 'OS';
+}
+
+export function getPrimaryModifierDisplayName(
+  platform: ShortcutPlatform = detectShortcutPlatform()
+): string {
+  return platform === 'mac' ? 'Cmd' : 'Ctrl';
+}
+
+/**
+ * Replaces user-facing `Ctrl` labels with `Cmd` on macOS (display names only; canonical
+ * shortcut storage and key matching stay untouched).
+ */
+export function adaptShortcutTextForPlatform(
+  text: string,
+  platform: ShortcutPlatform = detectShortcutPlatform()
+): string {
+  if (platform !== 'mac' || !text || !text.includes('Ctrl')) {
+    return text;
+  }
+  return text.replace(/\bCtrl\s*\/\s*Cmd\b/g, 'Cmd').replace(/\bCtrl\b/g, 'Cmd');
 }
 
 export interface CommandDefinition {
@@ -742,8 +762,8 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
   },
   {
     id: 'edit.delete',
-    label: 'Clear / Delete Layer',
-    description: 'Clear active selection or delete selected layer',
+    label: 'Clear Selection / Layer',
+    description: 'Clear active selection or clear active layer content',
     category: 'Edit',
     defaultShortcut: 'Delete',
     altDefaultShortcut: 'Backspace',
@@ -885,6 +905,7 @@ const SPECIAL_KEY_SPECS: readonly KeyCodeSpec[] = [
   { key: 'ArrowDown', code: 'ArrowDown', aliases: ['arrowdown', 'down'] },
   { key: 'ArrowLeft', code: 'ArrowLeft', aliases: ['arrowleft', 'left'] },
   { key: 'ArrowRight', code: 'ArrowRight', aliases: ['arrowright', 'right'] },
+  { key: 'Insert', code: 'Insert', aliases: ['insert', 'ins'] },
   { key: 'Home', code: 'Home', aliases: ['home'] },
   { key: 'End', code: 'End', aliases: ['end'] },
   { key: 'PageUp', code: 'PageUp', aliases: ['pageup'] },
@@ -1145,7 +1166,7 @@ export function formatShortcutLabel(
   const parsed = parseShortcut(raw);
   if (!parsed) return t('Unassigned');
   const parts: string[] = [];
-  if (parsed.ctrl) parts.push('Ctrl');
+  if (parsed.ctrl) parts.push(platform === 'mac' && !parsed.meta ? 'Cmd' : 'Ctrl');
   if (parsed.meta) parts.push(getOsModifierDisplayName(platform));
   if (parsed.shift) parts.push('Shift');
   if (parsed.alt) parts.push('Alt');
@@ -1398,7 +1419,7 @@ export class SpringLoadedSubToolController {
     currentPresetId: BrushPresetId
   ): boolean {
     if (
-      (currentTool === 'brush' || currentTool === 'decoration') &&
+      isBrushLikeTool(currentTool) &&
       currentPresetId === targetPresetId
     ) {
       return false;
@@ -1432,7 +1453,7 @@ export class SpringLoadedSubToolController {
     const heldMs = this.nowFn() - hold.downAt;
     if (
       (heldMs >= this.thresholdMs || hold.usedWhileHeld) &&
-      (currentTool === 'brush' || currentTool === 'decoration') &&
+      isBrushLikeTool(currentTool) &&
       currentPresetId === hold.targetPresetId
     ) {
       return { tool: hold.prevTool, presetId: hold.prevPresetId };
@@ -1450,7 +1471,7 @@ export class SpringLoadedSubToolController {
     const heldMs = this.nowFn() - hold.downAt;
     if (
       (heldMs >= this.thresholdMs || hold.usedWhileHeld) &&
-      (currentTool === 'brush' || currentTool === 'decoration') &&
+      isBrushLikeTool(currentTool) &&
       currentPresetId === hold.targetPresetId
     ) {
       return { tool: hold.prevTool, presetId: hold.prevPresetId };

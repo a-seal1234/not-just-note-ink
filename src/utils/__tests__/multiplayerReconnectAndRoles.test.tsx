@@ -480,6 +480,33 @@ describe('useMultiplayer Auto-Reconnect, Seq Catch-Up & Moderation', () => {
     expect(MockWebSocket.instances.length).toBe(countAfterBan);
   });
 
+  it('does not look for a P2P room without its passcode', async () => {
+    const toasts: string[] = [];
+    let api!: ReturnType<typeof useMultiplayer>;
+    function Harness() {
+      api = useMultiplayer({
+        dimensions: { width: 512, height: 512 },
+        colorMode: 'color',
+        layers: [makeLayer({ id: 'l1' })],
+        showToast: (m) => toasts.push(m),
+      });
+      return null;
+    }
+    root = createRoot(container);
+    act(() => {
+      root!.render(React.createElement(Harness));
+    });
+
+    for (const secret of ['', '  ']) {
+      await act(async () => {
+        expect(await api.joinWebRtcRoom('INK-7429', secret)).toBe(false);
+      });
+    }
+    expect(toasts).toEqual(Array(2).fill('Enter the Room Passcode to join this room'));
+    expect(MockWebSocket.instances).toHaveLength(0);
+    expect(api.connectionStatus).toBe('disconnected');
+  });
+
   it('updates local role to viewer on PEER_ROLE_UPDATE and blocks outgoing mutations', async () => {
     const toasts: string[] = [];
     let api!: ReturnType<typeof useMultiplayer>;

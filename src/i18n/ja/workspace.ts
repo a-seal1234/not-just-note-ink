@@ -597,6 +597,7 @@ export const JA_WORKSPACE: TranslationDictionary = {
   'Active ({count})': '表示中 ({count})',
   'Move left': '左へ移動',
   'Move right': '右へ移動',
+  'Right Side Buttons': '右側のボタン',
   'Available Commands': '追加可能なコマンド',
 
   // Focus Floating Color Card

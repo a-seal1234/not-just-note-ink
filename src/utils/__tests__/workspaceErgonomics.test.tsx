@@ -699,6 +699,67 @@ describe('Pass 5 UI Components: ToolOptionsBar Isolation, Left-Handed HUDs, Head
     dom.cleanup();
   });
 
+  it('opens the workspace menu outside the clipping top bar and keeps it open while it is used', () => {
+    const noop = () => {};
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <Header
+          canUndo={false}
+          canRedo={false}
+          onUndo={noop}
+          onRedo={noop}
+          zoom={1}
+          onZoomIn={noop}
+          onZoomOut={noop}
+          onResetZoom={noop}
+          rotation={0}
+          onResetRotation={noop}
+          hasOpenDocument
+        />
+      );
+    });
+
+    const body = document.body as unknown as MiniEl;
+    const byTestId = (id: string) => body.findByAttr('data-testid', id);
+    const click = (id: string) => {
+      const target = byTestId(id)!;
+      // The outside-click listener sits on `window`, which the mini DOM does not bubble to.
+      const press = new Event('mousedown');
+      Object.defineProperty(press, 'target', { value: target });
+      act(() => {
+        window.dispatchEvent(press);
+      });
+      act(() => {
+        target.click();
+      });
+    };
+
+    expect(byTestId('workspace-preset-menu')).toBeNull();
+    click('workspace-preset-trigger');
+    const menu = byTestId('workspace-preset-menu');
+    expect(menu).not.toBeNull();
+    expect(menu!.parentNode).toBe(body);
+    expect(byTestId('header-command-area')!.contains(menu)).toBe(false);
+
+    click('workspace-left-handed-toggle');
+    expect(useWorkspaceStore.getState().leftHandedMode).toBe(true);
+    expect(byTestId('workspace-preset-menu')).not.toBeNull();
+
+    click('workspace-preset-opt-photoshop-studio');
+    expect(useWorkspaceStore.getState().activePreset).toBe('photoshop-studio');
+    expect(byTestId('workspace-preset-menu')).toBeNull();
+
+    click('workspace-preset-trigger');
+    expect(byTestId('workspace-preset-menu')).not.toBeNull();
+    const outside = new Event('mousedown');
+    Object.defineProperty(outside, 'target', { value: byTestId('header-view-home') });
+    act(() => {
+      window.dispatchEvent(outside);
+    });
+    expect(byTestId('workspace-preset-menu')).toBeNull();
+  });
+
   it('renders ToolOptionsBar with live brush size/opacity updates and ZERO re-renders of Header or RightSidebar', () => {
     const noop = () => {};
     const layers: LayerItem[] = [

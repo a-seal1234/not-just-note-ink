@@ -673,7 +673,7 @@ fn test_dx12_mouse_120hz_stream_and_active_mouse_up_never_dropped() {
     }
 
     let mut committed_points = None;
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + crate::COLD_SHADER_TIMEOUT;
     while Instant::now() < deadline && committed_points.is_none() {
         for ev in handle.events().try_iter() {
             if let EngineEvent::StrokeCommitted {
@@ -1305,7 +1305,13 @@ fn test_dx12_4k_100frame_batched_live_stroke_benchmark() {
         assert_eq!(pushed, samples_per_frame, "All 5 frame samples must push cleanly");
 
         // Wait for the engine to drain all 5 samples and present this frame
-        let frame_deadline = Instant::now() + Duration::from_secs(2);
+        // Only the first live frame may compile shaders; every later one must arrive promptly.
+        let frame_timeout = if frame_idx == 0 {
+            crate::COLD_SHADER_TIMEOUT
+        } else {
+            Duration::from_secs(2)
+        };
+        let frame_deadline = Instant::now() + frame_timeout;
         let mut cur_frames = handle.diagnostics().total_frames_rendered;
         while cur_frames <= prev_frames && Instant::now() < frame_deadline {
             // Sleep, never `yield_now()`: `diagnostics()` clones under the engine's `shared_diag`
@@ -1316,7 +1322,7 @@ fn test_dx12_4k_100frame_batched_live_stroke_benchmark() {
         }
         assert!(
             cur_frames > prev_frames,
-            "Engine did not render frame {frame_idx} within 2s (stroke_active={}, diag={:?}, perf={:?})",
+            "Engine did not render frame {frame_idx} within {frame_timeout:?} (stroke_active={}, diag={:?}, perf={:?})",
             handle.is_stroke_active(),
             handle.diagnostics(),
             handle.perf_stages()
@@ -2742,7 +2748,7 @@ fn test_dx12_reset_active_interactions_unblocks_next_pen_stroke_after_deactivati
     handle.send_command(EngineCommand::ResetActiveInteractions);
 
     let mut first_commit = false;
-    let reset_deadline = Instant::now() + Duration::from_secs(3);
+    let reset_deadline = Instant::now() + crate::COLD_SHADER_TIMEOUT;
     while Instant::now() < reset_deadline
         && (!first_commit || stroke_flag.load(Ordering::Acquire))
     {

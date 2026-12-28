@@ -291,6 +291,7 @@ export interface AppSettings {
   appearance: AppearanceConfig;
   interfaceScale: number;
   showCheckerboard: boolean;
+  showCanvasShadow: boolean;
   showCursorCoordinates: boolean;
   showPressureInStatusBar: boolean;
   confirmBeforeCloseApp: boolean;
@@ -391,6 +392,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   appearance: { ...DEFAULT_APPEARANCE_CONFIG },
   interfaceScale: DEFAULT_INTERFACE_SCALE,
   showCheckerboard: true,
+  showCanvasShadow: false,
   showCursorCoordinates: true,
   showPressureInStatusBar: true,
   confirmBeforeCloseApp: true,
@@ -540,7 +542,7 @@ export function sanitizeQuickPaletteConfig(raw: unknown): QuickPaletteConfig {
   };
 }
 
-function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
+export function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
   const result: ModifierKeySettings = { ...DEFAULT_MODIFIER_KEY_SETTINGS };
   if (!raw || typeof raw !== 'object') return result;
   const obj = raw as Record<string, unknown>;

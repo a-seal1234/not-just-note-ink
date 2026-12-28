@@ -28,6 +28,7 @@ import {
 } from '../utils/textSettings';
 import { isImeComposing, useI18n } from '../i18n';
 import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
+import { TATE_CHU_YOKO_HINT, TateChuYokoControl } from './TateChuYokoControl';
 
 interface TextEditorOverlayProps {
   x: number;
@@ -120,6 +121,7 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
       align: settings.align,
       lineHeightRatio: settings.lineSpacing,
       letterSpacing: settings.letterSpacing,
+      tateChuYoko: settings.tateChuYoko,
       maxWidth: settings.maxWidth,
       anchorTopLeft: true,
     });
@@ -134,6 +136,7 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
     settings.align,
     settings.lineSpacing,
     settings.letterSpacing,
+    settings.tateChuYoko,
     settings.maxWidth,
   ]);
 
@@ -188,6 +191,7 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
         outlineWidth: settings.outlineWidth,
         lineHeightRatio: settings.lineSpacing,
         letterSpacing: settings.letterSpacing,
+        tateChuYoko: settings.tateChuYoko,
         opacity: settings.opacity,
         maxWidth: settings.maxWidth ?? boxWidth,
         anchorTopLeft: true,
@@ -213,6 +217,7 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
     settings.outlineWidth,
     settings.lineSpacing,
     settings.letterSpacing,
+    settings.tateChuYoko,
     settings.opacity,
     settings.maxWidth,
   ]);
@@ -1003,6 +1008,20 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
                   </button>
                 </div>
               </div>
+
+              {isVertical && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-ui-muted" title={t(TATE_CHU_YOKO_HINT)}>
+                    {t('Tate-chu-yoko')}
+                  </span>
+                  <TateChuYokoControl
+                    value={settings.tateChuYoko}
+                    onChange={(tateChuYoko) =>
+                      onUpdateSettings((prev) => ({ ...prev, tateChuYoko }))
+                    }
+                  />
+                </div>
+              )}
 
               {settings.outline && (
                 <div className="flex items-center gap-3 pt-1.5 border-t border-ui-subtle">

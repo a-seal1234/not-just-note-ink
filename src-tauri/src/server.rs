@@ -131,19 +131,39 @@ pub const PINNED_CLOUDFLARED_URL: &str =
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub const PINNED_CLOUDFLARED_SHA256: &str =
     "b155cec3e48e489cfb8e5c602769fb8c771083018d8881d68b4d18a791567c5a";
+// macOS releases are `.tgz` archives. These are GitHub's per-asset digests of the archives
+// themselves; the list in the release notes hashes the binary inside them.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const PINNED_CLOUDFLARED_URL: &str =
+    "https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-darwin-arm64.tgz";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const PINNED_CLOUDFLARED_SHA256: &str =
+    "02fe4bcf08f2c09699cff30658228a739a0c47fb75f3653d1b8772a27ade4462";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const PINNED_CLOUDFLARED_URL: &str =
+    "https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-darwin-amd64.tgz";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const PINNED_CLOUDFLARED_SHA256: &str =
+    "5e0403b188dfee71fbd9b995e7dc9910d61b661c52371935ab6475d41185632f";
 
 /// The pinned download for this build target, if one exists.
 fn pinned_cloudflared_asset() -> Option<(&'static str, &'static str)> {
     #[cfg(any(
         target_os = "windows",
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+        all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     {
         Some((PINNED_CLOUDFLARED_URL, PINNED_CLOUDFLARED_SHA256))
     }
     #[cfg(not(any(
         target_os = "windows",
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+        all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     )))]
     {
         None
@@ -156,7 +176,7 @@ const CLOUDFLARED_BIN_NAME: &str = if cfg!(target_os = "windows") {
 } else {
     "cloudflared"
 };
-/// The program used to download it (`curl.exe` ships with Windows 10+, `curl` on Linux).
+/// The program used to download it (`curl.exe` ships with Windows 10+, `curl` on Linux and macOS).
 const CURL_PROGRAM: &str = if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
 const MAX_CLOUDFLARED_BYTES: u64 = 100 * 1024 * 1024; // 100 MB ceiling
 
@@ -4260,6 +4280,37 @@ fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> Result<String, Strin
     }
 }
 
+/// Replaces the verified `.tgz` at `path` with the `cloudflared` binary inside it.
+#[cfg(target_os = "macos")]
+async fn unpack_cloudflared_tgz(path: &std::path::Path) -> Result<(), String> {
+    let staging = path.with_extension("unpack");
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    tokio::fs::create_dir_all(&staging)
+        .await
+        .map_err(|e| format!("Failed to create unpack directory: {}", e))?;
+    let status = tokio::process::Command::new("/usr/bin/tar")
+        .arg("-xzf")
+        .arg(path)
+        .arg("-C")
+        .arg(&staging)
+        .arg(CLOUDFLARED_BIN_NAME)
+        .status()
+        .await;
+    let binary = staging.join(CLOUDFLARED_BIN_NAME);
+    let is_file = tokio::fs::symlink_metadata(&binary)
+        .await
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_CLOUDFLARED_BYTES);
+    let result = if status.is_ok_and(|s| s.success()) && is_file {
+        tokio::fs::rename(&binary, path)
+            .await
+            .map_err(|e| format!("Failed to move the unpacked cloudflared binary: {}", e))
+    } else {
+        Err("Failed to unpack the cloudflared archive".to_string())
+    };
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    result
+}
+
 /// Explicit user-initiated download of pinned cloudflared binary with mandatory SHA-256 verification.
 pub async fn download_cloudflared() -> Result<String, String> {
     let Some((pinned_url, pinned_sha256)) = pinned_cloudflared_asset() else {
@@ -4325,6 +4376,12 @@ pub async fn download_cloudflared() -> Result<String, String> {
         .map_err(|e| format!("Failed to read downloaded binary: {}", e))?;
 
     if let Err(err) = verify_sha256_bytes(&bytes, pinned_sha256) {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Err(err) = unpack_cloudflared_tgz(&tmp_path).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(err);
     }
@@ -8863,7 +8920,7 @@ mod cloudflared_pin_tests {
     #[test]
     fn pinned_asset_matches_the_build_target() {
         let Some((url, sha)) = pinned_cloudflared_asset() else {
-            // No pinned build for this target (e.g. macOS): nothing else to check.
+            // No pinned build for this target (e.g. Linux on another CPU): nothing else to check.
             return;
         };
         assert!(url.starts_with(&format!(
@@ -8875,6 +8932,12 @@ mod cloudflared_pin_tests {
         let asset = url.rsplit('/').next().unwrap();
         let expected = if cfg!(target_os = "windows") {
             "cloudflared-windows-amd64.exe"
+        } else if cfg!(target_os = "macos") {
+            if cfg!(target_arch = "aarch64") {
+                "cloudflared-darwin-arm64.tgz"
+            } else {
+                "cloudflared-darwin-amd64.tgz"
+            }
         } else if cfg!(target_arch = "aarch64") {
             "cloudflared-linux-arm64"
         } else {

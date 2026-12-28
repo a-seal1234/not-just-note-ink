@@ -29,6 +29,11 @@ export const ES_MANGA_AND_3D: TranslationDictionary = {
   'Align Right (Ctrl+Shift+R)': 'Alinear a la derecha (Ctrl+Shift+R)',
   'Horizontal Text': 'Texto horizontal',
   'Vertical Text (Tate-gaki)': 'Texto vertical (tategaki)',
+  'Tate-chu-yoko': 'Tate-chu-yoko',
+  'Sets short runs of half-width digits, letters, or !? side by side in vertical text':
+    'Coloca en horizontal los grupos cortos de cifras, letras o !? de ancho medio dentro del texto vertical',
+  'Stack every character': 'Apilar todos los caracteres',
+  'Combine runs of up to {count} characters': 'Combinar grupos de hasta {count} caracteres',
   'writingMode::H': 'H',
   'writingMode::V': 'V',
   'writingMode::Horizontal': 'Horizontal',
@@ -700,8 +705,6 @@ export const ES_MANGA_AND_3D: TranslationDictionary = {
   // =========================================================================
   'Asaro Male': 'Asaro hombre',
   'Female': 'Mujer',
-  'Asaro Male Full Body': 'Asaro hombre cuerpo completo',
-  'Asaro Female Full Body': 'Asaro mujer cuerpo completo',
   'Asaro Reference Models': 'Modelos de referencia Asaro',
   'Asaro Models': 'Modelos Asaro',
   'Uploaded Models': 'Modelos subidos',

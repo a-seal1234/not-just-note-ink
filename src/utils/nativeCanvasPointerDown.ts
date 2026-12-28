@@ -1,6 +1,6 @@
 /**
- * Linux only: when the native input path takes over a press on the canvas (a native stroke or
- * navigation gesture), WebKitGTK never sees it. Rust then emits
+ * Linux and macOS: when the native input path takes over a press on the canvas (a native stroke
+ * or navigation gesture), the web view never sees it. Rust then emits
  * `native-engine://canvas-pointer-down`, and this bridge does what the DOM press would have
  * done: blur a focused text field and let the existing click-outside handlers of menus and
  * popovers run, through a synthetic `pointerdown` / `mousedown` from `document.body`.

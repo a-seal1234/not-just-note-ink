@@ -82,7 +82,6 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
         label: t('Transform (Ctrl+T)'),
         icon: <Scaling className="w-3.5 h-3.5" />,
         onClick: () => {
-          toolStoreActions.selectTool('transform');
           onTransformSelection?.();
         },
       },

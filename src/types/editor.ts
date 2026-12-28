@@ -74,6 +74,7 @@ export type BrushCategory =
   | 'brush'
   | 'blend'
   | 'natural-paint'
+  | 'eraser'
   | DecorationCategory;
 
 export type BrushRenderMode = 'stamp' | 'bristle-ribbon' | 'bristle-hybrid';
@@ -882,6 +883,8 @@ export interface FillSettings {
   brushSize?: number;
 }
 
+export type TateChuYokoMax = 0 | 2 | 3 | 4;
+
 export interface TextSettings {
   text: string;
   fontFamily: string;
@@ -897,6 +900,12 @@ export interface TextSettings {
   outlineWidth: number;
   color: string;
   writingMode?: 'horizontal-tb' | 'vertical-rl';
+  /**
+   * Tate-chu-yoko (縦中横): the longest run of half-width letters, digits or "!?" that vertical
+   * text sets side by side in one character cell. 0 turns it off. Layers saved before this
+   * setting existed have no value and keep their stacked look.
+   */
+  tateChuYoko?: TateChuYokoMax;
   opacity?: number; // 0.05..1, default 1
   maxWidth?: number | null; // optional word-wrap box width in canvas px
 }
@@ -906,7 +915,7 @@ export interface TextLayerData extends TextSettings {
   y: number;
 }
 
-export type FrameToolMode = 'create' | 'divide';
+export type FrameToolMode = 'create' | 'divide' | 'edit';
 export type FrameDivideMode = 'same-folder' | 'split-folders';
 
 export interface FrameSettings {
@@ -1363,7 +1372,25 @@ export interface HistoryItem extends HistoryItemMeta {
 
 export type ExpressionColor = 'color' | 'gray' | 'monochrome';
 
-export type FilterType = 'gaussian-blur' | 'motion-blur' | 'unsharp-mask' | 'film-grain';
+export type FilterType =
+  | 'gaussian-blur'
+  | 'motion-blur'
+  | 'unsharp-mask'
+  | 'film-grain'
+  | 'sharpen'
+  | 'hsl-adjust'
+  | 'desaturate'
+  | 'auto-contrast'
+  | 'color-to-alpha'
+  | 'halftone'
+  | 'oil-paint'
+  | 'pixelize'
+  | 'reduce-colors'
+  | 'edge-detect'
+  | 'emboss'
+  | 'tone-curve'
+  | 'gradient-map'
+  | 'color-balance';
 
 export interface ToneCurvePoints {
   rgb: [number, number][];

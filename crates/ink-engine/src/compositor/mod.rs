@@ -130,6 +130,9 @@ pub struct CompositorDisplayConfig {
     pub value_check_enabled: bool,
     #[serde(default = "default_true")]
     pub show_pixel_grid: bool,
+    /// Soft drop shadow around the artboard (off by default).
+    #[serde(default)]
+    pub show_canvas_shadow: bool,
     #[serde(default)]
     pub onion_skin_frames: Vec<OnionSkinFrame>,
     #[serde(default)]
@@ -157,6 +160,7 @@ impl Default for CompositorDisplayConfig {
             soft_proof: SoftProofConfig::default(),
             value_check_enabled: false,
             show_pixel_grid: true,
+            show_canvas_shadow: false,
             onion_skin_frames: Vec::new(),
             cel_visibility_overrides: HashMap::new(),
             auto_create_cel_for_frame: None,

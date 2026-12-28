@@ -6,6 +6,7 @@
 //! while keeping idle animation ticks sub-millisecond by caching the projected edge list
 //! until the selection mask, floating shift, camera, or viewport size changes.
 
+use super::stroke::CpuStroke;
 use super::viewport::{CpuViewParams, PxRect, SampleQuality, ViewMapping};
 use crate::document::Document;
 use crate::selection::{FloatingSelection, GpuSelectionOverlay, SparseSelectionMask};
@@ -25,6 +26,8 @@ struct MaskCacheKey {
     vp_w: u32,
     vp_h: u32,
     camera_sig: u64,
+    live_stroke_version: u64,
+    live_stroke_erase: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +91,7 @@ fn hash_camera(camera: &CameraState, dpr: f32) -> u64 {
 
 /// Fast, lock-free view of the sparse selection tiles overlapping the current viewport.
 enum SelTileSlice<'a> {
-    Solid(bool),
+    Solid(u8),
     Raw(&'a [u8]),
     Owned(Vec<u8>),
 }
@@ -98,19 +101,26 @@ struct SelTileGrid<'a> {
     ty0: i32,
     cols: i32,
     rows: i32,
-    default_selected: bool,
+    default_alpha: u8,
     tiles: Vec<SelTileSlice<'a>>,
+    live_tiles: Vec<Option<&'a [u16]>>,
+    live_erase: bool,
 }
 
 impl<'a> SelTileGrid<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn build(
-        mask: &'a SparseSelectionMask,
+        mask: Option<&'a SparseSelectionMask>,
+        live_stroke: Option<&'a CpuStroke>,
+        doc_width: u32,
+        doc_height: u32,
         mapping: &ViewMapping,
         proj_rect: PxRect,
         shift_x: f32,
         shift_y: f32,
     ) -> Self {
-        let default_selected = mask.default_value >= 128;
+        let default_alpha = mask.map_or(0, |m| m.default_value);
+        let live_erase = live_stroke.is_some_and(CpuStroke::is_selection_erase);
         let corners = [
             mapping.phys_to_doc(proj_rect.x0 as f32, proj_rect.y0 as f32),
             mapping.phys_to_doc(proj_rect.x1 as f32, proj_rect.y0 as f32),
@@ -129,8 +139,8 @@ impl<'a> SelTileGrid<'a> {
             max_x = max_x.max(sx);
             max_y = max_y.max(sy);
         }
-        let doc_w = mask.doc_width as f32;
-        let doc_h = mask.doc_height as f32;
+        let doc_w = doc_width as f32;
+        let doc_h = doc_height as f32;
         let min_x = min_x.floor().max(0.0);
         let min_y = min_y.floor().max(0.0);
         let max_x = max_x.ceil().min(doc_w);
@@ -141,8 +151,10 @@ impl<'a> SelTileGrid<'a> {
                 ty0: 0,
                 cols: 0,
                 rows: 0,
-                default_selected,
+                default_alpha,
                 tiles: Vec::new(),
+                live_tiles: Vec::new(),
+                live_erase,
             };
         }
         let ts = TILE_SIZE as f32;
@@ -152,15 +164,20 @@ impl<'a> SelTileGrid<'a> {
         let ty1 = ((max_y / ts).ceil() as i32).max(ty0 + 1);
         let cols = tx1 - tx0;
         let rows = ty1 - ty0;
-        let mut tiles = Vec::with_capacity((cols * rows) as usize);
+        let count = (cols * rows) as usize;
+        let mut tiles = Vec::with_capacity(count);
+        let mut live_tiles = if live_stroke.is_some() {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        };
         for ty in ty0..ty1 {
             for tx in tx0..tx1 {
-                let slice = match mask.tiles.get(&TileCoord::new(tx, ty)) {
-                    None => SelTileSlice::Solid(default_selected),
+                let coord = TileCoord::new(tx, ty);
+                let slice = match mask.and_then(|m| m.tiles.get(&coord)) {
+                    None => SelTileSlice::Solid(default_alpha),
                     Some(t) => match &t.storage {
-                        TileStorage::SolidColor { rgba8, .. } => {
-                            SelTileSlice::Solid(rgba8[0] >= 128)
-                        }
+                        TileStorage::SolidColor { rgba8, .. } => SelTileSlice::Solid(rgba8[0]),
                         TileStorage::Raw(raw) if raw.len() >= TILE_SIZE * TILE_SIZE => {
                             SelTileSlice::Raw(&raw[..TILE_SIZE * TILE_SIZE])
                         }
@@ -168,11 +185,14 @@ impl<'a> SelTileGrid<'a> {
                             Ok(raw) if raw.len() >= TILE_SIZE * TILE_SIZE => {
                                 SelTileSlice::Owned(raw)
                             }
-                            _ => SelTileSlice::Solid(default_selected),
+                            _ => SelTileSlice::Solid(default_alpha),
                         },
                     },
                 };
                 tiles.push(slice);
+                if let Some(stroke) = live_stroke {
+                    live_tiles.push(stroke.acc_tile(coord));
+                }
             }
         }
         Self {
@@ -180,8 +200,10 @@ impl<'a> SelTileGrid<'a> {
             ty0,
             cols,
             rows,
-            default_selected,
+            default_alpha,
             tiles,
+            live_tiles,
+            live_erase,
         }
     }
 
@@ -191,14 +213,28 @@ impl<'a> SelTileGrid<'a> {
         let gx = (sx >> 8) - self.tx0;
         let gy = (sy >> 8) - self.ty0;
         if gx < 0 || gy < 0 || gx >= self.cols || gy >= self.rows {
-            return self.default_selected;
+            return self.default_alpha >= 128;
         }
+        let cell_idx = (gy * self.cols + gx) as usize;
         let idx = (((sy & 255) << 8) | (sx & 255)) as usize;
-        match &self.tiles[(gy * self.cols + gx) as usize] {
+        let mut a = match &self.tiles[cell_idx] {
             SelTileSlice::Solid(v) => *v,
-            SelTileSlice::Raw(raw) => raw[idx] >= 128,
-            SelTileSlice::Owned(raw) => raw[idx] >= 128,
+            SelTileSlice::Raw(raw) => raw[idx],
+            SelTileSlice::Owned(raw) => raw[idx],
+        };
+        if let Some(Some(acc)) = self.live_tiles.get(cell_idx) {
+            let stroke_a = ((u32::from(acc[idx * 4 + 3]) * 255 + 32767) / 65535) as u8;
+            if stroke_a > 0 {
+                if self.live_erase {
+                    a = a.saturating_sub(stroke_a);
+                } else {
+                    let au = u32::from(a);
+                    let su = u32::from(stroke_a);
+                    a = (au + ((255 - au) * su + 127) / 255).min(255) as u8;
+                }
+            }
         }
+        a >= 128
     }
 }
 
@@ -325,6 +361,7 @@ impl CpuSelectionOverlay {
         w: u32,
         h: u32,
         doc: Option<&Document>,
+        live_stroke: Option<&CpuStroke>,
         params: &CpuViewParams,
         time_sec: f32,
         prev_floating_rect: Option<PxRect>,
@@ -333,9 +370,15 @@ impl CpuSelectionOverlay {
         let Some(doc) = doc else {
             return self.deactivate(prev_floating_rect, prev_ants_rect);
         };
-        let Some(mask) = doc.selection.as_ref().filter(|m| !m.is_empty()) else {
+        let mask_opt = doc.selection.as_ref().filter(|m| !m.is_empty());
+        let active_live = live_stroke.filter(|s| {
+            s.is_selection_stroke()
+                && s.acc_tile_coords().next().is_some()
+                && (!s.is_selection_erase() || mask_opt.is_some())
+        });
+        if mask_opt.is_none() && active_live.is_none() {
             return self.deactivate(prev_floating_rect, prev_ants_rect);
-        };
+        }
         if w == 0 || h == 0 || canvas.len() < (w as usize) * (h as usize) {
             return self.deactivate(prev_floating_rect, prev_ants_rect);
         }
@@ -355,7 +398,7 @@ impl CpuSelectionOverlay {
         let mut dirty: Option<PxRect> = None;
 
         // 1. Optional floating selection RGBA preview (drawn underneath marching ants).
-        if let Some(ref fl) = mask.floating {
+        if let Some(ref fl) = mask_opt.and_then(|m| m.floating.as_ref()) {
             let fl_key = FloatingDrawKey {
                 doc_id_hash,
                 version: fl.version,
@@ -378,26 +421,39 @@ impl CpuSelectionOverlay {
             dirty = PxRect::union_opt(dirty, prev_floating_rect);
         }
 
-        // 2. Project selection mask -> cached viewport edge pixels (only on cache miss).
-        let (shift_x, shift_y) = mask
-            .floating
-            .as_ref()
+        // 2. Project selection mask (+ live Select Pen / Select Eraser stroke) -> cached viewport
+        //    edge pixels (only on cache miss).
+        let (shift_x, shift_y) = mask_opt
+            .and_then(|m| m.floating.as_ref())
             .map(|fl| ((fl.x - fl.orig_x) as f32, (fl.y - fl.orig_y) as f32))
             .unwrap_or((0.0, 0.0));
         let mask_key = MaskCacheKey {
             doc_id_hash,
-            mask_version: mask.version,
-            doc_width: mask.doc_width,
-            doc_height: mask.doc_height,
-            default_value: mask.default_value,
+            mask_version: mask_opt.map_or(0, |m| m.version),
+            doc_width: mask_opt.map_or(doc_w, |m| m.doc_width),
+            doc_height: mask_opt.map_or(doc_h, |m| m.doc_height),
+            default_value: mask_opt.map_or(0, |m| m.default_value),
             shift_x_bits: f32_bits_norm(shift_x),
             shift_y_bits: f32_bits_norm(shift_y),
             vp_w: w,
             vp_h: h,
             camera_sig,
+            live_stroke_version: active_live.map_or(0, CpuStroke::acc_version),
+            live_stroke_erase: active_live.is_some_and(CpuStroke::is_selection_erase),
         };
         if self.mask_cache_key != Some(mask_key) {
-            self.rebuild_edges(mask, &mapping, w, h, safe_dpr, shift_x, shift_y);
+            self.rebuild_edges(
+                mask_opt,
+                active_live,
+                doc_w,
+                doc_h,
+                &mapping,
+                w,
+                h,
+                safe_dpr,
+                shift_x,
+                shift_y,
+            );
             self.mask_cache_key = Some(mask_key);
         }
 
@@ -442,9 +498,13 @@ impl CpuSelectionOverlay {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rebuild_edges(
         &mut self,
-        mask: &SparseSelectionMask,
+        mask: Option<&SparseSelectionMask>,
+        live_stroke: Option<&CpuStroke>,
+        doc_w: u32,
+        doc_h: u32,
         mapping: &ViewMapping,
         vp_w: u32,
         vp_h: u32,
@@ -455,25 +515,41 @@ impl CpuSelectionOverlay {
         self.edges.clear();
         self.ants_bounds = None;
 
-        let doc_w = mask.doc_width;
-        let doc_h = mask.doc_height;
+        let doc_w = mask.map_or(doc_w, |m| m.doc_width);
+        let doc_h = mask.map_or(doc_h, |m| m.doc_height);
         if doc_w == 0 || doc_h == 0 || vp_w == 0 || vp_h == 0 {
             return;
         }
         let step_px = (safe_dpr * 1.15).round().max(1.0) as u32;
 
-        // Tight viewport AABB covering all potentially selected pixels.
-        let (dx0, dy0, dx1, dy1) = if mask.default_value > 0 {
+        // Tight viewport AABB covering all potentially selected pixels (committed mask ∪ live stroke).
+        let (dx0, dy0, dx1, dy1) = if mask.is_some_and(|m| m.default_value > 0) {
             (0.0f32, 0.0f32, doc_w as f32, doc_h as f32)
         } else {
-            let b = mask.bounds;
-            if b.is_empty() {
-                return;
+            let mut x0 = f32::MAX;
+            let mut y0 = f32::MAX;
+            let mut x1 = f32::MIN;
+            let mut y1 = f32::MIN;
+            if let Some(m) = mask {
+                let b = m.bounds;
+                if !b.is_empty() {
+                    x0 = x0.min((b.x as f32 + shift_x).clamp(0.0, doc_w as f32));
+                    y0 = y0.min((b.y as f32 + shift_y).clamp(0.0, doc_h as f32));
+                    x1 = x1.max((b.right() as f32 + shift_x).clamp(0.0, doc_w as f32));
+                    y1 = y1.max((b.bottom() as f32 + shift_y).clamp(0.0, doc_h as f32));
+                }
             }
-            let x0 = (b.x as f32 + shift_x).clamp(0.0, doc_w as f32);
-            let y0 = (b.y as f32 + shift_y).clamp(0.0, doc_h as f32);
-            let x1 = (b.right() as f32 + shift_x).clamp(0.0, doc_w as f32);
-            let y1 = (b.bottom() as f32 + shift_y).clamp(0.0, doc_h as f32);
+            if let Some(stroke) = live_stroke {
+                if !stroke.is_selection_erase() {
+                    let ts = TILE_SIZE as f32;
+                    for coord in stroke.acc_tile_coords() {
+                        x0 = x0.min((coord.tx as f32 * ts).clamp(0.0, doc_w as f32));
+                        y0 = y0.min((coord.ty as f32 * ts).clamp(0.0, doc_h as f32));
+                        x1 = x1.max(((coord.tx + 1) as f32 * ts).clamp(0.0, doc_w as f32));
+                        y1 = y1.max(((coord.ty + 1) as f32 * ts).clamp(0.0, doc_h as f32));
+                    }
+                }
+            }
             if !(x1 > x0 && y1 > y0) {
                 return;
             }
@@ -497,7 +573,16 @@ impl CpuSelectionOverlay {
             return;
         }
 
-        let tile_grid = SelTileGrid::build(mask, mapping, proj_rect, shift_x, shift_y);
+        let tile_grid = SelTileGrid::build(
+            mask,
+            live_stroke,
+            doc_w,
+            doc_h,
+            mapping,
+            proj_rect,
+            shift_x,
+            shift_y,
+        );
         let doc_wf = doc_w as f32;
         let doc_hf = doc_h as f32;
         let doc_wi = doc_w as i32;
@@ -1105,5 +1190,95 @@ mod tests {
             .filter(|&&p| p != base_px && p != 0xFF1E_1E1E)
             .count();
         assert!(ants_count > 300, "rotated selection should render full perimeter ants, got {ants_count}");
+    }
+
+    #[test]
+    fn live_pen_selection_and_eraser_draw_marching_ants_while_dragging() {
+        let (mut mgr, doc_id, _layer_id) = make_doc_with_layer(256, 256, [128, 128, 128, 255]);
+        let mut backend = CpuBackend::new(
+            &SurfaceTarget::Headless {
+                width: 256,
+                height: 256,
+            },
+            256,
+            256,
+            "test",
+        );
+        let params = centered_params(256, 256, 1.0, 0.0, false);
+        let base_px = 0xFF80_8080u32;
+
+        // 1. Live Select Pen with NO committed selection yet (`doc.selection == None`).
+        let mut brush = crate::brush::NativeBrushConfig::default();
+        brush.size = 60.0;
+        brush.hardness = 1.0;
+        brush.opacity = 0.55;
+        let mut pen_stroke = CpuStroke::new(
+            &brush,
+            None,
+            super::super::stroke::CpuStrokeTarget::Selection,
+            false,
+            false,
+            None,
+            255,
+            256,
+            256,
+        );
+        pen_stroke.set_selection_erase(false);
+        let dab = crate::brush::GpuBrushDab {
+            pos_size: [128.0, 128.0, 30.0, 30.0],
+            rot_tip: [1.0, 0.0, 0.0, 1.0],
+            color_rgba: [0.18, 0.78, 0.45, 1.0],
+            bg_grain: [1.0, 1.0, 1.0, 0.0],
+            extra: [1.0, 1.0, 1.0, 0.0],
+        };
+        pen_stroke.stamp(&[dab]);
+        backend.stroke = Some(pen_stroke);
+
+        backend.render_frame(mgr.get_document(&doc_id), None, &params, None, 0.0);
+        assert_eq!(backend.viewport.canvas[10 * 256 + 10], base_px);
+        let pen_ants = backend
+            .viewport
+            .canvas
+            .iter()
+            .filter(|&&p| p != base_px)
+            .count();
+        assert!(
+            pen_ants > 100,
+            "CPU live Pen Selection must draw marching ants before commit, got {pen_ants}"
+        );
+
+        // 2. Live Select Eraser carving a hole inside an existing rect selection.
+        {
+            let doc = mgr.get_document_mut(&doc_id).unwrap();
+            select_rect(doc, RectI32::new(40, 40, 176, 176), SelectionCombineMode::Replace);
+        }
+        let mut erase_stroke = CpuStroke::new(
+            &brush,
+            None,
+            super::super::stroke::CpuStrokeTarget::Selection,
+            false,
+            false,
+            None,
+            255,
+            256,
+            256,
+        );
+        erase_stroke.set_selection_erase(true);
+        erase_stroke.stamp(&[dab]);
+        backend.stroke = Some(erase_stroke);
+
+        backend.render_frame(mgr.get_document(&doc_id), None, &params, None, 0.0);
+        let mut hole_ants = 0usize;
+        for y in 80..176 {
+            for x in 80..176 {
+                if backend.viewport.canvas[y * 256 + x] != base_px {
+                    hole_ants += 1;
+                }
+            }
+        }
+        assert!(
+            hole_ants > 100,
+            "CPU live Select Eraser cutout must draw real-time marching ants, got {hole_ants}"
+        );
     }
 }

@@ -55,6 +55,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     onPointerUp,
     layers,
     showCheckerboard = true,
+    showCanvasShadow = false,
     hasOpenDocument = true,
     tool = 'brush',
     fillSettings,
@@ -230,6 +231,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     liveFlipY,
     dimensions,
     showCheckerboard,
+    showCanvasShadow,
     hasOpenDocument,
     softProofSettings,
     valueCheckEnabled,
@@ -237,6 +239,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     brushOpacity: brushSettings.opacity,
     colorMode,
     nativeCanvasActive: nativeActive,
+    editingTextLayerId: props.textSession?.editingLayerId,
   });
 
   const {

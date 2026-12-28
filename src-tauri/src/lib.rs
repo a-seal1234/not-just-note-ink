@@ -6,11 +6,13 @@ mod file_open;
 mod gpu_guard;
 #[cfg(target_os = "linux")]
 mod linux_input;
-/// The Linux input mapping rules are pure: their unit tests also run on the other OSes.
-#[cfg(all(test, not(target_os = "linux")))]
+/// The Linux input mapping rules are pure: macOS input uses them too, and their unit tests also
+/// run on the other OSes.
+#[cfg(any(target_os = "macos", all(test, not(target_os = "linux"))))]
 #[path = "linux_input/mapping.rs"]
 #[allow(dead_code)]
 mod linux_input_mapping;
+mod macos_menu;
 mod native_docs;
 mod native_engine;
 mod native_tools;
@@ -177,8 +179,8 @@ fn legacy_sanitize_id(raw: &str) -> String {
 }
 
 const ALLOWED_DOCUMENT_EXTS: &[&str] = &[
-    "ink", "inkb", "psd", "psb", "clip", "csp", "lip", "sut", "png", "jpg", "jpeg", "webp", "bmp",
-    "gif", "svg", "avif", "ico", "tif", "tiff", "glb", "gltf", "obj", "cls", "json", "sora", // .sora: read-only legacy migrator
+    "ink", "inkb", "psd", "psb", "clip", "csp", "lip", "sut", "sutg", "png", "jpg", "jpeg", "webp",
+    "bmp", "gif", "svg", "avif", "ico", "tif", "tiff", "glb", "gltf", "obj", "cls", "json", "sora", // .sora: read-only legacy migrator
 ];
 
 const DIRECT_SAVE_ALLOWED_EXTS: &[&str] = &["ink", "psd", "psb", "png", "jpg", "jpeg", "webp"];
@@ -847,14 +849,19 @@ fn take_pending_deep_links() -> Vec<String> {
 
 /// Whether the updater may replace this installation itself: always on Windows; on Linux only
 /// an AppImage can (a `.deb` / `.rpm` install belongs to the package manager, so the UI links
-/// to the GitHub release instead).
+/// to the GitHub release instead). Never on macOS yet: the beta is unsigned and releases carry
+/// no macOS update.
 #[tauri::command]
 fn can_self_update() -> bool {
     #[cfg(target_os = "linux")]
     {
         std::env::var_os("APPIMAGE").is_some_and(|p| !p.is_empty())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        false
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         true
     }
@@ -1302,6 +1309,21 @@ async fn parse_sut_sqlite(
     let wire = tokio::task::spawn_blocking(move || clip_parser::extract_sut_sqlite_binary(&owned))
         .await
         .map_err(|e| format!("SUT parser worker failed: {}", e))??;
+    Ok(tauri::ipc::Response::new(wire))
+}
+
+#[tauri::command]
+async fn parse_sutg_sqlite(
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, String> {
+    let body = raw_body(&request)?;
+    if body.len() as u64 > MAX_READ_FILE_BYTES {
+        return Err("SUTG file exceeds 512 MB safety limit".to_string());
+    }
+    let owned = body.to_vec();
+    let wire = tokio::task::spawn_blocking(move || clip_parser::extract_sutg_sqlite_binary(&owned))
+        .await
+        .map_err(|e| format!("SUTG parser worker failed: {}", e))??;
     Ok(tauri::ipc::Response::new(wire))
 }
 
@@ -2378,12 +2400,20 @@ async fn native_engine_sync_layers(
     active_layer_id: Option<String>,
     record_history: Option<bool>,
     history_label: Option<String>,
+    duplicates: Option<Vec<(String, String)>>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     native_engine::wait_for_init().await;
     let rec = record_history.unwrap_or(false);
     let doc_id_emit = doc_id.clone();
     let snap = tauri::async_runtime::spawn_blocking(move || {
-        native_docs::sync_layers(&doc_id, layers, active_layer_id, rec, history_label)
+        native_docs::sync_layers(
+            &doc_id,
+            layers,
+            active_layer_id,
+            rec,
+            history_label,
+            &duplicates.unwrap_or_default(),
+        )
     })
     .await
     .map_err(|e| format!("Sync layers worker failed: {e}"))??;
@@ -2497,17 +2527,27 @@ async fn native_engine_add_mask(
     layer_id: String,
     default_value: Option<u8>,
     record_history: Option<bool>,
+    from_selection: Option<bool>,
+    invert: Option<bool>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     let rec = record_history.unwrap_or(true);
     let doc_id_emit = doc_id.clone();
-    let snap = tauri::async_runtime::spawn_blocking(move || {
-        native_docs::add_mask(&doc_id, &layer_id, default_value.unwrap_or(255), rec)
+    let (snap, collab) = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::add_mask(
+            &doc_id,
+            &layer_id,
+            default_value.unwrap_or(255),
+            rec,
+            from_selection.unwrap_or(false),
+            invert.unwrap_or(false),
+        )
     })
     .await
     .map_err(|e| format!("Add mask worker failed: {e}"))??;
     if rec {
         emit_doc_history(&app, &doc_id_emit, &snap.history);
     }
+    native_tools::emit_collab_local_pixels(&app, collab);
     Ok(snap)
 }
 
@@ -2611,55 +2651,70 @@ async fn native_engine_ingest_dirty_rect(
 
 #[tauri::command]
 async fn native_engine_undo(
+    app: tauri::AppHandle,
     doc_id: String,
 ) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || native_docs::undo(&doc_id))
+    let res = tauri::async_runtime::spawn_blocking(move || native_docs::undo(&doc_id))
         .await
-        .map_err(|e| format!("Undo worker failed: {e}"))?
+        .map_err(|e| format!("Undo worker failed: {e}"))??;
+    native_tools::emit_history_selection(&app, &res);
+    Ok(res)
 }
 
 #[tauri::command]
 async fn native_engine_redo(
+    app: tauri::AppHandle,
     doc_id: String,
 ) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || native_docs::redo(&doc_id))
+    let res = tauri::async_runtime::spawn_blocking(move || native_docs::redo(&doc_id))
         .await
-        .map_err(|e| format!("Redo worker failed: {e}"))?
+        .map_err(|e| format!("Redo worker failed: {e}"))??;
+    native_tools::emit_history_selection(&app, &res);
+    Ok(res)
 }
 
 #[tauri::command]
 async fn native_engine_jump_history(
+    app: tauri::AppHandle,
     doc_id: String,
     target_index: usize,
 ) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || native_docs::jump_history(&doc_id, target_index))
+    let res = tauri::async_runtime::spawn_blocking(move || native_docs::jump_history(&doc_id, target_index))
         .await
-        .map_err(|e| format!("Jump history worker failed: {e}"))?
+        .map_err(|e| format!("Jump history worker failed: {e}"))??;
+    native_tools::emit_history_selection(&app, &res);
+    Ok(res)
 }
 
 #[tauri::command]
 async fn native_engine_selective_undo(
+    app: tauri::AppHandle,
     doc_id: String,
     peer_id: Option<String>,
     stroke_id: Option<String>,
 ) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         native_docs::selective_undo(&doc_id, peer_id.as_deref(), stroke_id.as_deref())
     })
     .await
-    .map_err(|e| format!("Selective undo worker failed: {e}"))?
+    .map_err(|e| format!("Selective undo worker failed: {e}"))??;
+    native_tools::emit_history_selection(&app, &res);
+    Ok(res)
 }
 
 #[tauri::command]
 async fn native_engine_selective_redo(
+    app: tauri::AppHandle,
     doc_id: String,
     peer_id: Option<String>,
 ) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         native_docs::selective_redo(&doc_id, peer_id.as_deref())
     })
     .await
-    .map_err(|e| format!("Selective redo worker failed: {e}"))?
+    .map_err(|e| format!("Selective redo worker failed: {e}"))??;
+    native_tools::emit_history_selection(&app, &res);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -3210,6 +3265,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            macos_menu::install_initial_macos_menu(app.handle());
             // Register the `inkstudio://` custom URL protocol for the current user on Windows
             // so Cloudflare Tunnel / LAN invite links can launch or focus Ink Studio directly.
             #[cfg(target_os = "windows")]
@@ -3365,6 +3422,39 @@ pub fn run() {
                         }
                     }
                     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+                    #[cfg(target_os = "macos")]
+                    {
+                        let on_engine_done_app = app.handle().clone();
+                        if let Err(err) = native_engine::init_for_main_window(
+                            app.handle().clone(),
+                            &main_window,
+                            startup_gpu_prefs,
+                            startup_vram_budget_bytes,
+                            move |engine_ok| {
+                                emit_splash_progress(
+                                    &on_engine_done_app,
+                                    55,
+                                    Some("Loading studio..."),
+                                    false,
+                                );
+                                if engine_ok
+                                    && MAIN_WINDOW_REVEALED
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    native_engine::notify_window_shown();
+                                    let _ = on_engine_done_app.emit_to(
+                                        MAIN_WINDOW_LABEL,
+                                        native_engine::EVENT_VIEWPORT_INVALIDATED,
+                                        (),
+                                    );
+                                }
+                            },
+                        ) {
+                            eprintln!("[native_engine] initialization failed (falling back): {err}");
+                            emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);
+                        }
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
                     {
                         native_engine::mark_init_finished();
                         emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);
@@ -3406,7 +3496,27 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_menu_event(|app, event| {
+            #[cfg(target_os = "macos")]
+            macos_menu::handle_macos_menu_event(app, event.id().as_ref());
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (app, event);
+            }
+        })
         .on_window_event(|window, event| {
+            // The canvas view under the web view is placed by hand, and the event monitor
+            // cannot see releases that happen while another app has the focus.
+            #[cfg(target_os = "macos")]
+            if window.label() == MAIN_WINDOW_LABEL {
+                match event {
+                    tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                        native_engine::notify_window_resized();
+                    }
+                    tauri::WindowEvent::Focused(false) => native_engine::notify_window_deactivated(),
+                    _ => {}
+                }
+            }
             if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
                 if !paths.is_empty() {
                     let dropped = paths.clone();
@@ -3469,6 +3579,7 @@ pub fn run() {
             native_pick_save_path,
             native_save_file_with_dialog,
             parse_sut_sqlite,
+            parse_sutg_sqlite,
             native_flate_compress,
             native_flate_decompress,
             tablet_start_input,
@@ -3648,7 +3759,8 @@ pub fn run() {
             apply_performance_config,
             purge_unused_scratch_files,
             splash_report_progress,
-            splash_app_ready
+            splash_app_ready,
+            macos_menu::sync_macos_menu
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

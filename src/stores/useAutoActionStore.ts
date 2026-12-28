@@ -7,6 +7,7 @@ import {
   makeActionStep,
   saveAutoActionSets,
 } from '../utils/autoActionEngine';
+import { t } from '../i18n';
 
 export interface AutoActionStoreState {
   sets: AutoActionSet[];
@@ -53,7 +54,7 @@ export const autoActionStoreActions = {
   },
 
   createSet(name: string): AutoActionSet {
-    const clean = name.trim() || `Action Set ${useAutoActionStore.getState().sets.length + 1}`;
+    const clean = name.trim() || t('Action Set {n}', { n: useAutoActionStore.getState().sets.length + 1 });
     const newSet: AutoActionSet = {
       id: `set-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       name: clean,
@@ -72,10 +73,10 @@ export const autoActionStoreActions = {
     const targetSetId = setId ?? state.activeSetId;
     let targetSet = state.sets.find((s) => s.id === targetSetId) ?? state.sets[0];
     if (!targetSet) {
-      targetSet = autoActionStoreActions.createSet('Default Actions');
+      targetSet = autoActionStoreActions.createSet(t('Default Actions'));
     }
     const existingActions = Array.isArray(targetSet.actions) ? targetSet.actions : [];
-    const cleanName = name?.trim() || `Auto Action ${existingActions.length + 1}`;
+    const cleanName = name?.trim() || t('Auto Action {n}', { n: existingActions.length + 1 });
     const action: AutoAction = {
       id: `action-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       name: cleanName,

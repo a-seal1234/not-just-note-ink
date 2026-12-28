@@ -278,7 +278,7 @@ export const Studio3DInspectorTabs: React.FC<Studio3DInspectorTabsProps> = ({
   if (activeTab === 'stage') {
     return (
       <div data-testid="studio3d-tab-stage" className="divide-y divide-ui-subtle text-[11px]">
-        {/* Built-in 4 Asaro Models Catalog */}
+        {/* Built-in Asaro head models catalog */}
         <div className="p-2 space-y-1.5">
           <div className="flex items-center justify-between gap-1">
             <span className="text-[10px] font-medium uppercase tracking-wider text-ui-muted">
@@ -488,7 +488,7 @@ export const Studio3DInspectorTabs: React.FC<Studio3DInspectorTabsProps> = ({
                       title={t('Double-click to rename')}
                       className={`flex-1 min-w-0 px-0.5 text-[10.5px] truncate ${!item.visible ? 'opacity-45 line-through' : ''}`}
                     >
-                      {item.name}
+                      {td(item.name)}
                     </span>
                   )}
 
@@ -1038,7 +1038,7 @@ export const Studio3DInspectorTabs: React.FC<Studio3DInspectorTabsProps> = ({
                       className="w-2.5 h-2.5 rounded-full ring-1 ring-black/40 shrink-0"
                       style={{ backgroundColor: light.color }}
                     />
-                    <span className="max-w-[72px] truncate">{light.name}</span>
+                    <span className="max-w-[72px] truncate">{td(light.name, 'studio3dLight')}</span>
                   </button>
 
                   <button
@@ -1054,7 +1054,7 @@ export const Studio3DInspectorTabs: React.FC<Studio3DInspectorTabsProps> = ({
                     type="button"
                     onClick={() => studio3DStoreActions.removeLight(light.id)}
                     title={t('Remove Light')}
-                    aria-label={t('Remove {name}', { name: light.name })}
+                    aria-label={t('Remove {name}', { name: td(light.name, 'studio3dLight') })}
                     className="w-3.5 h-3.5 rounded-full flex items-center justify-center text-ui-icon-muted hover:text-ui-danger cursor-pointer"
                   >
                     <X className="w-2.5 h-2.5" />
@@ -1118,7 +1118,7 @@ export const Studio3DInspectorTabs: React.FC<Studio3DInspectorTabsProps> = ({
                     className="flex-1 min-w-0 h-5 px-1 -mx-1 rounded-ui-xs hover:bg-ui-control-hover flex items-center gap-1 text-left cursor-text group"
                   >
                     <span className="text-[10.5px] font-medium text-ui-primary truncate">
-                      {selectedLight.name}
+                      {td(selectedLight.name, 'studio3dLight')}
                     </span>
                     <Pencil className="w-2.5 h-2.5 text-ui-icon-muted opacity-60 group-hover:opacity-100 shrink-0" />
                   </button>

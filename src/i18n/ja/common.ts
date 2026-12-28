@@ -328,6 +328,11 @@ export const JA_COMMON: TranslationDictionary = {
   // Documents / recovery
   'Restored "{name}"': '「{name}」を復元しました',
   'Saving .ink project...': '.ink プロジェクトを保存中...',
+  'Mesh, Puppet and Cage warps need the graphics card (Metal).': 'メッシュ、パペット、ケージ変形にはグラフィックカード（Metal）が必要です。',
+  'Initializing Metal graphics engine...': 'Metal グラフィックエンジンを初期化しています...',
+  'Metal renderer did not become active.': 'Metal レンダラーが有効になりませんでした。',
+  'The Metal canvas renderer stopped unexpectedly, so the canvas can no longer be drawn on. Save your work if you can, then restart Ink Studio.': 'Metal キャンバスレンダラーが予期せず停止したため、キャンバスに描画できなくなりました。可能であれば作業を保存してから Ink Studio を再起動してください。',
+  'Ink Studio could not start its Metal canvas renderer. Restart Ink Studio; if it keeps happening, send the copied diagnostics to the developer.': 'Ink Studio の Metal キャンバスレンダラーを起動できませんでした。Ink Studio を再起動してください。繰り返し発生する場合は、コピーした診断情報を開発者に送ってください。',
   'Initializing DirectX 12 graphics engine...': 'DirectX 12 グラフィックエンジンを初期化しています...',
   'Please restart Ink Studio manually to apply CPU Compatibility Mode.': 'CPU互換モードを適用するには、Ink Studio を手動で再起動してください。',
   'Please restart Ink Studio manually.': 'Ink Studio を手動で再起動してください。',

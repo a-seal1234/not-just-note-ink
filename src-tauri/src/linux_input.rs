@@ -5,7 +5,8 @@
 //!   tablet ring via `tablet_input`, `backend = 1`.
 //! - Mouse, wheel, Space/modifier + drag, middle drag, touchpad scroll and pinch: the nav ring.
 //! - Touchscreen: left to WebKit, so the frontend's touch settings, gestures and palm rejection
-//!   apply; the DOM forwards it with `backend = 4` (`tablet_input`).
+//!   apply; the DOM forwards it with `backend = 4` (`tablet_input`). WebKit never sees the pen
+//!   as a pen, so `EVENT_PEN_ACTIVITY` tells palm rejection where it is.
 //!
 //! An event goes to WebKit (`Proceed`) unless the engine takes it over (`Stop`): a stroke or a
 //! navigation gesture on the open, unoccluded canvas with a native tool. Hover always proceeds,
@@ -29,6 +30,18 @@ use tauri::Emitter;
 /// Sent when the engine takes over a press: the DOM never saw it.
 pub const EVENT_CANVAS_POINTER_DOWN: &str = "native-engine://canvas-pointer-down";
 
+/// Sent when the pen touches down, lifts, or hovers (at most every `PEN_HOVER_NOTIFY_MS`).
+pub const EVENT_PEN_ACTIVITY: &str = "native-engine://pen-activity";
+const PEN_HOVER_NOTIFY_MS: f64 = 200.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum PenActivity {
+    Hover,
+    Down,
+    Up,
+}
+
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CanvasPointerDownPayload {
@@ -50,6 +63,7 @@ impl NavSink for NavRingProducer {
 
 /// Told the physical position of every press the engine took over.
 type PointerDownNotify = Rc<dyn Fn(f32, f32)>;
+type PenActivityNotify = Rc<dyn Fn(PenActivity)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavButton {
@@ -71,6 +85,7 @@ struct Pinch {
 
 struct InputState {
     notify: PointerDownNotify,
+    notify_pen: PenActivityNotify,
     webview: gtk::Widget,
     window: gtk::Window,
     nav: Box<dyn NavSink>,
@@ -86,6 +101,7 @@ struct InputState {
     pen_down: bool,
     last_pen_phys: (f32, f32),
     pen_clock: EventClock,
+    last_pen_hover_notify_ms: f64,
     touchpad_pan: Option<TouchpadPan>,
     pinch: Option<Pinch>,
 }
@@ -100,6 +116,7 @@ thread_local! {
 struct Outcome {
     stop: bool,
     pointer_down: Option<(f32, f32)>,
+    pen: Option<PenActivity>,
 }
 
 impl Outcome {
@@ -107,10 +124,13 @@ impl Outcome {
         Self::default()
     }
     fn stop() -> Self {
-        Self { stop: true, pointer_down: None }
+        Self { stop: true, ..Self::default() }
     }
     fn captured_press(phys: (f32, f32)) -> Self {
-        Self { stop: true, pointer_down: Some(phys) }
+        Self { stop: true, pointer_down: Some(phys), pen: None }
+    }
+    fn with_pen(self, pen: Option<PenActivity>) -> Self {
+        Self { pen, ..self }
     }
 }
 
@@ -303,20 +323,25 @@ impl InputState {
     fn pen_motion(&mut self, ev: &gdk::EventMotion, kind: DeviceKind) -> Outcome {
         let phys = phys_of(&self.webview, ev, ev.position());
         let state = ev.state();
+        let mut activity = None;
         if self.pen_down && !state.contains(gdk::ModifierType::BUTTON1_MASK) {
             // The release went elsewhere: finish the stroke here.
             self.pen_down = false;
+            activity = Some(PenActivity::Up);
             let s = self.pen_sample(ev, phys, 3, kind, state);
             crate::tablet_input::push_native_stylus_sample(s);
+        } else if !self.pen_down {
+            let ts = now_ms();
+            if ts - self.last_pen_hover_notify_ms >= PEN_HOVER_NOTIFY_MS {
+                self.last_pen_hover_notify_ms = ts;
+                activity = Some(PenActivity::Hover);
+            }
         }
         let phase = if self.pen_down { 2 } else { 0 };
         let s = self.pen_sample(ev, phys, phase, kind, state);
         let owned = crate::tablet_input::push_native_stylus_sample(s);
-        if phase == 2 && owned {
-            Outcome::stop()
-        } else {
-            Outcome::proceed()
-        }
+        let outcome = if phase == 2 && owned { Outcome::stop() } else { Outcome::proceed() };
+        outcome.with_pen(activity)
     }
 
     fn pen_button(&mut self, ev: &gdk::EventButton, kind: DeviceKind, press: bool) -> Outcome {
@@ -338,21 +363,24 @@ impl InputState {
             }
             self.pen_down = true;
             let s = self.pen_sample(ev, phys, 1, kind, state);
-            if crate::tablet_input::push_native_stylus_sample(s) {
-                return Outcome::captured_press(phys);
-            }
-            Outcome::proceed()
+            let outcome = if crate::tablet_input::push_native_stylus_sample(s) {
+                Outcome::captured_press(phys)
+            } else {
+                Outcome::proceed()
+            };
+            outcome.with_pen(Some(PenActivity::Down))
         } else {
             if !self.pen_down {
                 return Outcome::proceed();
             }
             self.pen_down = false;
             let s = self.pen_sample(ev, phys, 3, kind, state);
-            if crate::tablet_input::push_native_stylus_sample(s) {
+            let outcome = if crate::tablet_input::push_native_stylus_sample(s) {
                 Outcome::stop()
             } else {
                 Outcome::proceed()
-            }
+            };
+            outcome.with_pen(Some(PenActivity::Up))
         }
     }
 
@@ -693,9 +721,14 @@ fn note_device(ev: &gdk::Event) {
 
 /// Runs a handler body and applies its side effects once `STATE` is free again.
 fn dispatch(f: impl FnOnce(&mut InputState) -> Outcome) -> glib::Propagation {
-    let Some((outcome, notify, webview)) = with_state(|s| (f(s), s.notify.clone(), s.webview.clone())) else {
+    let Some((outcome, notify, notify_pen, webview)) =
+        with_state(|s| (f(s), s.notify.clone(), s.notify_pen.clone(), s.webview.clone()))
+    else {
         return glib::Propagation::Proceed;
     };
+    if let Some(activity) = outcome.pen {
+        notify_pen(activity);
+    }
     if let Some((x, y)) = outcome.pointer_down {
         // The press never reached WebKit: keep the keyboard focus on the page.
         if !webview.has_focus() {
@@ -708,6 +741,15 @@ fn dispatch(f: impl FnOnce(&mut InputState) -> Outcome) -> glib::Propagation {
     } else {
         glib::Propagation::Proceed
     }
+}
+
+/// `reset_all` for a lost grab or focus; also reports the pen contact it ended.
+fn reset_input() -> glib::Propagation {
+    dispatch(|s| {
+        let activity = s.pen_down.then_some(PenActivity::Up);
+        s.reset_all();
+        Outcome::proceed().with_pen(activity)
+    })
 }
 
 fn apply_window_flags(webview: &gtk::Widget, window: &gtk::Window) {
@@ -734,14 +776,19 @@ pub fn attach(
     nav: NavRingProducer,
     hit_test: SharedHitTest,
 ) {
+    let pen_app = app.clone();
+    let notify_pen: PenActivityNotify = Rc::new(move |activity| {
+        let _ = pen_app.emit(EVENT_PEN_ACTIVITY, activity);
+    });
     let notify: PointerDownNotify = Rc::new(move |x, y| {
         let _ = app.emit(EVENT_CANVAS_POINTER_DOWN, CanvasPointerDownPayload { phys_x: x, phys_y: y });
     });
-    attach_with(notify, webview, window, Box::new(nav), hit_test);
+    attach_with(notify, notify_pen, webview, window, Box::new(nav), hit_test);
 }
 
 fn attach_with(
     notify: PointerDownNotify,
+    notify_pen: PenActivityNotify,
     webview: gtk::Widget,
     window: gtk::Window,
     nav: Box<dyn NavSink>,
@@ -856,8 +903,7 @@ fn attach_with(
     handlers.push((
         view_obj.clone(),
         webview.connect_grab_broken_event(|_, _| {
-            with_state(InputState::reset_all);
-            glib::Propagation::Proceed
+            reset_input()
         }),
     ));
     handlers.push((
@@ -877,15 +923,13 @@ fn attach_with(
     handlers.push((
         win_obj.clone(),
         window.connect_focus_out_event(|_, _| {
-            with_state(InputState::reset_all);
-            glib::Propagation::Proceed
+            reset_input()
         }),
     ));
     handlers.push((
         win_obj.clone(),
         window.connect_grab_broken_event(|_, _| {
-            with_state(InputState::reset_all);
-            glib::Propagation::Proceed
+            reset_input()
         }),
     ));
     handlers.push((
@@ -952,6 +996,7 @@ fn attach_with(
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(InputState {
             notify,
+            notify_pen,
             webview,
             window,
             nav,
@@ -967,6 +1012,7 @@ fn attach_with(
             pen_down: false,
             last_pen_phys: (0.0, 0.0),
             pen_clock: EventClock::default(),
+            last_pen_hover_notify_ms: f64::NEG_INFINITY,
             touchpad_pan: None,
             pinch: None,
         });
@@ -1172,7 +1218,7 @@ mod display_tests {
         let notified = Rc::new(Cell::new(0u32));
         let n = Rc::clone(&notified);
         let notify: PointerDownNotify = Rc::new(move |_, _| n.set(n.get() + 1));
-        attach_with(notify, area.clone().upcast(), window.clone(), Box::new(rec.clone()), ht.clone());
+        attach_with(notify, Rc::new(|_| {}), area.clone().upcast(), window.clone(), Box::new(rec.clone()), ht.clone());
 
         // Full-rate events: compression off, proximity / smooth scroll / pinch masks on.
         for w in [&area_win, &top_win] {

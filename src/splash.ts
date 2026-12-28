@@ -1,5 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { version as APP_VERSION } from "../package.json";
+import { localizeSplashStatus, resolveSplashLanguage } from "./utils/splashStatus";
 
 interface SplashProgressPayload {
   progress?: number;
@@ -21,6 +22,20 @@ if (yearEl) {
   yearEl.textContent = String(new Date().getFullYear());
 }
 
+function readStoredSettings(): string | null {
+  try {
+    return localStorage.getItem("ink_studio_app_settings");
+  } catch {
+    return null;
+  }
+}
+
+const language = resolveSplashLanguage(readStoredSettings(), navigator.languages ?? [navigator.language]);
+document.documentElement.lang = language;
+if (statusEl) {
+  statusEl.textContent = localizeSplashStatus(statusEl.textContent ?? "", language);
+}
+
 let currentProgress = 20;
 
 function applyProgress(payload: SplashProgressPayload | null | undefined): void {
@@ -35,7 +50,7 @@ function applyProgress(payload: SplashProgressPayload | null | undefined): void 
   }
 
   if (typeof payload.label === "string" && payload.label.length > 0 && statusEl) {
-    statusEl.textContent = payload.label;
+    statusEl.textContent = localizeSplashStatus(payload.label, language);
   }
 
   if (payload.fadeOut || currentProgress >= 100) {

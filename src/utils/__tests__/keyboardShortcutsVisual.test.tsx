@@ -686,6 +686,43 @@ describe('SettingsModal visual Keyboard Shortcuts view', () => {
     expect(lastShortcuts['tool.text']).toBe('');
   });
 
+  it('applies a preset with its modifier keys and restores both with one Undo', async () => {
+    let settings = { ...DEFAULT_APP_SETTINGS, shortcuts: {} as Record<string, string> };
+    const render = () =>
+      root!.render(
+        <SettingsModal
+          isOpen={true}
+          onClose={() => {}}
+          initialTab="shortcuts"
+          settings={settings}
+          onUpdateSettings={(next) => {
+            settings = next;
+          }}
+          onShowToast={() => {}}
+        />
+      );
+    await act(async () => {
+      root = createRoot(dom.container as unknown as Element);
+      render();
+      await Promise.resolve();
+    });
+    const byId = (id: string) => dom.container.findByAttr('data-testid', id);
+
+    act(() => {
+      invokeReactProp(byId('settings-shortcuts-preset-select'), 'onChange', {
+        target: { value: 'builtin:krita' },
+      });
+    });
+    expect(settings.shortcuts['tool.pipette']).toBe('P');
+    expect(settings.modifierKeys.ctrl).toBe('eyedropper');
+
+    act(() => {
+      invokeReactProp(byId('settings-shortcuts-undo-btn'), 'onClick');
+    });
+    expect(settings.shortcuts).toEqual({});
+    expect(settings.modifierKeys).toEqual(DEFAULT_APP_SETTINGS.modifierKeys);
+  });
+
   it('displays the extended numeric keypad by default and assigns Numpad / distinctly from main Slash', async () => {
     const onUpdateSettings = vi.fn();
     await act(async () => {

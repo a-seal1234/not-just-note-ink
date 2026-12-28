@@ -12,6 +12,7 @@
 //! Simplified compared to the GPU: paper texture / grain, dual brush, wet edge, natural paint,
 //! colour mixing and ribbons are painted as plain stamps.
 
+use crate::brush::mipmap::halve_mip;
 use crate::brush::tip_cache::downscale_tip_rgba8_for_upload;
 use crate::brush::{BrushTextureKind, CspBlendTipsMode, GpuBrushDab, NativeBrushConfig};
 use crate::document::BlendMode;
@@ -80,6 +81,25 @@ impl CpuTipSet {
     #[inline]
     pub fn is_r8(&self) -> bool {
         self.mode >= 2
+    }
+
+    /// Average of `taps` bilinear samples spread over one dab pixel along the more minified tip
+    /// axis (`sample_tip_filtered` from `brush::shaders`).
+    #[inline]
+    fn sample_filtered(&self, d: &PreDab, u: f32, v: f32) -> [f32; 4] {
+        if d.taps <= 1 {
+            return self.sample(d.layer, d.level, u, v);
+        }
+        let inv = 1.0 / d.taps as f32;
+        let mut out = [0.0f32; 4];
+        for i in 0..d.taps {
+            let t = (i as f32 + 0.5) * inv - 0.5;
+            let s = self.sample(d.layer, d.level, u + d.step_u * t, v + d.step_v * t);
+            for (o, c) in out.iter_mut().zip(s) {
+                *o += c * inv;
+            }
+        }
+        out
     }
 
     /// Bilinear sample (clamp-to-edge) of `layer` at mip `level`.
@@ -345,32 +365,8 @@ fn build_mips(w: u32, h: u32, data: Vec<u8>, ch: usize) -> Vec<TipMip> {
         last.w > 1 || last.h > 1
     } {
         let last = mips.last().expect("mip");
-        let (sw, sh) = (last.w as usize, last.h as usize);
-        let dw = (sw / 2).max(1);
-        let dh = (sh / 2).max(1);
-        let mut d = vec![0u8; dw * dh * ch];
-        for y in 0..dh {
-            for x in 0..dw {
-                for c in 0..ch {
-                    let mut s = 0u32;
-                    let mut n = 0u32;
-                    for oy in 0..2 {
-                        for ox in 0..2 {
-                            let xx = (x * 2 + ox).min(sw - 1);
-                            let yy = (y * 2 + oy).min(sh - 1);
-                            s += u32::from(last.data[(yy * sw + xx) * ch + c]);
-                            n += 1;
-                        }
-                    }
-                    d[(y * dw + x) * ch + c] = ((s + n / 2) / n) as u8;
-                }
-            }
-        }
-        mips.push(TipMip {
-            w: dw as u32,
-            h: dh as u32,
-            data: d,
-        });
+        let (w, h, data) = halve_mip(&last.data, last.w, last.h, ch);
+        mips.push(TipMip { w, h, data });
     }
     mips
 }
@@ -484,6 +480,18 @@ fn ellipse_shape(ux: f32, uy: f32, hw: f32, hh: f32, hardness: f32, aa: u32, mon
     aa_mask * (1.0 + (bell - 1.0) * hard_blend)
 }
 
+/// `tip_edge_coverage` from `brush::shaders`: exact box coverage of the dab rectangle.
+#[inline(always)]
+fn tip_edge_coverage(ux: f32, uy: f32, hw: f32, hh: f32, crisp: bool) -> f32 {
+    if crisp {
+        return if ux.abs() <= 1.0 && uy.abs() <= 1.0 { 1.0 } else { 0.0 };
+    }
+    let axis = |u: f32, h: f32| {
+        (((1.0 + u) * h).min(0.5) + ((1.0 - u) * h).min(0.5)).clamp(0.0, 1.0)
+    };
+    axis(ux, hw) * axis(uy, hh)
+}
+
 /// Per-dab constants hoisted out of the pixel loop.
 struct PreDab {
     cx: f32,
@@ -497,6 +505,9 @@ struct PreDab {
     ey: f32,
     layer: usize,
     level: usize,
+    taps: u32,
+    step_u: f32,
+    step_v: f32,
     hardness: f32,
     rgb: [f32; 3],
     bg: [f32; 3],
@@ -533,16 +544,21 @@ impl RasterCfg {
         let s = d.rot_tip[1];
         let ex = hw * c.abs() + hh * s.abs() + self.pad;
         let ey = hw * s.abs() + hh * c.abs() + self.pad;
-        let (layer, level) = match &self.tips {
+        let (layer, level, taps, step_u, step_v) = match &self.tips {
             Some(t) => {
                 let max_layer = t.layers.len().max(1) - 1;
                 let layer = (d.rot_tip[2].round().max(0.0) as usize).min(max_layer);
                 let dw = (hw * 2.0).max(0.5);
                 let dh = (hh * 2.0).max(0.5);
-                let lod = (t.w as f32 / dw).max(t.h as f32 / dh).log2().max(0.0);
-                (layer, lod.round() as usize)
+                let (rx, ry) = (t.w as f32 / dw, t.h as f32 / dh);
+                let major = rx.max(ry);
+                let minor = rx.min(ry).max(1.0);
+                let taps = (major / minor).round().clamp(1.0, 8.0);
+                let lod = (major / taps).max(minor).log2().max(0.0);
+                let (step_u, step_v) = if rx >= ry { (1.0 / dw, 0.0) } else { (0.0, 1.0 / dh) };
+                (layer, lod.round() as usize, taps as u32, step_u, step_v)
             }
-            None => (0, 0),
+            None => (0, 0, 1, 0.0, 0.0),
         };
         PreDab {
             cx: d.pos_size[0],
@@ -556,6 +572,9 @@ impl RasterCfg {
             ey,
             layer,
             level,
+            taps,
+            step_u,
+            step_v,
             hardness: d.rot_tip[3],
             rgb: [d.color_rgba[0], d.color_rgba[1], d.color_rgba[2]],
             bg: [d.bg_grain[0], d.bg_grain[1], d.bg_grain[2]],
@@ -583,10 +602,11 @@ impl RasterCfg {
         if let Some(ref tips) = self.tips {
             let u = ux * d.flip_x * 0.5 + 0.5;
             let v = uy * d.flip_y * 0.5 + 0.5;
-            if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            let edge_cov = tip_edge_coverage(ux, uy, d.hw, d.hh, self.aa == 0 || self.mono);
+            if edge_cov <= 0.0 {
                 return;
             }
-            let tex = tips.sample(d.layer, d.level, u, v);
+            let tex = tips.sample_filtered(d, u, v);
             let r8 = tips.is_r8();
             shape_a = if r8 { tex[0] } else { tex[3] };
             if self.is_color_tip || self.is_dual_tone {
@@ -619,6 +639,7 @@ impl RasterCfg {
             } else if self.aa == 1 {
                 shape_a = smoothstep(0.28, 0.72, shape_a);
             }
+            shape_a *= edge_cov;
         } else {
             shape_a = ellipse_shape(ux, uy, d.hw, d.hh, d.hardness, self.aa, self.mono);
         }
@@ -736,6 +757,8 @@ pub struct CpuStroke {
     selection: Option<SparseSelectionMask>,
     sel_cache: HashMap<TileCoord, Option<Arc<Vec<u8>>>>,
     mask_default: u8,
+    selection_erase: bool,
+    acc_version: u64,
 }
 
 impl CpuStroke {
@@ -797,7 +820,39 @@ impl CpuStroke {
             selection: selection.filter(|s| !s.is_empty()),
             sel_cache: HashMap::new(),
             mask_default,
+            selection_erase: false,
+            acc_version: 0,
         }
+    }
+
+    #[inline]
+    pub fn set_selection_erase(&mut self, erase: bool) {
+        self.selection_erase = erase;
+    }
+
+    #[inline]
+    pub fn is_selection_stroke(&self) -> bool {
+        self.target == CpuStrokeTarget::Selection
+    }
+
+    #[inline]
+    pub fn is_selection_erase(&self) -> bool {
+        self.target == CpuStrokeTarget::Selection && self.selection_erase
+    }
+
+    #[inline]
+    pub fn acc_version(&self) -> u64 {
+        self.acc_version
+    }
+
+    #[inline]
+    pub fn acc_tile(&self, coord: TileCoord) -> Option<&[u16]> {
+        self.acc.get(&coord).map(|b| &b[..])
+    }
+
+    #[inline]
+    pub fn acc_tile_coords(&self) -> impl Iterator<Item = TileCoord> + '_ {
+        self.acc.keys().copied()
     }
 
     pub fn touched_coords(&self) -> Vec<TileCoord> {
@@ -818,6 +873,7 @@ impl CpuStroke {
             }
             self.pending.insert(c);
         }
+        self.acc_version = self.acc_version.wrapping_add(1);
     }
 
     /// Composites `dabs` (in order) into the accumulator. Returns tiles touched for the first time.
@@ -871,6 +927,9 @@ impl CpuStroke {
                 (coord, tile)
             })
             .collect();
+        if !done.is_empty() {
+            self.acc_version = self.acc_version.wrapping_add(1);
+        }
         for (coord, tile) in done {
             self.pending.insert(coord);
             self.acc.insert(coord, tile);

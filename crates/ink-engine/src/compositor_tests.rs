@@ -909,6 +909,95 @@ fn test_gpu_comic_frame_folder_clipping_fill_and_border() {
 }
 
 #[test]
+fn test_gpu_thin_frame_border_stays_visible_when_zoomed_out() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(200, 200) else {
+        return;
+    };
+
+    // A 4 px border at zoom 0.1 is 0.4 screen px wide and centered on pixel boundaries,
+    // where it covers no pixel center at all.
+    let mut doc = make_empty_doc("doc-thin-frame", 2000, 2000);
+    let mut ff_meta = LayerNodeMeta::new_folder("ff-1", "Panel");
+    ff_meta.layer_type = LayerType::FrameFolder;
+    ff_meta.blend_mode = BlendMode::Normal;
+    ff_meta.comic_frames = Some(vec![ComicFrame {
+        id: "frame-1".into(),
+        layer_id: "ff-1".into(),
+        polygon: vec![
+            Point2D { x: 500.0, y: 500.0 },
+            Point2D { x: 1500.0, y: 500.0 },
+            Point2D { x: 1500.0, y: 1500.0 },
+            Point2D { x: 500.0, y: 1500.0 },
+        ],
+        border_width: 4.0,
+        gutter_vertical: 10.0,
+        gutter_horizontal: 10.0,
+        clip_children: true,
+        fill_background: Some(false),
+        fill_color: None,
+        stroke_color: Some("#000000".into()),
+    }]);
+    let bg = LayerNodeMeta::new_raster("bg", "Paper");
+    for meta in [ff_meta, bg] {
+        doc.layers.push(LayerNode {
+            meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+    }
+    fill_layer_rect(&mut doc, "bg", RectI32::new(0, 0, 2000, 2000), [255, 255, 255, 255]);
+
+    let vp = ViewportRect { x_px: 0, y_px: 0, width_px: 200, height_px: 200, dpr: 1.0 };
+    let cam = CameraState { pan_x: 100.0, pan_y: 100.0, zoom: 0.1, ..Default::default() };
+    let display = CompositorDisplayConfig { show_checkerboard: false, ..Default::default() };
+    renderer.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+    let (w, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+
+    let darkest = |pts: [(u32, u32); 4]| {
+        pts.iter().map(|&(x, y)| pixel_at(&rgba, w, x, y)[0]).min().unwrap()
+    };
+    for (edge, pts) in [
+        ("left", [48, 49, 50, 51].map(|x| (x, 100))),
+        ("right", [148, 149, 150, 151].map(|x| (x, 100))),
+        ("top", [48, 49, 50, 51].map(|y| (100, y))),
+        ("bottom", [148, 149, 150, 151].map(|y| (100, y))),
+    ] {
+        let v = darkest(pts);
+        assert!((60..230).contains(&v), "{edge} edge must be partly dark, got {v}");
+    }
+    assert_eq!(pixel_at(&rgba, w, 100, 100), [255, 255, 255, 255]);
+}
+
+#[test]
+fn test_canvas_has_no_border_and_drop_shadow_is_opt_in() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(200, 200) else {
+        return;
+    };
+    let doc = make_empty_doc("doc-canvas-shadow", 100, 100);
+    let vp = ViewportRect { x_px: 0, y_px: 0, width_px: 200, height_px: 200, dpr: 1.0 };
+    let cam = CameraState { pan_x: 100.0, pan_y: 100.0, zoom: 1.0, ..Default::default() };
+    let mut sample = |show_canvas_shadow: Option<bool>, y: u32| {
+        let mut display = CompositorDisplayConfig { matte_color: [0.8, 0.8, 0.8, 1.0], ..Default::default() };
+        if let Some(show) = show_canvas_shadow {
+            display.show_canvas_shadow = show;
+        }
+        renderer.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+        let (w, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+        pixel_at(&rgba, w, 100, y)
+    };
+
+    assert_eq!(sample(None, 158), [204, 204, 204, 255], "plain matte by default");
+    // Rows 49 and 150 touch the canvas edge
+    for y in [49, 150] {
+        assert_eq!(sample(None, y), [204, 204, 204, 255], "no border line at row {y}");
+    }
+    let shaded = sample(Some(true), 158);
+    assert!(shaded[0] < 150, "shadow must darken the matte, got {shaded:?}");
+    assert_eq!(sample(Some(false), 158), [204, 204, 204, 255], "turning it off restores the matte");
+}
+
+#[test]
 fn test_gpu_expression_color_tint_and_screentones() {
     let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = try_headless_renderer(128, 128) else {

@@ -46,6 +46,8 @@ export interface FloatingPanelWindowProps {
     panelId: DockPanelId,
     floatingId: string
   ) => void;
+  isTransformActive?: boolean;
+  onTransformBlocked?: () => void;
 }
 
 type ResizeEdge = 'right' | 'left' | 'bottom' | 'bottom-right' | 'bottom-left';
@@ -60,6 +62,8 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     renderPanelBody,
     onStartHeaderDrag,
     onStartTabDrag,
+    isTransformActive = false,
+    onTransformBlocked,
   }) => {
     const { t, td } = useI18n();
     const workspaceLocks = useWorkspaceStore((s) => s.workspaceLocks);
@@ -239,6 +243,25 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
         data-collapsed={String(panel.collapsed)}
         role="region"
         aria-label={t('{title} Floating Panel', { title: td(activeMeta.title) })}
+        aria-disabled={isTransformActive || undefined}
+        onPointerDownCapture={
+          isTransformActive
+            ? (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onTransformBlocked?.();
+              }
+            : undefined
+        }
+        onClickCapture={
+          isTransformActive
+            ? (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onTransformBlocked?.();
+              }
+            : undefined
+        }
         onPointerDown={(e) => {
           e.stopPropagation();
           workspaceStoreActions.bringFloatingPanelToFront(panel.id);
@@ -251,7 +274,9 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
           height: panel.collapsed ? FLOATING_HEADER_HEIGHT : panel.height,
           zIndex,
         }}
-        className={`pointer-events-auto flex flex-col select-none rounded-ui-md bg-ui-floating text-ui-primary transition-shadow ${
+        className={`pointer-events-auto flex flex-col select-none rounded-ui-md bg-ui-floating text-ui-primary transition-[shadow,opacity] ${
+          isTransformActive ? 'opacity-45 cursor-not-allowed ' : ''
+        }${
           isMergeTabTarget
             ? 'border border-ui-accent ring-1 ring-ui-accent-border shadow-ui-popover'
             : isDragging && isDockTargetActive

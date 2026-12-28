@@ -26,6 +26,7 @@ import {
   SurfaceTextureId,
 } from '../types/editor';
 import { getEffectiveBrushSettings } from './brushPresetManager';
+import { isBuiltinEraserPresetId } from './presetBrushes';
 import {
   deleteCustomBrush,
   getCachedCustomBrushes,
@@ -36,7 +37,8 @@ import {
 } from './brushStorage';
 import { saveFileWithDialog } from './fileSaveDialog';
 import { normalizeDualBrushCompositeMode } from './dualBrushConfig';
-import { toolStoreActions } from '../stores';
+import { subToolGroupStoreActions, toolStoreActions, useSubToolGroupStore } from '../stores';
+import { isDecorationCustomGroup } from './subToolGroups';
 import { t } from '../i18n';
 
 export const INKB_FORMAT = 'inkb';
@@ -120,6 +122,7 @@ const VALID_CATEGORIES = new Set<BrushCategory | 'custom'>([
   'brush',
   'blend',
   'natural-paint',
+  'eraser',
   'deco-background',
   'deco-clothing',
   'deco-effect',
@@ -534,7 +537,8 @@ export function buildExportableBrush(
   const exported: CspBrush = {
     id: existingCustom?.id || `inkb-${presetId}`,
     name,
-    category: existingCustom?.category,
+    category:
+      existingCustom?.category ?? (isBuiltinEraserPresetId(presetId) ? 'eraser' : undefined),
     badge: 'INKB',
     desc: existingCustom?.desc,
     tipDataUrl: exportTipDataUrl,
@@ -1011,7 +1015,85 @@ export async function exportBrushToInkbFile(
 
 export function isSupportedBrushFileName(fileName: string): boolean {
   const lower = fileName.toLowerCase();
-  return lower.endsWith(INKB_EXTENSION) || lower.endsWith('.sut');
+  return lower.endsWith(INKB_EXTENSION) || lower.endsWith('.sut') || isBrushPackFileName(lower);
+}
+
+/** Clip Studio tool groups (`.sutg`) hold many brushes: import them with `importBrushPack`. */
+export function isBrushPackFileName(fileName: string): boolean {
+  return fileName.toLowerCase().endsWith('.sutg');
+}
+
+export interface BrushPackImportResult {
+  groupId: string;
+  groupName: string;
+  brushes: CspBrush[];
+  /** Tools in the pack that are not brushes and were left out. */
+  skippedCount: number;
+}
+
+/**
+ * Imports every brush of a `.sutg` pack into a sub tool group named after it and selects the first
+ * one. Importing a pack again replaces its brushes instead of duplicating them; brushes outside
+ * that group are never touched, even when they share a name.
+ */
+export async function importBrushPack(file: File): Promise<BrushPackImportResult> {
+  const parsed = await (await import('./sutParser')).parseSutgFile(
+    await file.arrayBuffer(),
+    file.name
+  );
+  if (parsed.brushes.length === 0) {
+    throw new Error(t('No brushes were found in this file.'));
+  }
+
+  const groupLabel = parsed.groupName.slice(0, 32).trim();
+  const existingGroup = useSubToolGroupStore
+    .getState()
+    .groups.find((g) => !isDecorationCustomGroup(g) && g.name === groupLabel);
+  const importedNames = new Set(parsed.brushes.map((b) => b.name.toLowerCase()));
+  const replacedIds = existingGroup
+    ? (await loadCustomBrushes())
+        .filter(
+          (b) => existingGroup.brushIds.includes(b.id) && importedNames.has(b.name.toLowerCase())
+        )
+        .map((b) => b.id)
+    : [];
+
+  for (const brush of parsed.brushes) {
+    await saveCustomBrush(brush);
+  }
+  const brushIds = parsed.brushes.map((b) => b.id);
+  let group = existingGroup;
+  if (group) {
+    for (const id of brushIds) subToolGroupStoreActions.moveBrushToGroup(id, group.id);
+    subToolGroupStoreActions.setActiveTab(group.id);
+  } else {
+    group = subToolGroupStoreActions.createGroup({ name: groupLabel, initialBrushIds: brushIds });
+  }
+  // The old copies go last, so a failed import never loses brushes.
+  for (const id of replacedIds) {
+    subToolGroupStoreActions.removeBrushFromAllGroups(id);
+    await deleteCustomBrush(id).catch(() => {});
+  }
+
+  toolStoreActions.setToolRaw('brush');
+  toolStoreActions.updateBrushSettings(await prepareBrushSettingsForCsp(parsed.brushes[0]));
+  return {
+    groupId: group.id,
+    groupName: group.name,
+    brushes: parsed.brushes,
+    skippedCount: parsed.skippedCount,
+  };
+}
+
+/** Toast text for a finished pack import. */
+export function describeBrushPackImport(result: BrushPackImportResult): string {
+  const params = { count: result.brushes.length, group: result.groupName };
+  return result.skippedCount > 0
+    ? t('Imported {count} brushes into "{group}" ({skipped} other tools skipped)', {
+        ...params,
+        skipped: result.skippedCount,
+      })
+    : t('Imported {count} brushes into "{group}"', params);
 }
 
 /**
@@ -1032,6 +1114,11 @@ export async function importBrushFile(file: File): Promise<CspBrush> {
   }
 
   await saveCustomBrush(parsedBrush);
+  if (parsedBrush.category === 'eraser') {
+    subToolGroupStoreActions.moveBrushToGroup(parsedBrush.id, 'eraser');
+    toolStoreActions.selectEraserPreset(parsedBrush.id);
+    return parsedBrush;
+  }
   toolStoreActions.setToolRaw('brush');
   const fullSettings = await prepareBrushSettingsForCsp(parsedBrush);
   toolStoreActions.updateBrushSettings(fullSettings);

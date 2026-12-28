@@ -31,7 +31,7 @@ are kept below).
 
 # Ink Studio
 
-A free and open source painting app for Windows and Linux. Illustration, comics, a bit of animation, and drawing with friends on the same canvas.
+A free and open source painting app for Windows, macOS and Linux. Illustration, comics, a bit of animation, and drawing with friends on the same canvas.
 
 No subscription, no account, no AI features. It runs offline on your own machine.
 
@@ -41,31 +41,42 @@ No subscription, no account, no AI features. It runs offline on your own machine
 
 ## Download
 
-The current version is **2.2.0**. Get it from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases/latest).
+The current version is **2.3.0**. Get it from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases/latest).
 
 | Your system | File to take | Updates |
 | --- | --- | --- |
 | Windows 10 or 11 | `…_x64-setup.exe` (installer) | Itself |
 | Windows, no install | `…_x64-portable.zip` | By hand |
+| Mac with Apple Silicon (M1 or newer), beta | `…_aarch64.dmg` | Shows a link |
 | Linux, any distro | `….AppImage` | Itself |
 | Ubuntu, Debian, Mint | `….deb` | Shows a link |
 | Fedora | `….rpm` | Shows a link |
 
-**On Linux** (64-bit, new in 2.2), Ink Studio runs on both Wayland and X11 and draws with Vulkan. Drawing tablets work with pressure, tilt, rotation, barrel buttons and the eraser end. Timelapse recording needs `ffmpeg`. If the window is blank or flickers on an NVIDIA card under Wayland, try the `Interface Renderer (WebKit)` setting in `Preferences` → `Performance`.
+**On macOS** (beta, new in 2.3), Ink Studio needs a Mac with Apple Silicon (M1 or newer) and macOS 12 or later. Intel Macs are not supported. It draws with Metal, and drawing tablets work with pressure, tilt, rotation and the eraser end. You get the native menu bar, and shortcuts use `Cmd` instead of `Ctrl`.
 
-If your graphics card can't run the canvas, the app draws on the processor instead (CPU mode). If a broken graphics driver crashes it on startup, the next launch opens in CPU mode and tells you what doesn't work there. Still stuck? Hit `Copy Diagnostics` and post it in an issue or on Discord.
+The beta isn't notarized by Apple yet, so macOS blocks it the first time you open it. Drag Ink Studio into Applications, then run this once in Terminal:
+
+```bash
+xattr -cr "/Applications/Ink Studio.app"
+```
+
+Not on Mac yet: CPU mode, updates that install themselves (download the new `.dmg` instead), and recording the whole app window in a time-lapse.
+
+**On Linux** (64-bit), Ink Studio runs on both Wayland and X11 and draws with Vulkan. Drawing tablets work with pressure, tilt, rotation, barrel buttons and the eraser end. Timelapse recording needs `ffmpeg`. If the window is blank or flickers on an NVIDIA card under Wayland, try the `Interface Renderer (WebKit)` setting in `Preferences` → `Performance`.
+
+On Windows and Linux, if your graphics card can't run the canvas, the app draws on the processor instead (CPU mode). If a broken graphics driver crashes it on startup, the next launch opens in CPU mode and tells you what doesn't work there. Still stuck? Hit `Copy Diagnostics` and post it in an issue or on Discord.
 
 ## What's in it
 
-**Brushes.** 50 built-in brushes, cleaned up in 2.0 so there are fewer near-duplicates. Brush Studio lets you tweak everything with a live scratchpad: pressure curves per brush, dual tips, ribbon brushes, tilt and twist. In the `Tip` tab you can pick a tip from the gallery, import a picture as a tip, or just box-select part of your canvas and turn it into one. Brushes save as `.inkb`, and Clip Studio `.sut` brushes import directly. Line art brushes that follow pen pressure start and end in a sharp point, and Brush Studio works with the eraser too.
+**Brushes.** 58 built-in brushes and 3 erasers, from everyday round brushes and airbrushes to oils and pencils. Brush Studio lets you tweak everything with a live scratchpad: pressure curves per brush, dual tips, ribbon brushes, tilt and twist. In the `Tip` tab you can pick a tip from the gallery, import a picture as a tip, or just box-select part of your canvas and turn it into one. Brushes save as `.inkb`, and Clip Studio `.sut` brushes and `.sutg` brush packs import directly. Line art brushes that follow pen pressure start and end in a sharp point, and you can save your own erasers too.
 
 **Color that mixes like paint.** Blue and yellow give you green, not gray. This works in brushes, smudge, blur and gradients. Impasto adds actual relief to thick strokes. For picking colors there's a wheel, sliders, a 3D color sphere, color sets (`.cls` from Clip Studio works too), and a history of everything you've used. `Shift+Y` flips the canvas to grayscale to check values.
 
-**Editing.** Selections, Lasso Fill and Lasso Erase, Liquify (current layer, selected layers or everything visible), Puppet Warp, Mesh and Cage transforms, retouch tools, vector layers, curves, levels, gradient maps and filters. Fill handles gaps in lineart and can paint whatever area you missed. Rotate and flip layers, merge visible into a new layer, crop to selection, and there's a canvas grid that never ends up in your exports. Images you drop or paste in open in Free Transform, with `Fit` and `Fill` buttons. You can save your own layer tint color pairs.
+**Editing.** Selections, Lasso Fill and Lasso Erase, Liquify (current layer, selected layers or everything visible), Puppet Warp, Mesh and Cage transforms, retouch tools, vector layers, curves, levels, gradient maps and filters with live preview (HSV/HSL by color range, color balance, sharpen, color to alpha, halftone, oil paint and more). Fill handles gaps in lineart and can paint whatever area you missed. Rotate and flip layers, merge visible into a new layer, crop to selection, and there's a canvas grid that never ends up in your exports. Images you drop or paste in open in Free Transform, with `Fit` and `Fill` buttons. You can save your own layer tint color pairs.
 
-**Comics.** Frame border folders, horizontal and vertical text, screentones, perspective rulers (1, 2 or 3 points) with brush snapping, symmetry ruler.
+**Comics.** Frame border folders with panels you can reshape by dragging (the gutters stay even), horizontal and vertical text (with tate-chu-yoko, 縦中横), screentones, perspective rulers (1, 2 or 3 points) with brush snapping, symmetry ruler.
 
-**3D Studio.** A separate panel for lighting and figure study. There are four built-in Asaro heads and bodies, or you can drop in your own `.glb`, `.gltf` or `.obj`. Up to 8 lights, PBR / ink / B&W shading, and the result goes straight onto a layer or into References. There's also a poseable mannequin and basic shapes for blocking out perspective.
+**3D Studio.** A separate panel for lighting and figure study. There are two built-in Asaro heads (male and female), or you can drop in your own `.glb`, `.gltf` or `.obj`. Up to 8 lights, PBR / ink / B&W shading, and the result goes straight onto a layer or into References. There's also a poseable mannequin and basic shapes for blocking out perspective.
 
 **Animation.** Frame-by-frame timeline with onion skin. Drag cels around, stretch them to hold longer, split and duplicate them at the playhead, select several at once. Exports to GIF, APNG, WebM, MP4 or a PNG sequence.
 
@@ -73,7 +84,7 @@ If your graphics card can't run the canvas, the app draws on the processor inste
 
 **Drawing together.** Start a room and send the code (`INK-XXXX-XXXXXX`) or an invite link. Everyone sees each other's strokes (while they're still being drawn) and cursors live, there's a chat, roles (host / editor / viewer), layer locking, and you can grab someone else's brush to try it out.
 
-**Making it your own.** Several themes (Ink Noir, Graphite Atelier, Obsidian OLED, Studio Neutral 18%, Warm Paper Light, Daylight Crisp) with fine-tuning for brightness, contrast, warmth and accent color, plus saving your own. Workspace presets in the style of Photoshop, Clip Studio and others, panels you can undock or split, a left-handed mirror layout, and Focus Mode on `Tab`. Every shortcut can be remapped, including toggling individual panels, and there's a visual keyboard map. Quick Access holds your favorite tools, brushes, panels and menu commands. `Ctrl+F` searches all commands. Touchscreens and gestures are supported.
+**Making it your own.** Several themes (Ink Noir, Graphite Atelier, Obsidian OLED, Studio Neutral 18%, Warm Paper Light, Daylight Crisp) with fine-tuning for brightness, contrast, warmth and accent color, plus saving your own. Workspace presets in the style of Photoshop, Clip Studio and others, panels you can undock or split, a left-handed mirror layout, and Focus Mode on `Tab`. Every shortcut can be remapped, including toggling individual panels, with ready presets for Photoshop, Clip Studio Paint and Krita keys, and there's a visual keyboard map. Quick Access holds your favorite tools, brushes, panels and menu commands. `Ctrl+F` searches all commands. Touchscreens and gestures are supported.
 
 Languages: English, Japanese, Spanish.
 
@@ -105,7 +116,7 @@ Languages: English, Japanese, Spanish.
 | --- | --- |
 | Opens | `.ink`, `.psd`, `.psb`, `.clip`, `.csp`, `.lip`, `.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.svg` |
 | Saves | `.ink`, `.psd`, `.psb`, `.png`, `.jpg`, `.webp` |
-| Brushes | `.inkb` (import and export), `.sut` (import) |
+| Brushes | `.inkb` (import and export), `.sut` and `.sutg` (import) |
 | Palettes | `.cls`, `.png` |
 | 3D models | `.glb`, `.gltf`, `.obj` |
 | Animation | `.gif`, `.apng`, `.webm`, `.mp4`, PNG sequence |

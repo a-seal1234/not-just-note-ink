@@ -19,6 +19,7 @@ import {
   computeNormalizedBoardScale,
   computePlacementForNewBoardItems,
 } from '../utils/subViewEngine';
+import { t } from '../i18n';
 
 export { SUB_VIEW_MIN_ZOOM, SUB_VIEW_MAX_ZOOM };
 export type {
@@ -779,7 +780,7 @@ export const subViewStoreActions = {
     const clone: SubViewImageItem = {
       ...src,
       id: cloneId,
-      name: `${src.name} copy`.slice(0, 120),
+      name: t('{name} Copy', { name: src.name }).slice(0, 120),
       boardX: src.boardX + 24,
       boardY: src.boardY + 24,
       zIndex: nextZ,

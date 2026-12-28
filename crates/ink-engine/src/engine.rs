@@ -291,6 +291,13 @@ impl EngineHandle {
                 config.gpu_preferences = gpu_prefs;
                 // Kept for the CPU fallback: `new_with_options` consumes the target.
                 let cpu_target = target.clone();
+                // A target without a CPU presenter always goes to the GPU: CPU mode there would
+                // leave the canvas blank.
+                let has_cpu_presenter = target.has_cpu_presenter();
+                if !has_cpu_presenter {
+                    gpu_prefs.force_cpu_renderer = false;
+                    config.gpu_preferences = gpu_prefs;
+                }
                 let gpu_result: Result<GpuRenderer, String> = if gpu_prefs.force_cpu_renderer {
                     Err("CPU renderer requested (software compatibility mode)".to_string())
                 } else {
@@ -315,7 +322,9 @@ impl EngineHandle {
                 // unless CPU mode was asked for explicitly.
                 let (renderer, cpu_backend) = match gpu_result {
                     Ok(r) => (Some(r), None),
-                    Err(err) if is_visual_target || gpu_prefs.force_cpu_renderer => {
+                    Err(err)
+                        if has_cpu_presenter && (is_visual_target || gpu_prefs.force_cpu_renderer) =>
+                    {
                         if !gpu_prefs.force_cpu_renderer {
                             eprintln!("[ink-engine] DX12 unavailable ({err}); using the CPU renderer");
                         }
@@ -2743,6 +2752,7 @@ impl EngineCore {
                 mono_layer,
                 is_mask_stroke,
                 is_selection_stroke,
+                is_selection_erase,
                 &stroke_brush,
             );
             ActiveStrokeKind::Stamp
@@ -2817,7 +2827,8 @@ impl EngineCore {
                 stroke_brush.clone(),
                 grain_offset,
             );
-            self.renderer.set_selection_brush_stroke(is_selection_stroke);
+            self.renderer
+                .set_selection_brush_stroke_mode(is_selection_stroke, is_selection_erase);
             ActiveStrokeKind::Stamp
         };
 
@@ -3517,8 +3528,10 @@ impl EngineCore {
                             active.brush.clone(),
                             p_emitter.stroke_grain_offset,
                         );
-                        self.renderer
-                            .set_selection_brush_stroke(active.is_selection_stroke);
+                        self.renderer.set_selection_brush_stroke_mode(
+                            active.is_selection_stroke,
+                            active.is_selection_erase,
+                        );
                         // The re-raster replaces the live dabs (their pending batch was dropped above).
                         self.active_stroke_dabs = p_dabs.len() as u64;
                         if !p_dabs.is_empty() || !s_dabs.is_empty() {
@@ -3544,8 +3557,10 @@ impl EngineCore {
                         active.brush.clone(),
                         grain_offset,
                     );
-                    self.renderer
-                        .set_selection_brush_stroke(active.is_selection_stroke);
+                    self.renderer.set_selection_brush_stroke_mode(
+                        active.is_selection_stroke,
+                        active.is_selection_erase,
+                    );
                     let (tw, th, sub_c) = self.renderer.resolve_ribbon_tip_dims(&active.brush);
                     let mut p_builder =
                         RibbonMeshBuilder::new(tw, th, sub_c, active.stroke_seed);
@@ -4934,8 +4949,12 @@ impl EngineCore {
 
             // Animate marching ants at Wave 2A's 18 Hz idle cadence (both GPU and CPU backends)
             // using lock-free cached selection presence (ZERO `documents.read()` per wake!).
-            let has_active_sel =
-                self.visible && self.has_selection_cache.load(Ordering::Relaxed);
+            let has_active_sel = self.visible
+                && (self.has_selection_cache.load(Ordering::Relaxed)
+                    || self
+                        .active_gpu_stroke
+                        .as_ref()
+                        .is_some_and(|s| s.is_selection_stroke));
             let should_redraw_ants = if self.surface_detached {
                 false
             } else if let Some(cpu) = self.cpu.as_ref() {
@@ -7209,7 +7228,12 @@ impl EngineCore {
                 self.needs_idle_gpu_poll = true;
 
                 let after_ms = clock::now_ms();
-                if self.has_selection_cache.load(Ordering::Relaxed) {
+                if self.has_selection_cache.load(Ordering::Relaxed)
+                    || self
+                        .active_gpu_stroke
+                        .as_ref()
+                        .is_some_and(|s| s.is_selection_stroke)
+                {
                     self.renderer.mark_marching_ants_rendered(after_ms);
                 }
                 let frame_ms = (after_ms - frame_start_ms).max(0.01) as f32;
@@ -7467,7 +7491,7 @@ impl EngineCore {
                 self.recent_device_lost_ms.len()
             ));
         }
-        if let Some(reason) = cpu_switch_reason {
+        if let Some(reason) = cpu_switch_reason.filter(|_| target.has_cpu_presenter()) {
             let reason = format!("{reason}; last loss: {}", self.last_device_lost_reason);
             self.switch_to_cpu_backend(target, doc_w, doc_h, reason);
             return;

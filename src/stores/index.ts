@@ -3,6 +3,7 @@ export type { StoreApi, UseBoundStore, StoreListener, StateUpdater, EqualityFn }
 
 export {
   useToolStore,
+  selectActiveSubToolPresetId,
   toolStoreActions,
   hydrateMissingBrushImages,
   hydrateStartupActiveBrush,

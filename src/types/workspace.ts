@@ -189,6 +189,14 @@ export interface WorkspaceLayout {
   floatingPanels?: FloatingPanelState[];
 }
 
+export type HeaderButtonId =
+  | 'flip-h'
+  | 'flip-v'
+  | 'value-check'
+  | 'collab'
+  | 'focus-mode'
+  | 'appearance';
+
 export type CommandActionId =
   | 'undo'
   | 'redo'
@@ -322,6 +330,7 @@ export interface PersistedWorkspaceState {
   quickBrushPanel?: QuickBrushPanelState;
   focusHud?: FocusHudConfig;
   commandBarIds: CommandActionId[];
+  headerButtonIds?: HeaderButtonId[];
   showStatusBar: boolean;
   showDocumentTabs: boolean;
   showCommandBar: boolean;
@@ -334,6 +343,7 @@ export interface PersistedWorkspaceState {
   migratedPanels?: DockPanelId[];
   migratedQuickBrushDefaults?: boolean;
   migratedCommandBarSaveIncremental?: boolean;
+  migratedCommandBarFrequentDefaults?: boolean;
 }
 
 export interface DockPanelMeta {

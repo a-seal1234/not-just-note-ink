@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import {
   AdjustmentLayerData,
@@ -13,6 +13,7 @@ import { CollabPeer, CollabRole, ConnectionStatus, SessionHostInfo } from '../ty
 import { ParsedCollabTarget } from '../services/multiplayerService';
 import { CrashedSessionInfo } from '../services/recoveryService';
 import { TonalCorrectionType } from '../utils/toolConfigs';
+import { isAdjustmentFilter, type AdjustmentFilterType } from '../utils/filterDefinitions';
 import { AnyFilterParams, AnyTonalParams } from '../hooks/useTonalAndFilterActions';
 import { useDocumentStore, useUiStore, uiStoreActions } from '../stores';
 import { useUpdaterStore } from '../stores/useUpdaterStore';
@@ -20,6 +21,12 @@ import type { SettingsTab } from './SettingsModal';
 import type { SimpleToneSettings } from './SimpleToneModal';
 import { SaveDocumentResult } from '../utils/appCloseFlow';
 import { useI18n } from '../i18n';
+
+const ADJUSTMENT_TYPE_OF_FILTER = {
+  'tone-curve': 'curves',
+  'gradient-map': 'gradient-map',
+  'color-balance': 'color-balance',
+} as const satisfies Record<AdjustmentFilterType, string>;
 
 const CrashRecoveryModal = React.lazy(() =>
   import('./CrashRecoveryModal').then((m) => ({ default: m.CrashRecoveryModal }))
@@ -109,6 +116,8 @@ export interface ModalHostProps {
     enabled: boolean
   ) => void;
   handleApplyFilter: (type: FilterType, params?: AnyFilterParams) => void;
+  handleFilterPreviewChange: (type: FilterType, params: AnyFilterParams, enabled: boolean) => void;
+  handleFilterClose: () => void;
   handleApplyAdjustment: (
     type: 'curves' | 'gradient-map' | 'levels' | 'color-balance',
     data: AdjustmentLayerData
@@ -196,6 +205,8 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     handleTonalApply,
     handleTonalPreviewChange,
     handleApplyFilter,
+    handleFilterPreviewChange,
+    handleFilterClose,
     handleApplyAdjustment,
     handleApplyLayerStyles,
     handleConfirmTone,
@@ -253,6 +264,12 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     const tonalModalState = useUiStore((s) => s.tonalModalState);
     const filterModalState = useUiStore((s) => s.filterModalState);
     const adjustmentModalState = useUiStore((s) => s.adjustmentModalState);
+    const handleAdjustmentFilterPreview = useCallback(
+      (data: AdjustmentLayerData | null, enabled: boolean) => {
+        if (data) handleFilterPreviewChange(filterModalState.type, data, enabled);
+      },
+      [handleFilterPreviewChange, filterModalState.type]
+    );
     const layerStylesModalState = useUiStore((s) => s.layerStylesModalState);
     const isToneModalOpen = useUiStore((s) => s.isToneModalOpen);
     const isTimelapseExportModalOpen = useUiStore((s) => s.isTimelapseExportModalOpen);
@@ -377,12 +394,26 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
 
         {filterModalState.isOpen && (
           <React.Suspense fallback={null}>
-            <FilterModal
-              isOpen={filterModalState.isOpen}
-              type={filterModalState.type}
-              onClose={() => uiStoreActions.closeFilterModal()}
-              onApply={handleApplyFilter}
-            />
+            {isAdjustmentFilter(filterModalState.type) ? (
+              <AdjustmentModal
+                key={filterModalState.type}
+                isOpen
+                mode="filter"
+                initialType={ADJUSTMENT_TYPE_OF_FILTER[filterModalState.type]}
+                onClose={handleFilterClose}
+                onApply={(_type, data) => handleApplyFilter(filterModalState.type, data)}
+                onPreviewChange={handleAdjustmentFilterPreview}
+              />
+            ) : (
+              <FilterModal
+                key={filterModalState.type}
+                isOpen
+                type={filterModalState.type}
+                onClose={handleFilterClose}
+                onApply={handleApplyFilter}
+                onPreviewChange={handleFilterPreviewChange}
+              />
+            )}
           </React.Suspense>
         )}
 

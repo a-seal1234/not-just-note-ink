@@ -6,7 +6,10 @@
  */
 
 import type {
+  ColorBalanceAdjustmentData,
+  CurvesAdjustmentData,
   FilterType,
+  GradientMapAdjustmentData,
   GradientStop,
   Point2D,
   ToneCurvePoints,
@@ -14,8 +17,16 @@ import type {
 import type {
   NativeFilterSpec,
   NativeGradientParams,
+  NativeHueRangeAdjust,
+  NativeImageOpSpec,
   NativeTonalSpec,
 } from './nativeEngineBridge';
+import {
+  HUE_RANGE_IDS,
+  isAdjustmentFilter,
+  type ControlFilterType,
+  type HueRangeId,
+} from './filterDefinitions';
 import { parseHexRgb } from './tauriEnv';
 
 // ============================================================================
@@ -913,8 +924,101 @@ export function buildGradientMapLut(
   return lut;
 }
 
-export function toNativeFilterSpec(type: FilterType, params: Record<string, unknown>): NativeFilterSpec {
+/** Finite number from untrusted params (recorded actions are plain JSON), kept within `min..max`. */
+function numberParam(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value ?? fallback);
+  return Math.max(min, Math.min(max, Number.isFinite(n) ? n : fallback));
+}
+
+function choiceParam<const T extends string>(value: unknown, choices: readonly [T, ...T[]]): T {
+  return choices.find((choice) => choice === value) ?? choices[0];
+}
+
+function hexParam(value: unknown, fallback: string): string {
+  return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : fallback;
+}
+
+function hueRangeParam(value: unknown): NativeHueRangeAdjust {
+  const v = (value ?? {}) as Partial<Record<keyof NativeHueRangeAdjust, unknown>>;
+  return {
+    hue: numberParam(v.hue, 0, -180, 180),
+    saturation: numberParam(v.saturation, 0, -100, 100),
+    lightness: numberParam(v.lightness, 0, -100, 100),
+  };
+}
+
+export function toNativeFilterSpec(
+  type: ControlFilterType,
+  params: Record<string, unknown>
+): NativeFilterSpec {
   switch (type) {
+    case 'sharpen':
+      return { kind: 'sharpen', strength: numberParam(params.strength, 40, 0, 100) };
+    case 'hsl-adjust': {
+      const ranges = (params.ranges ?? {}) as Partial<Record<HueRangeId, unknown>>;
+      return {
+        kind: 'hsl-adjust',
+        model: choiceParam(params.model, ['hsl', 'hsv']),
+        colorize: params.colorize === true,
+        master: hueRangeParam(ranges.master),
+        ranges: HUE_RANGE_IDS.filter((id) => id !== 'master').map((id) => hueRangeParam(ranges[id])),
+      };
+    }
+    case 'desaturate':
+      return {
+        kind: 'desaturate',
+        method: choiceParam(params.method, ['luminosity', 'lightness', 'average', 'max', 'min']),
+      };
+    case 'auto-contrast':
+      return {
+        kind: 'auto-contrast',
+        clip: numberParam(params.clip, 0.5, 0, 20),
+        perChannel: params.perChannel === true,
+      };
+    case 'color-to-alpha':
+      return {
+        kind: 'color-to-alpha',
+        color: hexParam(params.color, '#ffffff'),
+        tolerance: numberParam(params.tolerance, 0, 0, 90),
+      };
+    case 'halftone':
+      return {
+        kind: 'halftone',
+        mode: choiceParam(params.mode, ['mono', 'color', 'cmyk']),
+        pattern: choiceParam(params.pattern, ['dot', 'line', 'diamond']),
+        size: numberParam(params.size, 8, 3, 64),
+        angle: numberParam(params.angle, 45, 0, 360),
+        inkColor: hexParam(params.inkColor, '#000000'),
+        transparent: params.transparent === true,
+      };
+    case 'oil-paint':
+      return {
+        kind: 'oil-paint',
+        radius: Math.round(numberParam(params.radius, 5, 1, 16)),
+        detail: Math.round(numberParam(params.detail, 16, 4, 32)),
+      };
+    case 'pixelize':
+      return { kind: 'pixelize', size: Math.round(numberParam(params.size, 12, 2, 128)) };
+    case 'reduce-colors':
+      return {
+        kind: 'reduce-colors',
+        colors: Math.round(numberParam(params.colors, 8, 2, 64)),
+        dither: params.dither === true,
+      };
+    case 'edge-detect':
+      return {
+        kind: 'edge-detect',
+        strength: numberParam(params.strength, 100, 10, 400),
+        output: choiceParam(params.output, ['dark-lines', 'light-lines', 'transparent-lines']),
+      };
+    case 'emboss':
+      return {
+        kind: 'emboss',
+        angle: numberParam(params.angle, 135, 0, 360),
+        height: numberParam(params.height, 2, 1, 20),
+        amount: numberParam(params.amount, 100, 10, 300),
+        keepColor: params.keepColor === true,
+      };
     case 'gaussian-blur':
       return { kind: 'gaussian-blur', radius: Number(params.radius ?? 5) };
     case 'motion-blur':
@@ -926,7 +1030,8 @@ export function toNativeFilterSpec(type: FilterType, params: Record<string, unkn
     case 'unsharp-mask':
       return {
         kind: 'unsharp-mask',
-        amount: Number(params.amount ?? 1.0),
+        // The dialog works with a multiplier (1.5), the engine with percent (150)
+        amount: Number(params.amount ?? 1.0) * 100,
         radius: Number(params.radius ?? 2.0),
         threshold: Math.max(0, Math.min(255, Math.round(Number(params.threshold ?? 0)))),
       };
@@ -938,6 +1043,58 @@ export function toNativeFilterSpec(type: FilterType, params: Record<string, unkn
         size: Number(params.size ?? 1),
         monochrome: params.monochromatic !== false,
         seed: Math.max(0, Math.round(Number(params.seed ?? 1337))) >>> 0,
+      };
+  }
+}
+
+/** The engine operation behind any entry of the Filter menu. */
+export function toNativeImageOp(
+  type: FilterType,
+  params: Record<string, unknown>
+): NativeImageOpSpec {
+  if (!isAdjustmentFilter(type)) {
+    return { category: 'filter', filter: toNativeFilterSpec(type, params) };
+  }
+  // These share their settings with the adjustment layer of the same kind
+  const data = params as Partial<
+    Omit<CurvesAdjustmentData, 'type'> &
+      Omit<GradientMapAdjustmentData, 'type'> &
+      Omit<ColorBalanceAdjustmentData, 'type'>
+  >;
+  switch (type) {
+    case 'tone-curve': {
+      const points = (channel: keyof ToneCurvePoints) =>
+        (data.curves?.[channel] ?? []).map(([x, y]) => ({ x: x / 255, y: y / 255 }));
+      return {
+        category: 'tonal',
+        tonal: {
+          kind: 'curves',
+          rgb: points('rgb'),
+          r: points('r'),
+          g: points('g'),
+          b: points('b'),
+        },
+      };
+    }
+    case 'gradient-map':
+      return {
+        category: 'tonal',
+        tonal: {
+          kind: 'gradient-map',
+          stops: (data.stops ?? []).map(({ position, color }) => ({ position, color })),
+          smooth: data.interpolation === 'smooth',
+        },
+      };
+    case 'color-balance':
+      return {
+        category: 'tonal',
+        tonal: {
+          kind: 'color-balance',
+          shadows: data.shadows ?? [0, 0, 0],
+          midtones: data.midtones ?? [0, 0, 0],
+          highlights: data.highlights ?? [0, 0, 0],
+          preserveLuminosity: data.preserveLuminosity !== false,
+        },
       };
   }
 }
@@ -978,6 +1135,7 @@ export function toNativeTonalSpec(
         gamma: Math.max(0.1, Math.min(9.99, Number(params.gamma ?? 1.0))),
         outBlack: Math.max(0, Math.min(255, Math.round(Number(params.outputMin ?? 0)))),
         outWhite: Math.max(0, Math.min(255, Math.round(Number(params.outputMax ?? 255)))),
+        channel: choiceParam(params.channel, ['rgb', 'r', 'g', 'b']),
       };
     case 'reverse-gradient':
     default:

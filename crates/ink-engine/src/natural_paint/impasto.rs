@@ -12,6 +12,7 @@
 //! - On stroke finish (`commit_to_layer`), writes updated tiles straight into `GpuTilePool`
 //!   and produces `(color_tiles, impasto_height_tiles)` for CoW `SparseLayerGrid` + Undo/Redo.
 
+use crate::gpu_texture::EngineTextures;
 use crate::compositor::layer_tree::{
     build_layer_tree, folder_is_true_pass_through, group_tree_nodes_for_compositing,
     layer_has_active_mask, LayerTreeNode,
@@ -491,7 +492,7 @@ impl NaturalPaintTilePools {
             Self::create_rgba16f_scratch_sized(device, "ink-np-cmix-cov-scratch-dummy", 1);
         let (dummy_rgba16f_array_tex, dummy_rgba16f_array_view) =
             Self::create_dummy_rgba16f_array(device, "ink-np-dummy-rgba16f-array");
-        let dummy_rgba16f_2d_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let dummy_rgba16f_2d_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-dummy-rgba16f-2d"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -508,7 +509,7 @@ impl NaturalPaintTilePools {
         let dummy_rgba16f_2d_view =
             dummy_rgba16f_2d_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let height_scratch_r32f_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let height_scratch_r32f_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-height-scratch-r32f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -743,7 +744,7 @@ impl NaturalPaintTilePools {
         label: &str,
         dim: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let t = device.create_texture(&wgpu::TextureDescriptor {
+        let t = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: dim,
@@ -768,7 +769,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         label: &str,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: 1,
@@ -864,7 +865,7 @@ impl NaturalPaintTilePools {
         label: &str,
         dim: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let t = device.create_texture(&wgpu::TextureDescriptor {
+        let t = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: dim,
@@ -991,7 +992,7 @@ impl NaturalPaintTilePools {
         label: &str,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView, Vec<wgpu::TextureView>) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1030,7 +1031,7 @@ impl NaturalPaintTilePools {
         label: &str,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView, Vec<wgpu::TextureView>) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,

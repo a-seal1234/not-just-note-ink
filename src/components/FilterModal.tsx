@@ -1,90 +1,179 @@
 import React, { useEffect, useState } from 'react';
 import { SlidersHorizontal, X } from 'lucide-react';
-import { FilterType } from '../types/editor';
 import { AnyFilterParams } from '../hooks/useTonalAndFilterActions';
+import { useDraggableDialog } from '../hooks/useDraggableDialog';
 import { isImeComposing, useI18n } from '../i18n';
+import {
+  ControlFilterType,
+  FILTER_CONTROLS,
+  FILTER_LABELS,
+  FilterParams,
+  HUE_RANGE_IDS,
+  HueRangeId,
+  HueRanges,
+  HueRangeValues,
+  getDefaultFilterParams,
+} from '../utils/filterDefinitions';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 export interface FilterModalProps {
   isOpen: boolean;
-  type: FilterType;
+  type: ControlFilterType;
   onClose: () => void;
-  onApply: (type: FilterType, params: AnyFilterParams) => void;
+  onApply: (type: ControlFilterType, params: AnyFilterParams) => void;
+  onPreviewChange?: (type: ControlFilterType, params: AnyFilterParams, enabled: boolean) => void;
 }
 
-const FILTER_TITLES: Record<FilterType, string> = {
-  'gaussian-blur': 'Gaussian Blur',
-  'motion-blur': 'Motion Blur',
-  'unsharp-mask': 'Unsharp Mask',
-  'film-grain': 'Film Grain',
+interface SliderFieldProps {
+  id: string;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (value: number) => void;
+}
+
+const SliderField: React.FC<SliderFieldProps> = ({ id, label, value, min, max, step, onChange }) => {
+  // Text being typed; it may be out of range (or empty) until the field is left.
+  const [draft, setDraft] = useState<string | null>(null);
+  const clamp = (v: number) => Math.max(min, Math.min(max, v));
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between">
+        <label htmlFor={id} className="text-[11px] text-ui-muted">
+          {label}
+        </label>
+        <input
+          id={id}
+          type="number"
+          min={min}
+          max={max}
+          step={step}
+          value={draft ?? value}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            const typed = Number(e.target.value);
+            if (e.target.value !== '' && Number.isFinite(typed)) onChange(clamp(typed));
+          }}
+          onBlur={() => setDraft(null)}
+          className="w-16 bg-ui-input border border-ui-default rounded-ui-sm px-2 py-0.5 text-right font-ui-mono tabular-nums text-xs text-ui-primary"
+        />
+      </div>
+      <input
+        type="range"
+        aria-label={label}
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => {
+          setDraft(null);
+          onChange(Number(e.target.value));
+        }}
+        className="w-full"
+      />
+    </div>
+  );
 };
 
+const HueRangesField: React.FC<{
+  ranges: HueRanges;
+  /** Tints the whole layer: only the master values apply. */
+  colorize: boolean;
+  onChange: (ranges: HueRanges) => void;
+}> = ({ ranges, colorize, onChange }) => {
+  const { t, tc } = useI18n();
+  const [selected, setSelected] = useState<HueRangeId>('master');
+  const active = colorize ? 'master' : selected;
+  const values = ranges[active];
+  const set = (patch: Partial<HueRangeValues>) =>
+    onChange({ ...ranges, [active]: { ...values, ...patch } });
+
+  const isEdited = (id: HueRangeId) =>
+    ranges[id].hue !== 0 || ranges[id].saturation !== 0 || ranges[id].lightness !== 0;
+  const rangeLabels: Record<HueRangeId, string> = {
+    master: tc('hueRange', 'All'),
+    reds: t('Reds'),
+    yellows: t('Yellows'),
+    greens: t('Greens'),
+    cyans: t('Cyans'),
+    blues: t('Blues'),
+    magentas: t('Magentas'),
+  };
+
+  return (
+    <div className="space-y-4">
+      {!colorize && (
+        <SegmentedControl<HueRangeId>
+          value={active}
+          onChange={setSelected}
+          options={HUE_RANGE_IDS.map((id) => ({
+            value: id,
+            // The dot marks ranges that already have changes
+            label: isEdited(id) ? `${rangeLabels[id]} •` : rangeLabels[id],
+          }))}
+          fullWidth
+          wrap
+          aria-label={t('Color Range')}
+        />
+      )}
+      <SliderField
+        id="filter-hsl-hue"
+        label={t('Hue')}
+        min={-180}
+        max={180}
+        step={1}
+        value={values.hue}
+        onChange={(hue) => set({ hue })}
+      />
+      <SliderField
+        id="filter-hsl-saturation"
+        label={t('Saturation')}
+        min={-100}
+        max={100}
+        step={1}
+        value={values.saturation}
+        onChange={(saturation) => set({ saturation })}
+      />
+      <SliderField
+        id="filter-hsl-lightness"
+        label={t('Lightness')}
+        min={-100}
+        max={100}
+        step={1}
+        value={values.lightness}
+        onChange={(lightness) => set({ lightness })}
+      />
+    </div>
+  );
+};
+
+/** Filter settings with live preview. Mount it with `key={type}`: settings start at the defaults. */
 export const FilterModal: React.FC<FilterModalProps> = ({
   isOpen,
   type,
   onClose,
   onApply,
+  onPreviewChange,
 }) => {
-  const { t, tc } = useI18n();
-  const [gaussianRadius, setGaussianRadius] = useState(5);
-  const [motionDistance, setMotionDistance] = useState(15);
-  const [motionAngle, setMotionAngle] = useState(0);
-  const [unsharpRadius, setUnsharpRadius] = useState(2);
-  const [unsharpAmount, setUnsharpAmount] = useState(1.5);
-  const [unsharpThreshold, setUnsharpThreshold] = useState(0);
-  const [grainIntensity, setGrainIntensity] = useState(25);
-  const [grainSize, setGrainSize] = useState(1);
-  const [grainMono, setGrainMono] = useState(true);
+  const { t, tc, td } = useI18n();
+  const [params, setParams] = useState<FilterParams>(() => getDefaultFilterParams(type));
+  const [preview, setPreview] = useState(true);
+  const { handleProps, dialogStyle } = useDraggableDialog();
 
-  const resetCurrent = () => {
-    if (type === 'gaussian-blur') {
-      setGaussianRadius(5);
-    } else if (type === 'motion-blur') {
-      setMotionDistance(15);
-      setMotionAngle(0);
-    } else if (type === 'unsharp-mask') {
-      setUnsharpRadius(2);
-      setUnsharpAmount(1.5);
-      setUnsharpThreshold(0);
-    } else if (type === 'film-grain') {
-      setGrainIntensity(25);
-      setGrainSize(1);
-      setGrainMono(true);
-    }
+  const setParam = (key: string, value: unknown) =>
+    setParams((prev) => ({ ...prev, [key]: value }));
+
+  const handleConfirm = () => {
+    onApply(type, params);
+    onClose();
   };
 
   useEffect(() => {
-    if (!isOpen) return;
-    resetCurrent();
-  }, [isOpen, type]);
-
-  const buildParams = (): AnyFilterParams => {
-    switch (type) {
-      case 'gaussian-blur':
-        return { radius: Math.max(1, Math.min(100, gaussianRadius || 1)) };
-      case 'motion-blur':
-        return {
-          distance: Math.max(1, Math.min(100, motionDistance || 1)),
-          angle: Math.max(0, Math.min(360, motionAngle || 0)),
-        };
-      case 'unsharp-mask':
-        return {
-          radius: Math.max(0.5, Math.min(20, unsharpRadius || 0.5)),
-          amount: Math.max(0.1, Math.min(5, unsharpAmount || 0.1)),
-          threshold: Math.max(0, Math.min(255, unsharpThreshold || 0)),
-        };
-      case 'film-grain':
-        return {
-          intensity: Math.max(1, Math.min(100, grainIntensity || 1)),
-          size: Math.max(1, Math.min(4, grainSize || 1)),
-          monochromatic: grainMono,
-        };
-    }
-  };
-
-  const handleConfirm = () => {
-    onApply(type, buildParams());
-    onClose();
-  };
+    if (isOpen) onPreviewChange?.(type, params, preview);
+  }, [isOpen, type, params, preview, onPreviewChange]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -94,30 +183,20 @@ export const FilterModal: React.FC<FilterModalProps> = ({
         e.preventDefault();
         e.stopPropagation();
         onClose();
-      } else if (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement)) {
+      } else if (
+        e.key === 'Enter' &&
+        // Enter on Cancel, Reset or the close button must press that button
+        !(e.target as Element | null)?.closest?.('[data-dialog-action]')
+      ) {
         e.preventDefault();
         e.stopPropagation();
-        onApply(type, buildParams());
+        onApply(type, params);
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [
-    isOpen,
-    type,
-    gaussianRadius,
-    motionDistance,
-    motionAngle,
-    unsharpRadius,
-    unsharpAmount,
-    unsharpThreshold,
-    grainIntensity,
-    grainSize,
-    grainMono,
-    onApply,
-    onClose,
-  ]);
+  }, [isOpen, type, params, onApply, onClose]);
 
   if (!isOpen) return null;
 
@@ -127,23 +206,27 @@ export const FilterModal: React.FC<FilterModalProps> = ({
       aria-modal="true"
       aria-labelledby="filter-modal-title"
       data-testid="filter-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ui-overlay/70 p-4 select-none"
-      onClick={onClose}
+      // No tint: it would falsify the colors of the preview behind the dialog
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 select-none"
     >
       <div
-        onClick={(e) => e.stopPropagation()}
+        style={dialogStyle}
         className="w-[360px] max-w-[95vw] bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover flex flex-col overflow-hidden text-xs text-ui-primary"
       >
         {/* Title Bar */}
-        <div className="h-10 px-4 bg-ui-header border-b border-ui-subtle flex items-center justify-between">
+        <div
+          {...handleProps}
+          className="h-10 px-4 bg-ui-header border-b border-ui-subtle flex items-center justify-between cursor-move"
+        >
           <div className="flex items-center gap-2 min-w-0">
             <SlidersHorizontal className="w-3.5 h-3.5 text-ui-accent shrink-0" />
             <span id="filter-modal-title" className="text-xs font-medium text-ui-primary truncate">
-              {t(FILTER_TITLES[type])}
+              {td(FILTER_LABELS[type])}
             </span>
           </div>
           <button
             type="button"
+            data-dialog-action
             onClick={onClose}
             aria-label={tc('action', 'Close')}
             title={t('Cancel (Esc)')}
@@ -154,271 +237,108 @@ export const FilterModal: React.FC<FilterModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="p-4 space-y-4">
-          {type === 'gaussian-blur' && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label htmlFor="filter-gaussian-radius" className="text-[11px] text-ui-muted">
-                  {t('Radius (px)')}
-                </label>
-                <input
-                  id="filter-gaussian-radius"
-                  type="number"
-                  min={1}
-                  max={100}
-                  step={1}
-                  value={gaussianRadius}
-                  onChange={(e) =>
-                    setGaussianRadius(Math.max(1, Math.min(100, Number(e.target.value) || 1)))
-                  }
-                  className="w-16 bg-ui-input border border-ui-default rounded-ui-sm px-2 py-0.5 text-right font-ui-mono tabular-nums text-xs text-ui-primary"
-                />
-              </div>
-              <input
-                type="range"
-                min={1}
-                max={100}
-                step={1}
-                value={gaussianRadius}
-                onChange={(e) => setGaussianRadius(Number(e.target.value))}
-                className="w-full"
-              />
-            </div>
-          )}
-
-          {type === 'motion-blur' && (
-            <div className="space-y-4">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="filter-motion-distance" className="text-[11px] text-ui-muted">
-                    {t('Distance (px)')}
-                  </label>
-                  <input
-                    id="filter-motion-distance"
-                    type="number"
-                    min={1}
-                    max={100}
-                    value={motionDistance}
-                    onChange={(e) =>
-                      setMotionDistance(Math.max(1, Math.min(100, Number(e.target.value) || 1)))
-                    }
-                    className="w-16 bg-ui-input border border-ui-default rounded-ui-sm px-2 py-0.5 text-right font-ui-mono tabular-nums text-xs text-ui-primary"
+        <div className="p-4 space-y-4 max-h-[75vh] overflow-y-auto">
+          {FILTER_CONTROLS[type].map((control) => {
+            if (control.visibleWhen && !control.visibleWhen(params)) return null;
+            const id = `filter-${type}-${control.key}`;
+            const label = td(control.label);
+            const value = params[control.key];
+            switch (control.kind) {
+              case 'slider':
+                return (
+                  <SliderField
+                    key={id}
+                    id={id}
+                    label={label}
+                    min={control.min}
+                    max={control.max}
+                    step={control.step}
+                    value={value as number}
+                    onChange={(v) => setParam(control.key, v)}
                   />
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={100}
-                  value={motionDistance}
-                  onChange={(e) => setMotionDistance(Number(e.target.value))}
-                  className="w-full"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="filter-motion-angle" className="text-[11px] text-ui-muted">
-                    {t('Angle (°)')}
+                );
+              case 'toggle':
+                return (
+                  <label
+                    key={id}
+                    className="flex items-center justify-between bg-ui-header border border-ui-subtle rounded-ui-sm px-3 py-2 cursor-pointer"
+                  >
+                    <span className="text-[11px] text-ui-primary">{label}</span>
+                    <input
+                      type="checkbox"
+                      checked={value === true}
+                      onChange={(e) => setParam(control.key, e.target.checked)}
+                      className="cursor-pointer"
+                    />
                   </label>
-                  <input
-                    id="filter-motion-angle"
-                    type="number"
-                    min={0}
-                    max={360}
-                    value={motionAngle}
-                    onChange={(e) =>
-                      setMotionAngle(Math.max(0, Math.min(360, Number(e.target.value) || 0)))
-                    }
-                    className="w-16 bg-ui-input border border-ui-default rounded-ui-sm px-2 py-0.5 text-right font-ui-mono tabular-nums text-xs text-ui-primary"
+                );
+              case 'color':
+                return (
+                  <div key={id} className="flex items-center justify-between">
+                    <label htmlFor={id} className="text-[11px] text-ui-muted">
+                      {label}
+                    </label>
+                    <input
+                      id={id}
+                      type="color"
+                      value={value as string}
+                      onChange={(e) => setParam(control.key, e.target.value)}
+                      className="w-16 h-7 rounded-ui-xs border border-ui-default bg-transparent cursor-pointer p-0"
+                    />
+                  </div>
+                );
+              case 'select':
+                return (
+                  <div key={id} className="space-y-1.5">
+                    <span className="block text-[11px] text-ui-muted">{label}</span>
+                    <SegmentedControl<string>
+                      value={value as string}
+                      onChange={(v) => setParam(control.key, v)}
+                      options={control.options.map((o) => ({ value: o.value, label: td(o.label) }))}
+                      fullWidth
+                      wrap={control.options.length > 3}
+                      aria-label={label}
+                    />
+                  </div>
+                );
+              case 'hue-ranges':
+                return (
+                  <HueRangesField
+                    key={id}
+                    ranges={value as HueRanges}
+                    colorize={params.colorize === true}
+                    onChange={(ranges) => setParam(control.key, ranges)}
                   />
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={360}
-                  value={motionAngle}
-                  onChange={(e) => setMotionAngle(Number(e.target.value))}
-                  className="w-full"
-                />
-              </div>
-            </div>
-          )}
-
-          {type === 'unsharp-mask' && (
-            <div className="space-y-4">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="filter-unsharp-radius" className="text-[11px] text-ui-muted">
-                    {t('Radius (px)')}
-                  </label>
-                  <input
-                    id="filter-unsharp-radius"
-                    type="number"
-                    min={0.5}
-                    max={20}
-                    step={0.5}
-                    value={unsharpRadius}
-                    onChange={(e) =>
-                      setUnsharpRadius(Math.max(0.5, Math.min(20, Number(e.target.value) || 0.5)))
-                    }
-                    className="w-16 bg-ui-input border border-ui-default rounded-ui-sm px-2 py-0.5 text-right font-ui-mono tabular-nums text-xs text-ui-primary"
-                  />
-                </div>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={20}
-                  step={0.5}
-                  value={unsharpRadius}
-                  onChange={(e) => setUnsharpRadius(Number(e.target.value))}
-                  className="w-full"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="filter-unsharp-amount" className="text-[11px] text-ui-muted">
-                    {t('Amount')}
-                  </label>
-                  <input
-                    id="filter-unsharp-amount"
-                    type="number"
-                    min={0.1}
-                    max={5}
-                    step={0.1}
-                    value={unsharpAmount}
-                    onChange={(e) =>
-                      setUnsharpAmount(Math.max(0.1, Math.min(5, Number(e.target.value) || 0.1)))
-                    }
-                    className="w-16 bg-ui-input border border-ui-default rounded-ui-sm px-2 py-0.5 text-right font-ui-mono tabular-nums text-xs text-ui-primary"
-                  />
-                </div>
-                <input
-                  type="range"
-                  min={0.1}
-                  max={5}
-                  step={0.1}
-                  value={unsharpAmount}
-                  onChange={(e) => setUnsharpAmount(Number(e.target.value))}
-                  className="w-full"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="filter-unsharp-threshold" className="text-[11px] text-ui-muted">
-                    {t('Threshold')}
-                  </label>
-                  <input
-                    id="filter-unsharp-threshold"
-                    type="number"
-                    min={0}
-                    max={255}
-                    step={1}
-                    value={unsharpThreshold}
-                    onChange={(e) =>
-                      setUnsharpThreshold(Math.max(0, Math.min(255, Number(e.target.value) || 0)))
-                    }
-                    className="w-16 bg-ui-input border border-ui-default rounded-ui-sm px-2 py-0.5 text-right font-ui-mono tabular-nums text-xs text-ui-primary"
-                  />
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={255}
-                  step={1}
-                  value={unsharpThreshold}
-                  onChange={(e) => setUnsharpThreshold(Number(e.target.value))}
-                  className="w-full"
-                />
-              </div>
-            </div>
-          )}
-
-          {type === 'film-grain' && (
-            <div className="space-y-4">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="filter-grain-intensity" className="text-[11px] text-ui-muted">
-                    {t('Intensity (%)')}
-                  </label>
-                  <input
-                    id="filter-grain-intensity"
-                    type="number"
-                    min={1}
-                    max={100}
-                    value={grainIntensity}
-                    onChange={(e) =>
-                      setGrainIntensity(Math.max(1, Math.min(100, Number(e.target.value) || 1)))
-                    }
-                    className="w-16 bg-ui-input border border-ui-default rounded-ui-sm px-2 py-0.5 text-right font-ui-mono tabular-nums text-xs text-ui-primary"
-                  />
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={100}
-                  value={grainIntensity}
-                  onChange={(e) => setGrainIntensity(Number(e.target.value))}
-                  className="w-full"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="filter-grain-size" className="text-[11px] text-ui-muted">
-                    {t('Grain Size (px)')}
-                  </label>
-                  <input
-                    id="filter-grain-size"
-                    type="number"
-                    min={1}
-                    max={4}
-                    step={0.5}
-                    value={grainSize}
-                    onChange={(e) =>
-                      setGrainSize(Math.max(1, Math.min(4, Number(e.target.value) || 1)))
-                    }
-                    className="w-16 bg-ui-input border border-ui-default rounded-ui-sm px-2 py-0.5 text-right font-ui-mono tabular-nums text-xs text-ui-primary"
-                  />
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={4}
-                  step={0.5}
-                  value={grainSize}
-                  onChange={(e) => setGrainSize(Number(e.target.value))}
-                  className="w-full"
-                />
-              </div>
-
-              <label className="flex items-center justify-between bg-ui-header border border-ui-subtle rounded-ui-sm px-3 py-2 cursor-pointer">
-                <span className="text-[11px] text-ui-primary">{t('Monochromatic Grain')}</span>
-                <input
-                  type="checkbox"
-                  checked={grainMono}
-                  onChange={(e) => setGrainMono(e.target.checked)}
-                  className="cursor-pointer"
-                />
-              </label>
-            </div>
-          )}
+                );
+            }
+          })}
         </div>
 
         {/* Footer */}
         <div className="px-4 py-2.5 bg-ui-header border-t border-ui-subtle flex items-center justify-between">
-          <button
-            type="button"
-            onClick={resetCurrent}
-            className="text-[11px] text-ui-muted hover:text-ui-primary transition-colors cursor-pointer"
-          >
-            {t('Reset')}
-          </button>
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-ui-secondary hover:text-ui-primary">
+              <input
+                type="checkbox"
+                checked={preview}
+                onChange={(e) => setPreview(e.target.checked)}
+              />
+              <span>{t('Preview')}</span>
+            </label>
+            <button
+              type="button"
+              data-dialog-action
+              onClick={() => setParams(getDefaultFilterParams(type))}
+              className="text-[11px] text-ui-muted hover:text-ui-primary transition-colors cursor-pointer"
+            >
+              {t('Reset')}
+            </button>
+          </div>
 
           <div className="flex items-center gap-2">
             <button
               type="button"
+              data-dialog-action
               onClick={onClose}
               className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-xs font-medium text-ui-primary transition-colors cursor-pointer"
             >

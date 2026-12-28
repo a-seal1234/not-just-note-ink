@@ -27,6 +27,7 @@ import {
   isBackgroundLayerId,
 } from './layerTreeOps';
 import { LayerCanvasRegistryApi, LayerManagerContext } from './types';
+import { documentStoreActions } from '../../stores';
 import { t, tc } from '../../i18n';
 
 export function useLayerPropertiesAndMasks(
@@ -332,9 +333,10 @@ export function useLayerPropertiesAndMasks(
     [activeLayerIdRef, activeSessionIdRef, layersRef, selectedLayerIdsRef, setLayers]
   );
 
-  // Add a non-destructive 8-bit Layer Mask directly in Rust (0 full-doc DOM canvas allocated)
+  // Add a non-destructive 8-bit Layer Mask directly in Rust (0 full-doc DOM canvas allocated).
+  // An active selection becomes the visible area; `invert` swaps visible and hidden.
   const addLayerMask = useCallback(
-    (layerId: string) => {
+    (layerId: string, options?: { invert?: boolean }) => {
       const prev = layersRef.current;
       const target = prev.find((l) => l.id === layerId);
       if (!target || target.hasMask || target.maskCanvas) return;
@@ -352,9 +354,14 @@ export function useLayerPropertiesAndMasks(
       );
       layersRef.current = next;
       setLayers(next);
+      documentStoreActions.setActiveEditTarget('mask');
       const docId = activeSessionIdRef.current;
       if (docId) {
-        void addNativeLayerMask(docId, layerId, 255, true).then(() => {
+        const invert = options?.invert ?? false;
+        void addNativeLayerMask(docId, layerId, invert ? 0 : 255, true, {
+          fromSelection: true,
+          invert,
+        }).then(() => {
           void requestNativeThumbnails(docId, [layerId]);
         });
       }

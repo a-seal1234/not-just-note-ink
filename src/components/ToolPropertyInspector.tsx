@@ -75,7 +75,6 @@ import {
 import {
   getFactoryBrushDefaults,
   resetBrushSettingsToDefault,
-  ERASER_PRESET_ID,
   DEFAULT_BRUSH_PRESET_ID,
 } from '../utils/brushPresetManager';
 import { BRUSH_COMBINE_OPTIONS } from './brushCombineOptions';
@@ -96,6 +95,7 @@ import {
 } from '../stores';
 import { PigmentBlendControl } from './PigmentBlendControl';
 import { PenPressurePanel } from './PenPressurePanel';
+import { TATE_CHU_YOKO_HINT, TateChuYokoControl } from './TateChuYokoControl';
 
 const LazyTool3DPropertyInspector = React.lazy(() =>
   import('./Tool3DPropertyInspector').then((m) => ({ default: m.Tool3DPropertyInspector }))
@@ -112,6 +112,8 @@ import {
   type ScrubSliderVariant,
 } from './ui';
 import { useI18n } from '../i18n';
+import { EYEDROPPER_AREA_OPTIONS, useEyedropperOptions } from '../hooks/useEyedropperOptions';
+import { localizeCspImportWarning } from '../utils/cspImportWarnings';
 
 interface CompactSliderProps {
   label: string;
@@ -222,6 +224,80 @@ const DEFAULT_SPRAY: CspSpraySettings = {
   bias: 0.5,
 };
 
+const EyedropperProperties: React.FC = () => {
+  const { t } = useI18n();
+  const [opts, updateOpts] = useEyedropperOptions();
+  return (
+    <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
+      <div className="text-[11px] font-medium text-ui-primary">{t('Eyedropper')}</div>
+      <div className="space-y-1">
+        <div className="text-[10px] text-ui-muted">{t('Source')}</div>
+        <SegmentedControl<'all' | 'current'>
+          size="xs"
+          fullWidth
+          aria-label={t('Source')}
+          value={opts.sampleAllLayers ? 'all' : 'current'}
+          onChange={(v) => updateOpts({ sampleAllLayers: v === 'all' })}
+          options={[
+            {
+              value: 'all',
+              label: t('All Layers'),
+              'data-testid': 'tool-property-eyedropper-all-layers',
+            },
+            {
+              value: 'current',
+              label: t('Current Layer'),
+              'data-testid': 'tool-property-eyedropper-current-layer',
+            },
+          ]}
+        />
+      </div>
+      <div className="space-y-1">
+        <div className="text-[10px] text-ui-muted">{t('Area')}</div>
+        <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label={t('Area')}>
+          {EYEDROPPER_AREA_OPTIONS.map((opt) => (
+            <button
+              key={opt.radius}
+              type="button"
+              role="radio"
+              aria-checked={opts.sampleRadius === opt.radius}
+              data-testid={`tool-property-eyedropper-radius-${opt.radius}`}
+              onClick={() => updateOpts({ sampleRadius: opt.radius })}
+              className={`px-2 py-1 rounded-ui-sm text-[11px] tabular-nums transition-colors cursor-pointer ${
+                opts.sampleRadius === opt.radius
+                  ? 'bg-ui-control-active text-ui-primary font-medium'
+                  : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
+              }`}
+            >
+              {t(opt.label)}
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="text-[10px] text-ui-muted leading-relaxed">
+        {t('Hold Alt with any brush for quick eyedropper')}
+      </p>
+    </div>
+  );
+};
+
+const FreeTransformButton: React.FC<{ onClick?: () => void }> = ({ onClick }) => {
+  const { t } = useI18n();
+  return (
+    <button
+      type="button"
+      data-testid="tool-property-free-transform"
+      disabled={!onClick}
+      onClick={() => onClick?.()}
+      title={t('Start Free Transform (Ctrl+T)')}
+      className="w-full py-1 px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-secondary hover:text-ui-primary flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+    >
+      <Scaling className="w-3 h-3" />
+      <span>{t('Free Transform')}</span>
+    </button>
+  );
+};
+
 export interface ToolPropertyInspectorProps {
   width: number;
   customBrushes: CspBrush[];
@@ -234,9 +310,9 @@ export interface ToolPropertyInspectorProps {
   onCopySelection?: () => void;
   onPasteSelection?: () => void;
   onMoveSelectionToNewLayer?: () => void;
-  onExpandSelection?: (pixels: number) => void;
-  onContractSelection?: (pixels: number) => void;
-  onFeatherSelection?: (radius: number) => void;
+  onExpandSelection?: () => void;
+  onContractSelection?: () => void;
+  onFeatherSelection?: () => void;
   onInvertSelection?: () => void;
 }
 
@@ -264,6 +340,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
     const fillSettings = useToolStore((s) => s.fillSettings);
     const textSettings = useToolStore((s) => s.textSettings);
     const frameSettings = useToolStore((s) => s.frameSettings);
+    const selectedFramePanel = useToolStore((s) => s.selectedFramePanel);
     const liquifySettings = useToolStore((s) => s.liquifySettings);
     const shapeSettings = useToolStore((s) => s.shapeSettings);
     const gradientSettings = useToolStore((s) => s.gradientSettings);
@@ -288,6 +365,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
     const [openAccordion, setOpenAccordion] = useState<InspectorAccordionId | null>(null);
     const [warningsExpanded, setWarningsExpanded] = useState<boolean>(false);
+    const [systemFonts, setSystemFonts] = useState<string[]>([]);
     const [nativeCanvasActive, setNativeCanvasActive] = useState<boolean>(() =>
       isNativeCanvasActive()
     );
@@ -457,7 +535,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
     const activePreset: BrushPresetId = brushSettings.preset || DEFAULT_BRUSH_PRESET_ID;
     const activeBuiltinBrush = ALL_BUILTIN_BRUSHES.find((b) => b.id === activePreset);
     const isCustomBrushActive =
-      isPaintTool(currentTool) &&
+      isBrushLikeTool(currentTool) &&
       (activePreset.startsWith('csp-') ||
         (Boolean(brushSettings.customTipDataUrl) && !activeBuiltinBrush));
     const activeCustomBrush = isCustomBrushActive
@@ -804,6 +882,16 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               </div>
             ) : (
               <>
+                <CompactSlider
+                  label={t('Opacity')}
+                  valueLabel={`${Math.round((fillSettings.opacity ?? 1) * 100)}%`}
+                  min={1}
+                  max={100}
+                  defaultValue={100}
+                  variant="opacity"
+                  value={Math.round((fillSettings.opacity ?? 1) * 100)}
+                  onChange={(v) => toolStoreActions.updateFillSettings({ opacity: v / 100 })}
+                />
                 <CompactSlider
                   label={t('Tolerance')}
                   valueLabel={`${fillSettings.tolerance ?? 32}`}
@@ -2055,24 +2143,24 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               <div className="grid grid-cols-3 gap-1">
                 <button
                   type="button"
-                  onClick={() => onExpandSelection?.(5)}
-                  title={t('Expand 5px')}
+                  onClick={() => onExpandSelection?.()}
+                  title={t('Expand Selection...')}
                   className="py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-ui-muted hover:text-ui-primary flex items-center justify-center cursor-pointer"
                 >
                   <Maximize2 className="w-3 h-3" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => onContractSelection?.(5)}
-                  title={t('Contract 5px')}
+                  onClick={() => onContractSelection?.()}
+                  title={t('Contract Selection...')}
                   className="py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-ui-muted hover:text-ui-primary flex items-center justify-center cursor-pointer"
                 >
                   <Minimize2 className="w-3 h-3" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => onFeatherSelection?.(5)}
-                  title={t('Feather 5px')}
+                  onClick={() => onFeatherSelection?.()}
+                  title={t('Feather Selection...')}
                   className="py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-ui-muted hover:text-ui-primary flex items-center justify-center cursor-pointer"
                 >
                   <Feather className="w-3 h-3" />
@@ -2163,7 +2251,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       }
 
       if (currentTool === 'text') {
-        const fontOptions = getTextFontOptions(textSettings.fontFamily);
+        const fontOptions = getTextFontOptions(textSettings.fontFamily, systemFonts);
         return (
           <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
             <div className="flex items-center justify-between gap-2">
@@ -2183,7 +2271,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               aria-label={t('Font Family')}
               value={textSettings.fontFamily}
               onFocus={() => {
-                void queryInstalledSystemFonts();
+                if (systemFonts.length > 0) return;
+                void queryInstalledSystemFonts().then((fonts) => {
+                  if (fonts.length > 0) setSystemFonts(fonts);
+                });
               }}
               onChange={(e) => toolStoreActions.updateTextSettings({ fontFamily: e.target.value })}
               className="w-full px-2 py-1 text-[11px] bg-ui-input border border-ui-subtle text-ui-primary rounded-ui-sm cursor-pointer"
@@ -2208,10 +2299,23 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               value={textSettings.writingMode === 'vertical-rl' ? 'vertical-rl' : 'horizontal-tb'}
               onChange={(mode) => toolStoreActions.updateTextSettings({ writingMode: mode })}
               options={[
-                { value: 'horizontal-tb', label: t('Horizontal') },
-                { value: 'vertical-rl', label: t('Vertical') },
+                { value: 'horizontal-tb', label: tc('writingMode', 'Horizontal') },
+                { value: 'vertical-rl', label: tc('writingMode', 'Vertical') },
               ]}
             />
+
+            {textSettings.writingMode === 'vertical-rl' && (
+              <div className="space-y-1">
+                <span className="block text-[10px] text-ui-muted" title={t(TATE_CHU_YOKO_HINT)}>
+                  {t('Tate-chu-yoko')}
+                </span>
+                <TateChuYokoControl
+                  fullWidth
+                  value={textSettings.tateChuYoko}
+                  onChange={(tateChuYoko) => toolStoreActions.updateTextSettings({ tateChuYoko })}
+                />
+              </div>
+            )}
 
             {/* Formatting & Alignment */}
             <div className="flex items-center justify-between gap-1.5">
@@ -2417,6 +2521,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               <Scaling className="w-3.5 h-3.5 text-ui-accent" />
               <span>{t('Transform & Warp')}</span>
             </div>
+            <FreeTransformButton onClick={onTransformSelection} />
             <p className="text-[10px] text-ui-muted leading-relaxed">
               {t('Use the floating transform bar on the canvas to switch between {free}, {perspective}, {mesh}, {puppet}, and {cage}.')
                 .split(/(\{free\}|\{perspective\}|\{mesh\}|\{puppet\}|\{cage\})/)
@@ -2484,6 +2589,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         return (
           <div className="p-2.5 space-y-2.5 overflow-y-auto flex-1">
             <div className="text-[11px] font-medium text-ui-primary">{t('Object Tool')}</div>
+            <FreeTransformButton onClick={onTransformSelection} />
             <p className="text-[10px] text-ui-muted leading-relaxed">
               {t('Click any non-destructive Text layer on the canvas to reopen its editor without quality loss.')}
             </p>
@@ -2493,7 +2599,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
       if (currentTool === 'frame') {
         const frameMode = frameSettings.mode ?? 'create';
-        const divideMode = frameSettings.divideMode ?? 'same-folder';
+        const divideMode = frameSettings.divideMode ?? 'split-folders';
         return (
           <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
             <div className="text-[11px] font-medium text-ui-primary">
@@ -2508,10 +2614,82 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               options={[
                 { value: 'create', label: t('Create') },
                 { value: 'divide', label: t('Divide') },
+                { value: 'edit', label: t('Edit') },
               ]}
             />
 
-            {frameMode === 'divide' ? (
+            {frameMode === 'edit' ? (
+              selectedFramePanel ? (
+                <div className="space-y-2.5">
+                  <CompactSlider
+                    label={t('Border Width')}
+                    valueLabel={`${selectedFramePanel.borderWidth}px`}
+                    min={0}
+                    max={100}
+                    value={selectedFramePanel.borderWidth}
+                    onChange={(v) =>
+                      interactiveToolBridge.updateSelectedFramePanel?.({ borderWidth: v })
+                    }
+                  />
+                  <label className="flex items-center justify-between text-[11px] text-ui-primary">
+                    <span>{t('Border Color')}</span>
+                    <input
+                      type="color"
+                      aria-label={t('Border Color')}
+                      value={selectedFramePanel.strokeColor || '#000000'}
+                      onChange={(e) =>
+                        interactiveToolBridge.updateSelectedFramePanel?.({
+                          strokeColor: e.target.value,
+                        })
+                      }
+                      className="w-6 h-5 bg-transparent cursor-pointer border border-ui-default rounded-ui-xs"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between text-[11px] text-ui-primary cursor-pointer">
+                    <span>{t('Panel Fill')}</span>
+                    <input
+                      type="checkbox"
+                      checked={selectedFramePanel.fillBackground !== false}
+                      onChange={(e) =>
+                        interactiveToolBridge.updateSelectedFramePanel?.({
+                          fillBackground: e.target.checked,
+                        })
+                      }
+                      className="cursor-pointer"
+                    />
+                  </label>
+                  {selectedFramePanel.fillBackground !== false && (
+                    <label className="flex items-center justify-between text-[11px] text-ui-primary">
+                      <span>{t('Fill Color')}</span>
+                      <input
+                        type="color"
+                        aria-label={t('Fill Color')}
+                        value={selectedFramePanel.fillColor || '#ffffff'}
+                        onChange={(e) =>
+                          interactiveToolBridge.updateSelectedFramePanel?.({
+                            fillColor: e.target.value,
+                          })
+                        }
+                        className="w-6 h-5 bg-transparent cursor-pointer border border-ui-default rounded-ui-xs"
+                      />
+                    </label>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => interactiveToolBridge.deleteSelectedFramePanel?.()}
+                    className="w-full py-1 px-2 rounded-ui-xs text-[10px] cursor-pointer border border-ui-default text-ui-muted hover:text-ui-primary"
+                  >
+                    {t('Delete Panel')}
+                  </button>
+                </div>
+              ) : (
+                <p className="text-[10px] text-ui-muted leading-relaxed">
+                  {t(
+                    'Click a panel to select it. Drag its edges, corners or inside; click a yellow triangle to extend it to the next panel or the page edge.'
+                  )}
+                </p>
+              )
+            ) : frameMode === 'divide' ? (
               <div className="space-y-2.5">
                 <div className="text-[10px] text-ui-muted">{t('Divide Method')}</div>
                 <div className="grid grid-cols-1 gap-1 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
@@ -2542,6 +2720,9 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     {t('Divide Frame Folder (2 Folders)')}
                   </button>
                 </div>
+                <p className="text-[10px] text-ui-muted leading-relaxed">
+                  {t('Hold Shift to keep the dividing line straight (15° steps).')}
+                </p>
                 <CompactSlider
                   label={t('Vert Gutter')}
                   valueLabel={`${(frameSettings.gutterVerticalMm ?? 3.0).toFixed(1)}mm`}
@@ -2608,6 +2789,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         );
       }
 
+      if (currentTool === 'pipette') {
+        return <EyedropperProperties />;
+      }
+
       return (
         <div className="p-2.5 text-[11px] text-ui-muted">
           <div className="text-ui-primary font-medium capitalize mb-1">
@@ -2619,10 +2804,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
     }
 
     const currentAntiAlias = brushSettings.antiAlias ?? 2;
-    const pressurePresetId =
-      currentTool === 'eraser'
-        ? ERASER_PRESET_ID
-        : brushSettings.preset || DEFAULT_BRUSH_PRESET_ID;
+    const pressurePresetId = brushSettings.preset || DEFAULT_BRUSH_PRESET_ID;
     const pressureFactoryDefaults = getFactoryBrushDefaults(pressurePresetId, customBrushes);
     const isPressureCustomized = hasCustomPenPressure(brushSettings, pressureFactoryDefaults);
     const pressureSensitivityPct = pressureGammaToSensitivity(brushSettings.pressureCurveGamma);
@@ -2647,27 +2829,28 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       : pressureSensitivityPct !== 0
         ? `${pressureSensitivityPct > 0 ? '+' : ''}${pressureSensitivityPct}%`
         : pressurePresetDisplayLabel;
-    const activeImportWarnings =
+    const activeImportWarnings = (
       isPaintTool(currentTool)
         ? activeCustomBrush?.importWarnings?.length
           ? activeCustomBrush.importWarnings
           : brushSettings.importWarnings?.length
             ? brushSettings.importWarnings
             : []
-        : [];
+        : []
+    ).map(localizeCspImportWarning);
 
     return (
       <>
         {/* Live S-Curve Stroke Preview + Quick Size/Opacity Bar */}
         <div className="shrink-0 bg-ui-header border-t border-ui-subtle px-2 py-1.5 space-y-1.5">
           <div className="flex items-center gap-1">
-            <canvas ref={previewCanvasRef} className="flex-1 h-8 rounded-ui-sm bg-ui-input border border-ui-subtle block min-w-0" />
+            <canvas ref={previewCanvasRef} className="flex-1 h-8 rounded-ui-sm bg-ui-input block min-w-0" />
             <button
               type="button"
               data-testid="tool-property-brush-studio-btn"
               onClick={() => uiStoreActions.setBrushStudioModalOpen(true)}
               title={t('Open Brush Studio')}
-              className="h-8 px-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary flex items-center gap-1 text-[10px] shrink-0 cursor-pointer"
+              className="h-8 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover text-ui-secondary hover:text-ui-primary flex items-center gap-1 text-[10px] shrink-0 cursor-pointer"
             >
               <Sliders className="w-3 h-3 text-ui-accent" />
               <span className="hidden sm:inline">{t('Studio')}</span>
@@ -2712,7 +2895,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             variant="size"
             logarithmic
             min={0.5}
-            max={500}
+            max={1000}
             step={0.5}
             defaultValue={12}
             unit="px"
@@ -2755,6 +2938,30 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 ))}
               </select>
             </label>
+          )}
+          {isPaintTool(currentTool) && (
+            <ToggleSwitch
+              size="xs"
+              label={t('Erase Ink')}
+              title={t('Paint with Transparent Ink (C)')}
+              checked={isTransparentColor}
+              onChange={() => toolStoreActions.toggleTransparentColor()}
+              data-testid="tool-property-transparent-toggle"
+            />
+          )}
+          {currentTool === 'eraser' && (
+            <button
+              type="button"
+              data-testid="tool-property-lasso-erase"
+              title={t('Draw a freehand shape to erase directly inside the enclosed area')}
+              onClick={() => {
+                toolStoreActions.selectTool('fill');
+                toolStoreActions.updateFillSettings({ method: 'lasso-erase' });
+              }}
+              className="w-full py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
+            >
+              {t('Lasso Erase')}
+            </button>
           )}
         </div>
 
@@ -3059,9 +3266,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               type="button"
               onClick={() => {
                 const def = resetBrushSettingsToDefault(
-                  currentTool === 'eraser'
-                    ? ERASER_PRESET_ID
-                    : brushSettings.preset || DEFAULT_BRUSH_PRESET_ID,
+                  brushSettings.preset || DEFAULT_BRUSH_PRESET_ID,
                   customBrushes
                 );
                 handleUpdateBrushSettings(def);

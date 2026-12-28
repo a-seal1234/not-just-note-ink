@@ -339,13 +339,11 @@ describe('3D Reference & Lighting Studio', () => {
     }
   });
 
-  describe('Built-in 4 Asaro GLB Models (Real Asset Files & Normalization)', () => {
-    it('bundles and parses all 4 Asaro GLB models cleanly with shared normalized geometry', async () => {
+  describe('Built-in Asaro GLB Models (Real Asset Files & Normalization)', () => {
+    it('bundles and parses the Asaro GLB models cleanly with shared normalized geometry', async () => {
       expect(BUILTIN_STUDIO_3D_MODELS.map((m) => m.name)).toEqual([
         'Asaro Male',
         'Female',
-        'Asaro Male Full Body',
-        'Asaro Female Full Body',
       ]);
 
       for (const model of BUILTIN_STUDIO_3D_MODELS) {
@@ -613,7 +611,7 @@ describe('3D Reference & Lighting Studio', () => {
     });
 
     it('exports and imports 3D scene JSON bundles and survives corrupt storage safely', () => {
-      studio3DStoreActions.addModelToScene('builtin', 'asaro-female-full');
+      studio3DStoreActions.addModelToScene('builtin', 'asaro-female');
       studio3DStoreActions.applyLightingPreset('neon-dual');
       const json = studio3DStoreActions.exportCurrentSceneJson('Neon Duo');
 
@@ -803,7 +801,7 @@ describe('3D Reference & Lighting Studio', () => {
         expect(host.findByTestId('studio3d-tab-lights')).not.toBeNull();
         expect(host.findByTestId('studio3d-light-sphere-pad')).not.toBeNull();
 
-        // Switch to Stage tab and verify all 4 Asaro model cards render
+        // Switch to Stage tab and verify every Asaro model card renders
         const stageBtn = host.findByTestId('studio3d-tab-btn-stage')!;
         act(() => {
           stageBtn.getReactProps().onClick?.();
@@ -813,8 +811,8 @@ describe('3D Reference & Lighting Studio', () => {
           expect(host.findByTestId(`studio3d-model-card-${m.id}`)).not.toBeNull();
         }
 
-        // Click '+' on Female Full Body card to add second model to scene
-        const addFullFemale = host.findByTestId('studio3d-add-model-asaro-female-full')!;
+        // Click '+' on the Female head card to add second model to scene
+        const addFullFemale = host.findByTestId('studio3d-add-model-asaro-female')!;
         act(() => {
           addFullFemale.getReactProps().onClick?.({ stopPropagation: () => {} });
         });
@@ -855,7 +853,7 @@ describe('3D Reference & Lighting Studio', () => {
           studio3DStoreActions.setActiveTab('stage');
         });
         expect(host.textContent).toContain('アサロ（男性頭部）');
-        expect(host.textContent).toContain('アサロ女性（全身）');
+        expect(host.textContent).toContain('女性頭部');
       } finally {
         if (root) {
           act(() => {

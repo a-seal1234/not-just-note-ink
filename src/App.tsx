@@ -49,6 +49,7 @@ import { updaterService } from './services/updaterService';
 import { useCanvasDrawing } from './hooks/useCanvasDrawing';
 import {
   PushHistoryStepFn,
+  useFrameEditTool,
   useGradientTool,
   usePenTool,
   useRetouchTool,
@@ -69,6 +70,7 @@ import {
 } from './hooks/layerManager/layerTreeOps';
 import { useCollabSync } from './hooks/useCollabSync';
 import { useTonalAndFilterActions } from './hooks/useTonalAndFilterActions';
+import { FILTER_LABELS } from './utils/filterDefinitions';
 import { useAppMenuSections } from './hooks/useAppMenuSections';
 import { useExternalFileDrop } from './hooks/useExternalFileDrop';
 import {
@@ -92,7 +94,8 @@ import { GlobalShortcutListener } from './components/GlobalShortcutListener';
 import { ModalHost } from './components/ModalHost';
 import { AppShell } from './components/AppShell';
 import { notifySplashAppReady, reportSplashProgress } from './utils/splashBridge';
-import { t, tc } from './i18n';
+import { t, tc, td } from './i18n';
+import { localizeCollabMessage } from './utils/collabPermissions';
 
 function cloneAnimationTimelineForHistory(
   timeline: AnimationTimeline | null | undefined
@@ -1065,6 +1068,18 @@ export function App() {
     showToast,
   });
 
+  // Frame tool Edit mode: reshape, move, extend, restyle and delete panels
+  const frameEditTools = useFrameEditTool({
+    dimensions,
+    layers: layerMgr.layers,
+    isLayerEffectivelyVisible: layerMgr.isLayerEffectivelyVisible,
+    zoomRef: nav.navigation.zoomRef,
+    getCanvasCoords,
+    flushPendingHistoryTasks: drawing.flushPendingHistoryTasks,
+    updateFrameFolders: layerMgr.updateFrameFolders,
+    showToast,
+  });
+
   // Modular Gradient Tool (Linear / Radial / Mesh)
   const gradientTools = useGradientTool({
     dimensions,
@@ -1189,7 +1204,7 @@ export function App() {
         }
         const perm = collab.canEditLayerById(layerId);
         if (!perm.allowed) {
-          showToast(perm.reason || t('Layer is locked by its owner'));
+          showToast(perm.reason ? localizeCollabMessage(perm.reason) : t('Layer is locked by its owner'));
           return;
         }
       }
@@ -1255,7 +1270,7 @@ export function App() {
       }
       const perm = collab.canEditLayerById(layerId);
       if (!perm.allowed) {
-        showToast(perm.reason || t('Layer is locked by its owner'));
+        showToast(perm.reason ? localizeCollabMessage(perm.reason) : t('Layer is locked by its owner'));
         return false;
       }
       return true;
@@ -1273,7 +1288,7 @@ export function App() {
         }
         const delPerm = collab.canDeleteLayerById(srcId);
         if (!delPerm.allowed) {
-          showToast(delPerm.reason || t('Cannot merge a protected layer'));
+          showToast(delPerm.reason ? localizeCollabMessage(delPerm.reason) : t('Cannot merge a protected layer'));
           return;
         }
         const activeIdx = layerMgr.layers.findIndex((l) => l.id === srcId);
@@ -1284,7 +1299,7 @@ export function App() {
         if (belowLayer) {
           const belowPerm = collab.canEditLayerById(belowLayer.id);
           if (!belowPerm.allowed) {
-            showToast(belowPerm.reason || t('Target layer below is locked by its owner'));
+            showToast(belowPerm.reason ? localizeCollabMessage(belowPerm.reason) : t('Target layer below is locked by its owner'));
             return;
           }
         }
@@ -1339,7 +1354,7 @@ export function App() {
         if (targetId) {
           const perm = collab.canDeleteLayerById(targetId);
           if (!perm.allowed) {
-            showToast(perm.reason || t('Cannot merge a protected folder'));
+            showToast(perm.reason ? localizeCollabMessage(perm.reason) : t('Cannot merge a protected folder'));
             return;
           }
         }
@@ -1376,7 +1391,12 @@ export function App() {
     drawing.flushPendingHistoryTasks();
     const dpi = dimensions.dpi ?? 600;
     const defaultFrame = createDefaultPageFrame('', dimensions.width, dimensions.height, dpi, 15);
-    const { folder, layerTreeDelta } = layerMgr.createFrameFolder([defaultFrame], undefined, true);
+    const { folder, layerTreeDelta } = layerMgr.createFrameFolder(
+      [defaultFrame],
+      undefined,
+      true,
+      t('New Frame Border Folder')
+    );
     drawing.pushHistoryStep(
       'frame',
       t('New Frame Border Folder'),
@@ -1647,8 +1667,9 @@ export function App() {
     showToast,
   ]);
 
-  // --- Selection helpers with amount dialogs (menu items used to apply a fixed 5px) ---
+  // --- Selection helpers with amount dialogs (menu items and toolbar buttons) ---
   const selectionAmountMemoryRef = useRef({ expand: 5, contract: 5, feather: 5 });
+  const { handleExpandSelection, handleContractSelection, handleFeatherSelection } = selectionTools;
   const handlePromptSelectionAmount = useCallback(
     async (kind: 'expand' | 'contract' | 'feather') => {
       const titles = {
@@ -1676,11 +1697,23 @@ export function App() {
       if (value === null) return;
       const amount = Math.round(value);
       selectionAmountMemoryRef.current[kind] = amount;
-      if (kind === 'expand') selectionTools.handleExpandSelection(amount);
-      else if (kind === 'contract') selectionTools.handleContractSelection(amount);
-      else selectionTools.handleFeatherSelection(amount);
+      if (kind === 'expand') handleExpandSelection(amount);
+      else if (kind === 'contract') handleContractSelection(amount);
+      else handleFeatherSelection(amount);
     },
-    [selectionTools]
+    [handleExpandSelection, handleContractSelection, handleFeatherSelection]
+  );
+  const handlePromptExpandSelection = useCallback(
+    () => void handlePromptSelectionAmount('expand'),
+    [handlePromptSelectionAmount]
+  );
+  const handlePromptContractSelection = useCallback(
+    () => void handlePromptSelectionAmount('contract'),
+    [handlePromptSelectionAmount]
+  );
+  const handlePromptFeatherSelection = useCallback(
+    () => void handlePromptSelectionAmount('feather'),
+    [handlePromptSelectionAmount]
   );
 
   const handleCropToSelection = useCallback(() => {
@@ -1808,7 +1841,7 @@ export function App() {
       tonalActions.handleApplyFilter(type, params);
       autoActionStoreActions.recordStep(
         'apply-filter',
-        t('Filter: {type}', { type: tc('filterId', type) }),
+        t('Filter: {type}', { type: td(FILTER_LABELS[type]) }),
         {
           filterType: type,
           ...(params || {}),
@@ -2142,7 +2175,7 @@ export function App() {
         }
         const editPerm = collab.canEditLayerById(layerMgr.activeLayerId);
         if (!editPerm.allowed) {
-          showToast(editPerm.reason || t('Layer is locked by its owner'));
+          showToast(editPerm.reason ? localizeCollabMessage(editPerm.reason) : t('Layer is locked by its owner'));
           return;
         }
       }
@@ -2219,6 +2252,7 @@ export function App() {
         return;
       }
 
+      if (tool === 'frame' && frameEditTools.handleFrameEditPointerDown(e, pt)) return;
       if (selectionTools.handleSelectionPointerDown(e, pt)) return;
       shapeFillTools.handleShapeFillPointerDown(e, pt);
     },
@@ -2230,6 +2264,7 @@ export function App() {
       gradientTools,
       retouchTools,
       penTools,
+      frameEditTools,
       shapeFillTools,
       collab.isConnected,
       collab.isReconnecting,
@@ -2271,10 +2306,23 @@ export function App() {
         penTools.handlePenPointerMove(e);
         return;
       }
-      if (shapeFillTools.handleShapeFillPointerMove(e)) return;
-      selectionTools.handleSelectionPointerMove(getCanvasCoords(e));
+      if (tool === 'frame' && frameEditTools.handleFrameEditPointerMove(e)) return;
+      if (shapeFillTools.handleShapeFillPointerMove(e, coalescedEvents)) return;
+      selectionTools.handleSelectionPointerMove(
+        getCanvasCoords(e),
+        tool === 'select-lasso' ? coalescedEvents?.map((ev) => getCanvasCoords(ev)) : undefined
+      );
     },
-    [drawing, gradientTools, retouchTools, penTools, shapeFillTools, selectionTools, getCanvasCoords]
+    [
+      drawing,
+      gradientTools,
+      retouchTools,
+      penTools,
+      frameEditTools,
+      shapeFillTools,
+      selectionTools,
+      getCanvasCoords,
+    ]
   );
 
   const handlePointerUp = useCallback(
@@ -2305,21 +2353,38 @@ export function App() {
         penTools.handlePenPointerUp(e);
         return;
       }
+      if (tool === 'frame' && frameEditTools.handleFrameEditPointerUp(e)) return;
       if (selectionTools.handleSelectionPointerUp(pt, e)) return;
       shapeFillTools.handleShapeFillPointerUp(e, pt);
     },
-    [drawing, gradientTools, retouchTools, penTools, getCanvasCoords, selectionTools, shapeFillTools]
+    [
+      drawing,
+      gradientTools,
+      retouchTools,
+      penTools,
+      frameEditTools,
+      getCanvasCoords,
+      selectionTools,
+      shapeFillTools,
+    ]
   );
+
+  // A moved selection that still floats has no history entry yet, but undo puts it back.
+  const canUndo =
+    drawing.canUndo ||
+    (is3DLayerOpen && canUndo3D) ||
+    Boolean(selectionTools.selection?.floating);
 
   // Memoized Top Menu Bar Sections (independent of brush size & color)
   const menuSections = useAppMenuSections({
+    onOpenCollabModal: collab.setIsHostModalOpen,
     hasOpenDocument,
     dimensions,
     layers: layerMgr.layers,
     activeLayer: layerMgr.activeLayer,
     activeLayerId: layerMgr.activeLayerId,
     selection: selectionTools.selection,
-    canUndo: drawing.canUndo || (is3DLayerOpen && canUndo3D),
+    canUndo,
     canRedo: drawing.canRedo || (is3DLayerOpen && canRedo3D),
     flipX: nav.flipX,
     flipY: nav.flipY,
@@ -2380,7 +2445,7 @@ export function App() {
     toggleLayerColor: layerMgr.toggleLayerColor,
     handleConvertLayer: tonalActions.handleConvertLayer,
     deleteLayer: collab.handleDeleteLayer,
-    handleApplyFilter: handleRecordedApplyFilter,
+    handleOpenFilter: tonalActions.handleOpenFilter,
     zoomIn: nav.zoomIn,
     zoomOut: nav.zoomOut,
     resetZoomAndCenter: nav.resetZoomAndCenter,
@@ -2510,9 +2575,9 @@ export function App() {
       onPasteSelection: docLifecycle.handlePasteSelectedLayer,
       onMoveSelectionToNewLayer: selectionTools.handleMoveSelectionToNewLayer,
       onInvertSelection: selectionTools.handleInvertSelection,
-      onExpandSelection: selectionTools.handleExpandSelection,
-      onContractSelection: selectionTools.handleContractSelection,
-      onFeatherSelection: selectionTools.handleFeatherSelection,
+      onExpandSelection: handlePromptExpandSelection,
+      onContractSelection: handlePromptContractSelection,
+      onFeatherSelection: handlePromptFeatherSelection,
       transformSession: selectionTools.transformSession,
       setTransformSession: selectionTools.setTransformSession,
       onApplyTransform: selectionTools.handleApplyTransform,
@@ -2525,6 +2590,7 @@ export function App() {
       onDeleteText: shapeFillTools.handleDeleteText,
       onInsertRasterLayer: tonalActions.handleInsert3DRasterLayer,
       frameDragPreview: shapeFillTools.frameDragPreview,
+      frameEditOverlay: frameEditTools.frameEditOverlay,
       shapeDragPreview: shapeFillTools.shapeDragPreview,
       quickShapePreview: drawing.quickShapePreview,
       lassoFillPreview: shapeFillTools.lassoFillPreview,
@@ -2580,6 +2646,7 @@ export function App() {
       shapeFillTools.handleCancelText,
       shapeFillTools.handleDeleteText,
       shapeFillTools.frameDragPreview,
+      frameEditTools.frameEditOverlay,
       shapeFillTools.shapeDragPreview,
       shapeFillTools.lassoFillPreview,
       shapeFillTools.handleSampleColor,
@@ -2641,7 +2708,7 @@ export function App() {
       handleFileInputChange={docLifecycle.handleFileInputChange}
       handlePasteFileInputChange={docLifecycle.handlePasteFileInputChange}
       handleImport3DFileInputChange={docLifecycle.handleImport3DFileInputChange}
-      canUndo={drawing.canUndo || (is3DLayerOpen && canUndo3D)}
+      canUndo={canUndo}
       canRedo={drawing.canRedo || (is3DLayerOpen && canRedo3D)}
       handleUndo={handleUndo}
       redo={handleRedo}
@@ -2805,6 +2872,7 @@ export function App() {
         toggleFlipHorizontal={nav.toggleFlipHorizontal}
         toggleFlipVertical={nav.toggleFlipVertical}
         handleClearSelection={selectionTools.handleClearSelection}
+        handleClearActiveLayer={collab.handleClearActiveLayer}
         handleDeleteSelectedLayer={docLifecycle.handleDeleteSelectedLayer}
         handleCancelTransform={selectionTools.handleCancelTransform}
         handleCancelText={shapeFillTools.handleCancelText}
@@ -2831,6 +2899,8 @@ export function App() {
         handleTonalApply={tonalActions.handleTonalApply}
         handleTonalPreviewChange={tonalActions.handleTonalPreviewChange}
         handleApplyFilter={handleRecordedApplyFilter}
+        handleFilterPreviewChange={tonalActions.handleFilterPreviewChange}
+        handleFilterClose={tonalActions.handleFilterClose}
         handleApplyAdjustment={tonalActions.handleApplyAdjustment}
         handleApplyLayerStyles={tonalActions.handleApplyLayerStyles}
         handleConfirmTone={tonalActions.handleConfirmTone}

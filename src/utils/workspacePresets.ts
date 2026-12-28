@@ -20,6 +20,7 @@ import {
   BuiltInWorkspacePresetId,
   COMMAND_CATALOG,
   CommandActionId,
+  HeaderButtonId,
   DEFAULT_STATUS_BAR_MODULES,
   DEFAULT_WORKSPACE_LOCKS,
   DOCK_PANEL_META,
@@ -506,7 +507,10 @@ export const DEFAULT_QUICK_ACCESS_ITEMS: QuickAccessItem[] = [
   { id: 'qa-color-white', kind: 'color', label: 'Paper White', color: '#ffffff' },
 ];
 
-export const DEFAULT_COMMAND_BAR_IDS: CommandActionId[] = [
+export const DEFAULT_COMMAND_BAR_IDS: CommandActionId[] = ['save', 'undo', 'redo'];
+
+/** The default before the top bar was trimmed. An untouched bar moves to the new default once. */
+const LEGACY_DEFAULT_COMMAND_BAR_IDS: CommandActionId[] = [
   'save',
   'save-incremental',
   'undo',
@@ -518,6 +522,23 @@ export const DEFAULT_COMMAND_BAR_IDS: CommandActionId[] = [
   'toggle-palettes',
   'toggle-quick-brushes',
 ];
+
+/** Optional buttons on the right side of the top bar. Zoom, Preferences and Search always show. */
+export const HEADER_BUTTONS: ReadonlyArray<{ id: HeaderButtonId; label: string }> = [
+  { id: 'flip-h', label: 'Flip Horizontal' },
+  { id: 'flip-v', label: 'Flip Vertical' },
+  { id: 'value-check', label: 'Value Check (Live B/W)' },
+  { id: 'collab', label: 'Collaborative Session' },
+  { id: 'focus-mode', label: 'Focus Mode (Hide Palettes)' },
+  { id: 'appearance', label: 'Live Appearance Studio' },
+];
+
+export const DEFAULT_HEADER_BUTTON_IDS: HeaderButtonId[] = ['flip-h'];
+
+function sanitizeHeaderButtonIds(raw: unknown): HeaderButtonId[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_HEADER_BUTTON_IDS];
+  return HEADER_BUTTONS.map((b) => b.id).filter((id) => raw.includes(id));
+}
 
 export const DEFAULT_FOCUS_QUICK_ACTION_IDS: CommandActionId[] = [
   'eyedropper',
@@ -2862,6 +2883,7 @@ export function createDefaultPersistedWorkspace(): PersistedWorkspaceState {
     quickBrushPanel: createDefaultQuickBrushPanelState(),
     focusHud: createDefaultFocusHudConfig(),
     commandBarIds: [...DEFAULT_COMMAND_BAR_IDS],
+    headerButtonIds: [...DEFAULT_HEADER_BUTTON_IDS],
     showStatusBar: true,
     showDocumentTabs: true,
     showCommandBar: true,
@@ -2874,6 +2896,7 @@ export function createDefaultPersistedWorkspace(): PersistedWorkspaceState {
     migratedPanels: [...AUTO_MIGRATED_PANELS],
     migratedQuickBrushDefaults: true,
     migratedCommandBarSaveIncremental: true,
+    migratedCommandBarFrequentDefaults: true,
   };
 }
 
@@ -2964,6 +2987,12 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
       }
       shouldPersistMigration = true;
     }
+    if (parsed.migratedCommandBarFrequentDefaults !== true) {
+      if (commandBarIds.join() === LEGACY_DEFAULT_COMMAND_BAR_IDS.join()) {
+        commandBarIds = [...DEFAULT_COMMAND_BAR_IDS];
+      }
+      shouldPersistMigration = true;
+    }
     const navigatorPreviewMode: NavigatorPreviewMode =
       parsed.navigatorPreviewMode === 'bw' || parsed.navigatorPreviewMode === 'split'
         ? parsed.navigatorPreviewMode
@@ -2988,6 +3017,7 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
       quickBrushPanel,
       focusHud,
       commandBarIds,
+      headerButtonIds: sanitizeHeaderButtonIds(parsed.headerButtonIds),
       showStatusBar: typeof parsed.showStatusBar === 'boolean' ? parsed.showStatusBar : true,
       showDocumentTabs: typeof parsed.showDocumentTabs === 'boolean' ? parsed.showDocumentTabs : true,
       showCommandBar: typeof parsed.showCommandBar === 'boolean' ? parsed.showCommandBar : true,
@@ -3000,6 +3030,7 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
       migratedPanels: Array.from(existingMigrated),
       migratedQuickBrushDefaults: true,
       migratedCommandBarSaveIncremental: true,
+      migratedCommandBarFrequentDefaults: true,
     };
 
     if (shouldPersistMigration) {

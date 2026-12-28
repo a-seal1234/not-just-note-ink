@@ -348,6 +348,22 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
   const [isInteracting, setIsInteracting] = useState(false);
   const [liveRotateDeg, setLiveRotateDeg] = useState<number | null>(null);
   const [toolbarPos, setToolbarPos] = useState<{ x: number; y: number } | null>(null);
+  const [attentionPulse, setAttentionPulse] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let timer: number | null = null;
+    const handleAttention = () => {
+      setAttentionPulse(true);
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => setAttentionPulse(false), 650);
+    };
+    window.addEventListener('ink:transform-attention', handleAttention);
+    return () => {
+      window.removeEventListener('ink:transform-attention', handleAttention);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, []);
 
   const navBlocked = isSpaceDown || isNavigationActive;
 
@@ -1125,7 +1141,9 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
       data-testid="transform-floating-toolbar"
       data-native-occluder="true"
       onPointerDown={(e) => e.stopPropagation()}
-      className={`fixed z-50 max-w-[95vw] flex flex-wrap items-center justify-center gap-1 px-2 py-1 rounded-ui-md bg-ui-floating border border-ui-default shadow-ui-floating text-[11px] text-ui-primary select-none transition-opacity ${
+      className={`fixed z-50 max-w-[95vw] flex flex-wrap items-center justify-center gap-1 px-2 py-1 rounded-ui-md bg-ui-floating border shadow-ui-floating text-[11px] text-ui-primary select-none transition-all ${
+        attentionPulse ? 'border-ui-accent ring-2 ring-ui-accent' : 'border-ui-default'
+      } ${
         toolbarPos ? '' : 'bottom-10 left-1/2 -translate-x-1/2'
       } ${isInteracting ? 'pointer-events-none opacity-40' : 'pointer-events-auto'}`}
       style={toolbarPos ? { left: `${toolbarPos.x}px`, top: `${toolbarPos.y}px` } : undefined}

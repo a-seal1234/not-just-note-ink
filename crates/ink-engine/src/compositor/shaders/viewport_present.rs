@@ -1,5 +1,5 @@
 //! Final Viewport Presentation WGSL Shader:
-//! - Pasteboard matte background + crisp 1px artboard border + soft artboard drop shadow
+//! - Pasteboard matte background + optional soft artboard drop shadow
 //! - 16px document-space checkerboard or crisp white paper behind transparent artboard regions
 //! - Premultiplied `Rgba16Float` composited artwork layer stack sampling
 //! - CMYK Soft Proofing (`japan-color-2001`, `us-web-coated-swop`, `iso-coated-v2`) +
@@ -16,7 +16,8 @@ struct ViewportPresentUniforms {
     rotation_rad: f32,
     flip: vec2<f32>,
     dpr: f32,
-    _pad0: f32,
+    // 1.0 = draw the artboard drop shadow, 0.0 = plain matte
+    canvas_shadow: f32,
     matte_color: vec4<f32>,
     gamut_warning_color: vec4<f32>,
     // flags0 = [show_checkerboard, proof_enabled, gamut_warning, proof_standard (0=JP,1=SWOP,2=ISO)]
@@ -379,6 +380,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let border_dist = max(outside_css_px.x, outside_css_px.y);
         if (border_dist <= 1.0) {
             return vec4<f32>(0.086, 0.086, 0.086, 1.0);
+        if (u.canvas_shadow < 0.5) {
+            return vec4<f32>(u.matte_color.rgb, 1.0);
         }
 
         let shadow_doc = phys_to_doc(in.pos.xy - vec2<f32>(0.0, 10.0 * safe_dpr));

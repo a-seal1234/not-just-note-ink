@@ -4,7 +4,7 @@ import { isPaintTool } from '../../types/editor';
 import { FocusHudPoint } from '../../types/workspace';
 import { ALL_BUILTIN_BRUSHES } from '../../utils/presetBrushes';
 import { DEFAULT_BRUSH_PRESET_ID, migrateLegacyPresetId } from '../../utils/brushPresetManager';
-import { toolStoreActions, useToolStore } from '../../stores';
+import { selectActiveSubToolPresetId, toolStoreActions, useToolStore } from '../../stores';
 import { ScrubSlider } from '../ui';
 import { WorkspaceCommandHandlers } from '../CommandBar';
 import {
@@ -29,7 +29,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
     const tool = useToolStore((s) => s.tool);
     const lastPaintTool = useToolStore((s) => s.lastPaintTool);
     const brushSettings = useToolStore((s) => s.brushSettings);
-    const activePresetId = useToolStore((s) => s.activePresetId);
+    const activePresetId = useToolStore(selectActiveSubToolPresetId);
     const fillSettings = useToolStore((s) => s.fillSettings);
     const liquifySettings = useToolStore((s) => s.liquifySettings);
     const retouchSettings = useToolStore((s) => s.retouchSettings);
@@ -79,7 +79,6 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
     );
 
     const activeLabel = useMemo(() => {
-      if (isEraser) return t('Eraser');
       if (isLiquify) return t('Liquify');
       if (isRetouch) return t('Retouch');
       if (brushSettings.brushName?.trim()) return td(brushSettings.brushName.trim());

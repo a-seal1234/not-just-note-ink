@@ -1294,7 +1294,7 @@ fn test_p5_native_mask_mode_stroke_and_gpu_brush_preview() {
     producers.wintab.push_batch(&samples);
 
     let mut committed = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::COLD_SHADER_TIMEOUT;
     while Instant::now() < deadline && !committed {
         for ev in handle.events().try_iter() {
             if matches!(ev, EngineEvent::StrokeCommitted { .. }) {
@@ -1353,7 +1353,7 @@ fn test_p5_native_mask_mode_stroke_and_gpu_brush_preview() {
             reply: tx,
         });
         let (pw, ph, rgba) = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::COLD_SHADER_TIMEOUT)
             .expect("receive preview")
             .expect("preview ok");
         assert_eq!((pw, ph), (180, 48));

@@ -39,6 +39,7 @@ import {
 } from '../utils/animationEngine';
 import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { isImeComposing, useI18n } from '../i18n';
+import { displayLayerName } from '../hooks/layerManager/layerTreeOps';
 
 interface TimelineDragPreview {
   mode: 'move' | 'resize' | 'batch-resize';
@@ -114,7 +115,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   const validLayerIds = useMemo(() => new Set(layers.map((l) => l.id)), [layers]);
   const validLayerIdsRef = useRef<ReadonlySet<string>>(validLayerIds);
   validLayerIdsRef.current = validLayerIds;
-  const layerNameById = useMemo(() => new Map(layers.map((l) => [l.id, l.name])), [layers]);
+  const layerNameById = useMemo(() => new Map(layers.map((l) => [l.id, displayLayerName(l.name)])), [layers, t]);
 
   const displayTimeline = dragPreview ? dragPreview.previewTimeline : timeline;
   const celSpans = useMemo(

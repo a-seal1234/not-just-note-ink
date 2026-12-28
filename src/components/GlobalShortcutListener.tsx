@@ -7,6 +7,7 @@ import {
   ToolType,
   TransformMode,
   TransformSession,
+  isBrushLikeTool,
 } from '../types/editor';
 import { ModifierAction } from '../types/settings';
 import { createDefaultAnimationTimeline } from '../utils/animationEngine';
@@ -17,6 +18,13 @@ import {
 } from '../utils/brushPresetManager';
 import { importBrushFile, isSupportedBrushFileName } from '../utils/inkbBrushFormat';
 import { filterDroppedImageFiles } from '../utils/fileDropImport';
+import {
+  describeBrushPackImport,
+  importBrushFile,
+  importBrushPack,
+  isBrushPackFileName,
+  isSupportedBrushFileName,
+} from '../utils/inkbBrushFormat';
 import { TonalCorrectionType } from '../utils/toolConfigs';
 import { toggleCanvasGrid } from '../utils/canvasGrid';
 import {
@@ -54,6 +62,7 @@ import {
   uiStoreActions,
   useStudio3DStore,
   useSubToolGroupStore,
+  selectActiveSubToolPresetId,
   useToolStore,
   useUiStore,
   workspaceStoreActions,
@@ -108,6 +117,7 @@ export interface GlobalShortcutListenerProps {
   toggleFlipHorizontal: () => void;
   toggleFlipVertical: () => void;
   handleClearSelection: () => void;
+  handleClearActiveLayer?: () => void;
   handleDeleteSelectedLayer: () => void;
   handleCancelTransform: () => void;
   handleCancelText: () => void;
@@ -127,6 +137,19 @@ export interface GlobalShortcutListenerProps {
   handleCropToSelection?: () => void;
   rotateViewBy?: (deltaDeg: number) => void;
 }
+
+const TRANSFORM_ALLOWED_SHORTCUT_IDS = new Set<string>([
+  'edit.undo',
+  'view.zoomIn',
+  'view.zoomOut',
+  'view.resetZoom',
+  'view.zoomActualSize',
+  'view.resetRotation',
+  'view.rotateLeft',
+  'view.rotateRight',
+  'view.flipHorizontal',
+  'view.flipVertical',
+]);
 
 const NON_REPEATABLE_COMMANDS = new Set<string>([
   'color.swap',
@@ -433,7 +456,7 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
           // Active TransformOverlay owns Delete/Backspace (with native Rust GPU sync)
           if (p.transformSession?.active) return;
           if (p.selection) p.handleClearSelection();
-          else p.handleDeleteSelectedLayer();
+          else p.handleClearActiveLayer?.();
         },
         'edit.transform': () => {
           if (propsRef.current.hasOpenDocument) propsRef.current.handleStartTransform('affine');
@@ -729,7 +752,7 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         restored: { tool: ToolType; presetId: string } | null
       ) => {
         if (!restored) return;
-        if (restored.tool === 'brush' || restored.tool === 'decoration') {
+        if (isBrushLikeTool(restored.tool)) {
           activateSubToolPreset(restored.presetId, getCachedCustomBrushes());
         } else {
           toolStoreActions.selectTool(restored.tool);
@@ -767,6 +790,25 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
           return false;
         }
 
+        // While a Transform session is active, block all non-navigation shortcuts so the user
+        // cannot switch tools, edit layers, or trigger unrelated commands until they apply or cancel.
+        if (p.transformSession?.active) {
+          // Let TransformOverlay handle Delete/Backspace for deleting puppet pins / cage points
+          if (matched.id === 'edit.delete') {
+            return false;
+          }
+          if (!TRANSFORM_ALLOWED_SHORTCUT_IDS.has(matched.id)) {
+            if (!e.repeat) {
+              preventDefault?.();
+              p.showToast(t('Finish or cancel the current transform first'));
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('ink:transform-attention'));
+              }
+            }
+            return true;
+          }
+        }
+
         // Direct SubTool shortcut (with spring-loaded hold-to-revert support)
         if (matched.subToolPresetId) {
           if (e.repeat) return true;
@@ -777,7 +819,7 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
             e.code || matched.id,
             matched.subToolPresetId,
             toolState.tool,
-            toolState.activePresetId
+            selectActiveSubToolPresetId(toolState)
           );
           if (activated) {
             const res = activateSubToolPreset(matched.subToolPresetId, getCachedCustomBrushes());
@@ -862,7 +904,8 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
           (e.key === 'Alt' || e.key === 'Control' || e.key === 'Shift') &&
           !p.isSpaceDown &&
           !p.isDrawingRef.current &&
-          !p.isSelectionPenDrawingRef.current
+          !p.isSelectionPenDrawingRef.current &&
+          !p.transformSession?.active
         ) {
           const onlyAlt = e.key === 'Alt' && !e.ctrlKey && !e.metaKey && !e.shiftKey;
           const onlyCtrl = e.key === 'Control' && !e.metaKey && !e.altKey && !e.shiftKey;
@@ -957,7 +1000,7 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         const restoredSub = subToolSpringControllerRef.current.handleKeyUp(
           e.code,
           curToolState.tool,
-          curToolState.activePresetId
+          selectActiveSubToolPresetId(curToolState)
         );
         restoreSubToolSnapshot(restoredSub);
 
@@ -1002,7 +1045,7 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         }
         const restoredSub = subToolSpringControllerRef.current.cancel(
           curToolState.tool,
-          curToolState.activePresetId
+          selectActiveSubToolPresetId(curToolState)
         );
         restoreSubToolSnapshot(restoredSub);
         clearModHold();
@@ -1030,7 +1073,7 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
           const restoredSub = subToolSpringControllerRef.current.handleKeyUp(
             ev.code,
             curToolState.tool,
-            curToolState.activePresetId
+            selectActiveSubToolPresetId(curToolState)
           );
           restoreSubToolSnapshot(restoredSub);
           return;
@@ -1073,6 +1116,10 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
                 true,
                 t('Importing Brush: {fileName}...', { fileName: file.name })
               );
+              if (isBrushPackFileName(file.name)) {
+                p.showToast(describeBrushPackImport(await importBrushPack(file)));
+                return;
+              }
               const parsedBrush = await importBrushFile(file);
               p.showToast(t('Imported brush "{name}"', { name: parsedBrush.name }));
             } catch (err: unknown) {

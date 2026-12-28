@@ -13,6 +13,7 @@ import {
   useUiStore,
 } from '../../stores';
 import { LayerItem, LoadedDocument } from '../../types/editor';
+import { createRectFrame } from '../frameEngine';
 import { createDefaultStraightRuler } from '../straightRulerMath';
 import { globalTimelapseManager } from '../timelapseEngine';
 
@@ -665,5 +666,70 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
     });
     expect(useDocumentStore.getState().documents).toHaveLength(0);
     expect(useDocumentStore.getState().activeDocumentId).toBeNull();
+  });
+
+  it('copies nested layers into the new frame folder when a frame is divided', () => {
+    mountAppHarness();
+    createDefaultCanvas();
+
+    const base = { visible: true, opacity: 1, blendMode: 'normal' as const, locked: false };
+    let folderId = '';
+    act(() => {
+      const created = layerMgrApi!.createFrameFolder(
+        [createRectFrame('', 100, 100, 800, 800, { dpi: 300 })],
+        undefined,
+        false
+      );
+      folderId = created.folder.id;
+    });
+    const withNested: LayerItem[] = layerMgrApi!.layers.flatMap((l) =>
+      l.id === folderId
+        ? [
+            l,
+            { ...base, id: 'group', name: 'Group', type: 'folder' as const, parentId: folderId },
+            { ...base, id: 'ink', name: 'Ink', type: 'raster' as const, parentId: 'group' },
+          ]
+        : [l]
+    );
+    act(() => {
+      layerMgrApi!.loadDocument({
+        name: 'Nested',
+        dimensions: { width: 1920, height: 1080, dpi: 300 },
+        colorMode: 'color',
+        layers: withNested,
+      });
+    });
+
+    let result: ReturnType<ReturnType<typeof useLayerManager>['divideFrameFolder']> | null = null;
+    act(() => {
+      result = layerMgrApi!.divideFrameFolder(
+        folderId,
+        { x: 50, y: 500 },
+        { x: 950, y: 500 },
+        300,
+        'split-folders'
+      );
+    });
+    expect(result!.divided).toBe(true);
+
+    const after = layerMgrApi!.layers;
+    const frameFolders = after.filter((l) => l.type === 'frame-folder');
+    expect(frameFolders).toHaveLength(2);
+    expect(new Set(after.map((l) => l.id)).size).toBe(after.length);
+    for (const folder of frameFolders) {
+      expect(folder.comicFrames).toHaveLength(1);
+      const groups = after.filter((l) => l.parentId === folder.id);
+      expect(groups.map((l) => l.name)).toEqual(['Group']);
+      expect(after.filter((l) => l.parentId === groups[0].id).map((l) => l.name)).toEqual(['Ink']);
+    }
+
+    act(() => {
+      layerMgrApi!.applyLayerTreeDelta(result!.layerTreeDelta!, 'undo');
+    });
+    expect(layerMgrApi!.layers.map((l) => l.id)).toEqual(withNested.map((l) => l.id));
+    act(() => {
+      layerMgrApi!.applyLayerTreeDelta(result!.layerTreeDelta!, 'redo');
+    });
+    expect(layerMgrApi!.layers.map((l) => l.id)).toEqual(after.map((l) => l.id));
   });
 });
