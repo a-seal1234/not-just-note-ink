@@ -1500,7 +1500,7 @@ pub fn commit_text_layer(
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
         let only = [layer_id.clone()];
         let probe = crate::native_tools::collab_probe(doc, Some(&only));
-        doc.commit_text_layer(&layer_id, name, &text_data, &rects, Some(scratch.as_ref()))?;
+        doc.commit_text_layer(&layer_id, &name, &text_data, &rects.iter().map(|(r, _)| *r).collect::<Vec<_>>(), Some(scratch.as_ref()))?;
         let collab = crate::native_tools::collab_finish(&doc_id, doc, probe, None);
         let snap = doc.snapshot_meta();
         let _ = mgr.enforce_memory_budget();
@@ -2041,7 +2041,7 @@ fn flatten_one_moment(
         let (w, h) = (snapshot.dimensions.width, snapshot.dimensions.height);
         if let Some(view) = options.view {
             let picture =
-                sample_view_rgba(&rgba, w, h, &view, options.fill_white_background);
+                sample_view_rgba(&rgba, w, h, &view);
             return Ok((view.width, view.height, picture));
         }
         Ok((w, h, rgba))
@@ -2334,7 +2334,7 @@ pub(crate) fn encode_recovery_checkpoint_from_docs(
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
         (doc.clone_cow_snapshot_for_tool(), scratch)
     };
-    snapshot.settle_snapshot_before_lift(Some(scratch.as_ref()))?;
+    snapshot.settle_snapshot_before_lift(Some(scratch.as_ref()));
     encode_document_checkpoint(&snapshot, Some(scratch.as_ref()))
 }
 
