@@ -15,6 +15,7 @@ import { ensureToneTextureRegistered } from '../../services/toneTextureLibrary';
 import {
   addNativeLayer,
   duplicateNativeLayer,
+  fromNativeLayerNodeMeta,
   importNativeImageLayer,
   ingestNativeDirtyRect,
   isTauriDesktopRuntime,

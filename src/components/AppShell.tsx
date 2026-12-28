@@ -879,7 +879,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     // temp-eraser toggle, slide up/down -> brush size step. Repeat events
     // from a held squeeze are ignored; only DOWN (action 0) acts.
     useEffect(() => {
-      return subscribeNativeStylusGesture((ev) => {
+      return subscribeNativeStylusGesture((ev: { action: number; repeatCount: number; keyCode: number }) => {
         if (ev.action !== 0 || ev.repeatCount !== 0) return;
         switch (ev.keyCode) {
           case 194: // squeeze -> eyedropper
@@ -917,7 +917,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     // seam for the rotation-sensitive brush work.
     const penRotationRef = React.useRef<number | null>(null);
     useEffect(() => {
-      return subscribeNativeStylusRotation((ev) => {
+      return subscribeNativeStylusRotation((ev: { degrees: number }) => {
         penRotationRef.current = ev.degrees;
       });
     }, []);
