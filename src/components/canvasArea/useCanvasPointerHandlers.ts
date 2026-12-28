@@ -86,6 +86,8 @@ import {
   subscribePenContactStart,
 } from '../../utils/penActivity';
 
+export { TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS };
+
 export type PalmRejectionMode = 'smart' | 'pen-only' | 'off';
 
 export const PEN_PROXIMITY_PALM_GUARD_MS = 2500;
@@ -364,9 +366,6 @@ export function useCanvasPointerHandlers({
   const pendingNativePenHoverSampleRef = useRef<NativeWebviewPenSample | null>(null);
   const pendingNativePenHoverRafRef = useRef<number | null>(null);
   const yieldTouchToPenRef = useRef<(source: PenActivitySource) => void>(() => {});
-  const lastPenActivityMsRef = useRef<number>(-Infinity);
-  const isPenInContactRef = useRef<boolean>(false);
-  const lastPenContactEndMsRef = useRef<number>(-Infinity);
   const activeTouchIdsRef = useRef<Set<number>>(new Set());
   const touchLongPressCleanupRef = useRef<(() => void) | null>(null);
   // Continuous Scroll Phase 3 — cross-page continuous stroke handoff state
@@ -1981,8 +1980,8 @@ export function useCanvasPointerHandlers({
           pointerType: e.pointerType,
           mode: touchGestures.palmRejection,
           nowMs: touchNowMs,
-          isPenInContact: isPenInContactRef.current,
-          lastPenContactEndMs: lastPenContactEndMsRef.current,
+          isPenInContact: getPenActivity().inContact,
+          lastPenContactEndMs: getPenActivity().lastContactEndMs,
           contactWidth: e.width,
           contactHeight: e.height,
           isMultiTouchActive: multiTouchActive,
@@ -2105,14 +2104,16 @@ export function useCanvasPointerHandlers({
     }
 
     if (e.pointerType === 'pen') {
-      lastPenActivityMsRef.current =
-        typeof performance !== 'undefined' ? performance.now() : Date.now();
-      isPenInContactRef.current = true;
-      // Palm / pen priority: if a pen lands while a 1-finger touch pan is active,
+      const hadActiveTouch = activeTouchIdsRef.current.size > 0;
+      notePenActivity('down');
+      // Palm / pen priority: if a pen lands while a 1-finger touch pan is active
+      // (and `yieldTouchToPenRef` didn't already cancel it, e.g. palmRejection === 'off'),
       // cancel the touch pan cleanly so the pen draws immediately.
-      touchLongPressCleanupRef.current?.();
-      touchLongPressCleanupRef.current = null;
-      navigation?.cancelActiveNavDrag?.();
+      if (hadActiveTouch && activeTouchIdsRef.current.size > 0) {
+        touchLongPressCleanupRef.current?.();
+        touchLongPressCleanupRef.current = null;
+        navigation?.cancelActiveNavDrag?.();
+      }
       restoreTouchSwappedTool();
     } else if (e.pointerType === 'touch') {
       // Per W3C Pointer Events, `isPrimary === true` on touch pointerdown starts a fresh contact

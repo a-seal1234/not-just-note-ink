@@ -376,12 +376,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 vec3<f32>(1.0),
             );
         }
-        let outside_css_px = outside_doc * safe_zoom;
-        let border_dist = max(outside_css_px.x, outside_css_px.y);
-        if (border_dist <= 1.0) {
-            return vec4<f32>(0.086, 0.086, 0.086, 1.0);
         if (u.canvas_shadow < 0.5) {
-            return vec4<f32>(u.matte_color.rgb, 1.0);
+            return vec4<f32>(base_rgb, 1.0);
         }
 
         let shadow_doc = phys_to_doc(in.pos.xy - vec2<f32>(0.0, 10.0 * safe_dpr));

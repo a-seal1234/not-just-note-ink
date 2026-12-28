@@ -186,7 +186,7 @@ struct LayerQuadGpuCache {
 
 impl LayerQuadGpuCache {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-comp-layer-quad-fallback"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -261,7 +261,7 @@ impl LayerQuadGpuCache {
             if let Some(removed) = self.textures.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
             }
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
+            let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
                 label: Some(match slot {
                     LayerQuadSlot::Base => "ink-comp-pdf-quad-base",
                     LayerQuadSlot::Lod => "ink-comp-pdf-quad-lod",
@@ -367,7 +367,7 @@ struct NeighborGhostGpuCache {
 
 impl NeighborGhostGpuCache {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-comp-neighbor-ghost-fallback"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -441,7 +441,7 @@ impl NeighborGhostGpuCache {
             if let Some(removed) = self.textures.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
             }
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
+            let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
                 label: Some("ink-comp-neighbor-ghost-tex"),
                 size: wgpu::Extent3d {
                     width: buf.width.max(1),

@@ -1231,6 +1231,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
         />
         <IconButton
           size="xs"
+          data-testid="add-vector-layer"
+          onClick={() => onAddLayer('vector')}
+          title={t('New Vector Layer')}
+          icon={<Spline className="w-3.5 h-3.5" />}
+          label="V"
+        />
+        <IconButton
+          size="xs"
           onClick={() => {
             if (onGroupSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
               onGroupSelectedLayers();
@@ -1241,6 +1249,15 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
           title={t('New Folder / Group (Ctrl+G)')}
           icon={<FolderPlus className="w-3 h-3" />}
         />
+        {onAddPdfLinkedLayer && (
+          <IconButton
+            size="xs"
+            data-testid="add-pdf-linked-layer"
+            onClick={() => onAddPdfLinkedLayer()}
+            title={t('Link PDF Page as Layer')}
+            icon={<FileText className="w-3 h-3" />}
+          />
+        )}
         {(onAddLayerMask || onToggleLayerMask) && (
           <IconButton
             size="xs"
@@ -3051,115 +3068,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                   </div>
                 )}
 
-                {/* Crisp Bottom Action Bar: Add Layer, Add Folder, Mask, Adjustments, Layer Styles, Delete */}
-                <div
-                  data-testid="layers-bottom-action-bar"
-                  className="shrink-0 px-1.5 py-1 border-t border-ui-subtle bg-ui-header flex items-center justify-between gap-1"
-                >
-                  <div className="flex items-center gap-0.5">
-                    <IconButton
-                      size="xs"
-                      onClick={() => onAddLayer('raster')}
-                      title={t('New Layer (Ctrl+Shift+N)')}
-                      icon={<Plus className="w-3.5 h-3.5" />}
-                    />
-                    <IconButton
-                      size="xs"
-                      data-testid="add-vector-layer"
-                      onClick={() => onAddLayer('vector')}
-                      title={t('New Vector Layer')}
-                      icon={<Spline className="w-3.5 h-3.5" />}
-                      label="V"
-                    />
-                    <IconButton
-                      size="xs"
-                      onClick={() => {
-                        if (onGroupSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
-                          onGroupSelectedLayers();
-                        } else {
-                          onAddLayer('folder');
-                        }
-                      }}
-                      title={t('New Folder / Group (Ctrl+G)')}
-                      icon={<FolderPlus className="w-3 h-3" />}
-                    />
-                    {onAddPdfLinkedLayer && (
-                      <IconButton
-                        size="xs"
-                        data-testid="add-pdf-linked-layer"
-                        onClick={() => onAddPdfLinkedLayer()}
-                        title={t('Link PDF Page as Layer')}
-                        icon={<FileText className="w-3 h-3" />}
-                      />
-                    )}
-                    {(onAddLayerMask || onToggleLayerMask) && (
-                      <IconButton
-                        size="xs"
-                        disabled={!activeLayerCanHaveMask}
-                        active={Boolean(activeLayerHasMask && activeLayer?.maskEnabled !== false)}
-                        onClick={() => {
-                          if (!activeLayer) return;
-                          if (activeLayerHasMask) {
-                            onToggleLayerMask?.(activeLayer.id);
-                          } else {
-                            onAddLayerMask?.(activeLayer.id);
-                          }
-                        }}
-                        title={
-                          activeLayerHasMask
-                            ? activeLayer?.maskEnabled === false
-                              ? t('Enable Layer Mask')
-                              : t('Toggle Layer Mask')
-                            : t('Add Layer Mask')
-                        }
-                        icon={<LayerMaskIcon className="w-3 h-3" />}
-                      />
-                    )}
-                    {onOpenAdjustmentModal && (
-                      <IconButton
-                        size="xs"
-                        onClick={() => onOpenAdjustmentModal(undefined, 'curves')}
-                        title={t('New Adjustment Layer')}
-                        icon={<SlidersHorizontal className="w-3 h-3" />}
-                      />
-                    )}
-                    {onOpenLayerStylesModal && (
-                      <IconButton
-                        size="xs"
-                        disabled={!activeLayerCanHaveStyles}
-                        onClick={() => activeLayer && onOpenLayerStylesModal(activeLayer.id)}
-                        title={t('Layer Styles (fx)')}
-                        label="fx"
-                        className="px-1 font-ui-mono"
-                      />
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-0.5">
-                    {activeLayer && (
-                      <IconButton
-                        size="xs"
-                        onClick={() => onDuplicateLayer(activeLayer.id)}
-                        title={t('Duplicate Layer (Ctrl+J)')}
-                        icon={<Copy className="w-3 h-3" />}
-                      />
-                    )}
-                    <IconButton
-                      size="xs"
-                      variant="danger"
-                      disabled={!activeLayer}
-                      onClick={() => {
-                        if (onDeleteSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
-                          onDeleteSelectedLayers();
-                        } else if (activeLayerId) {
-                          onDeleteLayer(activeLayerId);
-                        }
-                      }}
-                      title={t('Delete Layer')}
-                      icon={<Trash2 className="w-3 h-3" />}
-                    />
-                  </div>
-                </div>
+                {/* Crisp Action Bar (bottom position; when set to 'top', rendered above layer properties) */}
+                {layerActionBarPosition !== 'top' && layerActionBarNode}
               </>
             )}
           </div>
