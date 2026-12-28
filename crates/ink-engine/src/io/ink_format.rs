@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-const TILE_BINARY_HEADER_BYTES: usize = 9;
+pub(crate) const TILE_BINARY_HEADER_BYTES: usize = 9;
 const MASK_BINARY_HEADER_BYTES: usize = 8;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_DOCUMENT_DIM: u32 = 65536;

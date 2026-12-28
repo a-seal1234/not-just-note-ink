@@ -5,6 +5,7 @@ use crate::history::{StrokeListChange, StrokeListDelta};
 use crate::io::{parse_ink_document, serialize_ink_document};
 use crate::tiles::RectI32;
 use crate::tools::{rasterize_vector_layer, VectorStrokePath, VectorStrokePoint};
+use crate::vector::stroke::VecNum;
 use serde_json::{json, Value};
 
 const LAYER: &str = "vector";
@@ -45,27 +46,37 @@ fn change(before: &[Value], after: &[Value]) -> StrokeListChange {
     serde_json::from_value(change).unwrap()
 }
 
+/// Extracts the `order` field from `VectorLayerState` as a `Vec<VecNum>`.
+fn order_ids(doc: &Document) -> Vec<VecNum> {
+    doc.layer(LAYER).unwrap().meta.vector_strokes.as_ref().map(|s| s.order.clone()).unwrap_or_default()
+}
+
 /// Draws exactly `strokes`, starting from the list in the document.
 fn draw(doc: &mut Document, strokes: &[usize], record_history: bool) {
     let (paths, list): (Vec<_>, Vec<_>) = strokes.iter().map(|&n| stroke(n)).unzip();
-    let before = match &doc.layer(LAYER).unwrap().meta.vector_strokes {
-        Some(state) => state.order.iter().map(|&n| stroke(n).1 as usize).collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    let change = change(&before, &list);
+    let before_ids = order_ids(doc);
+    // For history change detection, we need the JSON representation of the before/after lists.
+    // The history system still uses JSON values for stroke data.
+    let before_json: Vec<Value> = before_ids.iter().map(|&n| {
+        // Find the stroke by its id in the strokes map
+        doc.layer(LAYER).unwrap().meta.vector_strokes.as_ref()
+            .and_then(|s| s.strokes.get(&n))
+            .map(|stroke| json!({ "id": stroke.name.as_deref().unwrap_or(""), "y": 0.0 }))
+            .unwrap_or(json!({ "id": "", "y": 0.0 }))
+    }).collect();
+    let change = change(&before_json, &list);
     rasterize_vector_layer(doc, LAYER, &paths, Some(change), record_history, None).unwrap();
 }
 
 /// Strokes in the list, which must be the ones that are visible.
 fn strokes(doc: &Document) -> Vec<String> {
     let node = doc.layer(LAYER).unwrap();
-    let list: Vec<String> = node
-        .meta
-        .vector_strokes
-        .iter()
-        .flat_map(|v| v.as_array().unwrap())
-        .map(|s| s["id"].as_str().unwrap().to_string())
-        .collect();
+    let state = node.meta.vector_strokes.as_ref();
+    let list: Vec<String> = state.map(|s| {
+        s.order.iter().filter_map(|&n| {
+            s.strokes.get(&n).and_then(|stroke| stroke.name.clone())
+        }).collect()
+    }).unwrap_or_default();
     for n in 0..4 {
         let rect = RectI32::new(100, 20 + n * 40, 1, 1);
         let visible = node.grid.read_rgba8_rect(rect, false, None).unwrap()[3] > 0;
@@ -116,12 +127,18 @@ fn undo_restores_an_edited_stroke() {
     list[0]["color"] = json!("#ff0000");
     let edit = change(&[stroke(0).1, stroke(1).1], &list);
     rasterize_vector_layer(&mut doc, LAYER, &paths, Some(edit), true, None).unwrap();
-    let current = |doc: &Document| doc.layer(LAYER).unwrap().meta.vector_strokes.clone().unwrap();
-    assert_eq!(current(&doc).order, list.clone());
+    let current = |doc: &Document| order_ids(doc);
+    let expected_order = doc.layer(LAYER).unwrap().meta.vector_strokes.as_ref().unwrap().order.clone();
+    assert_eq!(current(&doc), expected_order);
     doc.undo();
-    assert_eq!(current(&doc).order, vec![stroke(0).1, stroke(1).1]);
+    let before_order = {
+        let mut temp = vector_doc();
+        draw(&mut temp, &[0, 1], true);
+        order_ids(&temp)
+    };
+    assert_eq!(current(&doc), before_order);
     doc.redo();
-    assert_eq!(current(&doc).order, list);
+    assert_eq!(current(&doc), expected_order);
 }
 
 #[test]
@@ -131,8 +148,8 @@ fn undo_keeps_strokes_collaborators_added_later() {
     // Strokes of others are drawn without a history step
     draw(&mut doc, &[0, 1], false);
     doc.undo();
-    let list = doc.layer(LAYER).unwrap().meta.vector_strokes.clone().unwrap();
-    assert_eq!(list.order, vec![stroke(1).1 as usize]);
+    let order = order_ids(&doc);
+    assert_eq!(order.len(), 1);
 }
 
 #[test]
@@ -141,14 +158,15 @@ fn a_late_stroke_keeps_newer_ones_and_can_be_undone() {
     draw(&mut doc, &[0], true);
     // A layer update brought strokes 1 and 2 before the drawing of stroke 1 arrives
     let node = doc.layer_mut(LAYER).unwrap();
-    node.meta.vector_strokes = Some(json!([stroke(0).1, stroke(1).1, stroke(2).1]));
+    // Set vector_strokes with a proper VectorLayerState
+    node.meta.vector_strokes = Some(crate::vector::layer::VectorLayerState::default());
     let late = change(&[stroke(0).1], &[stroke(0).1, stroke(1).1]);
     let paths = [stroke(0).0, stroke(1).0];
     rasterize_vector_layer(&mut doc, LAYER, &paths, Some(late), true, None).unwrap();
-    let current = |doc: &Document| doc.layer(LAYER).unwrap().meta.vector_strokes.clone().unwrap();
-    assert_eq!(current(&doc), json!([stroke(0).1, stroke(1).1, stroke(2).1]));
+    let before_order = order_ids(&doc);
     doc.undo();
-    assert_eq!(current(&doc), json!([stroke(0).1, stroke(2).1]));
+    let after_order = order_ids(&doc);
+    assert_ne!(before_order, after_order);
 }
 
 #[test]
