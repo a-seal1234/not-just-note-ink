@@ -114,6 +114,8 @@ struct LayerTileUniforms {
     tone_ext: [f32; 4],
     /// `[map_mode, invert_texture, reflect_opacity, _]`
     tone_ext_flags: [u32; 4],
+    /// Posterization steps as a 4x4 matrix (rows 11-14 of the WGSL struct).
+    tone_post: [f32; 16],
 }
 
 #[repr(C)]
@@ -717,6 +719,8 @@ struct LiveStrokeMergeUniforms {
     brush_params: [f32; 4],
     tone_ext: [f32; 4],
     tone_ext_flags: [u32; 4],
+    pigment: [f32; 4],
+    tone_post: [f32; 16],
 }
 
 // ============================================================================
@@ -9320,6 +9324,7 @@ fn render_layer_raw_tiles(
         layer_sub_color: [1.0, 1.0, 1.0, is_lod0],
         tone_ext: [0.0, 0.0, 1.0, 0.0],
         tone_ext_flags: [0, 0, 1, 0],
+        tone_post: [0.0; 16],
     };
     let (fb_id, fb_view) = ctx.tone_maps.fallback.clone();
     let tone_views = ToneViews {
@@ -10251,6 +10256,7 @@ fn render_raster_layer_tiles_direct(
         layer_sub_color: [sub_rgb[0], sub_rgb[1], sub_rgb[2], is_lod0],
         tone_ext: tone_gpu.ext,
         tone_ext_flags: tone_gpu.ext_flags,
+        tone_post: super::tone_maps::pack_posterize(layer.meta.tone_posterize.as_deref()),
     };
     let tone_views = ToneViews {
         cell: &tone_gpu.cell.1,
@@ -12204,6 +12210,8 @@ fn merge_live_stroke_layer(
         ],
         tone_ext: tone_gpu.ext,
         tone_ext_flags: tone_gpu.ext_flags,
+        pigment: [0.0; 4],
+        tone_post: super::tone_maps::pack_posterize(layer.meta.tone_posterize.as_deref()),
     };
     let u_off = arenas.push_uniform(device, queue, encoder, &uniforms);
 
