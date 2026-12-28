@@ -1827,7 +1827,7 @@ pub async fn native_rasterize_vector_layer(
         let rec = record_history.unwrap_or(true);
         run_off_lock_single_layer_op(
             &did_clone,
-            |doc, scratch| rasterize_vector_layer(doc, &layer_id, &strokes, rec, scratch),
+            |doc, scratch| rasterize_vector_layer(doc, &layer_id, &strokes, rec, None, scratch),
             |r| r.modified.then_some(r.layer_id.as_str()),
         )
     })
