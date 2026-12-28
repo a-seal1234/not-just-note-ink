@@ -90,6 +90,8 @@ export interface HeaderProps {
   /** Notebook Layout quick switcher (top bar) — rendered only for Notebook
    *  documents; single-page Canvas mode passes nothing (hidden). */
   notebookLayoutSwitcher?: React.ReactNode;
+  isTransformActive?: boolean;
+  onTransformBlocked?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = React.memo(({
@@ -128,6 +130,8 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   searchCommandsShortcut,
   themePreset = 'modern',
   softProofSettings,
+  isTransformActive = false,
+  onTransformBlocked,
   appView = 'workspace',
   onSelectAppView,
   notebookLayoutSwitcher,

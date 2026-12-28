@@ -1549,10 +1549,9 @@ impl GpuRenderer {
                 };
 
                 let pm_label = format!("{present_mode:?}");
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 #[cfg(target_os = "macos")]
                 let comp_label = "CoreAnimation (Metal)".to_string();
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
                 let comp_label = if is_software_adapter {
                     "DirectComposition (DX12 WARP Software)".to_string()
                 } else {

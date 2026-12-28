@@ -18,6 +18,7 @@ const baseParams = {
   isRotateModifier: false,
   isPanning: false,
   isSpaceDown: false,
+  customCursorActive: false,
 };
 
 function decodeCursorSvg(css: string): string {
@@ -90,8 +91,8 @@ describe('Selection tool high-contrast cursors', () => {
         .cursor
     ).toBe(PIPETTE_CURSOR_CSS);
     expect(getCursorStyle({ ...baseParams, tool: 'frame' }).cursor).toBe('crosshair');
-    expect(getCursorStyle({ ...baseParams, tool: 'brush' }).cursor).toBe('none');
-    expect(getCursorStyle({ ...baseParams, tool: 'eraser' }).cursor).toBe('none');
+    expect(getCursorStyle({ ...baseParams, tool: 'brush', customCursorActive: true }).cursor).toBe('none');
+    expect(getCursorStyle({ ...baseParams, tool: 'eraser', customCursorActive: true }).cursor).toBe('none');
     expect(getCursorStyle({ ...baseParams, tool: 'transform' }).cursor).toBe('default');
   });
 });

@@ -16,7 +16,6 @@ import {
   flushPendingBrushSettingsSave,
   stepBrushSizePreset,
 } from '../utils/brushPresetManager';
-import { importBrushFile, isSupportedBrushFileName } from '../utils/inkbBrushFormat';
 import { filterDroppedImageFiles } from '../utils/fileDropImport';
 import {
   describeBrushPackImport,

@@ -632,9 +632,7 @@ export function getCursorStyle({
   if (
     tool === 'brush' ||
     tool === 'decoration' ||
-    tool === 'eraser' ||
-    tool === 'select-pen' ||
-    tool === 'select-eraser'
+    tool === 'eraser'
   ) {
     // TASK-214 follow-up: `cursor: none` is gated on the custom brush cursor
     // actually being active. On web with the engine running the DOM ring is

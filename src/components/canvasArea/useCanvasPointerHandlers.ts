@@ -76,6 +76,15 @@ import {
 } from '../../utils/notebookHandoff';
 import type { LayoutSlot } from '../../utils/notebookContracts';
 import type { WorldPoint, WorldRect } from '../../utils/notebookLayout';
+import {
+  TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS,
+  type PenActivitySource,
+  getPenActivity,
+  notePenActivity,
+  clearPenContact,
+  resetPenActivity,
+  subscribePenContactStart,
+} from '../../utils/penActivity';
 
 export type PalmRejectionMode = 'smart' | 'pen-only' | 'off';
 
@@ -355,6 +364,9 @@ export function useCanvasPointerHandlers({
   const pendingNativePenHoverSampleRef = useRef<NativeWebviewPenSample | null>(null);
   const pendingNativePenHoverRafRef = useRef<number | null>(null);
   const yieldTouchToPenRef = useRef<(source: PenActivitySource) => void>(() => {});
+  const lastPenActivityMsRef = useRef<number>(-Infinity);
+  const isPenInContactRef = useRef<boolean>(false);
+  const lastPenContactEndMsRef = useRef<number>(-Infinity);
   const activeTouchIdsRef = useRef<Set<number>>(new Set());
   const touchLongPressCleanupRef = useRef<(() => void) | null>(null);
   // Continuous Scroll Phase 3 — cross-page continuous stroke handoff state

@@ -42,7 +42,6 @@ import {
   LastStrokeEndState,
   PushHistoryStepFn,
 } from './types';
-import { t } from '../../i18n';
 import { syncAllVectorMeshes } from '../../utils/vectorMeshSync';
 import { t, td } from '../../i18n';
 

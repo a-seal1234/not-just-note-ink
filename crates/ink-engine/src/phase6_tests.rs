@@ -1763,6 +1763,8 @@ fn test_vector_layer_type_and_mesh_storage() {
     assert_eq!(mesh.vertices.len(), vertices.len());
     assert_eq!(mesh.indices.len(), indices.len());
     assert_eq!(mesh.color, color);
+}
+
 /// A red square painted at (40,40)..(80,80) as a normal undoable step, selected and lifted.
 fn doc_with_lifted_square() -> (Document, String) {
     let mut doc = make_doc("float-undo", 512, 512);

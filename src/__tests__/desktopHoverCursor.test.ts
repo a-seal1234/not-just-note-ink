@@ -71,7 +71,7 @@ describe('TASK-214 desktop hover cursor (buttons: 0) regression', () => {
 
   it('falls back to a visible crosshair over the canvas for stroke tools', () => {
     stubUA(CHROME_UA);
-    for (const tool of ['brush', 'decoration', 'eraser', 'select-pen', 'select-eraser', 'liquify', 'retouch'] as const) {
+    for (const tool of ['brush', 'decoration', 'eraser', 'liquify', 'retouch'] as const) {
       expect(getCursorStyle({ ...hoverParams, tool, customCursorActive: false }).cursor).toBe('crosshair');
     }
   });

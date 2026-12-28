@@ -74,6 +74,7 @@ import {
 import { HalftoneDotShape } from '../utils/screentoneEngine';
 import { applyInterfaceScale, DEFAULT_INTERFACE_SCALE, getEffectivePhysicalDpr } from '../utils/interfaceScale';
 import { LinuxWindowIntegration } from './LinuxWindowIntegration';
+import { MacNativeMenuSync } from './MacNativeMenuSync';
 import {
   isNativeCanvasActive,
   setNativeStylusOnly,
