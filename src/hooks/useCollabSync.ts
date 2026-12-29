@@ -795,7 +795,7 @@ export function useCollabSync({
       };
       const isSameDocument =
         isReconnect && existingActiveDocId !== null && existingActiveDocId === sessionDocIdRef.current;
-      const previous = { documents: [] as any[], savedFileInfo: null };
+      const previous = useDocumentStore.getState();
       const before = previous.documents.find((d) => d.id === sessionDocIdRef.current);
       sessionDocIdRef.current = newDocId;
       if (isSameDocument) {
