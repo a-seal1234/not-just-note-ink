@@ -8,6 +8,7 @@ import {
 } from '../../types/editor';
 import { documentStore } from '../../utils/documentStore';
 import {
+  isTauriDesktopRuntime,
   nativeRasterizeVectorLayer,
   type NativeVectorStrokePath,
 } from '../../utils/nativeEngineBridge';
@@ -110,14 +111,17 @@ export function commitVectorStrokeOrErase({
     const updatedStrokes = eraserResult.updatedStrokes;
     activeLayer.vectorStrokes = updatedStrokes;
 
-    // The stroke-list change reaches Rust through this call on every runtime.
-    void nativeRasterizeVectorLayer(
-      currentLayerId,
-      toNativeVectorStrokes(updatedStrokes),
-      true,
-      docId,
-      { before: prevStrokes, after: updatedStrokes }
-    ).catch(() => {});
+    // The stroke-list change reaches Rust through this call on every runtime;
+    // desktop raster bake only — web GPU pass renders instead.
+    if (isTauriDesktopRuntime()) {
+      void nativeRasterizeVectorLayer(
+        currentLayerId,
+        toNativeVectorStrokes(updatedStrokes),
+        true,
+        docId,
+        { before: prevStrokes, after: updatedStrokes }
+      ).catch(() => {});
+    }
 
     pushHistoryStep(
       'eraser',
@@ -181,14 +185,16 @@ export function commitVectorStrokeOrErase({
   const vh = Math.max(0, Math.min(dims.height, Math.ceil(bounds.maxY + vPad)) - vy);
 
   // The stroke-list change reaches Rust through this call on every runtime;
-  // the desktop raster bake is a no-op on web (the GPU pass renders).
-  void nativeRasterizeVectorLayer(
-    currentLayerId,
-    toNativeVectorStrokes(updatedStrokes),
-    true,
-    docId,
-    { before: prevStrokes, after: updatedStrokes }
-  ).catch(() => {});
+  // desktop raster bake only — web GPU pass renders instead.
+  if (isTauriDesktopRuntime()) {
+    void nativeRasterizeVectorLayer(
+      currentLayerId,
+      toNativeVectorStrokes(updatedStrokes),
+      true,
+      docId,
+      { before: prevStrokes, after: updatedStrokes }
+    ).catch(() => {});
+  }
 
   pushHistoryStep(
     isPencil ? 'pencil' : 'brush',
