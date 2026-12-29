@@ -3591,11 +3591,25 @@ impl Document {
         Ok(())
     }
 
-    /// Puts lifted art back on its layer in a snapshot that is about to be saved or exported.
-    pub fn settle_snapshot_for_saving(&mut self, _scratch: Option<&dyn ScratchBackend>) -> Result<(), String> { Ok(()) }
+    /// Puts lifted art back on its layer in a snapshot that is about to be saved or exported: a
+    /// file has no selection, so the lifted pixels would be missing from it. Take the snapshot with
+    /// [`Self::clone_cow_snapshot_for_tool`], which keeps the selection, and call this after the
+    /// document lock is released: a large selection takes a while.
+    pub fn settle_snapshot_for_saving(&mut self, scratch: Option<&dyn ScratchBackend>) -> Result<(), String> {
+        self.settle_floating_selection(scratch);
+        self.selection = None;
+        Ok(())
+    }
 
-    /// Like [`Self::settle_snapshot_for_saving`] for crash recovery.
-    pub fn settle_snapshot_before_lift(&mut self, _scratch: Option<&dyn ScratchBackend>) {}
+    /// Like [`Self::settle_snapshot_for_saving`] for crash recovery: lifted art goes back to where
+    /// it was before the lift. The journal adds only what a move changes compared to that, so a
+    /// copy at another place would never be removed.
+    pub fn settle_snapshot_before_lift(&mut self, scratch: Option<&dyn ScratchBackend>) {
+        if let Some(fl) = self.selection.as_mut().and_then(|s| s.floating.as_mut()) {
+            (fl.x, fl.y) = (fl.orig_x, fl.orig_y);
+        }
+        let _ = self.settle_snapshot_for_saving(scratch);
+    }
 
     /// Puts content at its new place. `None` when the layer is gone or no longer of that type.
     fn set_resized_content(&mut self, content: ResizedContent) -> Option<ResizedContentDelta> {
