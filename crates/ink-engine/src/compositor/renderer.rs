@@ -9793,6 +9793,14 @@ fn render_raster_layer_tiles(
                         ov.transform_drawn = true;
                     }
                 }
+                let hidden: Vec<String> = ctx
+                    .in_stack_overlays
+                    .iter()
+                    .flat_map(|ov| ov.transform_hidden_ids.iter().cloned())
+                    .collect();
+                for id in &hidden {
+                    draw_drafts_over_preview(ctx, encoder, id, scissor);
+                }
                 // `transform_engine` already multiplies layer.meta.opacity into its mesh alpha,
                 // so only pass enclosing pass-through folder opacity here!
                 let folder_op = (eff_opacity / layer.meta.opacity.max(0.001)).clamp(0.0, 1.0);
@@ -9965,6 +9973,54 @@ fn render_raster_layer_tiles(
         source_atop,
         scissor,
     );
+}
+
+/// Draws collaborators' finished drafts over a transformed layer's preview, so remote strokes
+/// stay visible while the tool holds the layer.
+fn draw_drafts_over_preview(
+    ctx: &mut PassCtx<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    layer_id: &str,
+    scissor: ScissorRect,
+) {
+    let Some(rd) = ctx.remote_drafts.filter(|rd| rd.layer_has_drafts(layer_id)) else {
+        return;
+    };
+    let Some(meta) = ctx.doc.layer(layer_id).map(|l| &l.meta) else {
+        return;
+    };
+    let (opacity, alpha_locked) = (meta.opacity, meta.alpha_locked.unwrap_or(false));
+    let is_opaque = opacity > 0.999;
+    let target = if is_opaque {
+        SurfaceId::ActiveUnit
+    } else {
+        ctx.targets.ensure_remote_draft_layer(ctx.device);
+        clear_surface(ctx.pipelines, ctx.targets, encoder, SurfaceId::RemoteDraftLayer, scissor);
+        SurfaceId::RemoteDraftLayer
+    };
+    rd.encode_layer_drafts(
+        encoder,
+        layer_id,
+        &get_surface(ctx.targets, target).view,
+        ctx.view.viewport_w,
+        ctx.view.viewport_h,
+        (scissor.x, scissor.y, scissor.width, scissor.height),
+        alpha_locked && is_opaque,
+    );
+    if !is_opaque {
+        blit_surface_onto(
+            ctx,
+            encoder,
+            SurfaceId::RemoteDraftLayer,
+            SurfaceId::ActiveUnit,
+            BlendMode::Normal,
+            opacity,
+            None,
+            None,
+            false,
+            scissor,
+        );
+    }
 }
 
 /// A raster layer that shows collaborators' live strokes: its pixels are rendered (normal,
