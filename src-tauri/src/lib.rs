@@ -19,6 +19,7 @@ mod macos_menu;
 mod native_docs;
 mod native_engine;
 mod native_tools;
+mod njn; // [NJN] Seam #4: NJN command consolidation
 mod os_hotkeys;
 mod page_canvas;
 mod private_fonts;
@@ -1658,16 +1659,7 @@ fn native_engine_retry_gpu() -> Result<(), String> {
     gpu_guard::clear_for_retry()
 }
 
-/// TASK-198: React Settings `Stylus-only drawing` switch → Android host flag
-/// (default true on Android). No-op on desktop (finger drawing is a
-/// WebView/React concern there, and the setting only renders on Android).
-#[tauri::command]
-fn native_engine_set_stylus_only(enabled: bool) {
-    #[cfg(target_os = "android")]
-    native_engine::set_stylus_only(enabled);
-    #[cfg(not(target_os = "android"))]
-    let _ = enabled;
-}
+// [NJN] Seam #4: native_engine_set_stylus_only moved to `njn::commands`.
 
 #[tauri::command]
 fn native_engine_is_stroke_active() -> bool {
@@ -4044,7 +4036,7 @@ pub fn run() {
             native_engine_is_active,
             native_engine_get_status,
             native_engine_retry_gpu,
-            native_engine_set_stylus_only,
+            njn::commands::native_engine_set_stylus_only, // [NJN] Seam #4
             native_engine_is_stroke_active,
             native_engine_set_viewport,
             native_engine_set_occluded_rects,
@@ -4177,6 +4169,7 @@ pub fn run() {
             native_tools::native_layer_histogram,
             native_tools::native_rasterize_vector_layer,
             native_tools::native_rasterize_bezier,
+            // [NJN] Seam #4: vector-stroke commands (bodies in native_tools.rs)
             native_tools::native_engine_vector_begin,
             native_tools::native_engine_vector_push_points,
             native_tools::native_engine_vector_end,
