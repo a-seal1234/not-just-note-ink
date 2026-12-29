@@ -331,8 +331,6 @@ class RecoveryService {
   private closedDuringCheckpoint = new Set<string>();
   private walQueue: Promise<void> = Promise.resolve();
   private invokePromise: Promise<typeof import('@tauri-apps/api/core').invoke> | null = null;
-  /** True while a canvas resize is in progress — suppresses stale web checkpoints. */
-  private resizeInProgress: boolean = false;
 
   private getInvoke(): Promise<typeof import('@tauri-apps/api/core').invoke> {
     if (!this.invokePromise) {
@@ -660,15 +658,10 @@ class RecoveryService {
       // so the stroke-threshold/idle checkpoint gates would never fire and the
       // journal would stay manifest-only — restoring it would lose the
       // Background fill (and any raster drawn before the first gated checkpoint).
-      // Skip the initial snapshot while THIS session is pending a resize or a
-      // checkpoint is already running: a stale pre-resize checkpoint would put
-      // the moved content over the tiles from before. Other tabs are unaffected.
-      if (!this.resizedSessions.has(sessionId) && !this.isCheckpointing) {
-        try {
-          await nativeRecoveryCheckpoint(sessionId, sessionId, manifestJson);
-        } catch (err) {
-          console.warn('[RecoveryService] Initial checkpoint failed (non-blocking):', err);
-        }
+      try {
+        await nativeRecoveryCheckpoint(sessionId, sessionId, manifestJson);
+      } catch (err) {
+        console.warn('[RecoveryService] Initial checkpoint failed (non-blocking):', err);
       }
       if (this.currentSessionId === sessionId) {
         this.sessionInitializedOnDisk = true;
@@ -798,9 +791,7 @@ class RecoveryService {
     if (!isNativeCanvasActive()) return;
     const mark = { seq: Infinity };
     this.resizedSessions.set(sessionId, mark);
-    this.resizeInProgress = true;
     const onDone = () => {
-      this.resizeInProgress = false;
       // Saved or closed since, or resized again
       if (this.resizedSessions.get(sessionId) !== mark) return;
       mark.seq = ++this.dirtySeq;
@@ -984,8 +975,6 @@ class RecoveryService {
    * metadata, and raster recovers up to the last snapshot checkpoint.
    */
   private async triggerWebCheckpoint(sessionId: string): Promise<void> {
-    // Suppress stale pre-resize web checkpoints: only the post-resize checkpoint lands.
-    if (this.resizeInProgress) return;
     const rawManifest = this.manifestProvider?.() || null;
     const safeManifest = rawManifest
       ? {
