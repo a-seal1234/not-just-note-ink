@@ -29,7 +29,7 @@ export function toNativeVectorStrokes(strokes: VectorStroke[]): NativeVectorStro
   return strokes
     .filter((s) => s.visible !== false && s.knots.length > 0)
     .map((s) => ({
-      id: String(s.vecNum),
+      id: s.name ?? String(s.vecNum),
       points: s.knots.map((k) => ({
         x: k.x,
         y: k.y,
@@ -167,6 +167,7 @@ export function commitVectorStrokeOrErase({
   const newStroke: VectorStroke = {
     vecNum: 0,
     layerId: currentLayerId,
+    name: strokeId ?? undefined,
     visible: true,
     locked: false,
     tool: isPencil ? 'pencil' : 'brush',

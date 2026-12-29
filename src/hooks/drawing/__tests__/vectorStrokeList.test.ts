@@ -48,6 +48,7 @@ function stroke(_id: string, y: number): VectorStroke {
   return {
     vecNum: 0,
     layerId: 'v',
+    name: _id,
     tool: 'brush',
     knots: [knot(10), knot(100)],
     color: '#000000',
@@ -157,6 +158,7 @@ describe('stroke list of vector layers', () => {
     usePenTool({
       activeLayer: layer,
       activeLayerId: 'v',
+      dimensions: dims,
       zoomRef: { current: 1 },
       isLayerEffectivelyVisible: () => true,
       updateLayerThumbnail: vi.fn(),

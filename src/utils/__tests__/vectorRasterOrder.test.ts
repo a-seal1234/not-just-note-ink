@@ -41,7 +41,7 @@ import {
 
 const paths = (n: number) =>
   Array.from({ length: n }, (_, i) => ({ id: `s${i}`, points: [], color: '#000000', size: 1 }));
-const stroke = (id: string, baseWidth = 1) => ({ id, baseWidth, knots: [] }) as unknown as VectorStroke;
+const stroke = (id: string, baseWidth = 1) => ({ id, name: id, baseWidth, knots: [] }) as unknown as VectorStroke;
 
 beforeEach(() => {
   native.log = [];
@@ -81,7 +81,7 @@ it('sends the change of a failed stroke with the next one', async () => {
     native.finish[n].ok();
     await drawn;
   }
-  const ids = (list: { stroke: VectorStroke }[]) => list.map((s) => String(s.stroke.vecNum));
+  const ids = (list: { stroke: VectorStroke }[]) => list.map((s) => String(s.stroke.name ?? s.stroke.vecNum));
   const [, second, third] = native.changes as StrokeListChange[];
   expect([ids(second.removed), ids(second.added)]).toEqual([[], ['b', 'c']]);
   expect([ids(third.removed), ids(third.added)]).toEqual([['c'], []]);

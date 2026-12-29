@@ -13,6 +13,13 @@ let slots: Array<{ v: unknown }> = [];
 let index = 0;
 let pendingEffects: Array<() => void> = [];
 
+// jsdom lacks requestAnimationFrame; the compositor viewport scheduler needs it.
+if (typeof globalThis.requestAnimationFrame !== 'function') {
+  globalThis.requestAnimationFrame = (cb: (t: number) => void) =>
+    setTimeout(() => cb(Date.now()), 0) as unknown as number;
+  globalThis.cancelAnimationFrame = (id: number) => clearTimeout(id);
+}
+
 function slot<T>(init: () => T): { v: T } {
   const k = index++;
   slots[k] ??= { v: init() };

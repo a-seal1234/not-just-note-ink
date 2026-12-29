@@ -835,10 +835,11 @@ export interface StrokeListChange {
 /** Key of each stroke in a list; ids can be missing or doubled. */
 function strokeKeys(strokes: VectorStroke[]): [string, number][] {
   const seen = new Map<string, number>();
-  return strokes.map(({ vecNum = 0 }) => {
-    const count = seen.get(String(vecNum)) ?? 0;
-    seen.set(String(vecNum), count + 1);
-    return [String(vecNum), count];
+  return strokes.map((s) => {
+    const id = s.name ?? String(s.vecNum ?? 0);
+    const count = seen.get(id) ?? 0;
+    seen.set(id, count + 1);
+    return [id, count];
   });
 }
 
