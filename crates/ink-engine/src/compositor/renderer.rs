@@ -10404,6 +10404,13 @@ fn render_raster_layer_tiles_direct(
     let use_nearest = u32::from(layer_uses_nearest(layer, ctx.view));
     let is_lod0 = if ctx.view.lod == 0 { 1.0 } else { 0.0 };
 
+    let tone_angle_deg = layer.meta.tone_angle.unwrap_or(45.0);
+    let (tone_side_x, tone_side_y) = super::tone_maps::rational_basis(
+        ctx.view.dimensions.dpi.max(72) as f32,
+        layer.meta.tone_frequency.unwrap_or(60.0),
+        tone_angle_deg,
+    );
+
     let clip_mode = if source_atop {
         2u32
     } else {
@@ -10438,9 +10445,9 @@ fn render_raster_layer_tiles_direct(
             use_nearest,
         ],
         tone_params: [
-            layer.meta.tone_frequency.unwrap_or(60.0).max(1.0),
-            layer.meta.tone_angle.unwrap_or(45.0).to_radians(),
-            ctx.view.dimensions.dpi.max(72) as f32,
+            tone_side_x as f32,
+            tone_side_y as f32,
+            tone_angle_deg.to_radians(),
             (layer.meta.tone_density.unwrap_or(40.0) / 100.0).clamp(0.0, 1.0),
         ],
         layer_color_and_mono: [main_rgb[0], main_rgb[1], main_rgb[2], mono_thresh],
@@ -12344,6 +12351,13 @@ fn merge_live_stroke_layer(
         ToneDensityType::Image => 1u32,
     };
 
+    let tone_angle_deg = layer.meta.tone_angle.unwrap_or(45.0);
+    let (tone_side_x, tone_side_y) = super::tone_maps::rational_basis(
+        view.dimensions.dpi.max(72) as f32,
+        layer.meta.tone_frequency.unwrap_or(60.0),
+        tone_angle_deg,
+    );
+
     let effective_layer_opacity = if merge.unattenuated_layer_opacity {
         1.0
     } else {
@@ -12378,9 +12392,9 @@ fn merge_live_stroke_layer(
             u32::from(merge.is_bg_eraser),
         ],
         tone_params: [
-            layer.meta.tone_frequency.unwrap_or(60.0).max(1.0),
-            layer.meta.tone_angle.unwrap_or(45.0).to_radians(),
-            view.dimensions.dpi.max(72) as f32,
+            tone_side_x as f32,
+            tone_side_y as f32,
+            tone_angle_deg.to_radians(),
             (layer.meta.tone_density.unwrap_or(40.0) / 100.0).clamp(0.0, 1.0),
         ],
         layer_color_and_mono: [main_rgb[0], main_rgb[1], main_rgb[2], mono_thresh],
