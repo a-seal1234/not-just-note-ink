@@ -159,6 +159,7 @@ const MENU_ITEM_TO_SHORTCUT_ID: Record<string, string> = {
   'select-transform': 'edit.transform',
   'layer-new-raster': 'layer.newRaster',
   'layer-duplicate': 'layer.duplicate',
+  'layer-delete': 'layer.delete',
   'view-zoom-in': 'view.zoomIn',
   'view-zoom-out': 'view.zoomOut',
   'view-reset-zoom': 'view.resetZoom',
@@ -198,6 +199,7 @@ const SKIPPED_MENU_ITEM_IDS = new Set<string>([
   'layer-remove-ruler',
   'view-toggle-ruler',
   'view-toggle-snap',
+  'filter-levels', // same dialog as edit-tonal-level-correction
 ]);
 
 // Extra discoverability synonyms keyed by menu item ID or command ID
@@ -230,6 +232,20 @@ const COMMAND_KEYWORDS: Record<string, string[]> = {
   'filter-gaussian-blur': ['soften', 'smooth', 'blur'],
   'filter-unsharp-mask': ['sharpen', 'crisp', 'detail'],
   'filter-film-grain': ['noise', 'texture'],
+  'filter-sharpen': ['crisp', 'detail', 'focus'],
+  'filter-tone-curve': ['curves', 'contrast'],
+  'filter-gradient-map': ['recolor', 'duotone', 'tint'],
+  'filter-color-balance': ['color adjustment', 'cast', 'cyan', 'magenta', 'yellow'],
+  'filter-hsl-adjust': ['hue', 'saturation', 'lightness', 'value', 'colorize', 'color range'],
+  'filter-desaturate': ['grayscale', 'black and white', 'gray'],
+  'filter-auto-contrast': ['normalize', 'auto levels', 'color cast'],
+  'filter-color-to-alpha': ['transparent', 'remove background', 'remove white'],
+  'filter-halftone': ['dots', 'comic', 'print', 'cmyk', 'screentone'],
+  'filter-oil-paint': ['painting', 'artistic', 'brush strokes'],
+  'filter-pixelize': ['mosaic', 'pixelate', 'censor', 'pixel art'],
+  'filter-reduce-colors': ['index colors', 'palettize', 'dither', 'palette'],
+  'filter-edge-detect': ['outline', 'sobel', 'lines', 'extract'],
+  'filter-emboss': ['relief', 'bump'],
   'layer-new-raster': ['add layer', 'create layer'],
   'layer-new-folder': ['group', 'directory'],
   'layer-styles': ['stroke', 'drop shadow', 'outer glow', 'effects', 'fx'],
@@ -243,6 +259,8 @@ const PANEL_KEYWORDS: Record<DockPanelId, string[]> = {
   navigator: ['minimap', 'preview', 'zoom', 'bird eye'],
   'sub-view': ['reference', 'ref', 'images', 'moodboard'],
   'studio-3d': ['3d', 'model', 'mannequin', 'pose', 'figure'],
+  'objects-3d': ['3d', 'model', 'objects', 'scene', 'list', 'layers'],
+  'materials-3d': ['3d', 'model', 'mannequin', 'body', 'hand', 'head', 'face', 'primitive', 'library'],
   info: ['coordinates', 'rgb', 'hex', 'memory'],
   color: ['wheel', 'triangle', 'hue', 'hsv', 'picker'],
   'color-sliders': ['rgb', 'hsv', 'hsl', 'cmyk', 'sliders'],
@@ -252,6 +270,7 @@ const PANEL_KEYWORDS: Record<DockPanelId, string[]> = {
   history: ['undo', 'redo', 'timeline', 'steps'],
   'quick-access': ['shortcuts', 'favorites', 'macros'],
   'auto-actions': ['macros', 'batch', 'record', 'play'],
+  pages: ['page manager', 'comic', 'manga', 'project', 'story', 'spread'],
 };
 
 const RETOUCH_SUBTOOLS: ReadonlyArray<{
@@ -328,6 +347,7 @@ export function buildSearchCommandCatalog(params: BuildSearchCatalogParams): Sea
     'tool.selectWand': ['auto select', 'contiguous', 'magic', 'wand'],
     'tool.selectPen': ['selection brush', 'mask pen', 'paint selection'],
     'tool.fill': ['paint bucket', 'flood fill', 'bucket'],
+    'tool.easyFill': ['smart fill', 'flatting', 'flats', 'fill brush', 'bucket', 'recolor'],
     'tool.gradient': ['linear', 'radial', 'conical', 'diamond', 'mesh', 'fade'],
     'tool.retouch': ['smudge', 'blur', 'dodge', 'burn', 'sponge', 'clone', 'heal'],
     'tool.shape': ['line', 'rectangle', 'ellipse', 'circle', 'triangle', 'polygon', 'star', 'arrow', 'figure'],

@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import {
   DEFAULT_3D_LIGHTING,
   mapScreenDeltaToCanvasDelta,
+  Object3DSnapshot,
   resolve3DPointerAction,
   resolve3DWheelAction,
   Scene3DHistoryStack,
@@ -22,11 +23,22 @@ import {
 import { DEFAULT_COMMANDS } from '../shortcutManager';
 import { store3DActions, use3DStore } from '../../stores';
 
+function makeObject(overrides: Partial<Object3DSnapshot> = {}): Object3DSnapshot {
+  return {
+    id: 'a',
+    name: 'Cube',
+    visible: true,
+    position: [0, 0, 0],
+    quaternion: [0, 0, 0, 1],
+    scale: [1, 1, 1],
+    ...overrides,
+  };
+}
+
 function makeSnapshot(overrides: Partial<Scene3DSnapshot> = {}): Scene3DSnapshot {
   return {
-    modelPosition: [0, 0, 0],
-    modelQuaternion: [0, 0, 0, 1],
-    modelScale: [1, 1, 1],
+    objects: [],
+    activeObjectId: null,
     cameraPosition: [0, 1.35, 3.8],
     cameraTarget: [0, 0.85, 0],
     cameraFov: 45,
@@ -196,20 +208,20 @@ describe('3D Undo / Redo History Stack (Ctrl+Z / Ctrl+Y)', () => {
   it('undoes and redoes transforms, camera, lighting, shading, and mannequin bone poses', () => {
     const stack = new Scene3DHistoryStack(10);
     const s0 = makeSnapshot({
-      bones: { leftUpperArm: { q: [0, 0, 0, 1] } },
+      objects: [makeObject({ bones: { leftUpperArm: { q: [0, 0, 0, 1] } } })],
     });
     const s1 = makeSnapshot({
-      modelPosition: [1, 0.5, -0.2],
-      bones: { leftUpperArm: { q: [0, 0, 0, 1] } },
+      objects: [makeObject({ position: [1, 0.5, -0.2], bones: { leftUpperArm: { q: [0, 0, 0, 1] } } })],
     });
     const s2 = makeSnapshot({
-      modelPosition: [1, 0.5, -0.2],
       shadingMode: 'toon',
       lighting: {
         ...s0.lighting,
         keyLight: { ...s0.lighting.keyLight, azimuth: 120, color: '#ffb56b' },
       },
-      bones: { leftUpperArm: { q: [0.3, 0, 0, 0.95] } },
+      objects: [
+        makeObject({ position: [1, 0.5, -0.2], bones: { leftUpperArm: { q: [0.3, 0, 0, 0.95] } } }),
+      ],
     });
 
     stack.reset(s0);
@@ -217,7 +229,7 @@ describe('3D Undo / Redo History Stack (Ctrl+Z / Ctrl+Y)', () => {
     expect(stack.canRedo()).toBe(false);
 
     // Duplicate snapshot is deduplicated
-    expect(stack.push(makeSnapshot({ bones: { leftUpperArm: { q: [0, 0, 0, 1] } } }))).toBe(false);
+    expect(stack.push(makeSnapshot({ objects: [makeObject({ bones: { leftUpperArm: { q: [0, 0, 0, 1] } } })] }))).toBe(false);
 
     expect(stack.push(s1)).toBe(true);
     expect(stack.push(s2)).toBe(true);
@@ -225,35 +237,54 @@ describe('3D Undo / Redo History Stack (Ctrl+Z / Ctrl+Y)', () => {
     expect(stack.canRedo()).toBe(false);
 
     const u1 = stack.undo();
-    expect(u1?.modelPosition).toEqual([1, 0.5, -0.2]);
+    expect(u1?.objects[0].position).toEqual([1, 0.5, -0.2]);
     expect(u1?.shadingMode).toBe('shaded');
     expect(stack.canRedo()).toBe(true);
 
     const u0 = stack.undo();
-    expect(u0?.modelPosition).toEqual([0, 0, 0]);
+    expect(u0?.objects[0].position).toEqual([0, 0, 0]);
     expect(stack.canUndo()).toBe(false);
 
     const r1 = stack.redo();
-    expect(r1?.modelPosition).toEqual([1, 0.5, -0.2]);
+    expect(r1?.objects[0].position).toEqual([1, 0.5, -0.2]);
 
     // Pushing after undo truncates the redo tail
-    const sBranch = makeSnapshot({ modelScale: [2, 2, 2] });
+    const sBranch = makeSnapshot({ objects: [makeObject({ scale: [2, 2, 2] })] });
     expect(stack.push(sBranch)).toBe(true);
     expect(stack.canRedo()).toBe(false);
-    expect(stack.undo()?.modelPosition).toEqual([1, 0.5, -0.2]);
+    expect(stack.undo()?.objects[0].position).toEqual([1, 0.5, -0.2]);
   });
 
   it('enforces max history capacity', () => {
     const stack = new Scene3DHistoryStack(3);
-    stack.reset(makeSnapshot({ modelPosition: [0, 0, 0] }));
-    stack.push(makeSnapshot({ modelPosition: [1, 0, 0] }));
-    stack.push(makeSnapshot({ modelPosition: [2, 0, 0] }));
-    stack.push(makeSnapshot({ modelPosition: [3, 0, 0] }));
+    stack.reset(makeSnapshot({ objects: [makeObject({ position: [0, 0, 0] })] }));
+    stack.push(makeSnapshot({ objects: [makeObject({ position: [1, 0, 0] })] }));
+    stack.push(makeSnapshot({ objects: [makeObject({ position: [2, 0, 0] })] }));
+    stack.push(makeSnapshot({ objects: [makeObject({ position: [3, 0, 0] })] }));
 
     expect(stack.length).toBe(3);
-    expect(stack.undo()?.modelPosition[0]).toBe(2);
-    expect(stack.undo()?.modelPosition[0]).toBe(1);
+    expect(stack.undo()?.objects[0].position[0]).toBe(2);
+    expect(stack.undo()?.objects[0].position[0]).toBe(1);
     expect(stack.canUndo()).toBe(false);
+  });
+
+  it('tracks added and removed models but not which one is selected', () => {
+    const stack = new Scene3DHistoryStack(3);
+    const a = makeObject();
+    const b = makeObject({ id: 'b' });
+    stack.reset(makeSnapshot());
+    expect(stack.push(makeSnapshot({ objects: [a], activeObjectId: 'a' }))).toBe(true);
+    expect(stack.push(makeSnapshot({ objects: [a, b], activeObjectId: 'b' }))).toBe(true);
+    expect(stack.push(makeSnapshot({ objects: [a, b], activeObjectId: 'a' }))).toBe(false);
+    expect(stack.push(makeSnapshot({ objects: [b], activeObjectId: 'b' }))).toBe(true);
+    expect([...stack.objectIds()].sort()).toEqual(['a', 'b']);
+    expect(stack.undo()?.objects.map((o) => o.id)).toEqual(['a', 'b']);
+
+    // Once no step holds a model, its memory can be freed
+    stack.push(makeSnapshot({ objects: [b], cameraFov: 50 }));
+    stack.push(makeSnapshot({ objects: [b], cameraFov: 51 }));
+    stack.push(makeSnapshot({ objects: [b], cameraFov: 52 }));
+    expect([...stack.objectIds()]).toEqual(['b']);
   });
 });
 

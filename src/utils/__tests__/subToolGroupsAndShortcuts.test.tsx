@@ -34,7 +34,13 @@ import {
   dispatchNativeOsHotkeyForTest,
   extractNativeOsHotkeyBindings,
 } from '../nativeOsHotkeys';
-import { resetBrushStorageCache, saveCustomBrush } from '../brushStorage';
+import {
+  getCachedCustomBrushes,
+  getDeletedBuiltinBrushIds,
+  resetBrushStorageCache,
+  restoreAllBuiltinBrushes,
+  saveCustomBrush,
+} from '../brushStorage';
 import * as inkbBrushFormat from '../inkbBrushFormat';
 import {
   subToolGroupStoreActions,
@@ -123,6 +129,9 @@ class MiniEl extends MiniNode {
   }
   get nodeName() {
     return this.tagName;
+  }
+  get options(): MiniEl[] {
+    return this.childNodes.filter((c): c is MiniEl => c instanceof MiniEl && c.tagName === 'OPTION');
   }
   get className() {
     return this.attributes.class || '';
@@ -903,24 +912,198 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
     expect(badge?.textContent).toBe('Win + 1');
   });
 
+  it.each(['stroke', 'compact', 'grid', 'tips'] as const)(
+    'offers delete only in the brush menu, not on the brush itself (%s view)',
+    async (brushListStyle) => {
+      uiStoreActions.updateAppSettings({
+        ...DEFAULT_APP_SETTINGS,
+        shortcuts: {},
+        appearance: { ...DEFAULT_APP_SETTINGS.appearance, brushListStyle },
+      });
+      act(() => {
+        root = createRoot(dom.container as unknown as Element);
+        root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+      });
+
+      const row = dom.container.findByAttr('data-testid', `subtool-row-${customBrush.id}`)!;
+      expect(row.getAttribute('data-brush-view')).toBe(brushListStyle);
+      const buttons = row
+        .collectByAttr('type', 'button')
+        .map((b) => b.getAttribute('data-testid'));
+      expect(buttons).toEqual([
+        `subtool-quick-pin-${customBrush.id}`,
+        `subtool-menu-btn-${customBrush.id}`,
+      ]);
+
+      // The menu still deletes, after a confirmation
+      act(() => {
+        invokeReactProp(row, 'onContextMenu', { clientX: 10, clientY: 10 });
+      });
+      const confirm = vi.spyOn(uiStoreActions, 'confirmDialog').mockResolvedValue(false);
+      await act(async () => {
+        invokeReactProp(dom.body.findByAttr('data-testid', 'subtool-ctx-delete-brush'), 'onClick');
+      });
+      expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Delete Brush' }));
+    }
+  );
+
+  describe('deleting many brushes at once', () => {
+    const packBrush = createSampleCustomBrush('inkb-pack-1', 'Pack Brush');
+    const brushes = [customBrush, packBrush];
+    const setCustomBrushes = vi.fn();
+    const click = async (testId: string) => {
+      await act(async () => {
+        invokeReactProp(dom.body.findByAttr('data-testid', testId), 'onClick', {
+          clientX: 10,
+          clientY: 10,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+    const cachedIds = () => getCachedCustomBrushes().map((b) => b.id);
+    let groupId = '';
+
+    beforeEach(async () => {
+      setCustomBrushes.mockClear();
+      await saveCustomBrush(packBrush);
+      groupId = subToolGroupStoreActions.createGroup({
+        name: 'Pack',
+        initialBrushIds: [packBrush.id, 'g-pen'],
+      }).id;
+      uiStoreActions.updateAppSettings({
+        ...DEFAULT_APP_SETTINGS,
+        shortcuts: { [getSubToolCommandId(packBrush.id)]: 'Alt+7' },
+      });
+    });
+
+    const render = () =>
+      act(() => {
+        root = createRoot(dom.container as unknown as Element);
+        root.render(<SubToolList customBrushes={brushes} setCustomBrushes={setCustomBrushes} />);
+      });
+
+    it('deletes a group together with its brushes after one confirmation', async () => {
+      activateSubToolPreset(packBrush.id, brushes);
+      render();
+      const confirm = vi.spyOn(uiStoreActions, 'confirmDialog').mockResolvedValue(true);
+      await click(`subtool-group-menu-btn-${groupId}`);
+      await click('subtool-grp-ctx-delete-with-brushes');
+
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(useSubToolGroupStore.getState().groups).toEqual([]);
+      expect(cachedIds()).toEqual([customBrush.id]);
+      expect(setCustomBrushes).toHaveBeenLastCalledWith([customBrush]);
+      expect(useUiStore.getState().appSettings.shortcuts).toEqual({});
+      expect(useToolStore.getState().activePresetId).not.toBe(packBrush.id);
+    });
+
+    it('deletes the picked brushes together and can stop asking', async () => {
+      subToolGroupStoreActions.setActiveTab('all');
+      render();
+      const pick = (id: string, keys: Record<string, boolean>) =>
+        act(() => {
+          invokeReactProp(dom.body.findByAttr('data-testid', `subtool-row-${id}`), 'onClick', keys);
+        });
+      const isPicked = (id: string) =>
+        dom.body.findByAttr('data-testid', `subtool-picked-${id}`) !== null;
+
+      pick(packBrush.id, { ctrlKey: true });
+      pick('g-pen', { shiftKey: true });
+      pick(customBrush.id, {});
+      expect([packBrush.id, 'g-pen', customBrush.id].map(isPicked)).toEqual([true, true, true]);
+      pick(customBrush.id, {});
+      expect(isPicked(customBrush.id)).toBe(false);
+
+      await click('subtool-picked-delete');
+      expect(useUiStore.getState().appDialog).toMatchObject({ isOpen: true, offerSkip: true });
+      expect(cachedIds()).toHaveLength(2);
+      await act(async () => {
+        uiStoreActions.setAppDialogSkipChoice('always');
+        uiStoreActions.resolveAppDialog(true);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(cachedIds()).toEqual([customBrush.id]);
+      expect(getDeletedBuiltinBrushIds()).toEqual(['g-pen']);
+      expect(dom.body.findByAttr('data-testid', 'subtool-picked-bar') === null).toBe(true);
+      expect(useUiStore.getState().appSettings.confirmBrushDeletion).toBe(false);
+
+      pick('real-g-pen', { ctrlKey: true });
+      await click('subtool-picked-delete');
+      expect(useUiStore.getState().appDialog.isOpen).toBe(false);
+      expect(getDeletedBuiltinBrushIds()).toEqual(['g-pen', 'real-g-pen']);
+      restoreAllBuiltinBrushes();
+    });
+
+    it('keeps the brushes when only the group is deleted, and says where they go', async () => {
+      render();
+      const confirm = vi.spyOn(uiStoreActions, 'confirmDialog').mockResolvedValue(true);
+      await click(`subtool-group-menu-btn-${groupId}`);
+      await click('subtool-grp-ctx-delete');
+
+      expect(confirm.mock.calls[0][0].detail).toContain('Imported');
+      expect(useSubToolGroupStore.getState().groups).toEqual([]);
+      expect(cachedIds()).toEqual([customBrush.id, packBrush.id]);
+    });
+
+    it('empties Imported at once, leaves other groups alone and does not stay on its tab', async () => {
+      subToolGroupStoreActions.moveBrushToGroup('real-g-pen', 'custom');
+      subToolGroupStoreActions.setActiveTab('custom');
+      render();
+      const confirm = vi.spyOn(uiStoreActions, 'confirmDialog').mockResolvedValue(false);
+      await click('subtool-imported-menu-btn');
+      await click('subtool-imported-ctx-delete-all');
+      expect(cachedIds()).toEqual([customBrush.id, packBrush.id]);
+
+      confirm.mockResolvedValue(true);
+      await click('subtool-imported-menu-btn');
+      await click('subtool-imported-ctx-delete-all');
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(cachedIds()).toEqual([packBrush.id]);
+      const state = useSubToolGroupStore.getState();
+      expect(state.groups[0].brushIds).toEqual([packBrush.id, 'g-pen']);
+      expect(state.brushGroupOverrides).toEqual({});
+      expect(state.activeTab).toBe('all');
+    });
+  });
+
+  it('opens the brush menu beside the pointer and inside the window', () => {
+    const setSize = MiniEl.prototype.getBoundingClientRect;
+    vi.spyOn(MiniEl.prototype, 'getBoundingClientRect').mockImplementation(function (this: MiniEl) {
+      const rect = setSize.call(this);
+      return this.attributes['data-testid'] === 'subtool-brush-context-menu'
+        ? { ...rect, height: 450 }
+        : rect;
+    });
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+    });
+    const openAt = (clientX: number, clientY: number) => {
+      const row = dom.container.findByAttr('data-testid', `subtool-row-${customBrush.id}`);
+      act(() => {
+        invokeReactProp(row, 'onContextMenu', { clientX, clientY });
+      });
+      const { left, top } = dom.body.findByAttr('data-testid', 'subtool-brush-context-menu')!.style;
+      return { left: parseFloat(left), top: parseFloat(top) };
+    };
+    // Window 1280 x 800, menu 208 x 450
+    expect(openAt(100, 60)).toEqual({ left: 104, top: 60 });
+    expect(openAt(100, 790)).toEqual({ left: 104, top: 342 });
+    expect(openAt(1270, 60)).toEqual({ left: 1058, top: 60 });
+  });
+
   it('supports Tauri-compatible pointer drag-and-drop across groups and drag-to-create custom groups', () => {
     act(() => {
       root = createRoot(dom.container as unknown as Element);
       root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
     });
 
-    // Both toolbar "+ Group" icon and wrapping tab bar "+ Group" button are rendered
     const createGroupBtn = dom.container.findByAttr('data-testid', 'subtool-create-group-btn')!;
-    const toolbarNewGroupBtn = dom.container.findByAttr(
-      'data-testid',
-      'subtool-toolbar-new-group-btn'
-    );
     const sketchTab = dom.container.findByAttr('data-testid', 'subtool-group-tab-sketch')!;
     const gPenRow = dom.container.findByAttr('data-testid', 'subtool-row-g-pen')!;
     const realGPenRow = dom.container.findByAttr('data-testid', 'subtool-row-real-g-pen')!;
 
     expect(createGroupBtn).not.toBeNull();
-    expect(toolbarNewGroupBtn).not.toBeNull();
 
     // Give non-overlapping deterministic bounding boxes to drop targets
     const makeRect = (left: number, top: number, width: number, height: number) => ({
@@ -951,7 +1134,7 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
 
     // 1. Pointer-drag 'g-pen' onto the 'Sketch' tab -> moves 'g-pen' into 'sketch'!
     act(() => {
-      invokeReactProp(gPenRow, 'onPointerDown', { button: 0, clientX: 40, clientY: 120 });
+      invokeReactProp(gPenRow, 'onPointerDown', { button: 0, ctrlKey: true, clientX: 40, clientY: 120 });
     });
     act(() => {
       dom.window.dispatchEvent({ type: 'pointermove', clientX: 80, clientY: 14 } as unknown as {
@@ -972,7 +1155,7 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
 
     // 2. Pointer-drag 'real-g-pen' onto "+ Group" button -> creates a new Custom SubTool Group!
     act(() => {
-      invokeReactProp(realGPenRow, 'onPointerDown', { button: 0, clientX: 40, clientY: 150 });
+      invokeReactProp(realGPenRow, 'onPointerDown', { button: 0, altKey: true, clientX: 40, clientY: 150 });
     });
     act(() => {
       dom.window.dispatchEvent({ type: 'pointermove', clientX: 140, clientY: 32 } as unknown as {
@@ -992,6 +1175,548 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
     expect(createdGroups).toHaveLength(1);
     expect(createdGroups[0].brushIds).toEqual(['real-g-pen']);
     expect(useSubToolGroupStore.getState().activeTab).toBe(createdGroups[0].id);
+  });
+
+  it('scrolls the list by a plain drag and moves a brush that was held', () => {
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+    });
+    const list = dom.container.findByAttr('data-testid', 'subtool-scroll-list')!;
+    const row = dom.container.findByAttr('data-testid', 'subtool-row-g-pen')!;
+    const view = list as unknown as { scrollTop: number };
+    const send = (type: string, clientY: number) =>
+      act(() => {
+        dom.window.dispatchEvent({ type, clientX: 40, clientY, pointerId: 1 } as never);
+      });
+    vi.useFakeTimers();
+    try {
+      for (const [pointerType, held, scrolled, moves] of [
+        ['mouse', 0, 50, false],
+        ['mouse', 400, 50, false],
+        ['pen', 0, 50, false],
+        ['pen', 400, 0, true],
+        ['touch', 0, 0, false],
+        ['touch', 400, 0, true],
+      ] as const) {
+        view.scrollTop = 0;
+        const press = {
+          button: 0,
+          clientX: 40,
+          clientY: 200,
+          pointerId: 1,
+          pointerType,
+          target: row,
+          nativeEvent: { offsetX: 0 },
+        };
+        act(() => {
+          invokeReactProp(row, 'onPointerDown', press);
+          invokeReactProp(list, 'onPointerDown', press);
+        });
+        vi.advanceTimersByTime(held);
+        send('pointermove', 150);
+        expect(view.scrollTop).toBe(scrolled);
+        expect(dom.body.findByAttr('data-testid', 'subtool-drag-ghost') !== null).toBe(moves);
+        send('pointercancel', 150);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the tabs on one scrolling row that follows wheel, active tab and drags', () => {
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+    });
+    const byId = (id: string) => dom.container.findByAttr('data-testid', id)!;
+    const place = (el: unknown, left: number, top: number, width: number, height: number) => {
+      const rect = { left, top, width, height, right: left + width, bottom: top + height };
+      (el as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => rect;
+    };
+    for (const el of dom.container.querySelectorAll('[data-testid]')) place(el, 0, 0, 0, 0);
+    const strip = byId('subtool-tab-strip') as unknown as {
+      className: string;
+      scrollLeft: number;
+    };
+    expect(strip.className).not.toContain('flex-wrap');
+    strip.scrollLeft = 0;
+    act(() => {
+      invokeReactProp(strip as never, 'onWheel', { currentTarget: strip, deltaX: 0, deltaY: 30 });
+    });
+    expect(strip.scrollLeft).toBe(30);
+
+    const shown = vi.fn();
+    Object.assign(byId('subtool-group-tab-eraser'), { scrollIntoView: shown });
+    act(() => {
+      subToolGroupStoreActions.setActiveTab('eraser');
+    });
+    expect(shown).toHaveBeenCalledTimes(1);
+    act(() => {
+      subToolGroupStoreActions.setActiveTab('all');
+    });
+
+    // Not a drop target where it is scrolled out of the bar
+    place(byId('subtool-group-tab-bar'), 100, 30, 200, 24);
+    place(byId('subtool-group-tab-pen'), 40, 30, 40, 20);
+    act(() => {
+      invokeReactProp(byId('subtool-row-hard-round'), 'onPointerDown', {
+        button: 0,
+        ctrlKey: true,
+        clientX: 150,
+        clientY: 200,
+      });
+    });
+    act(() => {
+      dom.window.dispatchEvent({ type: 'pointermove', clientX: 60, clientY: 40 } as never);
+    });
+    const ghost = dom.body.findByAttr('data-testid', 'subtool-drag-ghost');
+    expect(ghost?.textContent).toContain('Hard Round');
+    expect(ghost?.textContent).not.toContain('Move to');
+  });
+
+  it('goes on scrolling the tabs while a brush or group rests at the end of the row', () => {
+    const groups = ['One', 'Two'].map((name) => subToolGroupStoreActions.createGroup({ name }));
+    subToolGroupStoreActions.setActiveTab('all');
+    const render = () => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+    };
+    act(render);
+    const frames = new Map<number, FrameRequestCallback>();
+    let frameId = 0;
+    let now = 1000;
+    Object.assign(dom.window, {
+      requestAnimationFrame: (cb: FrameRequestCallback) => {
+        frames.set(++frameId, cb);
+        return frameId;
+      },
+      cancelAnimationFrame: (id: number) => frames.delete(id),
+    });
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const runFrame = () =>
+      act(() => {
+        const [[id, cb]] = frames;
+        frames.delete(id);
+        cb((now += 16));
+      });
+    const rest = (ms: number) => {
+      for (let i = 0; i < ms / 16 && frames.size > 0; i++) runFrame();
+    };
+
+    // The row covers x 100-300 and can scroll by 60: One and Two pass under x 290
+    let scrolled = 0;
+    const byId = (id: string) => dom.container.findByAttr('data-testid', id)!;
+    const place = (el: unknown, left: () => number, top: number, width: number, height: number) => {
+      (el as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+        left: left(),
+        top,
+        width,
+        height,
+        right: left() + width,
+        bottom: top + height,
+      });
+    };
+    const onScroll = new Set<() => void>();
+    const layOut = () => {
+      scrolled = 0;
+      for (const el of dom.container.querySelectorAll('[data-testid]')) place(el, () => 0, 0, 0, 0);
+      place(byId('subtool-group-tab-bar'), () => 100, 30, 200, 24);
+      place(byId('subtool-tab-strip'), () => 100, 30, 200, 20);
+      place(byId(`subtool-group-tab-${groups[0].id}`), () => 280 - scrolled, 30, 40, 20);
+      place(byId(`subtool-group-tab-${groups[1].id}`), () => 325 - scrolled, 30, 40, 20);
+      Object.defineProperty(byId('subtool-tab-strip'), 'scrollLeft', {
+        configurable: true,
+        get: () => scrolled,
+        set: (v: number) => {
+          const next = Math.max(0, Math.min(60, v));
+          if (next === scrolled) return;
+          scrolled = next;
+          onScroll.forEach((fn) => fn());
+        },
+      });
+      Object.assign(byId('subtool-tab-strip'), {
+        addEventListener: (type: string, fn: () => void) => type === 'scroll' && onScroll.add(fn),
+        removeEventListener: (_type: string, fn: () => void) => onScroll.delete(fn),
+      });
+    };
+    const send = (type: string, clientX = 290, clientY = 40) =>
+      act(() => {
+        dom.window.dispatchEvent({ type, clientX, clientY } as never);
+      });
+    const press = (id: string) =>
+      act(() => {
+        invokeReactProp(byId(id), 'onPointerDown', {
+          button: 0,
+          ctrlKey: true,
+          clientX: 150,
+          clientY: 200,
+        });
+      });
+    const ghost = () => dom.body.findByAttr('data-testid', 'subtool-drag-ghost')?.textContent;
+
+    layOut();
+    press('subtool-row-hard-round');
+    send('pointermove');
+    expect(ghost()).toContain('Move to One');
+    // A pointer that moves on aims at a tab, one that trembles rests
+    rest(300);
+    send('pointermove', 284);
+    rest(200);
+    send('pointermove', 286);
+    rest(100);
+    expect(scrolled).toBe(0);
+    let steps = 0;
+    while (frames.size > 0 && steps < 100) {
+      runFrame();
+      steps += 1;
+    }
+    expect(scrolled).toBe(60);
+    expect(ghost()).toContain('Move to Two');
+    // The drop goes to the tab that came under the resting pointer
+    send('pointerup');
+    const [, two] = useSubToolGroupStore.getState().groups;
+    expect(two.brushIds).toEqual(['hard-round']);
+
+    // The left end scrolls back
+    press('subtool-row-g-pen');
+    send('pointermove', 110);
+    rest(400);
+    expect(scrolled).toBeLessThan(60);
+    send('pointercancel');
+
+    // Every way to end a drag ends the scrolling
+    const endings = [
+      () => send('pointerup', 500, 500),
+      () => send('pointercancel'),
+      () =>
+        act(() => {
+          dom.dispatchKeyDown({ key: 'Escape' });
+        }),
+      () =>
+        act(() => {
+          root?.unmount();
+          root = null;
+        }),
+    ];
+    for (const source of ['subtool-row-real-g-pen', `subtool-group-tab-${groups[0].id}`]) {
+      for (const end of endings) {
+        if (!root) act(render);
+        layOut();
+        press(source);
+        send('pointermove');
+        runFrame();
+        expect(frames.size).toBe(1);
+        end();
+        expect(frames.size).toBe(0);
+        expect(onScroll.size).toBe(0);
+      }
+    }
+
+    // The wheel moves the row under a resting pointer. Without a scroll event the drop still counts
+    if (!root) act(render);
+    layOut();
+    press('subtool-row-soft-round-brush');
+    send('pointermove', 270, 40);
+    expect(ghost()).not.toContain('Two');
+    act(() => {
+      Object.assign(byId('subtool-tab-strip'), { scrollLeft: 60 });
+    });
+    expect(ghost()).toContain('Move to Two');
+    scrolled = 25;
+    send('pointerup', 270, 40);
+    expect(useSubToolGroupStore.getState().groups[0].brushIds).toContain('soft-round-brush');
+  });
+
+  it('scrolls the row by a swipe on a group tab and drags the group after holding it', () => {
+    const ids = ['One', 'Two'].map((name) => subToolGroupStoreActions.createGroup({ name }).id);
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+    });
+    const byId = (id: string) => dom.container.findByAttr('data-testid', id)!;
+    const strip = byId('subtool-tab-strip');
+    const tab = byId(`subtool-group-tab-${ids[0]}`);
+    const send = (type: string, clientX = 0) =>
+      act(() => {
+        dom.window.dispatchEvent({ type, clientX, clientY: 0 } as never);
+      });
+    const isKeptFromBrowser = () => {
+      const preventDefault = vi.fn();
+      strip.listeners.touchmove?.forEach((fn) => fn({ cancelable: true, preventDefault }));
+      return preventDefault.mock.calls.length > 0;
+    };
+    const isMenuHeldBack = () => {
+      const stopPropagation = vi.fn();
+      const onMenu = getReactProps(strip)?.onContextMenuCapture as ((e: unknown) => void) | undefined;
+      onMenu?.({ preventDefault: () => {}, stopPropagation });
+      return stopPropagation.mock.calls.length > 0;
+    };
+    expect(tab.className).not.toContain('touch-none');
+
+    vi.useFakeTimers();
+    try {
+      for (const [pointerType, held, drags] of [
+        ['touch', 200, false],
+        ['touch', 400, true],
+        ['mouse', 0, true],
+        ['pen', 0, true],
+      ] as const) {
+        act(() => {
+          invokeReactProp(tab, 'onPointerDown', { button: 0, clientX: 0, clientY: 0, pointerType });
+        });
+        vi.advanceTimersByTime(held);
+        expect(isKeptFromBrowser()).toBe(drags);
+        // Holding still can open the menu, moving on closes it
+        act(() => {
+          invokeReactProp(tab, 'onContextMenu', {
+            clientX: 0,
+            clientY: 0,
+            preventDefault: () => {},
+            stopPropagation: () => {},
+          });
+        });
+        send('pointermove', 20);
+        expect(dom.body.textContent?.includes('Group: One')).toBe(!drags);
+        expect(isMenuHeldBack()).toBe(drags);
+        send('pointerup', 20);
+        vi.advanceTimersByTime(1000);
+        expect(isKeptFromBrowser()).toBe(false);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves sideways wheel movement to the browser', () => {
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+    });
+    const strip = { scrollLeft: 0 };
+    invokeReactProp(dom.container.findByAttr('data-testid', 'subtool-tab-strip'), 'onWheel', {
+      currentTarget: strip,
+      deltaX: 40,
+      deltaY: 5,
+    });
+    expect(strip.scrollLeft).toBe(0);
+  });
+
+  /** Renders the list and counts how often a tab is brought into view. */
+  function watchTabs() {
+    let resizeStrip = () => {};
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private callback: () => void) {}
+        observe(el: { getAttribute?: (name: string) => string | null }) {
+          if (el.getAttribute?.('data-testid') === 'subtool-tab-strip') resizeStrip = this.callback;
+        }
+        unobserve() {}
+        disconnect() {}
+      }
+    );
+    const render = (brushes: CspBrush[]) =>
+      act(() => {
+        root ??= createRoot(dom.container as unknown as Element);
+        root.render(<SubToolList customBrushes={brushes} setCustomBrushes={() => {}} />);
+      });
+    render([]);
+    const shown: string[] = [];
+    for (const id of ['eraser', 'sketch']) {
+      Object.assign(dom.container.findByAttr('data-testid', `subtool-group-tab-${id}`)!, {
+        scrollIntoView: () => shown.push(id),
+      });
+    }
+    return { render, shown, resizeStrip: () => resizeStrip() };
+  }
+
+  it('keeps the active tab in view when the Imported tab appears', () => {
+    const { render, shown } = watchTabs();
+    act(() => subToolGroupStoreActions.setActiveTab('eraser'));
+    render([{ ...customBrush, category: undefined }]);
+    vi.unstubAllGlobals();
+    expect(dom.container.findByAttr('data-testid', 'subtool-group-tab-custom')).not.toBeNull();
+    expect(shown).toEqual(['eraser', 'eraser']);
+  });
+
+  it('keeps the active tab in view when the panel changes its width', () => {
+    const { shown, resizeStrip } = watchTabs();
+    act(() => subToolGroupStoreActions.setActiveTab('eraser'));
+    act(resizeStrip);
+    vi.unstubAllGlobals();
+    expect(shown).toEqual(['eraser', 'eraser']);
+  });
+
+  it('leaves the tabs where they are after a click on one of them', () => {
+    vi.useFakeTimers();
+    try {
+      const { shown } = watchTabs();
+      const strip = () => dom.container.findByAttr('data-testid', 'subtool-tab-strip')!;
+      const sketch = dom.container.findByAttr('data-testid', 'subtool-group-tab-sketch')!;
+      strip().querySelector = () => sketch;
+      act(() => {
+        (getReactProps(strip())?.onClickCapture as ((e: unknown) => void) | undefined)?.({
+          detail: 1,
+          target: { closest: () => sketch },
+        });
+        invokeReactProp(sketch, 'onClick');
+      });
+      vi.advanceTimersByTime(5000);
+      expect(shown).toEqual([]);
+      // A shortcut or a menu brings it into view
+      act(() => subToolGroupStoreActions.setActiveTab('all'));
+      expect(shown).toEqual(['sketch']);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('leaves the row where it is when a dragged group is dropped', () => {
+    const { shown } = watchTabs();
+    const ids = ['One', 'Two'].map(
+      (name) => subToolGroupStoreActions.createGroup({ name, selectTab: false }).id
+    );
+    act(() => subToolGroupStoreActions.setActiveTab('eraser'));
+    vi.unstubAllGlobals();
+    shown.length = 0;
+    const byId = (id: string) => dom.container.findByAttr('data-testid', id)!;
+    const place = (el: unknown, left: number, width: number) =>
+      Object.assign(el as object, {
+        getBoundingClientRect: () => ({ left, top: 0, width, height: 20, right: left + width, bottom: 20 }),
+      });
+    place(byId('subtool-group-tab-bar'), 0, 200);
+    place(byId(`subtool-group-tab-${ids[1]}`), 100, 40);
+    act(() => {
+      invokeReactProp(byId(`subtool-group-tab-${ids[0]}`), 'onPointerDown', {
+        button: 0,
+        clientX: 60,
+        clientY: 10,
+      });
+    });
+    for (const type of ['pointermove', 'pointerup']) {
+      act(() => {
+        dom.window.dispatchEvent({ type, clientX: 120, clientY: 10 } as never);
+      });
+    }
+    expect(useSubToolGroupStore.getState().groups.map((g) => g.id)).toEqual([ids[1], ids[0]]);
+    expect(shown).toEqual([]);
+    // The menu brings it into view
+    act(() => subToolGroupStoreActions.moveGroup(ids[0], -1));
+    expect(shown).toEqual(['eraser']);
+  });
+
+  it('keeps the active tab in view when the custom groups change', () => {
+    const { shown } = watchTabs();
+    act(() => subToolGroupStoreActions.setActiveTab('eraser'));
+    vi.unstubAllGlobals();
+    let expected = 1;
+    const changes = (change: () => void) => {
+      act(change);
+      expect(shown).toHaveLength(++expected);
+    };
+    let ids: string[] = [];
+    changes(() => {
+      ids = ['One', 'Two'].map((name) => subToolGroupStoreActions.createGroup({ name, selectTab: false }).id);
+    });
+    changes(() => subToolGroupStoreActions.renameGroup(ids[0], 'A longer name'));
+    changes(() => subToolGroupStoreActions.reorderGroup(ids[0], ids[1]));
+    changes(() => subToolGroupStoreActions.deleteGroup(ids[0]));
+    // Not while the pointer is down on the row
+    Object.assign(dom.container.findByAttr('data-testid', 'subtool-tab-strip')!, { matches: () => true });
+    act(() => subToolGroupStoreActions.deleteGroup(ids[1]));
+    expect(shown).toHaveLength(expected);
+  });
+
+  it('gives the end of a row that is too long to the last tab', () => {
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[]} setCustomBrushes={() => {}} />);
+    });
+    const byId = (id: string) => dom.container.findByAttr('data-testid', id)!;
+    const place = (el: unknown, left: number, width: number) => {
+      const rect = { left, width, right: left + width, top: 30, height: 20, bottom: 50 };
+      (el as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => rect;
+    };
+    for (const el of dom.container.querySelectorAll('[data-testid]')) place(el, -500, 0);
+    place(byId('subtool-group-tab-bar'), 100, 200);
+    place(byId('subtool-group-tab-all'), 108, 20);
+    place(byId('subtool-group-tab-eraser'), 240, 44);
+    const targetAt = (clientX: number) => {
+      act(() => {
+        invokeReactProp(byId('subtool-row-hard-round'), 'onPointerDown', {
+          button: 0,
+          ctrlKey: true,
+          clientX: 150,
+          clientY: 200,
+        });
+      });
+      act(() => {
+        dom.window.dispatchEvent({ type: 'pointermove', clientX, clientY: 40 } as never);
+      });
+      const text = dom.body.findByAttr('data-testid', 'subtool-drag-ghost')?.textContent;
+      act(() => {
+        dom.window.dispatchEvent({ type: 'pointercancel' } as never);
+      });
+      return text;
+    };
+    // The end of the last tab is at x 284, the end of the bar at 300
+    expect(targetAt(292)).toContain('Create New Group');
+    Object.assign(byId('subtool-tab-strip'), { scrollWidth: 260, clientWidth: 200 });
+    expect(targetAt(292)).toContain('Move to Eraser');
+    expect(targetAt(112)).toContain('Create New Group');
+  });
+
+  it('has one New Group button, which gets its label and room while a brush is dragged', () => {
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+    });
+    const groupButtons = () => [
+      ...dom.container.querySelectorAll('[data-subtool-drop="create-group"]'),
+    ];
+    const titled = (title: string) => dom.container.findByAttr('title', title);
+    expect(groupButtons()).toHaveLength(1);
+    expect(titled('Create Custom Sub Tool Group') === null).toBe(true);
+    expect(groupButtons()[0].textContent).toBe('');
+
+    act(() => {
+      invokeReactProp(dom.container.findByAttr('data-testid', 'subtool-row-g-pen'), 'onPointerDown', {
+        button: 0,
+        ctrlKey: true,
+        clientX: 40,
+        clientY: 120,
+      });
+    });
+    act(() => {
+      dom.window.dispatchEvent({ type: 'pointermove', clientX: 40, clientY: 900 } as never);
+    });
+    expect(groupButtons()[0].textContent).toBe('New Group');
+    expect(titled('Duplicate Active Brush') === null).toBe(true);
+    act(() => {
+      dom.window.dispatchEvent({ type: 'pointerup', clientX: 40, clientY: 900 } as never);
+    });
+    expect(groupButtons()[0].textContent).toBe('');
+    expect(titled('Duplicate Active Brush') === null).toBe(false);
+  });
+
+  it('shows denser brush rows and keeps the larger ones for touch', () => {
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+    });
+    const rowClass = () =>
+      dom.container.findByAttr('data-testid', 'subtool-row-g-pen')!.className as string;
+    for (const [style, height, touchHeight] of [
+      ['stroke', 40, 46],
+      ['compact', 24, 30],
+    ] as const) {
+      act(() => {
+        uiStoreActions.updateAppearance({ brushListStyle: style });
+      });
+      expect(rowClass()).toContain(`min-h-[${height}px] pointer-coarse:min-h-[${touchHeight}px]`);
+    }
   });
 
   it('exposes Import Brush and Export Brush actions in the custom group submenu and imports directly into that group', async () => {
@@ -1283,6 +2008,17 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
     act(() => {
       invokeReactProp(shortcutsTabBtn, 'onClick');
     });
+
+    // "All" does not list every brush: sub tools without a shortcut are collapsed
+    expect(
+      dom.container.findByAttr(
+        'data-testid',
+        `settings-shortcut-record-${getSubToolCommandId(customBrush.id)}`
+      )
+    ).toBeNull();
+    expect(
+      dom.container.findByAttr('data-testid', 'settings-shortcuts-show-subtools')
+    ).not.toBeNull();
 
     // Filter to 'Sub Tools' category
     const subToolsCatBtn = dom.container.findByAttr(

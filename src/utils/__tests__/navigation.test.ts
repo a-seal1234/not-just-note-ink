@@ -49,9 +49,9 @@ describe('Canvas Navigation & Adaptive Zoom Engine', () => {
   });
 
   it('does not treat 100% as the maximum zoom level of the system', () => {
-    expect(MAX_ZOOM).toBe(32.0);
+    expect(MAX_ZOOM).toBe(256.0); // deep-zoom-in headroom (25600%)
     expect(MAX_ZOOM).toBeGreaterThan(1.0);
-    expect(MIN_ZOOM).toBeLessThanOrEqual(0.01);
+    expect(MIN_ZOOM).toBeLessThanOrEqual(0.01); // deep-zoom-out headroom (0.1%)
   });
 
   it('supports zoom presets down to 1% to accommodate high-resolution manga pages', () => {
@@ -59,7 +59,9 @@ describe('Canvas Navigation & Adaptive Zoom Engine', () => {
     expect(ZOOM_PRESETS).toContain(0.05);
     expect(ZOOM_PRESETS).toContain(0.1);
     expect(ZOOM_PRESETS).toContain(1.0);
-    expect(ZOOM_PRESETS[ZOOM_PRESETS.length - 1]).toBe(32.0);
+    expect(ZOOM_PRESETS[ZOOM_PRESETS.length - 1]).toBe(256.0); // deep-zoom max preset
+    expect(ZOOM_PRESETS).toContain(64.0);
+    expect(ZOOM_PRESETS).toContain(128.0);
   });
 
   it('formats fractional and sub-10% zoom levels cleanly', () => {
@@ -67,6 +69,10 @@ describe('Canvas Navigation & Adaptive Zoom Engine', () => {
     expect(formatZoomPercent(0.5)).toBe('50%');
     expect(formatZoomPercent(0.0874)).toBe('8.7%');
     expect(formatZoomPercent(0.01)).toBe('1%');
+    // Extreme-zoom HUD: ≥10000% compacts to "k%" readouts.
+    expect(formatZoomPercent(64)).toBe('6400%');
+    expect(formatZoomPercent(128)).toBe('12.8k%');
+    expect(formatZoomPercent(256)).toBe('25.6k%');
   });
 
   it('handles empty or zero dimensions gracefully by returning 1.0', () => {

@@ -1,7 +1,7 @@
 {
   "name": "ink-studio",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.4.1.1",
   "description": "Collaborative Drawing Studio",
   "author": "Sora",
   "license": "GPL-3.0",
@@ -12,12 +12,14 @@
     "preview": "vite preview",
     "test": "vitest run",
     "tauri": "tauri",
+    "brush-sheet": "node tools/brush-sheet/run.mjs",
     "build:wasm:web": "wasm-pack build crates/ink-wasm --target web --release && rm -rf src/wasm-pkg && cp -r crates/ink-wasm/pkg src/wasm-pkg",
     "dev:web": "npm run build:wasm:web && INK_WEB_TARGET=1 vite",
     "dev:web:https": "npm run build:wasm:web && INK_WEB_TARGET=1 INK_WEB_HTTPS=1 vite",
     "build:web": "npm run build:wasm:web && INK_WEB_TARGET=1 vite build"
   },
   "dependencies": {
+    "@embedpdf/pdfium": "^2.15.1",
     "@tailwindcss/vite": "^4.3.3",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
@@ -27,6 +29,7 @@
     "ag-psd": "^31.0.2",
     "fflate": "^0.8.3",
     "lucide-react": "^1.48.0",
+    "pdf-lib": "^1.17.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "tailwindcss": "^4.3.3",
@@ -37,6 +40,7 @@
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^6.0.2",
+    "jsdom": "^31.3.0",
     "typescript": "~6.0.3",
     "vite": "^8.0.16",
     "vitest": "^5.0.2"

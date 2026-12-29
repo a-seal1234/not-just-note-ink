@@ -297,6 +297,7 @@ describe('Web .ink save paths never hit the native Rust save stubs', () => {
       getEffectiveOpacity: layerMgr.getEffectiveOpacity,
       isLayerEffectivelyVisible: layerMgr.isLayerEffectivelyVisible,
       setActiveLayerId: layerMgr.setActiveLayerId,
+      setLayers: layerMgr.setLayers,
       resetToNewCanvas: layerMgr.resetToNewCanvas,
       setDefaultToneFrequency: layerMgr.setDefaultToneFrequency,
       clearDocument: layerMgr.clearDocument,
@@ -311,7 +312,7 @@ describe('Web .ink save paths never hit the native Rust save stubs', () => {
       resetHistory,
       pushHistoryStep: vi.fn(),
       showToast,
-    });
+    } as unknown as Parameters<typeof useDocumentLifecycle>[0]);
 
     lifecycleApi = docLifecycle;
 

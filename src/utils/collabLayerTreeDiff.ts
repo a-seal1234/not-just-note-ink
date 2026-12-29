@@ -58,7 +58,7 @@ export function runLayerTreeDiffStep(
     const prevWire = ctx.wireRef.current;
     ctx.sourceRef.current = nextLayers;
     ctx.wireRef.current = nextWire;
-    if (nextWire === prevWire) return result;
+    if (nextWire === prevWire || options?.isMadeByPeers) return result;
 
     const diff = diffWireLayerTrees(prevWire, nextWire);
     if (diff.kind === 'none') return result;

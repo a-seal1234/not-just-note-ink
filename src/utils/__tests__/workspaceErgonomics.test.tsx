@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ALL_DOCK_PANEL_IDS,
   BUILT_IN_WORKSPACE_PRESET_IDS,
+  DOCK_PANEL_META,
+  type DockColumn,
   INK_WORKSPACE_FORMAT_ID,
   INK_WORKSPACE_SCHEMA_VERSION,
 } from '../../types/workspace';
@@ -12,12 +14,15 @@ import {
   createAppearanceFromPreset,
 } from '../../types/appearance';
 import {
+  ANIMATE_STUDIO_LAYOUT,
   CLIP_STUDIO_LAYOUT,
   DEFAULT_ILLUSTRATION_LAYOUT,
   PHOTOSHOP_STUDIO_LAYOUT,
+  TOONZ_STUDIO_LAYOUT,
   detachPanelToFloatingInLayout,
   findPanelLocation,
   getColumnWidthBounds,
+  getFloatingSizeBounds,
   getPresetLayout,
   listVisiblePanelIds,
   mirrorWorkspaceLayout,
@@ -468,6 +473,72 @@ describe('Pass 5: Workspace Archetypes, Left-Handed Mirror & Custom Workspaces',
     }
   });
 
+  const findColumn = (id: string) => {
+    const { leftDocks, rightDocks } = useWorkspaceStore.getState().layout;
+    return [...leftDocks, ...rightDocks].find((c) => c.id === id);
+  };
+
+  it('opens the Pages panel in its own column between the left docks and the canvas, and lets it be narrow', () => {
+    for (const presetId of BUILT_IN_WORKSPACE_PRESET_IDS) {
+      for (const leftHanded of [false, true]) {
+        workspaceStoreActions.setLeftHandedMode(false);
+        workspaceStoreActions.applyPreset(presetId);
+        if (leftHanded) workspaceStoreActions.setLeftHandedMode(true);
+        const before = useWorkspaceStore.getState().layout;
+        workspaceStoreActions.focusOrOpenPanel('pages');
+        const { leftDocks, rightDocks } = useWorkspaceStore.getState().layout;
+        const col = leftHanded ? rightDocks[0] : leftDocks[leftDocks.length - 1];
+        expect(col.groups.map((g) => g.panelIds)).toEqual([['pages']]);
+        expect(leftDocks.length + rightDocks.length).toBe(
+          before.leftDocks.length + before.rightDocks.length + 1
+        );
+        workspaceStoreActions.resizeColumn(col.id, 20);
+        expect(findColumn(col.id)?.width).toBe(96);
+      }
+    }
+    workspaceStoreActions.setLeftHandedMode(false);
+  });
+
+  it('lets the Brush Size panel be as narrow as one column of sizes, but not the panels stacked with it', () => {
+    workspaceStoreActions.applyPreset('clip-studio');
+    workspaceStoreActions.movePanel('brush-size', { side: 'left' });
+    const own = findPanelLocation(useWorkspaceStore.getState().layout, 'brush-size')!;
+    workspaceStoreActions.resizeColumn(own.colId!, 20);
+    expect(findColumn(own.colId!)?.width).toBe(72);
+    // The narrow width survives storing and loading the layout
+    const stored = sanitizeLayout(JSON.parse(JSON.stringify(useWorkspaceStore.getState().layout)))!;
+    expect([...stored.leftDocks, ...stored.rightDocks].find((c) => c.id === own.colId)?.width).toBe(72);
+    expect(getFloatingSizeBounds(['brush-size']).minWidth).toBe(72);
+
+    workspaceStoreActions.movePanel('tool-property', { side: 'left', targetColId: own.colId });
+    workspaceStoreActions.resizeColumn(own.colId!, 20);
+    expect(findColumn(own.colId!)?.width).toBe(DOCK_PANEL_META['tool-property'].minWidth);
+    expect(getFloatingSizeBounds(['brush-size', 'tool-property']).minWidth).toBe(176);
+
+    // Stacked with the tools, the column is at once as wide as it has to be
+    for (const [first, second] of [['tools', 'brush-size'], ['brush-size', 'tools']] as const) {
+      workspaceStoreActions.applyPreset('clip-studio');
+      workspaceStoreActions.movePanel(first, { side: 'left' });
+      const { colId } = findPanelLocation(useWorkspaceStore.getState().layout, first)!;
+      workspaceStoreActions.resizeColumn(colId!, 80);
+      workspaceStoreActions.movePanel(second, { side: 'left', targetColId: colId });
+      const width = findColumn(colId!)!.width;
+      workspaceStoreActions.resizeColumn(colId!, width);
+      expect(width).toBeGreaterThan(100);
+      expect(findColumn(colId!)!.width).toBe(width);
+    }
+  });
+
+  it('keeps the Pages panel where the user moved it', () => {
+    workspaceStoreActions.applyPreset('clip-studio');
+    workspaceStoreActions.movePanel('pages', { side: 'right' });
+    const moved = useWorkspaceStore.getState().layout;
+    workspaceStoreActions.focusOrOpenPanel('pages');
+    expect(findPanelLocation(useWorkspaceStore.getState().layout, 'pages')).toEqual(
+      findPanelLocation(moved, 'pages')
+    );
+  });
+
   it('validates photoshop-studio and clip-studio presets with all panels, zero duplicates, and valid bounds', () => {
     for (const presetId of BUILT_IN_WORKSPACE_PRESET_IDS) {
       const raw = getPresetLayout(presetId);
@@ -492,7 +563,8 @@ describe('Pass 5: Workspace Archetypes, Left-Handed Mirror & Custom Workspaces',
     // Photoshop Studio specifics: slim left tools rail, right Color/Brushes/Layers stack, auto Tool Options Bar
     const psVisible = listVisiblePanelIds(PHOTOSHOP_STUDIO_LAYOUT);
     for (const pid of ALL_DOCK_PANEL_IDS) {
-      expect(psVisible.has(pid)).toBe(true);
+      // The page list appears with a comic project
+      expect(psVisible.has(pid)).toBe(pid !== 'pages');
     }
     expect(PHOTOSHOP_STUDIO_LAYOUT.leftDocks).toHaveLength(1);
     expect(PHOTOSHOP_STUDIO_LAYOUT.leftDocks[0].width).toBe(46);
@@ -505,21 +577,70 @@ describe('Pass 5: Workspace Archetypes, Left-Handed Mirror & Custom Workspaces',
     expect(useWorkspaceStore.getState().activePreset).toBe('photoshop-studio');
     expect(useWorkspaceStore.getState().showToolOptionsBar).toBe(true);
 
-    // Clip Studio specifics: left SubTool/ToolProperty/BrushSize + right Navigator/Color/Layers
+    // Clip Studio specifics: left SubTool/ToolProperty/Color + right Navigator/Layers
     const cspVisible = listVisiblePanelIds(CLIP_STUDIO_LAYOUT);
     for (const pid of ALL_DOCK_PANEL_IDS) {
-      expect(cspVisible.has(pid)).toBe(true);
+      // The page list appears with a comic project
+      expect(cspVisible.has(pid)).toBe(pid !== 'pages');
     }
     expect(findPanelLocation(CLIP_STUDIO_LAYOUT, 'subtool')?.side).toBe('left');
     expect(findPanelLocation(CLIP_STUDIO_LAYOUT, 'tool-property')?.side).toBe('left');
     expect(findPanelLocation(CLIP_STUDIO_LAYOUT, 'brush-size')?.side).toBe('left');
     expect(findPanelLocation(CLIP_STUDIO_LAYOUT, 'navigator')?.side).toBe('right');
-    expect(findPanelLocation(CLIP_STUDIO_LAYOUT, 'color')?.side).toBe('right');
+    expect(findPanelLocation(CLIP_STUDIO_LAYOUT, 'color')?.side).toBe('left');
     expect(findPanelLocation(CLIP_STUDIO_LAYOUT, 'layers')?.side).toBe('right');
 
     workspaceStoreActions.applyPreset('clip-studio');
     expect(useWorkspaceStore.getState().activePreset).toBe('clip-studio');
     expect(useWorkspaceStore.getState().showToolOptionsBar).toBe(false);
+  });
+
+  it('puts the colors of the Clip Studio layout below the brushes and leaves the layers most of the right side', () => {
+    const stack = (col: DockColumn) => col.groups.map((g) => g.panelIds);
+    const brushes = [
+      ['subtool'],
+      ['tool-property', 'brush-size'],
+      ['color', 'color-sliders', 'color-sets', 'color-history'],
+    ];
+    const right = [['navigator', 'sub-view', 'studio-3d', 'materials-3d', 'info'], ['layers', 'objects-3d']];
+    const { leftDocks, rightDocks } = getPresetLayout('clip-studio');
+    expect(stack(leftDocks[1])).toEqual(brushes);
+    expect(stack(rightDocks[1])).toEqual(right);
+
+    // Every panel on top stays usable in a window of 1280x720, where a column is 667 px high
+    for (const col of [leftDocks[1], rightDocks[1]]) {
+      const total = col.groups.reduce((sum, g) => sum + g.heightRatio, 0);
+      const height = 667 - 4 * (col.groups.length - 1);
+      for (const g of col.groups) {
+        const { minFloatHeight } = DOCK_PANEL_META[g.activePanelId];
+        expect((height * g.heightRatio) / total).toBeGreaterThanOrEqual(minFloatHeight);
+      }
+    }
+
+    // Left-handed: the same stacks on the other side
+    workspaceStoreActions.applyPreset('clip-studio');
+    workspaceStoreActions.setLeftHandedMode(true);
+    const mirrored = useWorkspaceStore.getState().layout;
+    expect(stack(mirrored.rightDocks[0])).toEqual(brushes);
+    expect(stack(mirrored.leftDocks[0])).toEqual(right);
+  });
+
+  it('offers the layouts of animation programs with every panel in reach', () => {
+    for (const layout of [ANIMATE_STUDIO_LAYOUT, TOONZ_STUDIO_LAYOUT]) {
+      const visible = listVisiblePanelIds(layout);
+      // The page list appears with a comic project
+      expect(ALL_DOCK_PANEL_IDS.filter((id) => !visible.has(id))).toEqual(['pages']);
+      expect(mirrorWorkspaceLayout(mirrorWorkspaceLayout(layout))).toMatchObject(layout);
+    }
+    // Animate keeps the left side free
+    expect(ANIMATE_STUDIO_LAYOUT.leftDocks).toEqual([]);
+    expect(sanitizeLayout(ANIMATE_STUDIO_LAYOUT)?.leftDocks).toEqual([]);
+
+    workspaceStoreActions.applyPreset('toonz-studio');
+    expect(useWorkspaceStore.getState().showToolOptionsBar).toBe(true);
+    workspaceStoreActions.applyPreset('animate-studio');
+    expect(useWorkspaceStore.getState().showToolOptionsBar).toBe(false);
+    expect(useWorkspaceStore.getState().layout.leftDocks).toEqual([]);
   });
 
   it('mirrors workspace layout with exact double-mirror reversibility and moves tools rail to outer right edge', () => {
@@ -699,6 +820,67 @@ describe('Pass 5 UI Components: ToolOptionsBar Isolation, Left-Handed HUDs, Head
     dom.cleanup();
   });
 
+  it('opens the workspace menu outside the clipping top bar and keeps it open while it is used', () => {
+    const noop = () => {};
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <Header
+          canUndo={false}
+          canRedo={false}
+          onUndo={noop}
+          onRedo={noop}
+          zoom={1}
+          onZoomIn={noop}
+          onZoomOut={noop}
+          onResetZoom={noop}
+          rotation={0}
+          onResetRotation={noop}
+          hasOpenDocument
+        />
+      );
+    });
+
+    const body = document.body as unknown as MiniEl;
+    const byTestId = (id: string) => body.findByAttr('data-testid', id);
+    const click = (id: string) => {
+      const target = byTestId(id)!;
+      // The outside-click listener sits on `window`, which the mini DOM does not bubble to.
+      const press = new Event('mousedown');
+      Object.defineProperty(press, 'target', { value: target });
+      act(() => {
+        window.dispatchEvent(press);
+      });
+      act(() => {
+        target.click();
+      });
+    };
+
+    expect(byTestId('workspace-preset-menu')).toBeNull();
+    click('workspace-preset-trigger');
+    const menu = byTestId('workspace-preset-menu');
+    expect(menu).not.toBeNull();
+    expect(menu!.parentNode).toBe(body);
+    expect(byTestId('header-command-area')!.contains(menu)).toBe(false);
+
+    click('workspace-left-handed-toggle');
+    expect(useWorkspaceStore.getState().leftHandedMode).toBe(true);
+    expect(byTestId('workspace-preset-menu')).not.toBeNull();
+
+    click('workspace-preset-opt-photoshop-studio');
+    expect(useWorkspaceStore.getState().activePreset).toBe('photoshop-studio');
+    expect(byTestId('workspace-preset-menu')).toBeNull();
+
+    click('workspace-preset-trigger');
+    expect(byTestId('workspace-preset-menu')).not.toBeNull();
+    const outside = new Event('mousedown');
+    Object.defineProperty(outside, 'target', { value: byTestId('header-view-home') });
+    act(() => {
+      window.dispatchEvent(outside);
+    });
+    expect(byTestId('workspace-preset-menu')).toBeNull();
+  });
+
   it('renders ToolOptionsBar with live brush size/opacity updates and ZERO re-renders of Header or RightSidebar', () => {
     const noop = () => {};
     const layers: LayerItem[] = [
@@ -839,6 +1021,7 @@ describe('Pass 5 UI Components: ToolOptionsBar Isolation, Left-Handed HUDs, Head
   });
 
   it('mirrors automatic edge anchoring for QuickBrushPanel and FloatingBrushPill when Left-Handed Mode toggles', () => {
+    workspaceStoreActions.setQuickBrushPanelVisible(true);
     act(() => {
       root = createRoot(dom.container as unknown as Element);
       root.render(

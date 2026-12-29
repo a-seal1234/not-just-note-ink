@@ -19,6 +19,7 @@ import {
 } from '../../utils/nativeEngineBridge';
 import { documentStoreActions } from '../../stores';
 import { computeMergeFolderLayers, isBackgroundLayerId } from './layerTreeOps';
+import { syncAllVectorMeshes } from '../../utils/vectorMeshSync';
 import { LayerCanvasRegistryApi, LayerManagerContext } from './types';
 
 function normalizeBackgroundColorValue(raw: string): string | null {
@@ -273,7 +274,8 @@ export function useLayerDocumentOps(
       _mode: CanvasColorMode = 'color',
       defaultToneFrequency: number = 60,
       targetDocumentId?: string,
-      canvasTexture?: CanvasTextureSettings | null
+      canvasTexture?: CanvasTextureSettings | null,
+      workingLayerType: 'raster' | 'vector' = 'raster'
     ) => {
       defaultToneFrequencyRef.current = Math.max(
         20,
@@ -318,6 +320,12 @@ export function useLayerDocumentOps(
               prev.map((l) => (l.id === bgId ? { ...l, thumbnailUrl: bgMeta.thumbnailUrl! } : l))
             );
           }
+          // Bug #14: the engine creates the top working layer as RASTER; sync
+          // the notebook's VECTOR type into Rust so `.ink` serialization
+          // preserves it (otherwise a save/reload reverts the layer to raster).
+          if (workingLayerType === 'vector') {
+            void syncNativeLayers(docId, initialLayers).catch(() => {});
+          }
         })
         .catch(() => {
           // Ignore transient native bridge creation failures; JS layer state remains valid
@@ -326,8 +334,11 @@ export function useLayerDocumentOps(
       const initialLayers: LayerItem[] = [
         {
           id: topId,
-          name: 'Layer 1',
-          type: 'raster',
+          // Notebook pages default to a Vector working layer (resolution-
+          // independent strokes + vector eraser); single-page canvases keep
+          // the raster default. The Background layer stays raster in both.
+          name: workingLayerType === 'vector' ? 'Vector Layer' : 'Layer 1',
+          type: workingLayerType,
           visible: true,
           opacity: 1,
           blendMode: 'normal',
@@ -418,6 +429,11 @@ export function useLayerDocumentOps(
       setLayers(doc.layers);
       layersRef.current = doc.layers;
       setActiveLayerId(initialActiveId);
+
+      // Phase 2: Sync GPU vector meshes for all vector layers on document load.
+      if (docId) {
+        void syncAllVectorMeshes(docId, doc.layers).catch(() => {});
+      }
     },
     [
       activeSessionIdRef,

@@ -64,9 +64,13 @@ export const ES_SETTINGS: TranslationDictionary = {
   'UI Scale': 'Escala de la interfaz',
   'Viewport Overlays': 'Superposiciones de la vista',
   'Transparency Checkerboard': 'Damero de transparencia',
+  'Canvas Drop Shadow': 'Sombra del lienzo',
   'Cursor Coordinates': 'Coordenadas del cursor',
   'Stylus Pressure Readout': 'Indicador de presión del lápiz',
   'Application': 'Aplicación',
+  'Confirm before deleting brushes': 'Confirmar antes de eliminar pinceles',
+  'Deleting a whole group of brushes always asks':
+    'Al eliminar un grupo entero de pinceles siempre se pregunta',
   'Confirm before closing Ink Studio': 'Confirmar antes de cerrar Ink Studio',
   'Ask for confirmation when closing the application with no unsaved canvases':
     'Pedir confirmación al cerrar la aplicación si no hay lienzos sin guardar',
@@ -132,6 +136,7 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Search commands or keys...': 'Buscar comandos o teclas...',
   'Click any key badge to rebind. Supports Ctrl, {osKey} (OS), Shift, and Alt — including direct shortcuts for custom sub tools & groups.':
     'Haz clic en cualquier tecla para reasignarla. Admiten Ctrl, {osKey} (SO), Shift y Alt, también en atajos directos para subherramientas y grupos personalizados.',
+  'Show sub tools without a shortcut ({count})': 'Mostrar subherramientas sin atajo ({count})',
   'Reset all keybindings to defaults': 'Restablecer todos los atajos a los valores predeterminados',
   'Shortcuts reset to defaults': 'Atajos restablecidos a los valores predeterminados',
   'Recording shortcut — press any key combo with Ctrl, {osKey}, Shift, or Alt (Esc to cancel)':
@@ -164,7 +169,18 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Exported keyboard shortcuts': 'Atajos de teclado exportados',
   'Failed to export keyboard shortcuts': 'No se pudieron exportar los atajos de teclado',
   'Invalid shortcuts file': 'Archivo de atajos no válido',
-  'Imported keyboard shortcuts': 'Atajos de teclado importados',
+  'Ink Studio (default)': 'Ink Studio (predeterminado)',
+  'Save as preset': 'Guardar como preajuste',
+  'Preset name': 'Nombre del preajuste',
+  'Delete this preset': 'Eliminar este preajuste',
+  'Delete the shortcut preset "{name}"?': '¿Eliminar el preajuste de atajos «{name}»?',
+  'Shortcut preset applied: {name}': 'Preajuste de atajos aplicado: {name}',
+  'Shortcut preset saved: {name}': 'Preajuste de atajos guardado: {name}',
+  'Shortcut preset imported: {name}': 'Preajuste de atajos importado: {name}',
+  'Shortcut preset deleted: {name}': 'Preajuste de atajos eliminado: {name}',
+  'Failed to save shortcut preset': 'No se pudo guardar el preajuste de atajos',
+  'Shortcut presets': 'Preajustes de atajos',
+  'Presets and exported files also include modifier keys and the mouse wheel.': 'Los preajustes y los archivos exportados también incluyen las teclas modificadoras y la rueda del ratón.',
   'Failed to import keyboard shortcuts': 'No se pudieron importar los atajos de teclado',
   'Keyboard layout': 'Distribución del teclado',
   'Numpad': 'Teclado numérico',
@@ -375,6 +391,7 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Clone active layer': 'Duplica la capa activa',
   'Group Selected Layers': 'Agrupar las capas seleccionadas',
   'Place selected layers in a folder': 'Coloca las capas seleccionadas en una carpeta',
+  'Delete the active or selected unlocked layers': 'Elimina las capas activas o seleccionadas que no estén bloqueadas',
   'Undo': 'Deshacer',
   'Undo last canvas action': 'Deshace la última acción en el lienzo',
   'Redo': 'Rehacer',
@@ -452,6 +469,8 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Hold Ctrl + Space and drag': 'Mantén Ctrl + Espacio y arrastra',
   'Shift + Space + Drag': 'Shift + Espacio + arrastrar',
   'Hold Shift + Space and drag': 'Mantén Shift + Espacio y arrastra',
+  'Alt + Space + Drag': 'Alt + Espacio + arrastrar',
+  'Hold Alt + Space and drag': 'Mantén Alt + Espacio y arrastra',
   'Ctrl + Alt + Drag': 'Ctrl + Alt + arrastrar',
   'Interactive brush size (horizontal) & hardness (vertical)':
     'Tamaño del pincel interactivo (horizontal) y dureza (vertical)',
@@ -515,6 +534,9 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Workspace & Bars': 'Espacio de trabajo y barras',
 
   // Look Presets & Descriptions
+  'Studio Grey': 'Gris de estudio',
+  'Medium grey panels with clear edges, visible fields and solid blue-grey selections':
+    'Paneles de gris medio con bordes claros, campos visibles y selecciones sólidas gris azulado',
   'Graphite Atelier': 'Atelier de grafito',
   'Neutral charcoal dark studio calibrated for color-accurate painting':
     'Estudio oscuro de carbón neutro calibrado para pintar con colores precisos',
@@ -642,6 +664,8 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Section titles': 'Títulos de sección',
   'Hints and captions': 'Sugerencias y leyendas',
   'Toolbar and panel icons': 'Iconos de la barra de herramientas y de los paneles',
+  'Dialog Icons': 'Iconos de diálogos',
+  'Icons in dialogs and prompts': 'Iconos en diálogos y avisos',
   'Selection and highlights': 'Selección y resaltados',
   'Panel and control outlines': 'Contornos de paneles y controles',
   'Keyboard focus outline': 'Contorno de enfoque del teclado',
@@ -818,8 +842,8 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Slim left tool rail, right Color/Brushes/Layers stack & top Options Bar':
     'Barra de herramientas estrecha a la izquierda, pila de Color/Pinceles/Capas a la derecha y barra de opciones arriba',
   'Clip Studio': 'Clip Studio',
-  'Classic CSP SubTool / Property / Size left + Navigator / Color / Layers right':
-    'Configuración clásica de CSP: Subherramienta / Propiedades / Tamaño a la izquierda y Navegador / Color / Capas a la derecha',
+  'Classic CSP SubTool / Property / Color left + Navigator / Layers right':
+    'Configuración clásica de CSP: Subherramienta / Propiedades / Color a la izquierda y Navegador / Capas a la derecha',
   'Manga Studio': 'Estudio de manga',
   'Inking-first panels with dedicated Quick Access & Brush Size stack':
     'Paneles centrados en el entintado, con Acceso rápido y Tamaño del pincel siempre visibles',
@@ -1183,6 +1207,7 @@ export const ES_SETTINGS: TranslationDictionary = {
   'INK-7429-K8P2M9 or invite link (ws://, wss://, trycloudflare.com)':
     'INK-7429-K8P2M9 o enlace de invitación (ws://, wss://, trycloudflare.com)',
   'Room Passcode (if separate)': 'Contraseña de la sala (si va aparte)',
+  'Enter the Room Passcode to join this room': 'Introduce la contraseña de la sala para unirte',
   'Optional': 'Opcional',
   'e.g. K8P2M9': 'p. ej., K8P2M9',
   'WebRTC P2P Room detected ({code})': 'Sala WebRTC P2P detectada ({code})',
@@ -1250,9 +1275,8 @@ export const ES_SETTINGS: TranslationDictionary = {
     'Compatible con tabletas gráficas, la presión del lápiz y la sincronización en tiempo real.',
 
   // Multiplayer & Collab Sync Hook Toasts & Messages
-  'Host disconnected — the P2P room has ended. Your canvas remains open locally.':
-    'El anfitrión se desconectó y la sala P2P ha finalizado. Tu lienzo sigue abierto en local.',
-  'Unable to reconnect to collaborative session': 'No se pudo reconectar a la sesión de colaboración',
+  'Still no connection to the room. You can keep drawing: reconnection continues until you leave.':
+    'Sigue sin haber conexión con la sala. Puedes seguir dibujando: se intentará reconectar hasta que salgas.',
   'Reconnected to collaborative session': 'Reconectado a la sesión de colaboración',
   'Access denied': 'Acceso denegado',
   'Your role was changed to Viewer (read-only)': 'Tu rol ha cambiado a espectador (solo lectura)',

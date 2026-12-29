@@ -28,7 +28,7 @@ import {
   Eye,
   Paintbrush,
 } from 'lucide-react';
-import { peerIdEquals } from '../utils/collabPermissions';
+import { localizeCollabMessage, peerIdEquals } from '../utils/collabPermissions';
 import { isImeComposing, t as translateStatic, useI18n } from '../i18n';
 
 interface HostModalProps {
@@ -248,7 +248,7 @@ export const HostModal: React.FC<HostModalProps> = ({
       }
     } catch (err: any) {
       const msg = err?.message || (typeof err === 'string' ? err : t('Failed to start server'));
-      setStartError(msg);
+      setStartError(localizeCollabMessage(msg));
     } finally {
       setIsStarting(false);
       setStartStatus('');

@@ -1,3 +1,4 @@
+import { useDocumentStore } from '../stores';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ExternalDropZoneKind,
@@ -19,6 +20,7 @@ import {
   resolveDropZoneAtPoint,
   resolveDropZoneFromElement,
 } from '../utils/fileDropImport';
+import { isSvgFile } from '../utils/svgVectorImport';
 import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 import { t } from '../i18n';
 import { guardCollabEdit } from '../utils/collabEditGuard';
@@ -55,6 +57,15 @@ export interface UseExternalFileDropOptions {
     file: File,
     insertTarget?: LayerInsertTarget
   ) => Promise<{ id: string; name: string }>;
+  /**
+   * Optional SVG → Vector-layer import. When provided, dropped .svg files are
+   * parsed into editable vector strokes instead of being rasterized. Returning
+   * null (no importable geometry) counts as a failed import.
+   */
+  importSvgFileAsVectorLayer?: (
+    file: File,
+    insertTarget?: LayerInsertTarget
+  ) => Promise<{ id: string; name: string } | null>;
   import3DModelFile?: (file: File) => void | Promise<void>;
   onImageImported?: (layerId: string) => void;
   onMarkDirty: () => void;
@@ -93,6 +104,7 @@ export function useExternalFileDrop({
   enabled,
   is3DModeActive = false,
   importImageFileAsLayer,
+  importSvgFileAsVectorLayer,
   import3DModelFile,
   onImageImported,
   onMarkDirty,
@@ -122,8 +134,8 @@ export function useExternalFileDrop({
         const model3D = filterDropped3DModelFiles(fileList);
         if (model3D.accepted.length > 0) {
           try {
-            await import3DModelFile(model3D.accepted[0]);
-            return 1;
+            for (const file of model3D.accepted) await import3DModelFile(file);
+            return model3D.accepted.length;
           } catch (err) {
             console.warn('Dropped 3D model import failed:', err);
             showToast(t('Failed to import dropped 3D model.'));
@@ -164,6 +176,7 @@ export function useExternalFileDrop({
       // Collab: viewers cannot add layers; refuse before any native import runs.
       if (!guardCollabEdit([])) return 0;
       const importedNames: string[] = [];
+      const docId = useDocumentStore.getState().activeDocumentId;
       let failedCount = 0;
 
       // Import in reverse order so the first dropped file lands at the top and stays active.
@@ -172,7 +185,17 @@ export function useExternalFileDrop({
       for (let i = accepted.length - 1; i >= 0; i--) {
         const file = accepted[i];
         try {
-          const created = await importImageFileAsLayer(file, currentTarget);
+          // SVG files go through the vector importer (editable strokes on a
+          // Vector layer) when wired; everything else keeps the raster path.
+          const created =
+            importSvgFileAsVectorLayer && isSvgFile(file)
+              ? await importSvgFileAsVectorLayer(file, currentTarget)
+              : await importImageFileAsLayer(file, currentTarget);
+          if (!created) {
+            failedCount++;
+            console.warn('Dropped SVG import produced no vector strokes:', file.name);
+            continue;
+          }
           importedNames.unshift(created.name);
           topCreatedId = created.id;
           currentTarget = { targetLayerId: created.id, position: 'above' };
@@ -182,7 +205,7 @@ export function useExternalFileDrop({
         }
       }
 
-      if (importedNames.length > 0) {
+      if (importedNames.length > 0 && useDocumentStore.getState().activeDocumentId === docId) {
         onMarkDirty();
         if (topCreatedId) {
           onImageImported?.(topCreatedId);
@@ -200,7 +223,14 @@ export function useExternalFileDrop({
 
       return importedNames.length;
     },
-    [import3DModelFile, importImageFileAsLayer, onImageImported, onMarkDirty, showToast]
+    [
+      import3DModelFile,
+      importImageFileAsLayer,
+      importSvgFileAsVectorLayer,
+      onImageImported,
+      onMarkDirty,
+      showToast,
+    ]
   );
 
   const importDroppedPaths = useCallback(
@@ -213,9 +243,10 @@ export function useExternalFileDrop({
         const model3DPaths = filterDropped3DModelPaths(paths);
         if (model3DPaths.accepted.length > 0) {
           try {
-            const modelFile = await readTauriDropped3DModelFile(model3DPaths.accepted[0]);
-            await import3DModelFile(modelFile);
-            return 1;
+            for (const path of model3DPaths.accepted) {
+              await import3DModelFile(await readTauriDropped3DModelFile(path));
+            }
+            return model3DPaths.accepted.length;
           } catch (err) {
             console.warn('Failed to read or load dropped 3D model file:', err);
             showToast(t('Failed to read dropped 3D model file.'));
@@ -267,12 +298,22 @@ export function useExternalFileDrop({
 
       if (!guardCollabEdit([])) return 0;
       const importedNames: string[] = [];
+      const docId = useDocumentStore.getState().activeDocumentId;
       let decodeFailedCount = 0;
       let currentTarget: LayerInsertTarget | undefined = target;
       let topCreatedId: string | null = null;
       for (let i = files.length - 1; i >= 0; i--) {
         try {
-          const created = await importImageFileAsLayer(files[i], currentTarget);
+          // Same SVG → vector-layer routing as the HTML5 drop path.
+          const created =
+            importSvgFileAsVectorLayer && isSvgFile(files[i])
+              ? await importSvgFileAsVectorLayer(files[i], currentTarget)
+              : await importImageFileAsLayer(files[i], currentTarget);
+          if (!created) {
+            decodeFailedCount++;
+            console.warn('Dropped SVG import produced no vector strokes:', files[i].name);
+            continue;
+          }
           importedNames.unshift(created.name);
           topCreatedId = created.id;
           currentTarget = { targetLayerId: created.id, position: 'above' };
@@ -282,7 +323,7 @@ export function useExternalFileDrop({
         }
       }
 
-      if (importedNames.length > 0) {
+      if (importedNames.length > 0 && useDocumentStore.getState().activeDocumentId === docId) {
         onMarkDirty();
         if (topCreatedId) {
           onImageImported?.(topCreatedId);
@@ -300,7 +341,7 @@ export function useExternalFileDrop({
 
       return importedNames.length;
     },
-    [import3DModelFile, importImageFileAsLayer, onImageImported, onMarkDirty, showToast]
+    [import3DModelFile, importImageFileAsLayer, importSvgFileAsVectorLayer, onImageImported, onMarkDirty, showToast]
   );
 
   // Clear highlight whenever feature disables (e.g., switching to Home view or closing doc)

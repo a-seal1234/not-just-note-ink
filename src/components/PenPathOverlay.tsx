@@ -39,7 +39,10 @@ export const PenPathOverlay: React.FC<PenPathOverlayProps> = React.memo(
     const { knots, closed, selectedAnchorIndex, hoverPoint } = session;
     if (knots.length === 0) return null;
 
-    const invZoom = 1 / Math.max(0.05, zoom);
+    // Deep-zoom safe: the old 0.05 floor froze overlay scaling below 5%
+    // zoom; with the unlocked range (0.1%–25600%) the floor drops to 1e-4,
+    // and non-finite/zero zoom falls back to 1× so the overlay cannot NaN.
+    const invZoom = 1 / Math.max(1e-4, Number.isFinite(zoom) && zoom > 0 ? zoom : 1);
     const mainD = buildBezierSvgPath(knots, closed);
     const fillColor =
       settings.fillEnabled && closed

@@ -266,7 +266,7 @@ export function tessellateCubicBezierSegment(
       pressure: pt.pressure,
       width: pt.width,
       angle: Math.atan2(pt.dy, pt.dx),
-      timestamp: k1.timestamp + (k2.timestamp - k1.timestamp) * t,
+      timestamp: (k1.timestamp ?? 0) + ((k2.timestamp ?? 0) - (k1.timestamp ?? 0)) * t,
     });
   }
   return out;
@@ -331,8 +331,8 @@ export function insertBezierAnchorAt(
   const newKnot: VectorKnot = {
     x: split.mid.x,
     y: split.mid.y,
-    pressure: k1.pressure + (k2.pressure - k1.pressure) * u,
-    width: Math.max(0.5, k1.width + (k2.width - k1.width) * u),
+    pressure: (k1.pressure ?? 1) + ((k2.pressure ?? 1) - (k1.pressure ?? 1)) * u,
+    width: Math.max(0.5, (k1.width ?? 1) + ((k2.width ?? 1) - (k1.width ?? 1)) * u),
     timestamp: Date.now(),
     handleIn: { ...split.leftC2 },
     handleOut: { ...split.rightC1 },
@@ -341,8 +341,8 @@ export function insertBezierAnchorAt(
 
   const nextKnots: VectorKnot[] = knots.map((k) => ({
     ...k,
-    handleIn: k.handleIn ? { ...k.handleIn } : null,
-    handleOut: k.handleOut ? { ...k.handleOut } : null,
+    handleIn: k.handleIn ? { ...k.handleIn } : undefined,
+    handleOut: k.handleOut ? { ...k.handleOut } : undefined,
   }));
   nextKnots[segmentIndex] = updatedK1;
   nextKnots[nextIdx] = updatedK2;
@@ -434,10 +434,10 @@ export function moveBezierAnchor(knot: VectorKnot, nextPos: Point2D): VectorKnot
     y: nextPos.y,
     handleIn: isFinitePoint(knot.handleIn)
       ? { x: knot.handleIn.x + dx, y: knot.handleIn.y + dy }
-      : null,
+      : undefined,
     handleOut: isFinitePoint(knot.handleOut)
       ? { x: knot.handleOut.x + dx, y: knot.handleOut.y + dy }
-      : null,
+      : undefined,
   };
 }
 
@@ -461,7 +461,7 @@ export function moveBezierHandle(
 
   const otherKey = which === 'in' ? 'handleOut' : 'handleIn';
   const existingOther = knot[otherKey];
-  let nextOther = isFinitePoint(existingOther) ? { ...existingOther } : null;
+  let nextOther: Point2D | undefined = isFinitePoint(existingOther) ? { ...existingOther } : undefined;
 
   if (mode === 'symmetric') {
     nextOther = { x: knot.x - vx, y: knot.y - vy };
@@ -502,8 +502,8 @@ export function toggleBezierAnchorSmooth(
     if (hasHandles) {
       return {
         ...k,
-        handleIn: null,
-        handleOut: null,
+        handleIn: undefined,
+        handleOut: undefined,
         handleType: 'corner',
       };
     }
@@ -528,8 +528,8 @@ export function toggleBezierAnchorSmooth(
     const outLen = Math.hypot(next.x - k.x, next.y - k.y) * 0.3;
     return {
       ...k,
-      handleIn: inLen > 0.5 ? { x: k.x - ux * inLen, y: k.y - uy * inLen } : null,
-      handleOut: outLen > 0.5 ? { x: k.x + ux * outLen, y: k.y + uy * outLen } : null,
+      handleIn: inLen > 0.5 ? { x: k.x - ux * inLen, y: k.y - uy * inLen } : undefined,
+      handleOut: outLen > 0.5 ? { x: k.x + ux * outLen, y: k.y + uy * outLen } : undefined,
       handleType: 'smooth',
     };
   });
@@ -587,9 +587,9 @@ export function traceBezierPathOnContext(
  */
 export function isUniformWidthBezier(knots: VectorKnot[]): boolean {
   if (knots.length <= 1) return true;
-  const w0 = knots[0].width;
+  const w0 = knots[0].width ?? 1;
   for (let i = 1; i < knots.length; i++) {
-    if (Math.abs(knots[i].width - w0) > 0.05) return false;
+    if (Math.abs((knots[i].width ?? 1) - w0) > 0.05) return false;
   }
   return true;
 }

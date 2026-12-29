@@ -4,8 +4,10 @@
  * Provides crisp, natural proportional text rendering with native OS/browser kerning
  * and shaping for horizontal text, plus traditional East Asian vertical lettering
  * (tate-gaki: vertical-rl, right-to-left columns) with punctuation rotation/shifting,
- * word wrapping, letter spacing, underline, opacity, and clean two-pass outlines.
+ * tate-chu-yoko (short half-width runs set side by side in one cell), word wrapping, letter spacing, underline, opacity, and clean two-pass outlines.
  */
+
+import type { TateChuYokoMax } from '../types/editor';
 
 export interface MangaTextOptions {
   fontSize: number;
@@ -25,15 +27,18 @@ export interface MangaTextOptions {
   maxWidth?: number | null;
   maxHeight?: number;
   anchorTopLeft?: boolean;
+  /** Longest half-width run combined into one vertical cell (縦中横). 0 or undefined = off. */
+  tateChuYoko?: TateChuYokoMax;
 }
 
 export interface PositionedGlyph {
+  /** One character, or the whole run when tate-chu-yoko combines it into one cell. */
   char: string;
   x: number;
   y: number;
   rotateDeg: number;
+  /** Horizontal squeeze that fits a combined tate-chu-yoko run into one cell. */
   scaleX?: number;
-  scaleY?: number;
 }
 
 export interface PositionedLine {
@@ -64,16 +69,53 @@ const ROTATED_PUNCTUATION = new Set([
   '=', '＝', '_', '＿',
 ]);
 
-// Japanese punctuation that needs shifting to the upper right corner in vertical mode
-const SHIFTED_PUNCTUATION = new Set([
-  '。', '、', '，', '．', '・',
+// Commas and full stops sit in the upper right corner of the cell in vertical mode.
+// The middle dot (・) is not one of them: it stays centered.
+const CORNER_PUNCTUATION = new Set([
+  '。', '、', '，', '．',
 ]);
+
+/** Gap between a corner mark and the cell edges, in em, as in the vertical glyphs of Japanese fonts. */
+const CORNER_MARK_MARGIN = 0.03;
+/** Corner shift in em when the mark cannot be measured; fits full-width Japanese fonts. */
+const CORNER_MARK_FALLBACK_SHIFT = 0.65;
+/** Marks closer than this to the cell center, in em, belong to a font that centers them. */
+const CENTERED_MARK_TOLERANCE = 0.12;
 
 // Japanese small kana (拗音・促音) shift subtly toward top-right in traditional vertical lettering
 const SMALL_KANA = new Set([
   'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ', 'ゎ',
   'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ッ', 'ャ', 'ュ', 'ョ', 'ヮ', 'ヵ', 'ヶ',
 ]);
+
+// Half-width runs that tate-chu-yoko may combine. Letters/digits and "!?" never mix in one cell.
+const TATE_CHU_YOKO_RUN = /[0-9A-Za-z]+|[!?]+/g;
+
+/**
+ * Splits a vertical column into cells: single characters, plus whole half-width runs of
+ * 2..`max` characters. Longer runs (years, words) stay stacked one character per cell.
+ */
+function splitVerticalCells(line: string, max: number): string[] {
+  if (max < 2) return Array.from(line);
+  const cells: string[] = [];
+  let last = 0;
+  for (const match of line.matchAll(TATE_CHU_YOKO_RUN)) {
+    const run = match[0];
+    if (run.length < 2 || run.length > max) continue;
+    cells.push(...Array.from(line.slice(last, match.index)), run);
+    last = match.index + run.length;
+  }
+  cells.push(...Array.from(line.slice(last)));
+  return cells;
+}
+
+/** Whether tate-chu-yoko with this limit changes how the vertical text looks. */
+export function hasTateChuYokoRun(text: string, max: TateChuYokoMax): boolean {
+  if (max < 2) return false;
+  return Array.from(text.matchAll(TATE_CHU_YOKO_RUN)).some(
+    ([run]) => run.length >= 2 && run.length <= max
+  );
+}
 
 let cachedMeasureCtx: CanvasRenderingContext2D | null | undefined;
 let supportsNativeLetterSpacing: boolean | undefined;
@@ -228,6 +270,66 @@ function measureFontVerticalMetrics(
     ascent: fontSize * 0.82,
     descent: fontSize * 0.2,
   };
+}
+
+/** Ink bounds around the drawing point, for the current alignment and baseline of the context. */
+function measureInkBox(
+  ctx: CanvasRenderingContext2D,
+  char: string
+): { left: number; right: number; top: number; bottom: number } | null {
+  const m = ctx.measureText(char);
+  const box = {
+    left: -m.actualBoundingBoxLeft,
+    right: m.actualBoundingBoxRight,
+    top: -m.actualBoundingBoxAscent,
+    bottom: m.actualBoundingBoxDescent,
+  };
+  return Object.values(box).every(Number.isFinite) && box.right > box.left && box.bottom > box.top
+    ? box
+    : null;
+}
+
+/**
+ * Offset that moves a comma or full stop from its horizontal place to the upper right corner of
+ * a vertical cell. Canvas cannot use the font's own vertical glyphs, and the horizontal place
+ * differs between full-width and proportional fonts, so the mark itself is measured.
+ */
+function getCornerMarkShift(
+  ctx: CanvasRenderingContext2D | null,
+  char: string,
+  fontSize: number
+): { dx: number; dy: number } {
+  const fallback = {
+    dx: fontSize * CORNER_MARK_FALLBACK_SHIFT,
+    dy: -fontSize * CORNER_MARK_FALLBACK_SHIFT,
+  };
+  if (!ctx) return fallback;
+
+  const { textAlign, textBaseline } = ctx;
+  // Same anchor as the vertical drawing pass
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  setContextLetterSpacing(ctx, 0);
+  const mark = measureInkBox(ctx, char);
+  // A square kanji shows where the cell really is: fonts place it differently around "middle"
+  const kanji = measureInkBox(ctx, '国');
+  ctx.textAlign = textAlign;
+  ctx.textBaseline = textBaseline;
+  if (!mark || !kanji) return fallback;
+
+  const cellX = (kanji.left + kanji.right) * 0.5;
+  const cellY = (kanji.top + kanji.bottom) * 0.5;
+  const tolerance = fontSize * CENTERED_MARK_TOLERANCE;
+  // Traditional Chinese fonts center these marks in both writing directions
+  if (
+    Math.abs((mark.left + mark.right) * 0.5 - cellX) < tolerance &&
+    Math.abs((mark.top + mark.bottom) * 0.5 - cellY) < tolerance
+  ) {
+    return { dx: 0, dy: 0 };
+  }
+
+  const edge = fontSize * (0.5 - CORNER_MARK_MARGIN);
+  return { dx: cellX + edge - mark.right, dy: cellY - edge - mark.top };
 }
 
 function wrapParagraph(
@@ -396,24 +498,33 @@ export function computeMangaTextLayout(
   let maxColHeight = 0;
   const glyphs: PositionedGlyph[] = [];
   const lines: PositionedLine[] = [];
+  const cornerShifts = new Map<string, { dx: number; dy: number }>();
 
   rawParagraphs.forEach((line, colIndex) => {
-    const chars = Array.from(line);
+    const cells = splitVerticalCells(line, options.tateChuYoko ?? 0);
     // In vertical-rl, col 0 is at rightmost position
     const colX = (numColumns - 1 - colIndex) * lineHeight + lineHeight * 0.5;
     let currentY = fontSize * 0.6;
 
-    for (let cIdx = 0; cIdx < chars.length; cIdx++) {
-      const char = chars[cIdx];
+    for (const char of cells) {
       let rotateDeg = 0;
       let dx = 0;
       let dy = 0;
+      let scaleX: number | undefined;
 
-      if (ROTATED_PUNCTUATION.has(char)) {
+      // An ASCII cell longer than one character is a combined run (emoji are not ASCII)
+      if (char.length > 1 && char.charCodeAt(0) < 0x80) {
+        const runWidth = measureTextWidth(measureCtx, char, fontSize, 0, options.bold);
+        if (runWidth > fontSize) scaleX = fontSize / runWidth;
+      } else if (ROTATED_PUNCTUATION.has(char)) {
         rotateDeg = 90;
-      } else if (SHIFTED_PUNCTUATION.has(char)) {
-        dx = fontSize * 0.28;
-        dy = -fontSize * 0.28;
+      } else if (CORNER_PUNCTUATION.has(char)) {
+        let shift = cornerShifts.get(char);
+        if (!shift) {
+          shift = getCornerMarkShift(measureCtx, char, fontSize);
+          cornerShifts.set(char, shift);
+        }
+        ({ dx, dy } = shift);
       } else if (SMALL_KANA.has(char)) {
         dx = fontSize * 0.1;
         dy = -fontSize * 0.08;
@@ -424,12 +535,13 @@ export function computeMangaTextLayout(
         x: colX + dx,
         y: currentY + dy,
         rotateDeg,
+        ...(scaleX !== undefined ? { scaleX } : null),
       });
 
       currentY += stepY;
     }
 
-    const colHeight = chars.length > 0 ? currentY - stepY + fontSize * 0.6 : fontSize;
+    const colHeight = cells.length > 0 ? currentY - stepY + fontSize * 0.6 : fontSize;
     lines.push({
       text: line,
       x: colX - lineHeight * 0.5,
@@ -600,6 +712,11 @@ export function renderMangaTextToCanvas(
       if (g.rotateDeg !== 0) {
         ctx.rotate((g.rotateDeg * Math.PI) / 180);
       }
+      if (g.scaleX !== undefined) {
+        ctx.scale(g.scaleX, 1);
+        // The squeeze also thins the stroke sideways: spread the difference over both axes
+        ctx.lineWidth = outlineStrokeWidth / Math.sqrt(g.scaleX);
+      }
       ctx.strokeText(g.char, 0, 0);
       ctx.restore();
     }
@@ -611,6 +728,9 @@ export function renderMangaTextToCanvas(
     ctx.translate(offsetX + g.x, offsetY + g.y);
     if (g.rotateDeg !== 0) {
       ctx.rotate((g.rotateDeg * Math.PI) / 180);
+    }
+    if (g.scaleX !== undefined) {
+      ctx.scale(g.scaleX, 1);
     }
     ctx.fillText(g.char, 0, 0);
     ctx.restore();

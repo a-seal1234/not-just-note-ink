@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod dynamics;
+pub(crate) mod mipmap;
 pub mod prng;
 pub mod procedural_tips;
 pub mod shaders;

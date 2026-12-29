@@ -94,7 +94,7 @@ function SegmentedControlInner<T extends string>({
         fullWidth ? 'flex w-full' : 'inline-flex'
       } ${
         wrap ? 'flex-wrap gap-[2px]' : 'items-center gap-[1px]'
-      } rounded-ui-sm bg-ui-input border border-ui-subtle ${
+      } rounded-ui-sm bg-ui-input ${
         size === 'xs' ? 'p-[1px]' : 'p-[2px]'
       } select-none ${disabled ? 'opacity-50' : ''} ${className}`}
     >

@@ -9,6 +9,8 @@
 //! generated `<name>_load(xy, slot)` helper, so cross-tile neighbour reads (wet edge, projection
 //! filtering) work no matter which page a neighbour landed on.
 
+use crate::gpu_texture::EngineTextures;
+
 /// Pages per pool. The stroke post pass binds two paged pools plus a paper texture, so the device
 /// must expose at least [`STROKE_POOL_MIN_SAMPLED_TEXTURES`] sampled textures per stage.
 ///
@@ -141,7 +143,7 @@ pub fn single_page_views<'a>(
 
 /// 1×1×1 `Rgba16Float` array bound in place of pages that are not allocated.
 pub fn create_dummy_page(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
         label: Some("ink-stroke-pool-dummy-page"),
         size: wgpu::Extent3d {
             width: 1,

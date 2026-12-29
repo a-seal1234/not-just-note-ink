@@ -167,7 +167,7 @@ fn monitor_pixels(display: &gtk::gdk::Display) -> u64 {
     geometry::largest_monitor_pixels(&monitors)
 }
 
-fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
+fn setup_gtk_host(webview: &webkit2gtk::WebView, app_handle: tauri::AppHandle) -> Result<HostSetup, String> {
     webkit::configure_webview(webview);
     let widget: gtk::Widget = webview.clone().upcast();
     let window = widget
@@ -271,7 +271,13 @@ fn setup_gtk_host(webview: &webkit2gtk::WebView) -> Result<HostSetup, String> {
     ));
     handlers.push((
         win_obj.clone(),
-        window.connect_scale_factor_notify(|w| on_scale_factor_changed(w.scale_factor())),
+        window.connect_scale_factor_notify(move |w| {
+            let scale = geometry::sanitize_scale(w.scale_factor());
+            on_scale_factor_changed(scale);
+            // The web view converts CSS to physical pixels with this scale; without the
+            // event it keeps sending viewports sized for the scale the window started with.
+            let _ = app_handle.emit(EVENT_WINDOW_SCALE_CHANGED, scale);
+        }),
     ));
     handlers.push((
         win_obj.clone(),
@@ -562,7 +568,7 @@ where
     let app_for_setup = app_handle.clone();
     let setup_res = main_window.with_webview(move |platform_webview| {
         let webview = platform_webview.inner();
-        match setup_gtk_host(&webview) {
+        match setup_gtk_host(&webview, app_for_setup.clone()) {
             Ok(setup) => {
                 log_engine_line(&format!(
                     "Linux host ready ({}, largest display {} px)",
@@ -913,10 +919,10 @@ fn spawn_event_bridge(
                     EngineEvent::SelectionChanged { doc_id, selection } => {
                         let _ = app_handle.emit(EVENT_SELECTION_CHANGED, NativeSelectionChangedPayload { doc_id, selection });
                     }
-                    EngineEvent::AutoCreatedCel { doc_id, frame_index, layer, insert_index } => {
+                    EngineEvent::AutoCreatedCel { doc_id, frame_index, layer, folder } => {
                         let _ = app_handle.emit(
                             EVENT_AUTO_CREATED_CEL,
-                            NativeAutoCreatedCelPayload { doc_id, frame_index, layer, insert_index },
+                            NativeAutoCreatedCelPayload { doc_id, frame_index, layer, folder },
                         );
                     }
                     EngineEvent::ViewportInvalidated => {
@@ -1261,6 +1267,11 @@ pub fn render_document_flattened(doc_id: Option<String>, options: FlattenOptions
     request(30, "GPU document flatten", |reply| EngineCommand::RenderDocumentFlattened { doc_id, options, reply })
 }
 
+/// Flattens a document that is not open in the document manager.
+pub fn render_snapshot_flattened(doc: Arc<ink_engine::Document>, options: FlattenOptions) -> Result<(u32, u32, Vec<u8>), String> {
+    request(120, "GPU page flatten", |reply| EngineCommand::RenderSnapshotFlattened { doc, options, reply })
+}
+
 pub fn render_layer_thumbnail_gpu(doc_id: Option<String>, layer_id: String, max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
     request(10, "GPU layer thumbnail", |reply| EngineCommand::RenderLayerThumbnail { doc_id, layer_id, max_dim, reply })
 }
@@ -1485,6 +1496,68 @@ pub fn remote_layer_dispose(layer_id: String) {
 
 pub fn remote_drafts_clear() {
     send(EngineCommand::RemoteDraftsClear);
+}
+
+/// Phase 2 Hard Cutover: raw-pointer vector stroke forwarders (engine owns in-flight state
+/// and uses its live camera for canvas→doc conversion).
+pub fn vector_stroke_begin(
+    doc_id: String,
+    layer_id: String,
+    temp_id: String,
+    style: ink_engine::vector::ActiveVectorToolStyle,
+    sample: ink_engine::vector::RawPointerSample,
+) {
+    send(EngineCommand::Njn(NjnCommand::VectorStrokeBegin {
+        doc_id,
+        layer_id,
+        temp_id,
+        style,
+        sample,
+    }));
+}
+
+pub fn vector_stroke_push_points(
+    doc_id: String,
+    layer_id: String,
+    temp_id: String,
+    samples: Vec<ink_engine::vector::RawPointerSample>,
+) {
+    send(EngineCommand::Njn(NjnCommand::VectorStrokePushPoints {
+        doc_id,
+        layer_id,
+        temp_id,
+        samples,
+    }));
+}
+
+pub fn vector_stroke_end(
+    doc_id: String,
+    layer_id: String,
+    temp_id: String,
+    defer_to_host: bool,
+) -> Option<ink_engine::vector::VectorStrokeEndResult> {
+    let rx = {
+        let guard = RUNTIME.lock().ok()?;
+        let rt = guard.as_ref()?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        rt.engine.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeEnd {
+            doc_id,
+            layer_id,
+            temp_id,
+            defer_to_host,
+            reply: Some(tx),
+        }));
+        rx
+    };
+    rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()
+}
+
+pub fn vector_stroke_cancel(doc_id: String, layer_id: String, temp_id: String) {
+    send(EngineCommand::Njn(NjnCommand::VectorStrokeCancel {
+        doc_id,
+        layer_id,
+        temp_id,
+    }));
 }
 
 #[cfg(test)]

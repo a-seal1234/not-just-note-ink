@@ -23,17 +23,117 @@ import {
 } from '../../types/editor';
 import type { CloneSourceIndicator } from '../../hooks/drawing/useRetouchTool';
 import type { GradientMeshMarqueeRect } from '../../hooks/drawing/useGradientTool';
+import type { FillAreaPreview } from '../../hooks/drawing/easyFillPreview';
 import type { LassoFillPreview } from '../../hooks/drawing/useShapeAndFillTools';
 import type { QuickShapePreviewState } from '../../utils/quickShapeEngine';
+import type { FrameEditOverlay } from '../../utils/frameEditGeometry';
 import { ROTATE_CURSOR_CSS, CanvasNavigationHandle } from '../../hooks/useCanvasNavigation';
 import { PerspectiveRuler, StraightRuler, ConstraintAxis } from '../../types/perspective';
 import { ModifierAction, ResizeCanvasOptions } from '../../types/settings';
 import { ExternalFileDropPayloadKind } from '../../utils/fileDropImport';
 import type { AnimationCelInsertMode } from '../../utils/animationEngine';
+import type { SymbolAction } from '../../utils/layerSymbols';
 import type { WorkspaceCommandHandlers } from '../CommandBar';
 import { isNaturalPaintBrush } from '../../utils/brushMath';
 
 export const PIPETTE_CURSOR_CSS = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cg stroke='%23000000' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='m14 7 3 3'/%3E%3Cpath d='M16.6 5.6a2.12 2.12 0 0 1 3 3L7 20.6 2 22l1.4-5L16.6 5.6z'/%3E%3C/g%3E%3Cg stroke='%23ffffff' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='m14 7 3 3'/%3E%3Cpath d='M16.6 5.6a2.12 2.12 0 0 1 3 3L7 20.6 2 22l1.4-5L16.6 5.6z'/%3E%3C/g%3E%3C/svg%3E") 2 22, crosshair`;
+
+export type SelectionCombineCursorMode = 'replace' | 'add' | 'subtract' | 'intersect';
+
+export type SelectionCombineCursorTool = 'select-rect' | 'select-lasso' | 'select-wand';
+
+const SELECTION_COMBINE_BADGE_LAYERS: Record<
+  Exclude<SelectionCombineCursorMode, 'replace'>,
+  { black: string; white: string }
+> = {
+  add: {
+    black: `<path d='M22 6h6M25 3v6'/>`,
+    white: `<path d='M22 6h6M25 3v6'/>`,
+  },
+  subtract: {
+    black: `<path d='M22 6h6'/>`,
+    white: `<path d='M22 6h6'/>`,
+  },
+  intersect: {
+    black:
+      `<g stroke-width='3.0'>` +
+      `<rect x='20.5' y='2' width='6' height='6' rx='0.8'/>` +
+      `<rect x='24' y='5.5' width='6' height='6' rx='0.8'/>` +
+      `</g>`,
+    white:
+      `<g stroke-width='1.35'>` +
+      `<rect x='20.5' y='2' width='6' height='6' rx='0.8'/>` +
+      `<rect x='24' y='5.5' width='6' height='6' rx='0.8'/>` +
+      `</g>` +
+      `<rect x='24' y='5.5' width='2.5' height='2.5' fill='#ffffff' stroke='none'/>`,
+  },
+};
+
+/**
+ * High-contrast dual-stroke (black outer halo + crisp white inner stroke) SVG cursors
+ * for selection tools so they remain unmistakably visible on gray, light, and dark backgrounds
+ * while clearly indicating the active selection tool next to the precision crosshair.
+ */
+function buildDualStrokeCursorCss(
+  iconPaths: string,
+  hotspotX = 10,
+  hotspotY = 10,
+  combineMode: SelectionCombineCursorMode = 'replace'
+): string {
+  const crosshairPaths =
+    `<path d='M10 2v5M10 13v5M2 10h5M13 10h5'/>` +
+    `<circle cx='10' cy='10' r='0.8' fill='#ffffff'/>`;
+  const badge = combineMode === 'replace' ? null : SELECTION_COMBINE_BADGE_LAYERS[combineMode];
+  const svg =
+    `<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'>` +
+    `<g stroke='#000000' stroke-width='3.6' stroke-linecap='round' stroke-linejoin='round' fill='none'>${crosshairPaths}${iconPaths}${badge ? badge.black : ''}</g>` +
+    `<g stroke='#ffffff' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round' fill='none'>${crosshairPaths}${iconPaths}${badge ? badge.white : ''}</g>` +
+    `</svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${hotspotX} ${hotspotY}, crosshair`;
+}
+
+const SELECT_RECT_ICON_PATHS =
+  `<path d='M16 17h3M22 17h3M28 17v3M28 23v3M25 26h-3M19 26h-3M16 23v-3'/>`;
+
+const SELECT_LASSO_ICON_PATHS =
+  `<ellipse cx='22.5' cy='20.5' rx='6' ry='4.5'/><circle cx='18.5' cy='24.5' r='1.3'/><path d='M18 25.8c-1.2 1.2-1.8 2.4-1.2 3.7'/>`;
+
+const SELECT_WAND_ICON_PATHS =
+  `<path d='M16.5 27.5L25 19'/><path d='M25 15v2.5M25 21.5V24M21 19h2.5M27.5 19H30M22.2 16.2l1.4 1.4M26.4 20.4l1.4 1.4M27.8 16.2l-1.4 1.4'/>`;
+
+function buildCombineCursorSet(
+  iconPaths: string
+): Record<SelectionCombineCursorMode, string> {
+  return {
+    replace: buildDualStrokeCursorCss(iconPaths, 10, 10, 'replace'),
+    add: buildDualStrokeCursorCss(iconPaths, 10, 10, 'add'),
+    subtract: buildDualStrokeCursorCss(iconPaths, 10, 10, 'subtract'),
+    intersect: buildDualStrokeCursorCss(iconPaths, 10, 10, 'intersect'),
+  };
+}
+
+export const SELECTION_COMBINE_CURSORS: Record<
+  SelectionCombineCursorTool,
+  Record<SelectionCombineCursorMode, string>
+> = {
+  'select-rect': buildCombineCursorSet(SELECT_RECT_ICON_PATHS),
+  'select-lasso': buildCombineCursorSet(SELECT_LASSO_ICON_PATHS),
+  'select-wand': buildCombineCursorSet(SELECT_WAND_ICON_PATHS),
+};
+
+export const SELECT_RECT_CURSOR_CSS = SELECTION_COMBINE_CURSORS['select-rect'].replace;
+
+export const SELECT_LASSO_CURSOR_CSS = SELECTION_COMBINE_CURSORS['select-lasso'].replace;
+
+export const SELECT_WAND_CURSOR_CSS = SELECTION_COMBINE_CURSORS['select-wand'].replace;
+
+export const SELECT_PEN_CURSOR_CSS = buildDualStrokeCursorCss(
+  `<path d='M17 28l1.2-4.2L25.5 16.5a1.8 1.8 0 0 1 2.5 2.5L20.7 26.3 17 28z'/><path d='M24.5 26.5h5M27 24v5'/>`
+);
+
+export const SELECT_ERASER_CURSOR_CSS = buildDualStrokeCursorCss(
+  `<path d='M18.5 27h6l4-4a1.6 1.6 0 0 0 0-2.3l-2.8-2.8a1.6 1.6 0 0 0-2.3 0l-5.8 5.8a1.6 1.6 0 0 0 0 2.3l.9 1z'/><path d='M24.5 28.5h5'/>`
+);
 
 export interface CanvasAreaProps {
   viewportRef: React.RefObject<HTMLDivElement | null>;
@@ -46,8 +146,15 @@ export interface CanvasAreaProps {
   flipX?: boolean;
   flipY?: boolean;
   navigation?: CanvasNavigationHandle;
+  /**
+   * Continuous Scroll — pointerdown interception for seamless neighbor-page
+   * activation (pen/mouse). Returns true when consumed (handoff started).
+   */
+  onNeighborPointerDown?: (clientX: number, clientY: number) => boolean;
   isSpaceDown: boolean;
   isShiftDown: boolean;
+  isCtrlDown?: boolean;
+  isAltDown?: boolean;
   heldModifierAction?: ModifierAction;
   isRotateModifier: boolean;
   isPanning: boolean;
@@ -74,10 +181,13 @@ export interface CanvasAreaProps {
   isLayerEffectivelyVisible: (layer: LayerItem) => boolean;
   interactionRef: React.RefObject<HTMLDivElement | null>;
   showCheckerboard?: boolean;
+  showCanvasShadow?: boolean;
   hasOpenDocument?: boolean;
   peers?: import('../../types/multiplayer').CollabPeer[];
   peerCursorStore?: import('../../utils/peerCursorStore').PeerCursorStore;
   activePings?: Array<{ id: string; x: number; y: number; color: string; name: string }>;
+  /** TASK-214 — enables pointer-events on the transparent PDF text selection layer. */
+  pdfTextSelectMode?: boolean;
   tool?: ToolType;
   selection?: CanvasSelection | null;
   onDeselect?: () => void;
@@ -91,9 +201,9 @@ export interface CanvasAreaProps {
   onPasteSelection?: () => void;
   onMoveSelectionToNewLayer?: () => void;
   onInvertSelection?: () => void;
-  onExpandSelection?: (pixels: number) => void;
-  onContractSelection?: (pixels: number) => void;
-  onFeatherSelection?: (radius: number) => void;
+  onExpandSelection?: () => void;
+  onContractSelection?: () => void;
+  onFeatherSelection?: () => void;
   transformSession?: TransformSession | null;
   onUpdateTransformSession?: (updater: (prev: TransformSession) => TransformSession) => void;
   onApplyTransform?: () => void;
@@ -130,9 +240,11 @@ export interface CanvasAreaProps {
   showCursorCoordinates?: boolean;
   showPressureInStatusBar?: boolean;
   frameDragPreview?: { mode: 'create' | 'divide'; start: { x: number; y: number }; end: { x: number; y: number } } | null;
+  frameEditOverlay?: FrameEditOverlay | null;
   shapeDragPreview?: ShapeDragPreview | null;
   quickShapePreview?: QuickShapePreviewState | null;
   lassoFillPreview?: LassoFillPreview | null;
+  fillAreaPreview?: FillAreaPreview | null;
   gradientDragPreview?: GradientDragPreview | null;
   gradientMesh?: GradientMeshState | null;
   gradientMeshMarqueeRect?: GradientMeshMarqueeRect | null;
@@ -154,8 +266,12 @@ export interface CanvasAreaProps {
   onUpdateAnimationTimeline?: (timeline: AnimationTimelineType) => void;
   onAddAnimationCel?: (frameIndex: number) => void;
   onAnimationCelAction?: (mode: AnimationCelInsertMode, targetFrame: number) => void;
+  onSymbolAction?: (action: SymbolAction) => string | null;
+  onCollectCels?: () => void;
+  onAddCelTrack?: () => void;
   onDeleteAnimationCel?: (frameIndex: number) => void;
   onSelectCelLayer?: (layerId: string) => void;
+  onRenameCelLayer?: (layerId: string, name: string) => void;
   softProofSettings?: SoftProofSettings;
   valueCheckEnabled?: boolean;
   onViewportReady?: (viewport: HTMLDivElement) => void;
@@ -354,6 +470,17 @@ export interface CursorStyleParams {
   isResizeCanvasOpen?: boolean;
   tool: ToolType;
   fillMethod?: FillMethod;
+  /**
+   * TASK-214 follow-up: whether the custom brush cursor (DOM ring or engine-drawn
+   * tip) is actually active for the current tool + runtime state. `cursor: none`
+   * is only safe to apply while it is — e.g. on web with the engine running the
+   * DOM ring is hidden for native stroke tools and the engine tip only follows
+   * pen hover, so a mouse hover (`buttons: 0`) would otherwise leave the canvas
+   * with no visible cursor at all. Callers must pass the real flag; the fallback
+   * keeps the OS cursor visible so it can never vanish.
+   */
+  customCursorActive: boolean;
+  selectionCombineMode?: SelectionCombineCursorMode;
 }
 
 export function extractCoalescedEvents(e: React.PointerEvent<HTMLElement>): PointerEvent[] {
@@ -498,6 +625,8 @@ export function getCursorStyle({
   isResizeCanvasOpen = false,
   tool,
   fillMethod,
+  customCursorActive,
+  selectionCombineMode = 'replace',
 }: CursorStyleParams): React.CSSProperties {
   if (isResizingBrush || heldModifierAction === 'brush-size') {
     return { cursor: 'ew-resize' };
@@ -523,13 +652,36 @@ export function getCursorStyle({
   if (tool === 'text') {
     return { cursor: 'text' };
   }
-  if (tool === 'fill' && fillMethod === 'paint-unfilled') {
-    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'none' : 'default' };
+  if (tool === 'easy-fill' || (tool === 'fill' && fillMethod === 'paint-unfilled')) {
+    // TASK-214 follow-up: hide the OS cursor only while the custom brush cursor
+    // is actually active; otherwise fall back so it can never vanish on hover.
+    if (isOverCanvas && customCursorActive && !isFirefoxBrowser()) {
+      return { cursor: 'none' };
+    }
+    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'crosshair' : 'default' };
+  }
+  if (tool === 'select-rect') {
+    return { cursor: SELECTION_COMBINE_CURSORS['select-rect'][selectionCombineMode] };
+  }
+  if (tool === 'select-lasso') {
+    return { cursor: SELECTION_COMBINE_CURSORS['select-lasso'][selectionCombineMode] };
   }
   if (
-    tool === 'select-rect' ||
-    tool === 'select-lasso' ||
-    tool === 'select-wand' ||
+    tool === 'fill' &&
+    (fillMethod === 'lasso' || fillMethod === 'lasso-erase' || fillMethod === 'enclose-and-fill')
+  ) {
+    return { cursor: SELECT_LASSO_CURSOR_CSS };
+  }
+  if (tool === 'select-wand') {
+    return { cursor: SELECTION_COMBINE_CURSORS['select-wand'][selectionCombineMode] };
+  }
+  if (tool === 'select-pen') {
+    return { cursor: isOverCanvas ? SELECT_PEN_CURSOR_CSS : 'default' };
+  }
+  if (tool === 'select-eraser') {
+    return { cursor: isOverCanvas ? SELECT_ERASER_CURSOR_CSS : 'default' };
+  }
+  if (
     tool === 'fill' ||
     tool === 'gradient' ||
     tool === 'frame' ||
@@ -539,7 +691,13 @@ export function getCursorStyle({
     return { cursor: 'crosshair' };
   }
   if (tool === 'liquify' || tool === 'retouch') {
-    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'none' : 'default' };
+    if (isOverCanvas && customCursorActive && !isFirefoxBrowser()) {
+      return { cursor: 'none' };
+    }
+    // Fallback stays visible: crosshair over the canvas marks the stroke landing
+    // point while the custom cursor is inactive (TASK-214 follow-up). Firefox
+    // keeps its plain default cursor (engine presence is broken there).
+    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'crosshair' : 'default' };
   }
   if (tool === 'transform' || tool === '3d') {
     return { cursor: 'default' };
@@ -547,11 +705,17 @@ export function getCursorStyle({
   if (
     tool === 'brush' ||
     tool === 'decoration' ||
-    tool === 'eraser' ||
-    tool === 'select-pen' ||
-    tool === 'select-eraser'
+    tool === 'eraser'
   ) {
-    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'none' : 'default' };
+    // TASK-214 follow-up: `cursor: none` is gated on the custom brush cursor
+    // actually being active. On web with the engine running the DOM ring is
+    // hidden for these tools and the engine tip only follows pen hover, so a
+    // mouse hover (buttons: 0) must keep a visible fallback cursor instead of
+    // vanishing. See CursorStyleParams.customCursorActive.
+    if (isOverCanvas && customCursorActive && !isFirefoxBrowser()) {
+      return { cursor: 'none' };
+    }
+    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'crosshair' : 'default' };
   }
   return { cursor: isOverCanvas ? 'crosshair' : 'default' };
 }

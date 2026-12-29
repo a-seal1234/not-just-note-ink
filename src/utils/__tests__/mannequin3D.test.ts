@@ -5,7 +5,6 @@ import {
   findHumanoidBones,
   solveTwoBoneIK,
   createIKHandles,
-  applyPosePreset,
 } from '../mannequin3D';
 
 describe('3D Humanoid Mannequin & IK System', () => {
@@ -76,24 +75,5 @@ describe('3D Humanoid Mannequin & IK System', () => {
     expect(handles.rightHand).toBeDefined();
     expect(handles.leftFoot).toBeDefined();
     expect(handles.rightFoot).toBeDefined();
-  });
-
-  it('applies pose presets without throwing and updates rotations', () => {
-    const { bones } = createProceduralMannequin();
-
-    applyPosePreset(bones, 'standing');
-    expect(bones.leftUpperArm?.rotation.x).not.toBe(0);
-
-    applyPosePreset(bones, 'action');
-    expect(bones.leftUpperArm?.rotation.x).not.toBe(0);
-
-    applyPosePreset(bones, 'sitting');
-    expect(bones.leftUpperLeg?.rotation.x).not.toBe(0);
-
-    applyPosePreset(bones, 'fists');
-    expect(bones.leftHand?.rotation.x).not.toBe(0);
-
-    applyPosePreset(bones, 'relaxed_palm');
-    expect(bones.leftHand?.rotation.x).not.toBe(0);
   });
 });

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Raster vs Vector Data Storage — not-just-note-ink</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0d1117; color: #c9d1d9; padding: 24px; line-height: 1.5; }
+  h1 { color: #58a6ff; font-size: 1.4em; margin-bottom: 16px; }
+  h2 { color: #7ee787; font-size: 1.1em; margin: 20px 0 8px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 1100px; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px; }
+  .card h3 { color: #f0883e; font-size: 0.95em; margin-bottom: 8px; }
+  .card.raster { border-left: 3px solid #f0883e; }
+  .card.vector { border-left: 3px solid #58a6ff; }
+  .card.shared { border-left: 3px solid #7ee787; grid-column: 1 / -1; }
+  code { background: #21262d; padding: 2px 6px; border-radius: 4px; font-size: 0.85em; color: #79c0ff; }
+  ul { padding-left: 20px; }
+  li { margin: 4px 0; font-size: 0.9em; }
+  .flow { display: flex; align-items: center; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
+  .box { background: #21262d; border: 1px solid #30363d; padding: 4px 10px; border-radius: 4px; font-size: 0.8em; }
+  .arrow { color: #484f58; }
+  .highlight { color: #ffa657; }
+  table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 0.85em; }
+  th, td { padding: 6px 8px; border: 1px solid #30363d; text-align: left; }
+  th { background: #21262d; color: #7ee787; }
+</style>
+</head>
+<body>
+<h1>🗄️ Data Storage: Raster vs Vector — not-just-note-ink</h1>
+
+<div class="grid">
+  <div class="card raster">
+    <h3>🟠 Raster Layer — Pixel-based</h3>
+    <ul>
+      <li><b>Runtime:</b> Sparse tile grid (<code>SparseLayerGrid</code>) — RGBA8/Rgba16Float GPU textures in <code>GpuTilePool</code> (VRAM atlas)</li>
+      <li><b>Commit:</b> Native engine dab stamping → writes pixels directly into tiles</li>
+      <li><b>Persist (OPFS):</b> Binary tile blobs per layer (<code>layers/<id>/tiles/</code>)</li>
+      <li><b>History/Undo:</b> Tile deltas — <code>{ key, beforeData, afterData }</code> per touched tile only</li>
+      <li><b>Collab:</b> Streams changed tiles (<code>touchedCoords</code>) to peers</li>
+      <li><b>Deep zoom:</b> ❌ Pixelates beyond tile resolution (fixed doc-res grid)</li>
+    </ul>
+    <div class="flow">
+      <span class="box">Pointer drag</span><span class="arrow">→</span>
+      <span class="box">Native engine (Rust)</span><span class="arrow">→</span>
+      <span class="box">GPU tile atlas</span><span class="arrow">→</span>
+      <span class="box">OPFS binary tiles</span>
+    </div>
+  </div>
+
+  <div class="card vector">
+    <h3>🔵 Vector Layer — Geometry-based</h3>
+    <ul>
+      <li><b>Runtime:</b> <code>LayerItem.vectorStrokes: VectorStroke[]</code> in JS state</li>
+      <li><b>Stroke data:</b> <code>knots[{x, y, pressure, width}]</code> + color + cap/join + opacity</li>
+      <li><b>GPU mesh:</b> Transient quad-strip triangulation (<code>vectorMeshGenerator</code>) → vertex/index buffers → offscreen texture → 1:1 blit</li>
+      <li><b>Persist (OPFS):</b> Vector strokes JSON (<code>layers/<id>/vector.json</code>) — <span class="highlight">never rasterized to tiles on web</span></li>
+      <li><b>History/Undo:</b> <code>{ before: VectorStroke[], after: VectorStroke[] }</code> — full geometric delta</li>
+      <li><b>Deep zoom:</b> ✅ Crisp at any zoom (re-rendered from geometry)</li>
+    </ul>
+    <div class="flow">
+      <span class="box">Pointer drag</span><span class="arrow">→</span>
+      <span class="box">DOM hook (TS)</span><span class="arrow">→</span>
+      <span class="box">Outline + quad strip</span><span class="arrow">→</span>
+      <span class="box">GPU mesh (transient)</span><span class="arrow">→</span>
+      <span class="box">OPFS JSON</span>
+    </div>
+  </div>
+
+  <div class="card shared">
+    <h3>🟢 Shared Infrastructure</h3>
+    <table>
+      <tr><th>Component</th><th>Raster</th><th>Vector</th></tr>
+      <tr><td>Document store</td><td colspan="2" style="text-align:center">Same <code>documentStore</code> / OPFS root</td></tr>
+      <tr><td>Layer tree</td><td colspan="2" style="text-align:center"><code>LayerItem[]</code> — <code>type: 'raster' | 'vector'</code></td></tr>
+      <tr><td>GPU compositor</td><td>Tile atlas blit (doc-space quad projection)</td><td>Vector texture 1:1 blit (same z-order slot)</td></tr>
+      <tr><td>PDF export</td><td>Raster image embed</td><td>Vector path (<code>m … l … h f</code>)</td></tr>
+      <tr><td>Undo/Redo</td><td>Pixel deltas (per tile)</td><td>Geometric delta (full stroke array)</td></tr>
+      <tr><td>Collab sync</td><td>Tile streaming</td><td><code>sendLayerUpdate(vectorStrokes)</code></td></tr>
+    </table>
+  </div>
+</div>
+
+<h2>🔑 Key Difference</h2>
+<div class="card">
+  <p style="font-size:0.9em"><b>Raster</b> = เก็บ <span class="highlight">pixels</span> (bitmap tiles) → zoom เกิน tile resolution แล้วเห็น pixel<br>
+  <b>Vector</b> = เก็บ <span class="highlight">สมการเรขาคณิต</span> (knots + outlines) → ขยายเท่าไรก็คม始终<br><br>
+  "Raster ก็ vector-backed อยู่แล้ว" — ถูกบางส่วน: GPU compositor ใช้ doc-space projection เหมือนกัน แต่ <b>data ยังเป็น bitmap</b> ส่วน vector layer เก็บ geometry จริงๆ ไม่ใช่ pixels</p>
+</div>
+</body>
+</html>

@@ -11,6 +11,7 @@
 //! - Viewport display passes (onion skin, CMYK soft proof + gamut warning, value check, pixel grid)
 //! - Headless document-space GPU flattening (`render_document_flattened`) & layer thumbnails
 
+
 use super::frame_geometry::{build_frame_border_triangles, triangulate_polygon};
 use super::layer_tree::{
     build_layer_tree, flatten_layer_tree_to_units, folder_is_true_pass_through,
@@ -20,16 +21,18 @@ use super::layer_tree::{
 use super::lut::{parse_adjustment_data, AdjustmentLutCache, ParsedAdjustment};
 use super::shaders::{
     blend_mode_needs_backdrop, blend_mode_to_code, build_adjustment_shader_wgsl,
-    build_blit_normal_shader_wgsl, build_blit_shader_wgsl, build_layer_tile_normal_shader_wgsl,
+    build_blit_normal_shader_wgsl, build_blit_shader_wgsl, build_layer_quad_normal_shader_wgsl,
+    build_layer_quad_shader_wgsl, build_layer_tile_normal_shader_wgsl,
     build_layer_tile_shader_wgsl, build_live_stroke_merge_wgsl, FRAME_POLY_SHADER_WGSL,
     IMPASTO_HEIGHT_PROJECT_WGSL, IMPASTO_LIGHTING_WGSL, LAYER_STYLES_COMPOSITE_WGSL,
-    LIVE_DAB_VIEWPORT_WGSL, SEPARABLE_ALPHA_BLUR_WGSL, SPARSE_MASK_PROJECT_WGSL,
-    sparse_stroke_project_wgsl, STROKE_SDF_HORIZ_WGSL, STROKE_SDF_VERT_WGSL, VIEWPORT_PRESENT_WGSL,
+    LIVE_DAB_VIEWPORT_WGSL, NEIGHBOR_GHOST_WGSL, SEPARABLE_ALPHA_BLUR_WGSL,
+    SPARSE_MASK_PROJECT_WGSL, sparse_stroke_project_wgsl, STROKE_SDF_HORIZ_WGSL,
+    STROKE_SDF_VERT_WGSL, VIEWPORT_PRESENT_WGSL,
 };
 use super::stack_cache::{
     calculate_doc_bounds_of_css_rect, calculate_visible_doc_bounds, doc_bounds_to_scissor,
-    hash_camera_and_viewport,
-    hash_compositing_unit, hash_compositing_unit_settings, select_lod_for_zoom, tile_intersects_viewport, DocBounds, Fnv1a64,
+    hash_camera_and_viewport, hash_compositing_unit, hash_compositing_unit_settings,
+    hash_doc_layer_quads, select_lod_for_zoom, tile_intersects_viewport, DocBounds, Fnv1a64,
     LayerStackCacheTracker, ScissorRect, StackCacheStats,
 };
 use super::targets::{
@@ -39,13 +42,15 @@ use super::{
     hex_to_rgb_f32, parse_layer_styles, CompositorDisplayConfig, FlattenOptions, OnionSkinFrame,
     ParsedLayerStyles, SoftProofConfig,
 };
+use crate::gpu_texture::EngineTextures;
 use crate::brush::{
     procedural_tips::{cached_builtin_paper_mip_pyramid_r8, canonical_paper_id},
     CspBrushCombineMode, GpuBrushDab, GpuBrushEngine,
 };
 use crate::document::{
     BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, Document, ExpressionColor,
-    ImpastoLayerLight, LayerNode, LayerNodeMeta, LayerType, ToneDensityType,
+    ImpastoLayerLight, LayerNode, LayerNodeMeta, LayerQuadBuffer, LayerQuadSlot, LayerType,
+    NeighborPageSlot, NeighborSlotTexture, ToneDensityType,
 };
 use crate::memory::{
     binarize_solid_rgba16f, ensure_grid_lod_tile_recursive_with_mono, layer_mono_mipmap_threshold,
@@ -60,6 +65,15 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
+
+// [NJN] Seam #2: renderer subsystems (vector GPU, layer quads, neighbor ghosts).
+#[path = "renderer_njn.rs"]
+pub(crate) mod renderer_njn;
+// [NJN] Seam #2: re-import moved helpers so upstream call sites stay 1-line.
+use renderer_njn::{
+    compute_neighbor_ghosts_sig, empty_ghosts_sig, render_layer_quad, render_neighbor_ghosts,
+    render_vector_layer_texture, vec_log,
+};
 
 const CLEAR_SURFACE_WGSL: &str = r#"
 @vertex
@@ -100,6 +114,8 @@ struct LayerTileUniforms {
     tone_ext: [f32; 4],
     /// `[map_mode, invert_texture, reflect_opacity, _]`
     tone_ext_flags: [u32; 4],
+    /// Posterization steps as a 4x4 matrix (rows 11-14 of the WGSL struct).
+    tone_post: [f32; 16],
 }
 
 #[repr(C)]
@@ -116,6 +132,71 @@ pub(crate) struct TileInstanceGpu {
     pub(crate) mask_neighbors_cardinal: [i32; 4], // (L, R, T, B); -1 = mask_default, -2 = clamp-to-self
     pub(crate) mask_neighbors_diag: [i32; 4],     // (TL, TR, BL, BR)
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct LayerQuadUniforms {
+    viewport_size_phys: [f32; 2],
+    doc_size: [f32; 2],
+    pan_css: [f32; 2],
+    zoom: f32,
+    rotation_rad: f32,
+    flip: [f32; 2],
+    dpr: f32,
+    opacity: f32,
+    draw_rect: [f32; 4],
+    base_rect: [f32; 4],
+    lod_rect: [f32; 4],
+    flags: [u32; 4],
+    flags2: [u32; 4],
+}
+
+/// Continuous-Scroll neighbor ghost page uniforms. Field order mirrors
+/// `NeighborGhostUniforms` in `shaders/neighbor_ghost.rs` byte-for-byte (96 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct NeighborGhostUniforms {
+    viewport_size_phys: [f32; 2],
+    doc_size: [f32; 2],
+    pan_css: [f32; 2],
+    zoom: f32,
+    rotation_rad: f32,
+    flip: [f32; 2],
+    dpr: f32,
+    opacity: f32,
+    world_rect: [f32; 4],
+    backdrop_rgba: [f32; 4],
+    flags: [u32; 4],
+}
+
+struct GpuLayerQuadTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    version: u64,
+    bytes: u64,
+}
+
+/// Transient per-layer RGBA8 GPU texture cache for decoupled `PdfLinked` quads.
+/// Completely independent from `SparseLayerGrid` and the `Rgba16Float` `GpuTilePool`.
+struct LayerQuadGpuCache {
+    textures: HashMap<(String, String, LayerQuadSlot), GpuLayerQuadTexture>,
+    fallback_view: wgpu::TextureView,
+    total_bytes: u64,
+}
+
+
+/// Transient per-page RGBA8 GPU texture cache for Continuous-Scroll neighbor ghost pages.
+/// Mirrors [`LayerQuadGpuCache`] (version-skip upload + `Rgba8Unorm` recreation on dimension
+/// change) but keyed by `(doc_id, page_id)` instead of layer slots. Completely independent
+/// from `SparseLayerGrid` and the `Rgba16Float` `GpuTilePool`.
+struct NeighborGhostGpuCache {
+    textures: HashMap<(String, String), GpuLayerQuadTexture>,
+    fallback_view: wgpu::TextureView,
+    total_bytes: u64,
+}
+
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -205,13 +286,15 @@ struct ViewportPresentUniforms {
     rotation_rad: f32,
     flip: [f32; 2],
     dpr: f32,
-    _pad0: f32,
+    canvas_shadow: f32,
     matte_color: [f32; 4],
     gamut_warning_color: [f32; 4],
     flags0: [u32; 4],
     flags1: [u32; 4],
     canvas_tex_params: [f32; 4],
     scene_info: [f32; 4],
+    /// `[ghosts_active, _pad, _pad, _pad]` — Continuous-Scroll neighbor ghost exemption.
+    ghost_flags: [u32; 4],
 }
 
 #[repr(C)]
@@ -318,6 +401,8 @@ struct LiveStrokeMergeUniforms {
     brush_params: [f32; 4],
     tone_ext: [f32; 4],
     tone_ext_flags: [u32; 4],
+    pigment: [f32; 4],
+    tone_post: [f32; 16],
 }
 
 // ============================================================================
@@ -941,6 +1026,15 @@ pub(crate) struct CompositorPipelines {
     blit_blend: OnceLock<wgpu::RenderPipeline>,
     blit_atop: OnceLock<wgpu::RenderPipeline>,
 
+    layer_quad_bgl: wgpu::BindGroupLayout,
+    layer_quad_normal: OnceLock<wgpu::RenderPipeline>,
+    layer_quad_blend: OnceLock<wgpu::RenderPipeline>,
+    layer_quad_atop: OnceLock<wgpu::RenderPipeline>,
+
+    /// Continuous-Scroll neighbor ghost pages (pipeline created lazily on first ghost slot).
+    neighbor_ghost_bgl: wgpu::BindGroupLayout,
+    neighbor_ghost: OnceLock<wgpu::RenderPipeline>,
+
     adjustment_bgl: wgpu::BindGroupLayout,
     adjustment: OnceLock<wgpu::RenderPipeline>,
 
@@ -1299,6 +1393,38 @@ impl CompositorPipelines {
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
 
+        // 3b. Decoupled `PdfLinked` Quad Bind Group Layout (pipelines created lazily on first PDF)
+        let layer_quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-comp-layer-quad-bgl"),
+            entries: &[
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<LayerQuadUniforms>(),
+                ),
+                tex_2d_entry(1, true),
+                tex_2d_entry(2, true),
+                tex_2d_entry(3, false),
+                tex_2d_entry(4, false),
+                sampler_entry(5),
+            ],
+        });
+
+        // 3c. Continuous-Scroll neighbor ghost Bind Group Layout (pipeline created lazily
+        // on the first ghost slot; zero cost when no notebook neighbors are projected).
+        let neighbor_ghost_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-comp-neighbor-ghost-bgl"),
+            entries: &[
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<NeighborGhostUniforms>(),
+                ),
+                tex_2d_entry(1, true),
+                sampler_entry(2),
+            ],
+        });
+
         // 10. Viewport Presentation Pipeline (swapchain surface)
         let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-present-bgl"),
@@ -1345,6 +1471,12 @@ impl CompositorPipelines {
             blit_normal,
             blit_blend: OnceLock::new(),
             blit_atop: OnceLock::new(),
+            layer_quad_bgl,
+            layer_quad_normal: OnceLock::new(),
+            layer_quad_blend: OnceLock::new(),
+            layer_quad_atop: OnceLock::new(),
+            neighbor_ghost_bgl,
+            neighbor_ghost: OnceLock::new(),
             adjustment_bgl,
             adjustment: OnceLock::new(),
             blur_bgl,
@@ -1439,6 +1571,7 @@ impl CompositorPipelines {
 
     fn get_layer_tile_blend(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.layer_tile_blend.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("layer_tile_blend");
             let layer_tile_wgsl = build_layer_tile_shader_wgsl();
             let layer_tile_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-layer-tile-shader"),
@@ -1479,6 +1612,7 @@ impl CompositorPipelines {
 
     fn get_layer_tile_atop(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.layer_tile_atop.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("layer_tile_atop");
             let layer_tile_wgsl = build_layer_tile_shader_wgsl();
             let layer_tile_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-layer-tile-shader"),
@@ -1519,6 +1653,7 @@ impl CompositorPipelines {
 
     fn get_blit_blend(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.blit_blend.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("blit_blend");
             let blit_wgsl = build_blit_shader_wgsl();
             let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-blit-shader"),
@@ -1542,6 +1677,7 @@ impl CompositorPipelines {
 
     fn get_blit_atop(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.blit_atop.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("blit_atop");
             let blit_wgsl = build_blit_shader_wgsl();
             let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-blit-shader"),
@@ -1563,8 +1699,10 @@ impl CompositorPipelines {
         })
     }
 
+
     fn get_clear_rect_r16f(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.clear_rect_r16f.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("clear_rect_r16f");
             let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-clear-shader"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CLEAR_SURFACE_WGSL)),
@@ -1604,6 +1742,7 @@ impl CompositorPipelines {
 
     fn get_adjustment(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.adjustment.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("adjustment");
             let adjustment_wgsl = build_adjustment_shader_wgsl();
             let adjustment_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-adjustment-shader"),
@@ -1627,6 +1766,7 @@ impl CompositorPipelines {
 
     fn get_separable_blur(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.separable_blur.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("separable_blur");
             let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("ink-comp-blur-pl"),
                 bind_group_layouts: &[Some(&self.blur_bgl)],
@@ -1649,6 +1789,7 @@ impl CompositorPipelines {
 
     fn get_stroke_sdf_horiz(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.stroke_sdf_horiz.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("stroke_sdf_horiz");
             let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("ink-comp-blur-pl"),
                 bind_group_layouts: &[Some(&self.blur_bgl)],
@@ -1671,6 +1812,7 @@ impl CompositorPipelines {
 
     fn get_stroke_sdf_vert(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.stroke_sdf_vert.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("stroke_sdf_vert");
             let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("ink-comp-blur-pl"),
                 bind_group_layouts: &[Some(&self.blur_bgl)],
@@ -1693,6 +1835,7 @@ impl CompositorPipelines {
 
     fn get_layer_styles(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.layer_styles.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("layer_styles");
             let styles_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-styles-shader"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LAYER_STYLES_COMPOSITE_WGSL)),
@@ -1715,6 +1858,7 @@ impl CompositorPipelines {
 
     fn get_frame_poly(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.frame_poly.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("frame_poly");
             let frame_poly_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-frame-poly-shader"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(FRAME_POLY_SHADER_WGSL)),
@@ -1763,6 +1907,7 @@ impl CompositorPipelines {
 
     fn get_live_dab_paint(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.live_dab_paint.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("live_dab_paint");
             let live_dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-live-dab-shader"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LIVE_DAB_VIEWPORT_WGSL)),
@@ -1828,6 +1973,7 @@ impl CompositorPipelines {
 
     fn get_sparse_stroke_project(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.sparse_stroke_project.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("sparse_stroke_project");
             let sparse_stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-sparse-stroke-shader"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Owned(sparse_stroke_project_wgsl())),
@@ -1898,6 +2044,7 @@ impl CompositorPipelines {
 
     fn get_sparse_mask_project(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.sparse_mask_project.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("sparse_mask_project");
             let sparse_mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-sparse-mask-shader"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SPARSE_MASK_PROJECT_WGSL)),
@@ -1968,6 +2115,7 @@ impl CompositorPipelines {
 
     fn get_live_stroke_merge(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.live_stroke_merge.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("live_stroke_merge");
             let live_merge_wgsl = build_live_stroke_merge_wgsl();
             let live_merge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-live-merge-shader"),
@@ -1993,6 +2141,7 @@ impl CompositorPipelines {
     /// one full-screen draw (replaces merge -> ActiveUnit, below copy, unit blit, above blit).
     fn get_live_stroke_fused(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.live_stroke_fused.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("live_stroke_fused");
             let wgsl = build_live_stroke_merge_wgsl();
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-live-fused-shader"),
@@ -2017,6 +2166,7 @@ impl CompositorPipelines {
 
     fn get_impasto_height_project(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.impasto_height_project.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("impasto_height_project");
             let impasto_proj_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("ink-comp-impasto-proj-pl"),
                 bind_group_layouts: &[Some(&self.impasto_proj_bgl)],
@@ -2087,6 +2237,7 @@ impl CompositorPipelines {
 
     fn get_impasto_lighting(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.impasto_lighting.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("impasto_lighting");
             let impasto_light_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-impasto-light-shader"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IMPASTO_LIGHTING_WGSL)),
@@ -2109,6 +2260,7 @@ impl CompositorPipelines {
 
     fn get_present_rgba8(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.present_rgba8.get_or_init(|| {
+            let _stall = crate::shader_stall::compiling("present_rgba8");
             let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("ink-comp-present-shader"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VIEWPORT_PRESENT_WGSL)),
@@ -2131,7 +2283,7 @@ impl CompositorPipelines {
     }
 
     /// Compiles only the two compositor pipelines EVERY live brush stroke uses (sparse stroke
-    /// projection + live stroke merge), so background prewarm can make the first stroke after
+    /// projection + fused live pass), so background prewarm can make the first stroke after
     /// launch freeze-free before spending seconds (tens of seconds on WARP) on the rest.
     pub(crate) fn prewarm_live_stroke_pipelines(
         &self,
@@ -2140,7 +2292,13 @@ impl CompositorPipelines {
     ) -> bool {
         let steps: [&dyn Fn(); 2] = [
             &|| { let _ = self.get_sparse_stroke_project(device); },
-            &|| { let _ = self.get_live_stroke_merge(device); },
+            &|| {
+                if live_fused_enabled() {
+                    let _ = self.get_live_stroke_fused(device);
+                } else {
+                    let _ = self.get_live_stroke_merge(device);
+                }
+            },
         ];
         for step in steps {
             if !should_continue() {
@@ -2162,11 +2320,15 @@ impl CompositorPipelines {
         // Compile sequentially on the caller's 8 MB low-priority prewarm thread instead of fanning
         // out across global 2 MB Rayon threads (prevents AMD `amdxc64.dll` / FXC stack overflows
         // and concurrent driver PSO compilation crashes during cold launch).
-        let steps: [&dyn Fn(); 12] = [
-            &|| { let _ = self.get_sparse_stroke_project(device); },
+        //
+        // Every pipeline a document can need belongs here: one that is missing is compiled on the
+        // render thread by the first frame that uses it, and the canvas freezes meanwhile
+        // (`crate::shader_stall` reports it).
+        let steps: [&dyn Fn(); 16] = [
+            // Opening a document with blend modes needs this one first.
+            &|| { let _ = self.get_layer_tile_blend(device); },
             &|| { let _ = self.get_live_stroke_merge(device); },
             &|| { let _ = self.get_sparse_mask_project(device); },
-            &|| { let _ = self.get_layer_tile_blend(device); },
             &|| { let _ = self.get_layer_tile_atop(device); },
             &|| { let _ = self.get_present_rgba8(device); },
             &|| { let _ = self.get_blit_blend(device); },
@@ -2175,6 +2337,11 @@ impl CompositorPipelines {
             &|| { let _ = self.get_impasto_height_project(device); },
             &|| { let _ = self.get_impasto_lighting(device); },
             &|| { let _ = self.get_adjustment(device); },
+            &|| { let _ = self.get_frame_poly(device); },
+            &|| { let _ = self.get_layer_styles(device); },
+            &|| { let _ = self.get_separable_blur(device); },
+            &|| { let _ = self.get_stroke_sdf_horiz(device); },
+            &|| { let _ = self.get_stroke_sdf_vert(device); },
         ];
         for step in steps {
             if !should_continue() {
@@ -2328,6 +2495,7 @@ pub struct InStackOverlays<'a> {
     pub transform_engine: Option<&'a mut crate::tools::GpuTransformEngine>,
     pub tool_preview: Option<&'a crate::tools::GpuToolPreviewOverlay>,
     pub remote_drafts: Option<&'a mut crate::collab::RemotePeerDraftManager>,
+    pub in_flight_vector_stroke: Option<&'a crate::vector::InFlightVectorStroke>,
 }
 
 impl<'a> InStackOverlays<'a> {
@@ -2345,6 +2513,9 @@ impl<'a> InStackOverlays<'a> {
 struct InStackOverlayState<'a> {
     overlays: InStackOverlays<'a>,
     transform_hidden_ids: HashSet<String>,
+    /// Filled when a transformed layer has a tone, layer colour or expression colour: every
+    /// transformed layer is then previewed on its own, through the layer's effects.
+    transform_effect_ids: HashSet<String>,
     transform_drawn: bool,
     tool_preview_drawn: bool,
 }
@@ -2360,8 +2531,25 @@ impl<'a> InStackOverlayState<'a> {
         Self {
             overlays,
             transform_hidden_ids,
+            transform_effect_ids: HashSet::new(),
             transform_drawn: false,
             tool_preview_drawn: false,
+        }
+    }
+
+    fn find_transform_effects(&mut self, doc: &Document, color_mode: CanvasColorMode) {
+        let Some(tf) = self.overlays.transform_engine.as_ref() else {
+            return;
+        };
+        let has_effects = |id: &str| {
+            doc.layer(id).is_some_and(|l| {
+                l.meta.tone_enabled.unwrap_or(false)
+                    || l.meta.layer_color_enabled.unwrap_or(false)
+                    || resolve_expression_params(l, color_mode).0 != 0
+            })
+        };
+        if tf.session_layer_ids().any(has_effects) {
+            self.transform_effect_ids = tf.session_layer_ids().map(str::to_string).collect();
         }
     }
 }
@@ -2631,7 +2819,7 @@ impl CanvasTextureGpuCache {
     ) -> GpuCanvasTexture {
         let (width, height, _) = mips[0];
         let mip_count = mips.len() as u32;
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-canvas-surface-tex-r8"),
             size: wgpu::Extent3d {
                 width,
@@ -2796,7 +2984,7 @@ impl ToneMapGpuCache {
         height: u32,
         data: &[u8],
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-tone-threshold-map"),
             size: wgpu::Extent3d {
                 width,
@@ -3135,6 +3323,13 @@ pub struct WgpuCompositor {
     styled_cache: StyledLayerCache,
     canvas_tex_cache: CanvasTextureGpuCache,
     tone_map_cache: ToneMapGpuCache,
+    quad_cache: LayerQuadGpuCache,
+    /// Per-`(doc_id, layer_id)` premultiplied `Rgba8Unorm` vector layer texture cache.
+    vector_texture_cache: super::vector_gpu::VectorTextureCache,
+    /// Lazy `vello_gpu` sparse-strip vector rendering pass (multiple layers per encoder).
+    vello_vector_pass: Option<super::vector_gpu::VelloVectorPass>,
+    /// Continuous-Scroll neighbor ghost page GPU textures (keyed by `(doc_id, page_id)`).
+    ghost_cache: NeighborGhostGpuCache,
     stack_tracker: LayerStackCacheTracker,
 
     live_stroke: LiveStrokeSession,
@@ -3157,6 +3352,9 @@ pub struct WgpuCompositor {
     last_remote_drafts_rev: u64,
     last_remote_draft_layers: Vec<String>,
     last_composite_scissor: Option<ScissorRect>,
+    /// Signature of the last frame's Continuous-Scroll ghost state (slots + texture versions).
+    /// A change forces the single-pass path so ghosts are redrawn into `FinalScene`.
+    last_ghosts_sig: Option<u64>,
 }
 
 impl WgpuCompositor {
@@ -3261,6 +3459,10 @@ impl WgpuCompositor {
             styled_cache,
             canvas_tex_cache: CanvasTextureGpuCache::new(device, queue),
             tone_map_cache: ToneMapGpuCache::new(device, queue),
+            quad_cache: LayerQuadGpuCache::new(device, queue),
+            vector_texture_cache: super::vector_gpu::VectorTextureCache::new(),
+            vello_vector_pass: None,
+            ghost_cache: NeighborGhostGpuCache::new(device, queue),
             stack_tracker: LayerStackCacheTracker::new(),
             live_stroke: LiveStrokeSession::default(),
             live_fused_override: None,
@@ -3276,6 +3478,9 @@ impl WgpuCompositor {
             last_remote_drafts_rev: 0,
             last_remote_draft_layers: Vec::new(),
             last_composite_scissor: None,
+            // Empty-slot sig (not None): the first frame of a slot-less document must NOT
+            // be forced onto the single-pass path by a spurious "ghosts changed".
+            last_ghosts_sig: Some(empty_ghosts_sig()),
         }
     }
 
@@ -3316,6 +3521,8 @@ impl WgpuCompositor {
             self.live_stroke.has_live_dabs = false;
             self.live_stroke.last_predicted_scissor = None;
             self.last_final_scene_sig = None;
+            // FinalScene was reallocated (cleared) => ghost pixels are gone too.
+            self.last_ghosts_sig = None;
         }
     }
 
@@ -3339,6 +3546,7 @@ impl WgpuCompositor {
             if trimmed_size {
                 self.stack_tracker.invalidate_all();
                 self.last_final_scene_sig = None;
+                self.last_ghosts_sig = None;
             }
         } else {
             for view_id in evicted_styled {
@@ -3380,6 +3588,8 @@ impl WgpuCompositor {
         self.export_doc_mask_cache.clear();
         self.canvas_tex_cache.clear();
         self.tone_map_cache.clear();
+        self.vector_texture_cache.clear();
+        self.vello_vector_pass = None;
         self.lut_cache.clear();
         self.arenas.lod_summary_cache.clear();
         self.bg_cache.clear();
@@ -3388,6 +3598,7 @@ impl WgpuCompositor {
         self.live_stroke.has_live_dabs = false;
         self.live_stroke.last_predicted_scissor = None;
         self.last_final_scene_sig = None;
+        self.last_ghosts_sig = None;
         self.last_rendered_doc_id = None;
     }
 
@@ -3399,6 +3610,9 @@ impl WgpuCompositor {
         let evicted_masks = self.doc_mask_cache.invalidate_document_tracked(doc_id);
         self.export_doc_mask_cache.invalidate_document(doc_id);
         let evicted_styled = self.styled_cache.invalidate_document_tracked(doc_id);
+        self.quad_cache.invalidate_document(doc_id);
+        self.ghost_cache.invalidate_document(doc_id);
+        self.vector_texture_cache.evict_document(doc_id);
         for view_id in evicted_masks {
             self.bg_cache.invalidate_doc_mask_view_id(view_id);
         }
@@ -3417,6 +3631,7 @@ impl WgpuCompositor {
             self.last_rendered_doc_id = None;
             self.stack_tracker.invalidate_all();
             self.last_final_scene_sig = None;
+            self.last_ghosts_sig = None;
             self.clear_live_stroke();
             self.lut_cache.clear();
             self.arenas.lod_summary_cache.clear();
@@ -3425,6 +3640,9 @@ impl WgpuCompositor {
             self.bg_cache.clear();
         }
     }
+
+    /// Invalidates cached vector scene state for a layer (actual rendering now reads directly
+    /// from `Document`'s `VectorLayerState` via `vello_gpu` in [`Self::render_vector_layers`]).
 
     pub fn targets_allocated_vram_bytes(&self) -> u64 {
         self.targets.allocated_vram_bytes()
@@ -3441,6 +3659,7 @@ impl WgpuCompositor {
             .saturating_add(self.export_doc_mask_cache.allocated_vram_bytes())
             .saturating_add(self.canvas_tex_cache.allocated_vram_bytes())
             .saturating_add(self.tone_map_cache.allocated_vram_bytes())
+            .saturating_add(self.quad_cache.allocated_vram_bytes())
     }
 
     pub fn live_merge_bg_cache_stats(&self) -> (u64, u64) {
@@ -3471,6 +3690,7 @@ impl WgpuCompositor {
         self.export_doc_mask_cache.clear();
         self.canvas_tex_cache.clear();
         self.lut_cache.clear();
+        self.quad_cache.clear();
         self.live_stroke.active_key = None;
         self.live_stroke.has_live_dabs = false;
         self.live_stroke.last_predicted_scissor = None;
@@ -3728,6 +3948,22 @@ impl WgpuCompositor {
         tile_pool.unpin_all_pinned();
         self.styled_cache.begin_frame();
 
+        // Render visible Vector Layers via `vello_gpu` into per-(doc_id, layer_id) textures.
+        self.render_vector_layers(
+            device,
+            queue,
+            encoder,
+            doc,
+            in_stack_overlays.in_flight_vector_stroke,
+            vp_w,
+            vp_h,
+            camera,
+            comp_dpr as f64,
+        );
+
+        let vector_in_flight_active = in_stack_overlays
+            .in_flight_vector_stroke
+            .is_some_and(|s| s.doc_id == doc.id && s.style.tool != crate::vector::VectorTool::Eraser && !s.knots.is_empty());
         let liquify_active = liquify_engine.is_some_and(|l| l.is_active());
         let transform_or_tool_active = in_stack_overlays
             .transform_engine
@@ -3736,7 +3972,7 @@ impl WgpuCompositor {
             || in_stack_overlays.tool_preview.is_some_and(|p| p.is_active());
         let mut in_stack_overlays = in_stack_overlays;
         let draft_mgr = in_stack_overlays.remote_drafts.take();
-        let in_stack_state = InStackOverlayState::new(in_stack_overlays);
+        let mut in_stack_state = InStackOverlayState::new(in_stack_overlays);
         let view = FrameRenderView::new_scaled(
             doc,
             *camera,
@@ -3749,6 +3985,7 @@ impl WgpuCompositor {
             liquify_active,
             false,
         );
+        in_stack_state.find_transform_effects(doc, view.color_mode);
         let full_scissor = ScissorRect::full(vp_w, vp_h);
 
         // Collaborators' live strokes: upload this frame's projection, then hand the manager to
@@ -3822,6 +4059,14 @@ impl WgpuCompositor {
             && !is_live_stroke;
         self.last_camera_sig = Some(view.camera_sig);
 
+        // Continuous Scroll: hash the neighbor ghost state; a change forces the single-pass
+        // path so ghosts are redrawn into FinalScene (the stack path only touches the
+        // active-doc region and would leave stale/missing ghost pixels).
+        let ghosts_sig = compute_neighbor_ghosts_sig(doc);
+        let ghosts_changed = self.last_ghosts_sig != Some(ghosts_sig);
+        self.last_ghosts_sig = Some(ghosts_sig);
+        let ghosts_active = !doc.neighbor_slots.is_empty();
+
         // Transform & Tool Previews take the single-pass in-stack path (like Liquify) so
         // BelowCache/AboveCache never ghost stale replaced layers; Remote Drafts also render
         // in-stack inside BOTH the cached 3-slice path (supporting concurrent local live strokes!)
@@ -3829,7 +4074,8 @@ impl WgpuCompositor {
         let use_stack_cache = display.layer_stack_caching
             && !is_camera_moving
             && !liquify_active
-            && !transform_or_tool_active;
+            && !transform_or_tool_active
+            && !ghosts_changed;
 
         if use_stack_cache {
             // Evaluate 3-slice stack cache FIRST so untouched below/above cache layers are never
@@ -3840,7 +4086,7 @@ impl WgpuCompositor {
             let partition = &eval.partition;
 
             // Fast Path A: Pure hover cursor move or marching-ants tick with unchanged FinalScene
-            let final_scene_sig = if !is_live_stroke && !remote_drafts_active {
+            let final_scene_sig = if !is_live_stroke && !remote_drafts_active && !vector_in_flight_active {
                 Some(compute_final_scene_sig(&eval, doc, display))
             } else {
                 None
@@ -3854,6 +4100,19 @@ impl WgpuCompositor {
                     self.stack_tracker.stats.cache_hits += 1;
                     self.stack_tracker.stats.final_scene_hits += 1;
                     self.last_composite_scissor = Some(ScissorRect::full(0, 0));
+                    // Continuous Scroll: ghosts are redrawn (write mode = deterministic)
+                    // before EVERY present so the fast paths never skip them.
+                    render_neighbor_ghosts(
+                        device,
+                        queue,
+                        encoder,
+                        &self.pipelines,
+                        &mut self.arenas,
+                        &self.targets,
+                        &view,
+                        doc,
+                        &mut self.ghost_cache,
+                    );
                     let (ct_id, ct_view, ct_params) =
                         self.canvas_tex_cache.resolve(device, queue, doc.canvas_texture.as_ref());
                     present_scene_to_view(
@@ -3871,9 +4130,11 @@ impl WgpuCompositor {
                         &display.soft_proof,
                         display.value_check_enabled,
                         display.show_pixel_grid,
+                        display.show_canvas_shadow,
                         false,
                         false,
                         false,
+                        ghosts_active,
                         ct_id,
                         ct_view,
                         ct_params,
@@ -4033,6 +4294,19 @@ impl WgpuCompositor {
                 self.stack_tracker.stats.cache_hits += 1;
                 self.stack_tracker.stats.live_stroke_zero_skips += 1;
                 self.last_composite_scissor = Some(ScissorRect::full(0, 0));
+                // Continuous Scroll: ghosts are redrawn (write mode = deterministic)
+                // before EVERY present so no fast path ever skips them.
+                render_neighbor_ghosts(
+                    device,
+                    queue,
+                    encoder,
+                    &self.pipelines,
+                    &mut self.arenas,
+                    &self.targets,
+                    &view,
+                    doc,
+                    &mut self.ghost_cache,
+                );
                 let (ct_id, ct_view, ct_params) =
                     self.canvas_tex_cache.resolve(device, queue, doc.canvas_texture.as_ref());
                 present_scene_to_view(
@@ -4050,9 +4324,11 @@ impl WgpuCompositor {
                     &display.soft_proof,
                     display.value_check_enabled,
                     display.show_pixel_grid,
+                    display.show_canvas_shadow,
                     false,
                     false,
                     false,
+                    ghosts_active,
                     ct_id,
                     ct_view,
                     ct_params,
@@ -4154,6 +4430,8 @@ impl WgpuCompositor {
                         doc_mask_cache: &self.doc_mask_cache,
                         styled_cache: &mut self.styled_cache,
                         tone_maps: &mut self.tone_map_cache,
+                quad_cache: &mut self.quad_cache,
+                        vector_texture_cache: &self.vector_texture_cache,
                         doc,
                         scratch,
                         cel_overrides: &display.cel_visibility_overrides,
@@ -4206,6 +4484,8 @@ impl WgpuCompositor {
                         doc_mask_cache: &self.doc_mask_cache,
                         styled_cache: &mut self.styled_cache,
                         tone_maps: &mut self.tone_map_cache,
+                quad_cache: &mut self.quad_cache,
+                        vector_texture_cache: &self.vector_texture_cache,
                         doc,
                         scratch,
                         cel_overrides: &display.cel_visibility_overrides,
@@ -4328,6 +4608,8 @@ impl WgpuCompositor {
                                 doc_mask_cache: &self.doc_mask_cache,
                                 styled_cache: &mut self.styled_cache,
                                 tone_maps: &mut self.tone_map_cache,
+                quad_cache: &mut self.quad_cache,
+                                vector_texture_cache: &self.vector_texture_cache,
                                 doc,
                                 scratch,
                                 cel_overrides: &display.cel_visibility_overrides,
@@ -4420,7 +4702,10 @@ impl WgpuCompositor {
                                 });
                                 let plain_raster = !matches!(
                                     base.meta.layer_type,
-                                    LayerType::Adjustment | LayerType::Folder | LayerType::FrameFolder
+                                    LayerType::Adjustment
+                                        | LayerType::Folder
+                                        | LayerType::FrameFolder
+                                        | LayerType::PdfLinked
                                 );
                                 (base.meta.id == active_layer.meta.id
                                     && plain_raster
@@ -4482,6 +4767,8 @@ impl WgpuCompositor {
                                 doc_mask_cache: &self.doc_mask_cache,
                                 styled_cache: &mut self.styled_cache,
                                 tone_maps: &mut self.tone_map_cache,
+                quad_cache: &mut self.quad_cache,
+                                vector_texture_cache: &self.vector_texture_cache,
                                 doc,
                                 scratch,
                                 cel_overrides: &display.cel_visibility_overrides,
@@ -4612,6 +4899,7 @@ impl WgpuCompositor {
                                 ab.opacity.clamp(0.0, 1.0)
                             },
                             bg_color: ab.bg_color,
+                            pigment_strength: ab.stroke_pigment_strength(),
                             // Keep ActiveUnit un-attenuated when layer styles are active so Stroke
                             // coverage (alpha >= 0.5) never disappears at layer.meta.opacity <= 0.5!
                             unattenuated_layer_opacity: active_has_styles,
@@ -4760,6 +5048,7 @@ impl WgpuCompositor {
                                 is_bg_eraser: false,
                                 brush_opacity: 1.0,
                                 bg_color: [1.0, 1.0, 1.0],
+                                pigment_strength: 0.0,
                                 unattenuated_layer_opacity: active_has_styles,
                             };
                             merge_live_stroke_layer(
@@ -4883,6 +5172,8 @@ impl WgpuCompositor {
                         doc_mask_cache: &self.doc_mask_cache,
                         styled_cache: &mut self.styled_cache,
                         tone_maps: &mut self.tone_map_cache,
+                quad_cache: &mut self.quad_cache,
+                        vector_texture_cache: &self.vector_texture_cache,
                         doc,
                         scratch,
                         cel_overrides: &display.cel_visibility_overrides,
@@ -5009,6 +5300,8 @@ impl WgpuCompositor {
                 SurfaceId::FinalScene,
                 full_scissor,
             );
+            // Continuous Scroll: neighbor ghosts are drawn once per frame immediately
+            // before present (Step 5 / both fast paths) so EVERY present path shows them.
             let units = self
                 .stack_tracker
                 .get_or_build_units(doc, &display.cel_visibility_overrides);
@@ -5024,6 +5317,8 @@ impl WgpuCompositor {
                 doc_mask_cache: &self.doc_mask_cache,
                 styled_cache: &mut self.styled_cache,
                 tone_maps: &mut self.tone_map_cache,
+                quad_cache: &mut self.quad_cache,
+                vector_texture_cache: &self.vector_texture_cache,
                 doc,
                 scratch,
                 cel_overrides: &display.cel_visibility_overrides,
@@ -5143,6 +5438,22 @@ impl WgpuCompositor {
             }
         }
 
+        // Continuous Scroll: draw neighbor page ghosts immediately before present on the
+        // shared Step-5 path (covers BOTH the stack-cache composite and the single-pass
+        // render). Write-mode quads deterministically replace FinalScene pixels, so this
+        // runs on every frame whenever slots exist and is a no-op otherwise.
+        render_neighbor_ghosts(
+            device,
+            queue,
+            encoder,
+            &self.pipelines,
+            &mut self.arenas,
+            &self.targets,
+            &view,
+            doc,
+            &mut self.ghost_cache,
+        );
+
         // Step 5: Present FinalScene -> swapchain view with matte, artboard chrome,
         // checkerboard, canvas texture overlay, CMYK soft proof + gamut warning, value check, and pixel grid!
         let (ct_id, ct_view, ct_params) =
@@ -5163,9 +5474,11 @@ impl WgpuCompositor {
             &display.soft_proof,
             display.value_check_enabled,
             display.show_pixel_grid,
+            display.show_canvas_shadow,
             false,
             false,
             false,
+            ghosts_active,
             ct_id,
             ct_view,
             ct_params,
@@ -5360,6 +5673,58 @@ impl WgpuCompositor {
                     SurfaceId::FinalScene,
                     full_scissor,
                 );
+                // Render visible Vector Layers into a LOCAL chunk-scoped cache (never the viewport cache!)
+                let mut chunk_vector_cache = super::vector_gpu::VectorTextureCache::new();
+                {
+                    let mut began_chunk_vec = false;
+                    for layer in &doc.layers {
+                        if layer.meta.layer_type != LayerType::Vector {
+                            continue;
+                        }
+                        if !is_node_visible(layer, &options.cel_visibility_overrides) {
+                            continue;
+                        }
+                        let Some(vstate) = layer.meta.vector_strokes.as_ref() else {
+                            continue;
+                        };
+                        if !crate::vector::has_drawable_vector_geometry(Some(vstate), None) {
+                            continue;
+                        }
+                        chunk_vector_cache.ensure_texture(
+                            device,
+                            &doc.id,
+                            &layer.meta.id,
+                            chunk_w,
+                            chunk_h,
+                        );
+                        let Some(target_view) =
+                            chunk_vector_cache.get_view(&doc.id, &layer.meta.id)
+                        else {
+                            continue;
+                        };
+                        let pass = self
+                            .vello_vector_pass
+                            .get_or_insert_with(super::vector_gpu::VelloVectorPass::new);
+                        if !began_chunk_vec {
+                            pass.begin_encoder();
+                            began_chunk_vec = true;
+                        }
+                        pass.render_layer(
+                            device,
+                            queue,
+                            &mut encoder,
+                            target_view,
+                            vstate,
+                            None,
+                            &cam,
+                            doc_w as f64,
+                            doc_h as f64,
+                            1.0,
+                            chunk_w,
+                            chunk_h,
+                        );
+                    }
+                }
                 {
                     let mut ctx = PassCtx {
                         device,
@@ -5373,6 +5738,8 @@ impl WgpuCompositor {
                         doc_mask_cache: &self.export_doc_mask_cache,
                         styled_cache: &mut self.styled_cache,
                         tone_maps: &mut self.tone_map_cache,
+                        quad_cache: &mut self.quad_cache,
+                        vector_texture_cache: &chunk_vector_cache,
                         doc,
                         scratch,
                         cel_overrides: &options.cel_visibility_overrides,
@@ -5475,9 +5842,11 @@ impl WgpuCompositor {
                     &proof_cfg,
                     options.apply_value_check,
                     false,
+                    false,
                     true,
                     transparent_bg,
                     true,
+                    false,
                     ct_id,
                     ct_view,
                     ct_params,
@@ -5627,6 +5996,43 @@ impl WgpuCompositor {
             SurfaceId::FinalScene,
             full_scissor,
         );
+        // Render vector layer into a LOCAL thumbnail-scoped cache (never the viewport cache!)
+        let mut thumb_vector_cache = super::vector_gpu::VectorTextureCache::new();
+        if layer.meta.layer_type == LayerType::Vector {
+            if let Some(vstate) = layer.meta.vector_strokes.as_ref() {
+                if crate::vector::has_drawable_vector_geometry(Some(vstate), None) {
+                    thumb_vector_cache.ensure_texture(
+                        device,
+                        &doc.id,
+                        &layer.meta.id,
+                        out_w,
+                        out_h,
+                    );
+                    if let Some(target_view) =
+                        thumb_vector_cache.get_view(&doc.id, &layer.meta.id)
+                    {
+                        let pass = self
+                            .vello_vector_pass
+                            .get_or_insert_with(super::vector_gpu::VelloVectorPass::new);
+                        pass.begin_encoder();
+                        pass.render_layer(
+                            device,
+                            queue,
+                            &mut encoder,
+                            target_view,
+                            vstate,
+                            None,
+                            &cam,
+                            doc_w as f64,
+                            doc_h as f64,
+                            1.0,
+                            out_w,
+                            out_h,
+                        );
+                    }
+                }
+            }
+        }
         {
             let empty_overrides = HashMap::new();
             let mut ctx = PassCtx {
@@ -5641,6 +6047,8 @@ impl WgpuCompositor {
                 doc_mask_cache: &self.export_doc_mask_cache,
                 styled_cache: &mut self.styled_cache,
                 tone_maps: &mut self.tone_map_cache,
+                quad_cache: &mut self.quad_cache,
+                vector_texture_cache: &thumb_vector_cache,
                 doc,
                 scratch,
                 cel_overrides: &empty_overrides,
@@ -5652,18 +6060,49 @@ impl WgpuCompositor {
                 remote_drafts: None,
                 suppress_layer_mask: false,
             };
-            render_raster_layer_tiles(
-                &mut ctx,
-                &mut encoder,
-                layer,
-                SurfaceId::FinalScene,
-                BlendMode::Normal,
-                1.0,
-                None,
-                None,
-                false,
-                full_scissor,
-            );
+            if layer.meta.layer_type == LayerType::PdfLinked {
+                render_layer_quad(
+                    &mut ctx,
+                    &mut encoder,
+                    layer,
+                    SurfaceId::FinalScene,
+                    BlendMode::Normal,
+                    1.0,
+                    None,
+                    false,
+                    full_scissor,
+                );
+            } else if layer.meta.layer_type == LayerType::Vector
+                && ctx
+                    .vector_texture_cache
+                    .get_view(&ctx.doc.id, &layer.meta.id)
+                    .is_some()
+            {
+                render_vector_layer_texture(
+                    &mut ctx,
+                    &mut encoder,
+                    layer,
+                    SurfaceId::FinalScene,
+                    BlendMode::Normal,
+                    1.0,
+                    None,
+                    false,
+                    full_scissor,
+                );
+            } else {
+                render_raster_layer_tiles(
+                    &mut ctx,
+                    &mut encoder,
+                    layer,
+                    SurfaceId::FinalScene,
+                    BlendMode::Normal,
+                    1.0,
+                    None,
+                    None,
+                    false,
+                    full_scissor,
+                );
+            }
         }
         let (ct_id, ct_view, ct_params) = self.canvas_tex_cache.resolve(device, queue, None);
         present_scene_to_view(
@@ -5681,9 +6120,11 @@ impl WgpuCompositor {
             &SoftProofConfig::default(),
             false,
             false,
+            false,
             true,
             true,
             true,
+            false,
             ct_id,
             ct_view,
             ct_params,
@@ -5783,8 +6224,10 @@ fn compute_final_scene_sig(
     for du in &eval.partition.above_dynamic_units {
         hash_compositing_unit(&mut h, du, &doc.layers, &display.cel_visibility_overrides);
     }
+    hash_doc_layer_quads(&mut h, doc);
     h.finish()
 }
+
 
 /// Uploads visible sparse `R8Unorm` mask tiles into `tile_pool.mask_atlas` and projects them
 /// directly on GPU into a razor-sharp viewport-resolution `R8Unorm` texture inside `doc_mask_cache`
@@ -6488,6 +6931,9 @@ struct PassCtx<'a> {
     doc_mask_cache: &'a DocMaskCache,
     styled_cache: &'a mut StyledLayerCache,
     tone_maps: &'a mut ToneMapGpuCache,
+    quad_cache: &'a mut LayerQuadGpuCache,
+    /// Phase 2: Vector layer texture cache (viewport-sized, per-layer).
+    vector_texture_cache: &'a super::vector_gpu::VectorTextureCache,
     doc: &'a Document,
     scratch: Option<&'a dyn ScratchBackend>,
     cel_overrides: &'a HashMap<String, bool>,
@@ -6885,6 +7331,25 @@ fn render_tree_node(
                 scissor,
             );
         }
+        LayerType::PdfLinked => {
+            let eff_opacity = (layer.meta.opacity * inherited_opacity).clamp(0.0, 1.0);
+            let blend = if override_blend_normal {
+                BlendMode::Normal
+            } else {
+                layer.meta.blend_mode
+            };
+            render_layer_quad(
+                ctx,
+                encoder,
+                layer,
+                dst,
+                blend,
+                eff_opacity,
+                outer_clip,
+                source_atop,
+                scissor,
+            );
+        }
         _ => {
             let eff_opacity = (layer.meta.opacity * inherited_opacity).clamp(0.0, 1.0);
             let blend = if override_blend_normal {
@@ -6960,7 +7425,27 @@ fn render_tree_node(
                     source_atop,
                     scissor,
                 );
+            } else if layer.meta.layer_type == LayerType::Vector
+                && ctx
+                    .vector_texture_cache
+                    .get_view(&ctx.doc.id, &layer.meta.id)
+                    .is_some()
+            {
+                vec_log(&format!("[compositing] Vector branch hit for layer {}", layer.meta.id));
+                // Vector Layer rendered via `vello_gpu` — draw in z-order slot.
+                render_vector_layer_texture(
+                    ctx,
+                    encoder,
+                    layer,
+                    dst,
+                    blend,
+                    eff_opacity,
+                    outer_clip,
+                    source_atop,
+                    scissor,
+                );
             } else {
+                vec_log(&format!("[compositing] Raster branch for layer {} (type={:?})", layer.meta.id, layer.meta.layer_type));
                 render_raster_layer_tiles(
                     ctx,
                     encoder,
@@ -7199,7 +7684,10 @@ fn render_frame_folder_node(
         );
     }
 
-    // 4. Crisp mitered comic frame borders ON TOP of clipped children
+    // 4. Crisp mitered comic frame borders ON TOP of clipped children. Polygons are rasterized
+    // without anti-aliasing, so a border thinner than one viewport pixel can miss every pixel
+    // center: draw it one pixel wide and carry its real coverage in the alpha instead.
+    let min_border_doc = 1.0 / (ctx.view.camera.zoom * ctx.view.dpr).max(1e-6);
     for frame in frames {
         if frame.border_width > 0.0 && frame.polygon.len() >= 3 {
             let stroke_rgb = frame
@@ -7207,8 +7695,10 @@ fn render_frame_folder_node(
                 .as_deref()
                 .map(|hex| hex_to_rgb_f32(hex, [0.0, 0.0, 0.0]))
                 .unwrap_or([0.0, 0.0, 0.0]);
+            let draw_width = frame.border_width.max(min_border_doc);
+            let coverage = frame.border_width / draw_width;
             let verts: Vec<FramePolyVertex> =
-                build_frame_border_triangles(&frame.polygon, frame.border_width, 4.0)
+                build_frame_border_triangles(&frame.polygon, draw_width, 4.0)
                     .into_iter()
                     .map(|doc_pos| FramePolyVertex { doc_pos })
                     .collect();
@@ -7218,7 +7708,7 @@ fn render_frame_folder_node(
                     encoder,
                     render_target,
                     &verts,
-                    [stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], 1.0],
+                    [stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], coverage],
                     scissor,
                 );
             }
@@ -8285,6 +8775,7 @@ fn render_layer_raw_tiles(
         layer_sub_color: [1.0, 1.0, 1.0, is_lod0],
         tone_ext: [0.0, 0.0, 1.0, 0.0],
         tone_ext_flags: [0, 0, 1, 0],
+        tone_post: [0.0; 16],
     };
     let (fb_id, fb_view) = ctx.tone_maps.fallback.clone();
     let tone_views = ToneViews {
@@ -8367,6 +8858,17 @@ fn render_raster_layer_tiles(
             None
         };
 
+        if ctx
+            .in_stack_overlays
+            .as_ref()
+            .is_some_and(|ov| ov.transform_effect_ids.contains(&layer.meta.id))
+        {
+            render_transform_preview_with_effects(
+                ctx, encoder, layer, dst, blend, eff_opacity, outer_clip, source_atop, scissor,
+            );
+            return;
+        }
+
         let is_transform_hidden = ctx.in_stack_overlays.as_ref().is_some_and(|ov| {
             ov.transform_hidden_ids
                 .iter()
@@ -8401,6 +8903,14 @@ fn render_raster_layer_tiles(
                         );
                         ov.transform_drawn = true;
                     }
+                }
+                let hidden: Vec<String> = ctx
+                    .in_stack_overlays
+                    .iter()
+                    .flat_map(|ov| ov.transform_hidden_ids.iter().cloned())
+                    .collect();
+                for id in &hidden {
+                    draw_drafts_over_preview(ctx, encoder, id, scissor);
                 }
                 // `transform_engine` already multiplies layer.meta.opacity into its mesh alpha,
                 // so only pass enclosing pass-through folder opacity here!
@@ -8576,6 +9086,54 @@ fn render_raster_layer_tiles(
     );
 }
 
+/// Draws collaborators' finished drafts over a transformed layer's preview, so remote strokes
+/// stay visible while the tool holds the layer.
+fn draw_drafts_over_preview(
+    ctx: &mut PassCtx<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    layer_id: &str,
+    scissor: ScissorRect,
+) {
+    let Some(rd) = ctx.remote_drafts.filter(|rd| rd.layer_has_drafts(layer_id)) else {
+        return;
+    };
+    let Some(meta) = ctx.doc.layer(layer_id).map(|l| &l.meta) else {
+        return;
+    };
+    let (opacity, alpha_locked) = (meta.opacity, meta.alpha_locked.unwrap_or(false));
+    let is_opaque = opacity > 0.999;
+    let target = if is_opaque {
+        SurfaceId::ActiveUnit
+    } else {
+        ctx.targets.ensure_remote_draft_layer(ctx.device);
+        clear_surface(ctx.pipelines, ctx.targets, encoder, SurfaceId::RemoteDraftLayer, scissor);
+        SurfaceId::RemoteDraftLayer
+    };
+    rd.encode_layer_drafts(
+        encoder,
+        layer_id,
+        &get_surface(ctx.targets, target).view,
+        ctx.view.viewport_w,
+        ctx.view.viewport_h,
+        (scissor.x, scissor.y, scissor.width, scissor.height),
+        alpha_locked && is_opaque,
+    );
+    if !is_opaque {
+        blit_surface_onto(
+            ctx,
+            encoder,
+            SurfaceId::RemoteDraftLayer,
+            SurfaceId::ActiveUnit,
+            BlendMode::Normal,
+            opacity,
+            None,
+            None,
+            false,
+            scissor,
+        );
+    }
+}
+
 /// A raster layer that shows collaborators' live strokes: its pixels are rendered (normal,
 /// opacity 1) into `RemoteDraftLayer`, the drafts are composited on top in creation order
 /// (source-over / source-atop when alpha-locked / destination-out for erasers), and the result
@@ -8649,6 +9207,107 @@ fn render_raster_layer_with_drafts(
         } else {
             None
         },
+        outer_clip,
+        source_atop,
+        scissor,
+    );
+}
+
+/// Renders a transformed layer that has tone, layer colour or expression colour: the layer
+/// is first drawn raw into `ActiveBase`, then the transform preview (with effects) is encoded
+/// on top via `encode_preview_layers`, remote drafts are composited, and the result is merged
+/// with the live stroke pipeline before blitting to the destination.
+#[allow(clippy::too_many_arguments)]
+fn render_transform_preview_with_effects(
+    ctx: &mut PassCtx<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    layer: &LayerNode,
+    dst: SurfaceId,
+    blend: BlendMode,
+    eff_opacity: f32,
+    outer_clip: Option<SurfaceId>,
+    source_atop: bool,
+    scissor: ScissorRect,
+) {
+    ctx.targets.ensure_active_base(ctx.device);
+    ctx.targets.ensure_live_stroke(ctx.device);
+    ctx.targets.ensure_active_unit(ctx.device);
+    for surface in [SurfaceId::ActiveBase, SurfaceId::LiveStroke, SurfaceId::ActiveUnit] {
+        clear_surface(ctx.pipelines, ctx.targets, encoder, surface, scissor);
+    }
+
+    let kept_in_place = ctx
+        .in_stack_overlays
+        .as_ref()
+        .is_some_and(|ov| !ov.transform_hidden_ids.contains(&layer.meta.id));
+    if kept_in_place {
+        render_layer_raw_tiles(ctx, encoder, layer, SurfaceId::ActiveBase, scissor);
+    }
+    if let Some(ov) = ctx.in_stack_overlays.as_mut() {
+        if let Some(tf) = ov.overlays.transform_engine.as_mut() {
+            tf.encode_preview_layers(
+                ctx.device,
+                ctx.queue,
+                encoder,
+                &ctx.view.camera,
+                ctx.view.viewport_w,
+                ctx.view.viewport_h,
+                ctx.view.dpr,
+                &get_surface(ctx.targets, SurfaceId::ActiveBase).view,
+                Some(&layer.meta.id),
+            );
+            ov.transform_drawn = true;
+        }
+    }
+    if let Some(rd) = ctx.remote_drafts {
+        rd.encode_layer_drafts(
+            encoder,
+            &layer.meta.id,
+            &get_surface(ctx.targets, SurfaceId::ActiveBase).view,
+            ctx.view.viewport_w,
+            ctx.view.viewport_h,
+            (scissor.x, scissor.y, scissor.width, scissor.height),
+            layer.meta.alpha_locked.unwrap_or(false),
+        );
+    }
+
+    merge_live_stroke_layer(
+        ctx.device,
+        ctx.queue,
+        ctx.pipelines,
+        ctx.arenas,
+        ctx.targets,
+        ctx.bg_cache.as_deref_mut(),
+        ctx.doc_mask_cache,
+        ctx.tone_maps,
+        &ctx.doc.id,
+        encoder,
+        layer,
+        LiveMergeParams {
+            combine_mode: 0,
+            is_eraser: false,
+            is_bg_eraser: false,
+            brush_opacity: 0.0,
+            bg_color: [0.0; 3],
+            pigment_strength: 0.0,
+            unattenuated_layer_opacity: false,
+        },
+        None,
+        0,
+        ctx.view,
+        scissor,
+        None,
+    );
+    // The merge already applied the layer's own opacity, so only folder opacity is left.
+    let folder_op = (eff_opacity / layer.meta.opacity.max(0.001)).clamp(0.0, 1.0);
+    blit_surface_onto(
+        ctx,
+        encoder,
+        SurfaceId::ActiveUnit,
+        dst,
+        blend,
+        folder_op,
+        None,
         outer_clip,
         source_atop,
         scissor,
@@ -8856,6 +9515,13 @@ fn render_raster_layer_tiles_direct(
     let use_nearest = u32::from(layer_uses_nearest(layer, ctx.view));
     let is_lod0 = if ctx.view.lod == 0 { 1.0 } else { 0.0 };
 
+    let tone_angle_deg = layer.meta.tone_angle.unwrap_or(45.0);
+    let (tone_side_x, tone_side_y) = super::tone_maps::rational_basis(
+        ctx.view.dimensions.dpi.max(72) as f32,
+        layer.meta.tone_frequency.unwrap_or(60.0),
+        tone_angle_deg,
+    );
+
     let clip_mode = if source_atop {
         2u32
     } else {
@@ -8890,15 +9556,16 @@ fn render_raster_layer_tiles_direct(
             use_nearest,
         ],
         tone_params: [
-            layer.meta.tone_frequency.unwrap_or(60.0).max(1.0),
-            layer.meta.tone_angle.unwrap_or(45.0).to_radians(),
-            ctx.view.dimensions.dpi.max(72) as f32,
+            tone_side_x as f32,
+            tone_side_y as f32,
+            tone_angle_deg.to_radians(),
             (layer.meta.tone_density.unwrap_or(40.0) / 100.0).clamp(0.0, 1.0),
         ],
         layer_color_and_mono: [main_rgb[0], main_rgb[1], main_rgb[2], mono_thresh],
         layer_sub_color: [sub_rgb[0], sub_rgb[1], sub_rgb[2], is_lod0],
         tone_ext: tone_gpu.ext,
         tone_ext_flags: tone_gpu.ext_flags,
+        tone_post: super::tone_maps::pack_posterize(layer.meta.tone_posterize.as_deref()),
     };
     let tone_views = ToneViews {
         cell: &tone_gpu.cell.1,
@@ -10016,6 +10683,10 @@ fn resolve_expression_params(layer: &LayerNode, doc_color_mode: CanvasColorMode)
 }
 
 // ============================================================================
+// Phase 2: Vector Layer GPU Texture Draw (screen-aligned 1:1 blit)
+// ============================================================================
+
+// ============================================================================
 // Fullscreen Surface Blit (Folders, Stack Caches, Styled Layers, Live Unit)
 // ============================================================================
 
@@ -10327,6 +10998,7 @@ struct LiveMergeParams {
     is_bg_eraser: bool,
     brush_opacity: f32,
     bg_color: [f32; 3],
+    pigment_strength: f32,
     unattenuated_layer_opacity: bool,
 }
 
@@ -10728,6 +11400,13 @@ fn merge_live_stroke_layer(
         ToneDensityType::Image => 1u32,
     };
 
+    let tone_angle_deg = layer.meta.tone_angle.unwrap_or(45.0);
+    let (tone_side_x, tone_side_y) = super::tone_maps::rational_basis(
+        view.dimensions.dpi.max(72) as f32,
+        layer.meta.tone_frequency.unwrap_or(60.0),
+        tone_angle_deg,
+    );
+
     let effective_layer_opacity = if merge.unattenuated_layer_opacity {
         1.0
     } else {
@@ -10762,9 +11441,9 @@ fn merge_live_stroke_layer(
             u32::from(merge.is_bg_eraser),
         ],
         tone_params: [
-            layer.meta.tone_frequency.unwrap_or(60.0).max(1.0),
-            layer.meta.tone_angle.unwrap_or(45.0).to_radians(),
-            view.dimensions.dpi.max(72) as f32,
+            tone_side_x as f32,
+            tone_side_y as f32,
+            tone_angle_deg.to_radians(),
             (layer.meta.tone_density.unwrap_or(40.0) / 100.0).clamp(0.0, 1.0),
         ],
         layer_color_and_mono: [main_rgb[0], main_rgb[1], main_rgb[2], mono_thresh],
@@ -10786,6 +11465,9 @@ fn merge_live_stroke_layer(
         ],
         tone_ext: tone_gpu.ext,
         tone_ext_flags: tone_gpu.ext_flags,
+        // Same as the commit: 1-bit layers have no colours to mix.
+        pigment: [if expr_mode == 2 { 0.0 } else { merge.pigment_strength }, 0.0, 0.0, 0.0],
+        tone_post: super::tone_maps::pack_posterize(layer.meta.tone_posterize.as_deref()),
     };
     let u_off = arenas.push_uniform(device, queue, encoder, &uniforms);
 
@@ -11331,9 +12013,13 @@ fn present_scene_to_view(
     soft_proof: &SoftProofConfig,
     value_check: bool,
     show_pixel_grid: bool,
+    show_canvas_shadow: bool,
     hide_artboard_chrome: bool,
     transparent_bg: bool,
     target_is_export_rgba8: bool,
+    // Continuous-Scroll: neighbor ghost pages are active (exempts their rects from the
+    // pasteboard matte in the present shader's outside-doc branch).
+    ghosts_active: bool,
     canvas_tex_id: u64,
     canvas_tex_view: &wgpu::TextureView,
     canvas_tex_params: [f32; 4],
@@ -11348,7 +12034,7 @@ fn present_scene_to_view(
         rotation_rad: view.rot_rad,
         flip: view.flip,
         dpr: view.output_dpr,
-        _pad0: 0.0,
+        canvas_shadow: if show_canvas_shadow { 1.0 } else { 0.0 },
         matte_color,
         gamut_warning_color: [gw_rgb[0], gw_rgb[1], gw_rgb[2], 1.0],
         flags0: [
@@ -11370,6 +12056,7 @@ fn present_scene_to_view(
             scene_scale,
             0.0,
         ],
+        ghost_flags: [u32::from(ghosts_active), 0, 0, 0],
     };
     let u_off = arenas.push_uniform(device, queue, encoder, &uniforms);
 

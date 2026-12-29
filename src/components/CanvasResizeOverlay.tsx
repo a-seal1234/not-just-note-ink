@@ -53,7 +53,7 @@ const EDGE_HANDLES: CropResizeHandleId[] = ['n', 'e', 's', 'w'];
 const SNAP_THRESHOLD_SCREEN_PX = 6;
 const MARQUEE_DRAG_THRESHOLD_PX = 4;
 
-function isNavigationPointerDown(e: React.PointerEvent, isSpaceDown: boolean): boolean {
+export function isNavigationPointerDown(e: React.PointerEvent, isSpaceDown: boolean): boolean {
   if (e.button !== 0 || isSpaceDown) return true;
   const modSettings = useUiStore.getState().appSettings.modifierKeys;
   const resolved = resolvePointerModifierAction(

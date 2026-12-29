@@ -5,10 +5,52 @@
 
 use crate::history::HistoryStateSnapshot;
 use crate::tiles::TileFormat;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 
 pub type DocumentId = String;
 pub type LayerId = String;
+
+/// Custom deserializer for `vector_strokes` that handles both v1 (array) and v2 (object) forms.
+/// v1: `VectorStroke[]` → converts to `VectorLayerState` with auto-assigned `vec_num`s.
+/// v2: `VectorLayerState` object → deserializes directly.
+fn deserialize_vector_strokes<'de, D>(deserializer: D) -> Result<Option<crate::vector::VectorLayerState>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde_json::Value;
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Array(arr) => {
+            // v1 format: array of VectorStroke objects
+            let mut state = crate::vector::VectorLayerState::new();
+            let mut order = Vec::new();
+            let mut strokes = BTreeMap::new();
+            for (idx, stroke_val) in arr.into_iter().enumerate() {
+                if let Ok(stroke) = serde_json::from_value::<crate::vector::VectorStroke>(stroke_val) {
+                    let vec_num = state.allocate_vec_num();
+                    let mut stroke = stroke;
+                    stroke.vec_num = vec_num;
+                    order.push(vec_num);
+                    strokes.insert(vec_num, std::sync::Arc::new(stroke));
+                }
+            }
+            // Rebuild the state with the migrated strokes
+            let next_vec_num = state.next_vec_num;
+            Ok(Some(crate::vector::VectorLayerState {
+                next_vec_num,
+                strokes,
+                order,
+                ..Default::default()
+            }))
+        }
+        Value::Null => Ok(None),
+        _ => {
+            // v2 format: VectorLayerState object
+            serde_json::from_value(value).map(Some).map_err(serde::de::Error::custom)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +140,10 @@ pub enum LayerType {
     Frame,
     Adjustment,
     Text,
+    /// Stackable reference to a page of an ingested PDF source (TASK-214 Rev. 2 §2).
+    /// Metadata-only: never allocates raster tiles (`has_tiles()` is false); the payload
+    /// lives in [`PdfLinkedMeta`] and the PDF bytes in `.noteink` `sources/`.
+    PdfLinked,
 }
 
 impl LayerType {
@@ -109,6 +155,7 @@ impl LayerType {
             "frame" => Self::Frame,
             "adjustment" => Self::Adjustment,
             "text" => Self::Text,
+            "pdf-linked" => Self::PdfLinked,
             _ => Self::Raster,
         }
     }
@@ -118,6 +165,9 @@ impl LayerType {
         matches!(self, Self::Folder | Self::FrameFolder)
     }
 
+    /// Layer types that own raster tile storage. `PdfLinked` is metadata-only and
+    /// deliberately returns `false` — no `SparseLayerGrid` tile allocation
+    /// (TASK-214 Rev. 2 §2.1).
     #[inline]
     pub fn has_tiles(self) -> bool {
         matches!(self, Self::Raster | Self::Vector | Self::Frame | Self::Text)
@@ -254,6 +304,7 @@ impl ToneDotShape {
             Self::Euclidean => Some(1),
             Self::Line => Some(2),
             Self::Diamond => Some(3),
+            Self::Square => Some(5),
             _ => None,
         }
     }
@@ -347,6 +398,32 @@ impl Default for ImpastoLayerLight {
     }
 }
 
+/// Metadata for a `LayerType::PdfLinked` layer (TASK-214 Rev. 2 §2.2): a stackable,
+/// metadata-only reference to one page of an ingested PDF source. The PDF bytes live in
+/// the `.noteink` archive under `sources/pdf/<sourceId>.pdf`; this struct never owns tiles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfLinkedMeta {
+    /// References `sources[].id` in the `.noteink` manifest.
+    pub source_id: String,
+    /// Which PDF page this layer shows.
+    pub page_index: u32,
+    /// `None` = full page; otherwise `[x, y, w, h]` in PDF points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_rect: Option<[f32; 4]>,
+    /// `[a, b, c, d, e, f]` affine matrix (scale/rotate/translate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<[f32; 6]>,
+    /// Layer opacity (0.0–1.0).
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    /// `"transparent"` = overlay only; `None`/`"opaque"` = renders the PDF page as background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_bg: Option<String>,
+}
+
 /// Complete InkStudio layer metadata matching `LayerItem` in `src/types/editor.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -422,6 +499,14 @@ pub struct LayerNodeMeta {
     /// CSP "Reflect layer opacity": opacity changes dot size (true, default) or dot alpha (false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone_reflect_opacity: Option<bool>,
+    /// CSP "Use color of image" (true): light paint is white between the dots and covers the layers
+    /// below. "Use brightness of image" (false, default): only the dots are drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_white: Option<bool>,
+    /// CSP "Posterization" of a tone from the image: `[density from which it applies, density it is
+    /// drawn with]` in percent. Lighter parts than the lowest step get no dots. Empty is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_posterize: Option<Vec<[f32; 2]>>,
 
     // Layer Color Tint (CSP Layer Color)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -458,12 +543,17 @@ pub struct LayerNodeMeta {
     pub adjustment_data: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub styles: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vector_strokes: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_vector_strokes", skip_serializing_if = "Option::is_none")]
+    pub vector_strokes: Option<crate::vector::VectorLayerState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comic_frames: Option<Vec<ComicFrame>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_data: Option<serde_json::Value>,
+
+    // PDF-linked layer payload (TASK-214 Rev. 2 §2.2): present only on `LayerType::PdfLinked`
+    // layers; skipped entirely otherwise so existing `.ink` metadata stays clean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_linked: Option<PdfLinkedMeta>,
 
     // Persistent 3D impasto relief lighting parameters (when layer has R16F impasto height tiles)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -514,6 +604,8 @@ impl LayerNodeMeta {
             tone_texture_mix: None,
             tone_texture_invert: None,
             tone_reflect_opacity: None,
+            tone_white: None,
+            tone_posterize: None,
             layer_color_enabled: None,
             layer_color: None,
             layer_sub_color: None,
@@ -531,6 +623,7 @@ impl LayerNodeMeta {
             vector_strokes: None,
             comic_frames: None,
             text_data: None,
+            pdf_linked: None,
             impasto_light: None,
             owner_peer_id: None,
             owner_peer_name: None,
@@ -641,6 +734,8 @@ pub struct LayerPropsPatch {
     pub tone_texture_mix: Option<f32>,
     pub tone_texture_invert: Option<bool>,
     pub tone_reflect_opacity: Option<bool>,
+    pub tone_white: Option<bool>,
+    pub tone_posterize: Option<Vec<[f32; 2]>>,
     pub layer_color_enabled: Option<bool>,
     pub layer_color: Option<String>,
     pub layer_sub_color: Option<String>,
@@ -654,7 +749,7 @@ pub struct LayerPropsPatch {
     pub styles: Option<serde_json::Value>,
     pub comic_frames: Option<Vec<ComicFrame>>,
     pub text_data: Option<serde_json::Value>,
-    pub vector_strokes: Option<serde_json::Value>,
+    pub vector_strokes: Option<crate::vector::VectorLayerState>,
     pub impasto_light: Option<ImpastoLayerLight>,
     /// Optional coalesce key for slider drags (`opacity:layer-1`, `tone-freq:layer-1`, etc.).
     pub coalesce_key: Option<String>,
@@ -691,4 +786,60 @@ pub struct DocumentMetaSnapshot {
     pub canvas_texture: Option<CanvasTextureConfig>,
     #[serde(default)]
     pub work_time_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_linked_layer_type_is_metadata_only() {
+        // TASK-214 Rev. 2 §2.1: PdfLinked never allocates raster tiles.
+        assert!(!LayerType::PdfLinked.has_tiles());
+        assert!(LayerType::Raster.has_tiles());
+        assert!(LayerType::Vector.has_tiles());
+        assert!(!LayerType::Folder.has_tiles());
+        assert_eq!(LayerType::from_str_lossy("pdf-linked"), LayerType::PdfLinked);
+    }
+
+    #[test]
+    fn pdf_linked_meta_serde_rules() {
+        // Absent on plain layers so existing `.ink` metadata stays clean.
+        let plain = LayerNodeMeta::new_raster("l1", "Plain");
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("pdfLinked").is_none());
+
+        let mut meta = LayerNodeMeta::new_raster("l2", "PDF Page");
+        meta.layer_type = LayerType::PdfLinked;
+        meta.pdf_linked = Some(PdfLinkedMeta {
+            source_id: "src-1".to_string(),
+            page_index: 3,
+            crop_rect: None,
+            transform: Some([1.0, 0.0, 0.0, 1.0, 12.0, 34.0]),
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            render_bg: None,
+        });
+        let json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(json["type"], "pdf-linked");
+        assert_eq!(json["pdfLinked"]["sourceId"], "src-1");
+        assert_eq!(json["pdfLinked"]["pageIndex"], 3);
+        // None optionals are skipped, not nulled.
+        assert!(json["pdfLinked"].get("cropRect").is_none());
+        assert!(json["pdfLinked"].get("renderBg").is_none());
+        assert_eq!(
+            json["pdfLinked"]["transform"],
+            serde_json::json!([1.0, 0.0, 0.0, 1.0, 12.0, 34.0])
+        );
+
+        // Round-trip through JSON.
+        let back: LayerNodeMeta = serde_json::from_value(json).unwrap();
+        assert_eq!(back.layer_type, LayerType::PdfLinked);
+        assert_eq!(back.pdf_linked, meta.pdf_linked);
+
+        // Legacy metadata without the field still deserializes (`.ink` backward-compat).
+        let legacy: LayerNodeMeta = serde_json::from_value(plain_json).unwrap();
+        assert_eq!(legacy.layer_type, LayerType::Raster);
+        assert!(legacy.pdf_linked.is_none());
+    }
 }

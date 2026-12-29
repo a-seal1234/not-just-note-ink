@@ -218,7 +218,7 @@ function buildBottomRow(platform: ShortcutPlatform): KeyboardRowSpec {
 
 function buildNavRowTop(): PhysicalKeySpec[] {
   return [
-    sp('sp-nav-top-0', 4),
+    k('Insert', 'Insert', 'Ins', 4),
     k('Home', 'Home', 'Home', 4),
     k('PageUp', 'PageUp', 'PgUp', 4),
   ];
@@ -660,6 +660,7 @@ export function buildKeyboardBindingsIndex(
 
   const modifierHoldsByKey = new Map<string, ModifierHoldEntry[]>();
   if (modifierKeys) {
+    const primaryMod = detectShortcutPlatform() === 'mac' ? 'Cmd' : 'Ctrl';
     const addHold = (key: string, entry: ModifierHoldEntry) => {
       if (entry.action === 'none') return;
       const list = modifierHoldsByKey.get(key) ?? [];
@@ -678,7 +679,7 @@ export function buildKeyboardBindingsIndex(
     });
     addHold('Space', {
       slot: 'ctrlSpace',
-      comboLabel: 'Ctrl + Space + Drag',
+      comboLabel: `${primaryMod} + Space + Drag`,
       action: modifierKeys.ctrlSpace,
       actionLabel: MODIFIER_ACTION_SHORT_LABELS[modifierKeys.ctrlSpace],
       ctrl: true,
@@ -693,6 +694,15 @@ export function buildKeyboardBindingsIndex(
       ctrl: false,
       shift: true,
       alt: false,
+    });
+    addHold('Space', {
+      slot: 'altSpace',
+      comboLabel: 'Alt + Space + Drag',
+      action: modifierKeys.altSpace,
+      actionLabel: MODIFIER_ACTION_SHORT_LABELS[modifierKeys.altSpace],
+      ctrl: false,
+      shift: false,
+      alt: true,
     });
 
     addHold('Shift', {
@@ -725,17 +735,26 @@ export function buildKeyboardBindingsIndex(
     });
     addHold('Alt', {
       slot: 'ctrlAlt',
-      comboLabel: 'Ctrl + Alt + Drag',
+      comboLabel: `${primaryMod} + Alt + Drag`,
       action: modifierKeys.ctrlAlt,
       actionLabel: MODIFIER_ACTION_SHORT_LABELS[modifierKeys.ctrlAlt],
       ctrl: true,
       shift: false,
       alt: true,
     });
+    addHold('Alt', {
+      slot: 'altSpace',
+      comboLabel: 'Alt + Space + Drag',
+      action: modifierKeys.altSpace,
+      actionLabel: MODIFIER_ACTION_SHORT_LABELS[modifierKeys.altSpace],
+      ctrl: false,
+      shift: false,
+      alt: true,
+    });
 
     addHold('Ctrl', {
       slot: 'ctrl',
-      comboLabel: 'Ctrl',
+      comboLabel: primaryMod,
       action: modifierKeys.ctrl,
       actionLabel: MODIFIER_ACTION_SHORT_LABELS[modifierKeys.ctrl],
       ctrl: true,
@@ -744,7 +763,7 @@ export function buildKeyboardBindingsIndex(
     });
     addHold('Ctrl', {
       slot: 'ctrlAlt',
-      comboLabel: 'Ctrl + Alt + Drag',
+      comboLabel: `${primaryMod} + Alt + Drag`,
       action: modifierKeys.ctrlAlt,
       actionLabel: MODIFIER_ACTION_SHORT_LABELS[modifierKeys.ctrlAlt],
       ctrl: true,

@@ -13,19 +13,31 @@ import {
   VectorStroke,
   hasTileBackedLayer,
 } from '../types/editor';
+import { isAdjustmentType } from './adjustmentTypes';
 import {
   LayerClearableField,
   WireLayerItem,
 } from '../types/multiplayer';
 import { PerspectiveRuler, StraightRuler, VanishingPoint } from '../types/perspective';
 import { AnchorPosition, ResizeCanvasOptions } from '../types/settings';
+import { sanitizeAudioClips } from './animationAudioClips';
+import { sanitizeAnimationCamera } from './animationCamera';
+import { sanitizeLayerMotions } from './layerMotion';
+import { sanitizeLayerSymbols } from './layerSymbols';
 import { normalizeLayerColorLabel } from './layerOrganization';
-import { isToneDotShape } from './toneCatalog';
+import {
+  MAX_TONE_FREQUENCY,
+  isToneDotShape,
+  normalizeToneAngle,
+  sanitizeTonePosterize,
+} from './toneCatalog';
 
 export const MAX_SYNC_LAYERS = 512;
 export const MAX_SYNC_VECTOR_STROKES = 20000;
 export const MAX_SYNC_COMIC_FRAMES = 256;
 export const MAX_SYNC_CANVAS_DIM = 20000; // = MAX_CANVAS_DIM; keep in sync with src-tauri server.rs
+import { sanitizeCelTracks } from './animationTracks';
+
 export const MAX_SYNC_ANIM_FRAMES = 10000;
 
 const ALLOWED_LAYER_TYPES = new Set<LayerType>([
@@ -74,6 +86,8 @@ const CLEARABLE_FIELDS_SET = new Set<LayerClearableField>([
   'toneTextureMix',
   'toneTextureInvert',
   'toneReflectOpacity',
+  'toneWhite',
+  'tonePosterize',
   'layerColorEnabled',
   'layerColor',
   'layerSubColor',
@@ -125,6 +139,8 @@ const SYNCED_LAYER_KEYS: ReadonlyArray<keyof WireLayerItem> = [
   'toneTextureMix',
   'toneTextureInvert',
   'toneReflectOpacity',
+  'toneWhite',
+  'tonePosterize',
   'layerColorEnabled',
   'layerColor',
   'layerSubColor',
@@ -307,10 +323,10 @@ export function sanitizeWireLayerPatch(raw: unknown): Partial<WireLayerItem> {
   if (typeof src.isToneLayer === 'boolean') out.isToneLayer = src.isToneLayer;
   if (typeof src.toneEnabled === 'boolean') out.toneEnabled = src.toneEnabled;
   if (typeof src.toneFrequency === 'number' && Number.isFinite(src.toneFrequency)) {
-    out.toneFrequency = Math.round(clampFinite(src.toneFrequency, 20, 85, 60));
+    out.toneFrequency = clampFinite(src.toneFrequency, 1, MAX_TONE_FREQUENCY, 60);
   }
   if (typeof src.toneAngle === 'number' && Number.isFinite(src.toneAngle)) {
-    out.toneAngle = Math.round(clampFinite(src.toneAngle, 0, 90, 45));
+    out.toneAngle = normalizeToneAngle(src.toneAngle);
   }
   if (isToneDotShape(src.toneDotShape)) {
     out.toneDotShape = src.toneDotShape;
@@ -344,6 +360,8 @@ export function sanitizeWireLayerPatch(raw: unknown): Partial<WireLayerItem> {
   }
   if (typeof src.toneTextureInvert === 'boolean') out.toneTextureInvert = src.toneTextureInvert;
   if (typeof src.toneReflectOpacity === 'boolean') out.toneReflectOpacity = src.toneReflectOpacity;
+  if (typeof src.toneWhite === 'boolean') out.toneWhite = src.toneWhite;
+  if (Array.isArray(src.tonePosterize)) out.tonePosterize = sanitizeTonePosterize(src.tonePosterize);
 
   // Layer Color Tint
   if (typeof src.layerColorEnabled === 'boolean') out.layerColorEnabled = src.layerColorEnabled;
@@ -368,13 +386,7 @@ export function sanitizeWireLayerPatch(raw: unknown): Partial<WireLayerItem> {
   // Structured non-destructive data (prototype-safe deep clone + caps)
   if (src.adjustmentData && typeof src.adjustmentData === 'object') {
     const safeAdj = cloneSafeJson<AdjustmentLayerData>(src.adjustmentData);
-    if (
-      safeAdj &&
-      (safeAdj.type === 'curves' ||
-        safeAdj.type === 'gradient-map' ||
-        safeAdj.type === 'levels' ||
-        safeAdj.type === 'color-balance')
-    ) {
+    if (safeAdj && isAdjustmentType(safeAdj.type)) {
       out.adjustmentData = safeAdj;
     }
   }
@@ -382,9 +394,17 @@ export function sanitizeWireLayerPatch(raw: unknown): Partial<WireLayerItem> {
     const safeStyles = cloneSafeJson<LayerStyles>(src.styles);
     if (safeStyles) out.styles = safeStyles;
   }
+  // BUG #8: the server v2 wire format carries `vectorStrokes` as an OBJECT
+  // ({nextVecNum, strokes, order, history}); late joiners / resync peers must
+  // not drop it just because it isn't an array. Accept both forms.
   if (Array.isArray(src.vectorStrokes) && src.vectorStrokes.length <= MAX_SYNC_VECTOR_STROKES) {
     const safeStrokes = cloneSafeJson<VectorStroke[]>(src.vectorStrokes);
     if (safeStrokes) out.vectorStrokes = safeStrokes;
+  } else if (src.vectorStrokes && typeof src.vectorStrokes === 'object') {
+    const safeVecState = cloneSafeJson<unknown>(src.vectorStrokes);
+    if (safeVecState) {
+      (out as Record<string, unknown>).vectorStrokes = safeVecState;
+    }
   }
   if (Array.isArray(src.comicFrames) && src.comicFrames.length <= MAX_SYNC_COMIC_FRAMES) {
     const safeFrames = cloneSafeJson<ComicFrame[]>(src.comicFrames);
@@ -554,11 +574,21 @@ export function sanitizeAnimationTimeline(raw: unknown): AnimationTimeline | nul
     ? t.onionSkin
     : {}) as Record<string, unknown>;
 
+  const audioClips = sanitizeAudioClips(t.audioClips);
+  const camera = sanitizeAnimationCamera(t.camera);
+  const motions = sanitizeLayerMotions(t.motions);
+  const symbols = sanitizeLayerSymbols(t.symbols);
+
   return {
     fps: Math.round(clampFinite(t.fps, 1, 120, 12)),
     totalFrames,
     currentFrame: Math.round(clampFinite(t.currentFrame, 0, totalFrames - 1, 0)),
     cels,
+    ...sanitizeCelTracks(t, MAX_SYNC_ANIM_FRAMES),
+    ...(audioClips ? { audioClips } : {}),
+    ...(camera ? { camera } : {}),
+    ...(motions ? { motions } : {}),
+    ...(symbols ? { symbols } : {}),
     onionSkin: {
       enabled: Boolean(os.enabled),
       prevFrames: Math.round(clampFinite(os.prevFrames, 0, 10, 1)),
@@ -654,8 +684,10 @@ function isVectorStrokeEqualFast(
   if (sa === sb) return true;
   if (!sa || !sb) return false;
   if (
-    sa.id !== sb.id ||
-    Boolean(sa.deleted) !== Boolean(sb.deleted) ||
+    sa.vecNum !== sb.vecNum ||
+    sa.visible !== sb.visible ||
+    sa.locked !== sb.locked ||
+    sa.rev !== sb.rev ||
     sa.color !== sb.color ||
     sa.baseWidth !== sb.baseWidth ||
     sa.opacity !== sb.opacity ||

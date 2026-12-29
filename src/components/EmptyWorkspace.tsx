@@ -1,6 +1,8 @@
 import React from 'react';
 import { FilePlus, FolderOpen } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { useProjectStore } from '../stores/useProjectStore';
+import { PagesPanel } from './PagesPanel';
 
 interface EmptyWorkspaceProps {
   onNewDocument: () => void;
@@ -9,12 +11,14 @@ interface EmptyWorkspaceProps {
 
 /**
  * Shown in the Workspace view when no document is open: a quiet placeholder
- * in place of the canvas, instead of forcing the New Canvas dialog.
+ * in place of the canvas, instead of forcing the New Canvas dialog. Keeps the pages of an open
+ * comic project in reach.
  */
 export const EmptyWorkspace: React.FC<EmptyWorkspaceProps> = ({ onNewDocument, onOpenFile }) => {
   const { t } = useI18n();
+  const hasProject = useProjectStore((s) => s.project !== null);
 
-  return (
+  const placeholder = (
     <div
       data-testid="empty-workspace"
       className="flex-1 flex flex-col items-center justify-center h-full bg-ui-void text-ui-primary select-none px-6 text-center"
@@ -46,5 +50,14 @@ export const EmptyWorkspace: React.FC<EmptyWorkspaceProps> = ({ onNewDocument, o
         </button>
       </div>
     </div>
+  );
+  if (!hasProject) return placeholder;
+  return (
+    <>
+      {placeholder}
+      <div className="w-[280px] shrink-0 h-full overflow-hidden">
+        <PagesPanel onOpenFile={onOpenFile} />
+      </div>
+    </>
   );
 };

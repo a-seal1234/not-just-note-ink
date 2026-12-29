@@ -224,9 +224,19 @@ pub fn get_scratch_base_dir() -> PathBuf {
     default_scratch_base_dir()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn default_scratch_base_dir() -> PathBuf {
     std::env::temp_dir().join("inkstudio_scratch")
+}
+
+/// macOS keeps them in the app's cache folder: per user, and left out of backups.
+#[cfg(target_os = "macos")]
+fn default_scratch_base_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join("Library/Caches/com.inkstudio.app/inkstudio_scratch"))
+        .unwrap_or_else(|| std::env::temp_dir().join("inkstudio_scratch"))
 }
 
 /// Linux keeps scratch tiles off `/tmp`, which is often a RAM-backed `tmpfs`: spilling tiles

@@ -2,7 +2,7 @@
 
 use crate::document::{
     BlendMode, CanvasColorMode, CanvasDimensions, Document, DocumentManager, ExpressionColor,
-    LayerNodeMeta, LayerPropsPatch,
+    LayerNodeMeta, LayerPropsPatch, LayerType, PdfLinkedMeta,
 };
 use crate::io::{
     encode_cow_deltas_to_wal_payload, encode_document_checkpoint, parse_ink_document,
@@ -382,6 +382,7 @@ fn test_cow_arc_sharing_undo_redo_coalescing_and_canvas_resize() {
         false,
         "#ffffff",
         true,
+        Vec::new(),
         None,
     )
     .unwrap();
@@ -1167,4 +1168,374 @@ fn animation_timeline_survives_ink_save_and_crash_recovery_checkpoint() {
     );
     assert_eq!(recovered.perspective_ruler, doc.perspective_ruler);
     assert_eq!(recovered.straight_ruler, doc.straight_ruler);
+}
+
+#[test]
+fn test_pdf_linked_layer_ingests_transient_render_tiles() {
+    // TASK-214 follow-up: the web PDF pipeline ingests rendered page tiles into
+    // PdfLinked layers (via `native_engine_ingest_dirty_rect`) so the engine
+    // compositor draws the PDF underneath the ink layers. The ingest path must
+    // accept PdfLinked layers, keep opaque tiles, drop fully transparent ones,
+    // and keep `has_tiles()` false so serialization/WAL/collab never persist
+    // the tiles (they stay transient render caches; the .noteink keeps only
+    // the PdfLinked metadata + the packed source PDF).
+    let mut doc = Document::new_blank(
+        "doc-pdf-tiles",
+        "PDF Tile Test",
+        CanvasDimensions {
+            width: 512,
+            height: 512,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        50,
+    );
+    let mut pdf_meta = LayerNodeMeta::new_raster("pdf-layer", "PDF Page 1");
+    pdf_meta.layer_type = LayerType::PdfLinked;
+    pdf_meta.pdf_linked = Some(PdfLinkedMeta {
+        source_id: "src-test".to_string(),
+        page_index: 0,
+        crop_rect: None,
+        transform: None,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        render_bg: Some("opaque".to_string()),
+    });
+    doc.add_layer(pdf_meta, Some(0), false, false);
+
+    // 1. Opaque tile with content -> tile allocated, pixels survive intact.
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0, 0, 255, 255]);
+    }
+    doc.ingest_dirty_rect(
+        "pdf-layer",
+        RectI32::new(0, 0, 64, 64),
+        &rgba,
+        false,
+        false,
+        "raster",
+        "PDF Page",
+        None,
+        None,
+        None,
+    )
+    .expect("ingest into PdfLinked layer failed");
+
+    let node = doc.layer("pdf-layer").expect("pdf layer missing");
+    assert_eq!(
+        node.grid.tiles.len(),
+        1,
+        "opaque PDF render tile must be allocated on the PdfLinked layer"
+    );
+    let px = node
+        .grid
+        .read_rgba8_rect(RectI32::new(32, 32, 1, 1), false, None)
+        .expect("read pdf tile pixel failed");
+    assert_eq!(px, [0, 0, 255, 255], "PDF tile pixels must survive ingest");
+
+    // 2. Fully transparent rect in a different tile region -> dropped (no waste).
+    let transparent = vec![0u8; 64 * 64 * 4];
+    doc.ingest_dirty_rect(
+        "pdf-layer",
+        RectI32::new(256, 256, 64, 64),
+        &transparent,
+        false,
+        false,
+        "raster",
+        "PDF Page",
+        None,
+        None,
+        None,
+    )
+    .expect("transparent ingest failed");
+    let node = doc.layer("pdf-layer").expect("pdf layer missing");
+    assert_eq!(
+        node.grid.tiles.len(),
+        1,
+        "fully transparent PDF tile must be dropped instead of allocated"
+    );
+
+    // 3. PdfLinked stays metadata-only for serialization/WAL/collab gating.
+    assert!(
+        !LayerType::PdfLinked.has_tiles(),
+        "PdfLinked must keep has_tiles() == false so tiles stay transient"
+    );
+}
+
+#[test]
+fn test_pdf_linked_layer_quad_slots_transient_and_not_serialized() {
+    use crate::document::LayerQuadSlot;
+    use crate::io::ink_format::{parse_zip_directory, serialize_ink_document};
+    use crate::io::noteink_njn::{serialize_noteink_document, NoteinkPage, NoteinkSource};
+
+    let mut doc = Document::new_blank(
+        "doc-pdf-quad",
+        "PDF Quad Test",
+        CanvasDimensions {
+            width: 256,
+            height: 256,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        50,
+    );
+    let mut pdf_meta = LayerNodeMeta::new_raster("pdf-quad-layer", "PDF Page 1");
+    pdf_meta.layer_type = LayerType::PdfLinked;
+    pdf_meta.pdf_linked = Some(PdfLinkedMeta {
+        source_id: "src-quad".to_string(),
+        page_index: 0,
+        crop_rect: None,
+        transform: None,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        render_bg: Some("opaque".to_string()),
+    });
+    // Put PdfLinked BELOW the default raster layer (index 1, right above bg or bottommost).
+    doc.add_layer(pdf_meta, Some(1), false, false);
+
+    // 1. Set base quad (2x2 solid red) covering full doc [0, 0, 256, 256].
+    let base_rgba = vec![
+        255, 0, 0, 255, 255, 0, 0, 255,
+        255, 0, 0, 255, 255, 0, 0, 255,
+    ];
+    let v_base = doc
+        .set_layer_quad("pdf-quad-layer", LayerQuadSlot::Base, [0.0, 0.0, 256.0, 256.0], 2, 2, base_rgba)
+        .expect("set base quad failed");
+    assert!(v_base > 0);
+    assert!(doc.layer("pdf-quad-layer").unwrap().grid.tiles.is_empty());
+    assert!(!LayerType::PdfLinked.has_tiles());
+
+    // 2. Set LOD quad (2x2 solid blue) covering sub-rect [64, 64, 64, 64].
+    let lod_rgba = vec![
+        0, 0, 255, 255, 0, 0, 255, 255,
+        0, 0, 255, 255, 0, 0, 255, 255,
+    ];
+    let v_lod = doc
+        .set_layer_quad("pdf-quad-layer", LayerQuadSlot::Lod, [64.0, 64.0, 64.0, 64.0], 2, 2, lod_rgba)
+        .expect("set lod quad failed");
+    assert!(v_lod > v_base);
+
+    // Sampling prefers LOD inside sub-rect and falls back to base outside.
+    let q = doc.layer_quad("pdf-quad-layer").expect("quad missing");
+    assert_eq!(q.sample_doc_rgba8(10.0, 10.0), Some([255, 0, 0, 255]));
+    assert_eq!(q.sample_doc_rgba8(96.0, 96.0), Some([0, 0, 255, 255]));
+
+    // CPU composite fallback renders base + LOD in layer z-order.
+    let comp = crate::io::compositor_cpu::composite_document_full_rgba(&doc, None)
+        .expect("cpu composite failed");
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 256 + x) * 4;
+        [comp[i], comp[i + 1], comp[i + 2], comp[i + 3]]
+    };
+    assert_eq!(px(10, 10), [255, 0, 0, 255]);
+    assert_eq!(px(96, 96), [0, 0, 255, 255]);
+
+    // 3. Serialization (.ink and .noteink) must NEVER persist quad bytes or tiles for PdfLinked.
+    let ink = serialize_ink_document(&doc, 1, None).expect("serialize_ink failed");
+    let ink_entries = parse_zip_directory(&ink.bytes).unwrap();
+    let ink_names: Vec<&str> = ink_entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(
+        !ink_names
+            .iter()
+            .any(|n| n.starts_with("tiles/") && n.contains("pdf-quad-layer") || n.contains("quad-slot")),
+        ".ink archive must never store transient quad buffers, found entries: {ink_names:?}"
+    );
+    let pages = [NoteinkPage {
+        id: "p1".to_string(),
+        template: None,
+        document: &doc,
+    }];
+    let pdf_bytes = b"%PDF-1.4\n%%EOF".to_vec();
+    let sources = [NoteinkSource {
+        id: "src-quad".to_string(),
+        kind: "pdf",
+        sha256: None,
+        page_count: Some(1),
+        title: None,
+        embed_mode: None,
+        bytes: Some(pdf_bytes.as_slice()),
+    }];
+    let noteink = serialize_noteink_document(&pages, &sources, "Quad NB", true, 1, None)
+        .expect("serialize_noteink failed");
+    let noteink_entries = parse_zip_directory(&noteink.bytes).unwrap();
+    let noteink_names: Vec<&str> = noteink_entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(
+        !noteink_names.iter().any(|n| n.contains("pdf-quad-layer")),
+        ".noteink archive must never store transient quad buffers or tiles, found entries: {noteink_names:?}"
+    );
+    // Also assert neither manifest JSON nor any non-preview entry contains the raw quad payload.
+    assert!(
+        !ink_names.iter().any(|n| n.contains("pdf-quad-layer")),
+        "expected no pdf-quad-layer entries in .ink, got: {ink_names:?}"
+    );
+
+    // 4. Clear LOD only -> base remains; clear all -> entry removed.
+    doc.clear_layer_quad("pdf-quad-layer", Some(LayerQuadSlot::Lod))
+        .expect("clear lod failed");
+    let q = doc.layer_quad("pdf-quad-layer").expect("base should survive lod clear");
+    assert!(q.base.is_some());
+    assert!(q.lod.is_none());
+    assert_eq!(q.sample_doc_rgba8(96.0, 96.0), Some([255, 0, 0, 255]));
+
+    doc.clear_layer_quad("pdf-quad-layer", None)
+        .expect("clear all quads failed");
+    assert!(doc.layer_quad("pdf-quad-layer").is_none());
+
+    // 5. Validation errors: bad slot, bad dims, bad buffer length.
+    assert!(LayerQuadSlot::parse("invalid").is_err());
+    assert!(doc
+        .set_layer_quad("pdf-quad-layer", LayerQuadSlot::Base, [0.0, 0.0, 10.0, 10.0], 2, 2, vec![0; 4])
+        .is_err());
+    assert!(doc
+        .set_layer_quad("missing", LayerQuadSlot::Base, [0.0, 0.0, 10.0, 10.0], 1, 1, vec![0; 4])
+        .is_err());
+}
+
+#[test]
+fn test_pdf_linked_gpu_quad_exact_alignment_over_background() {
+    use crate::compositor::{CompositorDisplayConfig, FlattenOptions, WgpuCompositor};
+    use crate::document::LayerQuadSlot;
+    use crate::memory::GpuTilePool;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    })) {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        .expect("request_device failed");
+
+    let mut doc = Document::new_blank(
+        "doc-gpu-quad",
+        "GPU Quad Align",
+        CanvasDimensions {
+            width: 893,
+            height: 1263,
+            dpi: 108,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        10,
+    );
+    let mut pdf_meta = LayerNodeMeta::new_raster("pdf-q", "PDF");
+    pdf_meta.layer_type = LayerType::PdfLinked;
+    doc.add_layer(pdf_meta, Some(1), false, false);
+
+    // Solid orange base quad matching 893x1263 exact dimensions.
+    let mut base = vec![0u8; 893 * 1263 * 4];
+    for px in base.chunks_exact_mut(4) {
+        px.copy_from_slice(&[250, 140, 20, 255]);
+    }
+    doc.set_layer_quad("pdf-q", LayerQuadSlot::Base, [0.0, 0.0, 893.0, 1263.0], 893, 1263, base)
+        .unwrap();
+
+    let mut comp = WgpuCompositor::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm, 893, 1263);
+    let mut pool = GpuTilePool::new(&device, 64 * 1024 * 1024);
+    let opts = FlattenOptions::default();
+    let (fw, fh, rgba) = comp
+        .render_document_flattened(&device, &queue, &mut pool, &doc, None, &opts)
+        .expect("flatten failed");
+    assert_eq!((fw, fh), (893, 1263));
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 893 + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    let left_orange = (0..893).find(|&x| px(x, 600)[0] > 200 && px(x, 600)[2] < 80);
+    let right_orange = (0..893).rev().find(|&x| px(x, 600)[0] > 200 && px(x, 600)[2] < 80);
+    assert_eq!(left_orange, Some(0), "left edge must start at x=0, got {left_orange:?} px0={:?}", px(0, 600));
+    assert_eq!(right_orange, Some(892), "right edge must end at x=892, got {right_orange:?} px892={:?}", px(892, 600));
+
+    // Also test viewport frame at zoom=0.453, pan=(374,285) inside 748x570 (exact headless browser dims)!
+    let vp_w = 748u32;
+    let vp_h = 570u32;
+    let vp_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vp-out"),
+        size: wgpu::Extent3d { width: vp_w, height: vp_h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let vp_view = vp_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let cam = crate::types::CameraState {
+        pan_x: 374.0,
+        pan_y: 285.0,
+        zoom: 0.453,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let display = CompositorDisplayConfig::default();
+    comp.encode_viewport_frame_with_overlays(
+        &device,
+        &queue,
+        &mut enc,
+        &mut pool,
+        &doc,
+        None,
+        &display,
+        &cam,
+        vp_w,
+        vp_h,
+        1.0,
+        &[],
+        false,
+        false,
+        None,
+        None,
+        crate::compositor::InStackOverlays::default(),
+        &vp_view,
+    );
+    let bpr = ((vp_w * 4) + 255) & !255;
+    let rb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("vp-rb"),
+        size: (bpr * vp_h) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &vp_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(vp_h) },
+        },
+        wgpu::Extent3d { width: vp_w, height: vp_h, depth_or_array_layers: 1 },
+    );
+    queue.submit(Some(enc.finish()));
+    let slice = rb.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let data = slice.get_mapped_range().unwrap();
+    let vpx = |x: usize, y: usize| -> [u8; 4] {
+        let i = y * bpr as usize + x * 4;
+        [data[i + 2], data[i + 1], data[i], data[i + 3]] // BGRA -> RGBA
+    };
+    let white_l = (0..vp_w as usize).find(|&x| vpx(x, 285)[0] > 200 && vpx(x, 285)[1] > 200 && vpx(x, 285)[2] > 200);
+    let orange_l = (0..vp_w as usize).find(|&x| vpx(x, 285)[0] > 200 && vpx(x, 285)[2] < 80);
+    let orange_r = (0..vp_w as usize).rev().find(|&x| vpx(x, 285)[0] > 200 && vpx(x, 285)[2] < 80);
+    assert_eq!(
+        white_l, None,
+        "no white background strip may show beneath full-bleed PDF quad! white_l={white_l:?} orange_l={orange_l:?} orange_r={orange_r:?}"
+    );
+    assert_eq!(orange_l, Some(172));
+    assert_eq!(orange_r, Some(575));
 }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   X,
   Paintbrush,
@@ -14,7 +14,13 @@ import {
   Stamp,
 } from 'lucide-react';
 import type { BrushCategory, BrushSettings, CspBrush } from '../types/editor';
-import { useToolStore, toolStoreActions, useUiStore } from '../stores';
+import {
+  selectActiveSubToolPresetId,
+  subToolGroupStoreActions,
+  toolStoreActions,
+  useToolStore,
+  useUiStore,
+} from '../stores';
 import { IconButton } from './ui';
 import { ALL_BUILTIN_BRUSHES } from '../utils/presetBrushes';
 import {
@@ -35,7 +41,10 @@ import {
 import {
   buildExportableBrush,
   exportBrushToInkbFile,
+  describeBrushPackImport,
   importBrushFile,
+  importBrushPack,
+  isBrushPackFileName,
 } from '../utils/inkbBrushFormat';
 import { BrushStudioScratchpad } from './brushStudio/BrushStudioScratchpad';
 import {
@@ -57,6 +66,7 @@ import {
   useCanvasTipCaptureActive,
 } from '../utils/canvasTipCapture';
 import { isImeComposing, useI18n } from '../i18n';
+import { localizeCspImportWarning } from '../utils/cspImportWarnings';
 
 type StudioTabId =
   | 'tip'
@@ -85,6 +95,10 @@ const STUDIO_TABS: Array<{ id: StudioTabId; label: string; icon: React.ReactNode
 
 const VALID_STUDIO_TAB_IDS = new Set<StudioTabId>(STUDIO_TABS.map((tab) => tab.id));
 
+/** Tabs that only make sense for tools that lay down paint, or for saveable presets. */
+const ERASER_HIDDEN_TAB_IDS = new Set<StudioTabId>(['mixing', 'impasto']);
+const ERASER_STUDIO_TABS = STUDIO_TABS.filter((tab) => !ERASER_HIDDEN_TAB_IDS.has(tab.id));
+
 export interface BrushStudioModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -98,15 +112,20 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
 }) => {
   const { t, td } = useI18n();
   const brushSettings = useToolStore((s) => s.brushSettings);
-  const activePreset = useToolStore((s) => s.activePresetId) || DEFAULT_BRUSH_PRESET_ID;
+  const isEraser = useToolStore((s) => s.tool === 'eraser');
+  // With the eraser this is the eraser preset, never the last paint brush.
+  const activePreset = useToolStore(selectActiveSubToolPresetId) || DEFAULT_BRUSH_PRESET_ID;
   const initialStudioTab = useUiStore((s) => s.brushStudioInitialTab);
   const tipCaptureActive = useCanvasTipCaptureActive();
 
-  const [activeTab, setActiveTab] = useState<StudioTabId>('shape');
+  const [selectedTab, setActiveTab] = useState<StudioTabId>('shape');
+  const activeTab = isEraser && ERASER_HIDDEN_TAB_IDS.has(selectedTab) ? 'shape' : selectedTab;
   const [liveScratchpadPressure, setLiveScratchpadPressure] = useState<number | null>(null);
   const [brushName, setBrushName] = useState<string>(brushSettings.brushName || 'Brush');
   const [category, setCategory] = useState<BrushCategory | 'custom'>('natural-paint');
   const [description, setDescription] = useState<string>('');
+  // Name being typed here, so its own store update does not reset the field.
+  const typedNameRef = useRef<{ preset: string; name: string } | null>(null);
 
   useEffect(() => {
     if (!isOpen) {
@@ -119,13 +138,19 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
   }, [isOpen, initialStudioTab]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      typedNameRef.current = null;
+      return;
+    }
+    const typed = typedNameRef.current;
+    if (typed && typed.preset === activePreset && typed.name === brushSettings.brushName) return;
+    typedNameRef.current = null;
     const builtin = ALL_BUILTIN_BRUSHES.find((b) => b.id === activePreset);
     const custom = getCachedCustomBrushes().find((b) => b.id === activePreset);
     setBrushName(custom?.name || builtin?.name || brushSettings.brushName || 'Custom Brush');
     const resolvedCategory = custom?.category || builtin?.category || 'custom';
     setCategory((resolvedCategory as string) === 'texture-fx' ? 'brush' : resolvedCategory);
-    setDescription(custom?.desc || builtin?.desc || '');
+    setDescription(custom?.desc || (builtin ? td(builtin.desc) : ''));
   }, [isOpen, activePreset, brushSettings.brushName]);
 
   useEffect(() => {
@@ -152,15 +177,15 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
         const updated: CspBrush = {
           ...buildExportableBrush(activePreset, getCachedCustomBrushes(), merged),
           id: custom.id,
-          name: brushName || custom.name,
-          category,
+          name: (patch.brushName ?? brushName) || custom.name,
+          category: isEraser ? custom.category : category,
           desc: description,
           badge: custom.badge || 'INKB',
         };
         saveCustomBrushDebounced(updated);
       }
     },
-    [activePreset, brushName, category, description]
+    [activePreset, brushName, category, description, isEraser]
   );
 
   const handleSaveAsNewPreset = async (suffix: string = '') => {
@@ -173,12 +198,18 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
       ...exported,
       id,
       name: finalName,
-      category,
+      category: isEraser ? 'eraser' : category,
       desc: description || exported.desc,
       badge: 'Studio',
       importedAt: Date.now(),
     };
     await saveCustomBrush(newBrush);
+    if (isEraser) {
+      subToolGroupStoreActions.moveBrushToGroup(newBrush.id, 'eraser');
+      toolStoreActions.selectEraserPreset(newBrush.id);
+      showToast?.(t('Saved preset "{name}"', { name: finalName }));
+      return;
+    }
     saveActivePresetId(newBrush.id);
     const prepared = await prepareBrushSettingsForCsp(newBrush);
     toolStoreActions.updateBrushSettings({
@@ -205,7 +236,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
       const exportBrush: CspBrush = {
         ...buildExportableBrush(activePreset, getCachedCustomBrushes(), live),
         name: brushName || live.brushName || activePreset,
-        category,
+        category: isEraser ? 'eraser' : category,
         desc: description,
       };
       const res = await exportBrushToInkbFile(exportBrush);
@@ -217,6 +248,12 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
 
   const handleImportInkb = async (file: File) => {
     try {
+      if (isBrushPackFileName(file.name)) {
+        const pack = await importBrushPack(file);
+        saveActivePresetId(pack.brushes[0].id);
+        showToast?.(describeBrushPackImport(pack));
+        return;
+      }
       const parsed = await importBrushFile(file);
       saveActivePresetId(parsed.id);
       if (parsed.importWarnings && parsed.importWarnings.length > 0) {
@@ -225,7 +262,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
           count === 1
             ? t('Imported "{name}" (Notice: {notice})', {
                 name: parsed.name,
-                notice: parsed.importWarnings[0],
+                notice: localizeCspImportWarning(parsed.importWarnings[0]),
               })
             : t('Imported "{name}" with {count} CSP import notices', {
                 name: parsed.name,
@@ -348,7 +385,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
             aria-label={t('Brush Studio Sections')}
             className="w-[164px] bg-ui-header border-r border-ui-subtle p-1.5 space-y-0.5 shrink-0 overflow-y-auto"
           >
-            {STUDIO_TABS.map((tab) => {
+            {(isEraser ? ERASER_STUDIO_TABS : STUDIO_TABS).map((tab) => {
               const selected = activeTab === tab.id;
               const featureOn = isTabFeatureActive(tab.id);
               const tabLabel = t(tab.label);
@@ -440,10 +477,11 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
                 onPatch={handlePatchSettings}
                 brushName={brushName}
                 onBrushNameChange={(name) => {
+                  typedNameRef.current = { preset: activePreset, name };
                   setBrushName(name);
                   handlePatchSettings({ brushName: name });
                 }}
-                category={category}
+                category={isEraser ? 'eraser' : category}
                 onCategoryChange={setCategory}
                 description={description}
                 onDescriptionChange={setDescription}

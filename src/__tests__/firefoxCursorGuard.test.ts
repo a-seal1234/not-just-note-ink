@@ -20,6 +20,9 @@ const baseParams: CursorStyleParams = {
   isPanning: false,
   isSpaceDown: false,
   tool: 'brush',
+  // The custom brush cursor (DOM ring) is active in these scenarios; the
+  // TASK-214 hover-cursor regression lives in desktopHoverCursor.test.ts.
+  customCursorActive: true,
 };
 
 describe('Firefox canvas cursor guard', () => {

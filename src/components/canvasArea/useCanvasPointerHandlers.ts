@@ -7,10 +7,13 @@ import {
   LiquifySettings,
   RetouchSettings,
   ToolType,
+  hasPdfLinkedLayers,
+  usesFillBrush,
 } from '../../types/editor';
 import {
   ModifierAction,
   resolveEffectiveSingleSwipeAction,
+  resolveEffectiveTouchPanOnly,
 } from '../../types/settings';
 import {
   CanvasNavigationHandle,
@@ -26,7 +29,10 @@ import {
 } from '../../hooks/drawing/useShapeAndFillTools';
 import { screenToCanvas } from '../../utils/canvasUtils';
 import { getEffectivePhysicalDpr } from '../../utils/interfaceScale';
-import { resolvePointerModifierAction } from '../../utils/shortcutManager';
+import {
+  getEffectiveModifierKeysForTool,
+  resolvePointerModifierAction,
+} from '../../utils/shortcutManager';
 import {
   EYEDROPPER_OPTIONS_CHANGE_EVENT,
   NativeWebviewPenSample,
@@ -46,14 +52,49 @@ import { multiplayerService } from '../../services/multiplayerService';
 import { isWorkspaceInteractionActive } from '../../utils/workspacePointerGuard';
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
 import { recoveryService } from '../../services/recoveryService';
-import { toolStoreActions, uiStoreActions, useToolStore, useUiStore } from '../../stores';
+import {
+  toolStoreActions,
+  uiStoreActions,
+  useDocumentStore,
+  useToolStore,
+  useUiStore,
+} from '../../stores';
 import { isWebEngineMode } from '../../utils/engineTransport';
 import { extractCoalescedEvents, extractPredictedEvents } from './types';
+import {
+  CROSS_PAGE_STROKE_BUFFER_CAPACITY,
+  StrokePointBuffer,
+  closestPointOnRect,
+  computeSlotEntryBoundaryPoint,
+  findGapTargetSlot,
+  getNotebookStrokeHandoffContext,
+  hitTestSlotAtWorldPoint,
+  isWorldPointInsideRect,
+  runCrossPageStrokeHandoff,
+  segmentRectExitPoint,
+  screenPointFromWorldPoint,
+  worldPointFromScreenPoint,
+  type HandoffWorldFrame,
+  type PenStateSnapshot,
+  type ReplayPenPoint,
+} from '../../utils/notebookHandoff';
+import type { LayoutSlot } from '../../utils/notebookContracts';
+import type { WorldPoint, WorldRect } from '../../utils/notebookLayout';
+import {
+  TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS,
+  type PenActivitySource,
+  getPenActivity,
+  notePenActivity,
+  clearPenContact,
+  resetPenActivity,
+  subscribePenContactStart,
+} from '../../utils/penActivity';
+
+export { TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS };
 
 export type PalmRejectionMode = 'smart' | 'pen-only' | 'off';
 
 export const PEN_PROXIMITY_PALM_GUARD_MS = 2500;
-export const TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS = 120;
 export const PALM_CONTACT_THRESHOLD_PX = 42;
 export const TOUCH_LONG_PRESS_EYEDROPPER_MS = 450;
 export const TOUCH_LONG_PRESS_MAX_MOVE_PX = 10;
@@ -61,6 +102,32 @@ export const TOUCH_MULTITOUCH_DISAMBIG_MS = 40;
 export const TOUCH_MULTITOUCH_DISAMBIG_MOVE_PX = 6;
 export const ACTIVE_STROKE_HW_PROBE_BACKOFF_MS = 180;
 export const IDLE_HOVER_HW_PROBE_BACKOFF_MS = 1000;
+
+/**
+ * Continuous Scroll Phase 3 — runtime state of ONE in-flight cross-page
+ * stroke handoff. Lives in a ref (never React state — the pen hot path must
+ * stay allocation-light). Created when an active stroke crosses out of the
+ * active page; consumed by `routePenSamplesAcrossPages` (buffering window)
+ * and the handoff sequencing completion handler.
+ */
+interface CrossPageStrokeRuntime {
+  /** The pen pointer id this handoff belongs to. */
+  pointerId: number;
+  /** Fixed-capacity buffer receiving pointer points during the handoff window. */
+  buffer: StrokePointBuffer;
+  /** Pen state at the origin stroke's exit boundary (entry interpolation seed). */
+  exitPenState: PenStateSnapshot;
+  /** Client CSS px of the destination entry boundary (camera-invariant). */
+  entryClient: WorldPoint;
+  /** Destination slot rect (World Space) — replay containment filter. */
+  destSlotRect: WorldRect;
+  /** Eraser contact at the crossing (replay samples keep the eraser flag). */
+  isEraser: boolean;
+  /** The pen lifted during the handoff window (replay ends with phase 3). */
+  penUpPending: boolean;
+  /** The stroke was cancelled during the handoff window (replay dropped). */
+  cancelled: boolean;
+}
 
 const PALM_REJECTION_STORAGE_KEY = 'ink_studio_palm_rejection_mode_v1';
 let cachedPalmRejectionMode: PalmRejectionMode | null = null;
@@ -114,6 +181,7 @@ export function shouldRejectTouchDrawingStroke(params: {
   penProximityGuardMs?: number;
   nowMs: number;
   lastPenActivityMs: number;
+  isPenInContact?: boolean;
   contactWidth?: number;
   contactHeight?: number;
   isMultiTouchActive?: boolean;
@@ -129,6 +197,7 @@ export function shouldRejectTouchDrawingStroke(params: {
   const mode = params.mode ?? getPalmRejectionMode();
   if (mode === 'off') return false;
   if (mode === 'pen-only') return true;
+  if (params.isPenInContact) return true;
   const guardMs =
     typeof params.penProximityGuardMs === 'number' && Number.isFinite(params.penProximityGuardMs)
       ? Math.max(0, params.penProximityGuardMs)
@@ -204,6 +273,12 @@ export interface UseCanvasPointerHandlersParams {
   retouchSettings?: RetouchSettings;
   tool: ToolType;
   navigation?: CanvasNavigationHandle;
+  /**
+   * Continuous Scroll — pen/mouse pointerdown interception for seamless
+   * neighbor-page activation. Return true to consume the event (a handoff
+   * started; the caller preventDefault/stopPropagation and skips drawing).
+   */
+  onNeighborPointerDown?: (clientX: number, clientY: number) => boolean;
   pan: { x: number; y: number };
   zoom: number;
   rotation: number;
@@ -230,6 +305,8 @@ export interface UseCanvasPointerHandlersParams {
   onPointerUp: (e: React.PointerEvent<HTMLElement>) => void;
   nativeCanvasActive?: boolean;
   nativeStrokeOwned?: boolean;
+  /** A brush or eraser stroke starts that the native engine draws by itself. */
+  onNativeStrokeStart?: () => void;
   activeLayer?: LayerItem;
   isMaskMode?: boolean;
 }
@@ -243,6 +320,7 @@ export function useCanvasPointerHandlers({
   retouchSettings,
   tool,
   navigation,
+  onNeighborPointerDown,
   pan,
   zoom,
   rotation,
@@ -265,6 +343,7 @@ export function useCanvasPointerHandlers({
   onPointerUp,
   nativeCanvasActive = false,
   nativeStrokeOwned,
+  onNativeStrokeStart,
   activeLayer,
   isMaskMode = false,
 }: UseCanvasPointerHandlersParams) {
@@ -293,11 +372,13 @@ export function useCanvasPointerHandlers({
   const penBridgeDisposedRef = useRef<boolean>(false);
   const pendingNativePenHoverSampleRef = useRef<NativeWebviewPenSample | null>(null);
   const pendingNativePenHoverRafRef = useRef<number | null>(null);
-  const lastPenActivityMsRef = useRef<number>(-Infinity);
-  const isPenInContactRef = useRef<boolean>(false);
-  const lastPenContactEndMsRef = useRef<number>(-Infinity);
+  const yieldTouchToPenRef = useRef<(source: PenActivitySource) => void>(() => {});
   const activeTouchIdsRef = useRef<Set<number>>(new Set());
   const touchLongPressCleanupRef = useRef<(() => void) | null>(null);
+  // Continuous Scroll Phase 3 — cross-page continuous stroke handoff state
+  // (refs only — the pen hot path never touches React state).
+  const crossPageStrokeRef = useRef<CrossPageStrokeRuntime | null>(null);
+  const lastPenInPageWorldRef = useRef<WorldPoint | null>(null);
 
   const cancelPendingNativePenHover = () => {
     pendingNativePenHoverSampleRef.current = null;
@@ -436,7 +517,10 @@ export function useCanvasPointerHandlers({
     forwardNativeWebviewTouchSamples(batch);
   };
 
-  const cancelActiveNativeTouchStroke = (e?: { currentTarget?: EventTarget | null }) => {
+  const cancelActiveNativeTouchStroke = (
+    e?: { currentTarget?: EventTarget | null },
+    discardEngineStroke: boolean = true
+  ) => {
     if (activeNativeTouchDisambigTimerRef.current !== null) {
       clearTimeout(activeNativeTouchDisambigTimerRef.current);
       activeNativeTouchDisambigTimerRef.current = null;
@@ -459,7 +543,7 @@ export function useCanvasPointerHandlers({
       } catch {
         // Ignore synthetic capture release errors
       }
-      if (hadSentToRust) {
+      if (hadSentToRust && discardEngineStroke) {
         void flushNativeActiveStroke(false);
       }
       recoveryService.notifyNativeStrokeEnd();
@@ -553,7 +637,7 @@ export function useCanvasPointerHandlers({
           modalOpen: false,
           textInputFocused: false,
           workspaceInteracting: false,
-          modifierKeys: uiState.appSettings.modifierKeys,
+          modifierKeys: getEffectiveModifierKeysForTool(uiState.appSettings.modifierKeys, liveTool),
         }),
         syncNativeFullBrushConfig(
           liveTool,
@@ -831,6 +915,9 @@ export function useCanvasPointerHandlers({
     activeNativePenTargetRef.current = target;
     activeNativePenIsNavRef.current = isNavGesture;
     activeNativePenAcceptedRef.current = false;
+    // Phase 3 — fresh stroke: no in-page world point yet (a stale point from
+    // a previous stroke would corrupt the crossing's exit-boundary math).
+    lastPenInPageWorldRef.current = null;
     let captured = false;
     try {
       if (target?.setPointerCapture) {
@@ -881,6 +968,328 @@ export function useCanvasPointerHandlers({
     return true;
   };
 
+  // ------------------------------------------------- Phase 3: cross-page
+  // Continuous stroke continuation (slot-aware handoff). The in-page hot
+  // path stays byte-identical: `routePenSamplesAcrossPages` returns the
+  // ORIGINAL batch reference when every point stays inside the active page
+  // (or no handoff context is registered — single-page mode short-circuits
+  // on one null check).
+
+  /**
+   * The post-handoff world frame (camera + slot-anchored active rect +
+   * viewport client origin) for replay re-projection. Buffered client
+   * positions are camera-invariant across the 0-px handoff (freeze
+   * identity), so re-projecting them through this frame yields the same
+   * world points they had under the pre-handoff frame.
+   */
+  const getHandoffWorldFrame = (): HandoffWorldFrame | null => {
+    const ctx = getNotebookStrokeHandoffContext();
+    const camera = ctx?.getCamera() ?? null;
+    const active = ctx?.getActiveRect() ?? null;
+    const el = viewportRef.current;
+    if (!camera || !active || !el) return null;
+    const rect = el.getBoundingClientRect();
+    return { camera, activeRect: active, viewportLeft: rect.left, viewportTop: rect.top };
+  };
+
+  /** Resolves when the pen bridge is idle (no in-flight push, empty queue). */
+  const waitForPenBridgeIdle = (timeoutMs: number): Promise<void> =>
+    new Promise((resolve) => {
+      const startedAt = nowPerfMs();
+      const check = () => {
+        if (!penBridgeInFlightRef.current && penBridgeQueueRef.current.length === 0) {
+          resolve();
+          return;
+        }
+        if (nowPerfMs() - startedAt >= timeoutMs) {
+          // Best-effort: proceed despite a busy bridge (bounded wait).
+          resolve();
+          return;
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(check);
+        } else {
+          setTimeout(check, 8);
+        }
+      };
+      check();
+    });
+
+  /** A replay sample from a buffered point (eraser flag from the crossing). */
+  const buildReplayPenSample = (p: ReplayPenPoint, isEraser: boolean): NativeWebviewPenSample =>
+    buildNativeWebviewPenSample(
+      {
+        clientX: p.clientX,
+        clientY: p.clientY,
+        pressure: p.pressure,
+        tiltX: p.tiltX,
+        tiltY: p.tiltY,
+        twist: p.twist,
+        timeStamp: p.timestampMs,
+        button: isEraser ? 5 : 0,
+        buttons: isEraser ? 32 : 1,
+      },
+      p.phase
+    );
+
+  /** Builds a pen sample at a client position with an explicit pen state. */
+  const buildPenSampleAtClient = (
+    clientX: number,
+    clientY: number,
+    phase: 1 | 2 | 3,
+    pen: PenStateSnapshot,
+    timestampMs: number,
+    isEraser: boolean
+  ): NativeWebviewPenSample =>
+    buildNativeWebviewPenSample(
+      {
+        clientX,
+        clientY,
+        pressure: pen.pressure,
+        tiltX: pen.tiltX,
+        tiltY: pen.tiltY,
+        twist: pen.twist,
+        timeStamp: timestampMs,
+        button: isEraser ? 5 : 0,
+        buttons: isEraser ? 32 : 1,
+      },
+      phase
+    );
+
+  /**
+   * Starts the cross-page stroke handoff sequence for a detected page
+   * crossing: computes the origin exit boundary + destination entry boundary,
+   * buffers the crossing sample and the batch tail immediately (no point is
+   * lost while the async handoff runs), then runs the injected sequencing
+   * (clip-commit → handoff → replay) from utils/notebookHandoff.
+   */
+  const startCrossPageStrokeHandoff = (
+    pointerId: number,
+    samples: NativeWebviewPenSample[],
+    prefix: NativeWebviewPenSample[],
+    crossing: {
+      sample: NativeWebviewPenSample;
+      world: WorldPoint;
+      target: LayoutSlot;
+      lastInside: WorldPoint | null;
+    }
+  ): void => {
+    const ctx = getNotebookStrokeHandoffContext();
+    if (!ctx) return;
+    const layout = ctx.getLayout();
+    const active = ctx.getActiveRect();
+    const camera = ctx.getCamera();
+    const el = viewportRef.current;
+    if (!layout || !active || !camera || !el) return;
+    const { sample, world, target, lastInside } = crossing;
+    // BUG #17: `screenPointFromWorldPoint` returns VIEWPORT-LOCAL coords, but
+    // `buildNativeWebviewPenSample` expects WINDOW client coords (and the
+    // replay subtracts the viewport origin again). Add the viewport offset.
+    const vpRect = el.getBoundingClientRect();
+    // Origin exit boundary: the segment last-inside → crossing point, clipped
+    // at the active page's rect edge (the clip-commit anchor).
+    const from = lastInside ?? world;
+    const exitRaw = segmentRectExitPoint(from, world, active) ?? world;
+    const exitWorld = closestPointOnRect(active, exitRaw);
+    const exitClient = screenPointFromWorldPoint(exitWorld, camera, active);
+    exitClient.x += vpRect.left;
+    exitClient.y += vpRect.top;
+    // Destination entry boundary: the ray from the exit point along the
+    // stroke direction ∩ the destination slot rect (fallback: nearest
+    // boundary point). The replay starts HERE — never at the raw exit point.
+    const dirWorld = { x: world.x - exitWorld.x, y: world.y - exitWorld.y };
+    const entryWorld = computeSlotEntryBoundaryPoint(exitWorld, dirWorld, target.rect);
+    const entryClient = screenPointFromWorldPoint(entryWorld, camera, active);
+    entryClient.x += vpRect.left;
+    entryClient.y += vpRect.top;
+    // BUG #17: capture the PRE-handoff world frame (camera + active rect +
+    // viewport origin) BEFORE `beginHandoff` re-centers the camera in `cross`
+    // layouts, so the replay can re-project buffered points correctly.
+    const preFrame: HandoffWorldFrame = { camera, activeRect: active, viewportLeft: vpRect.left, viewportTop: vpRect.top };
+
+    const state: CrossPageStrokeRuntime = {
+      pointerId,
+      buffer: new StrokePointBuffer(CROSS_PAGE_STROKE_BUFFER_CAPACITY),
+      exitPenState: {
+        pressure: sample.pressure,
+        tiltX: sample.tiltX,
+        tiltY: sample.tiltY,
+        twist: sample.twist,
+      },
+      entryClient,
+      destSlotRect: target.rect,
+      isEraser: Boolean(sample.isEraser),
+      penUpPending: false,
+      cancelled: false,
+    };
+    crossPageStrokeRef.current = state;
+    // Buffer the crossing sample + batch tail IMMEDIATELY — every incoming
+    // point during the async handoff is buffered (never dropped, never
+    // forwarded raw: no stray marks inside the pageGap).
+    const dpr = getEffectivePhysicalDpr();
+    const crossingIdx = samples.indexOf(sample);
+    for (let i = crossingIdx; i < samples.length; i++) {
+      const s = samples[i];
+      state.buffer.push(s.physX / dpr, s.physY / dpr, s.pressure, s.tiltX, s.tiltY, s.twist, s.timestampMs);
+    }
+    // The origin stroke is committed at the boundary — the bridge no longer
+    // has a pending commit for this pointer.
+    activeNativePenAcceptedRef.current = false;
+    lastPenInPageWorldRef.current = null;
+
+    // Clip-commit batch: in-page prefix + exit phase-2 + phase-3 (atomic —
+    // pushed directly once the pen bridge is idle, awaited BEFORE the
+    // handoff re-expresses the camera).
+    const clipBatch: NativeWebviewPenSample[] = [
+      ...prefix,
+      buildPenSampleAtClient(exitClient.x, exitClient.y, 2, state.exitPenState, sample.timestampMs, state.isEraser),
+      buildPenSampleAtClient(exitClient.x, exitClient.y, 3, state.exitPenState, sample.timestampMs, state.isEraser),
+    ];
+
+    void runCrossPageStrokeHandoff({
+      buffer: state.buffer,
+      exitPenState: state.exitPenState,
+      exitTimestampMs: sample.timestampMs,
+      exitWorld,
+      entryClient,
+      destRect: target.rect,
+      getWorldFrame: getHandoffWorldFrame,
+      getPreHandoffFrame: () => preFrame,
+      pushClipCommit: async () => {
+        await waitForPenBridgeIdle(500);
+        if (state.cancelled) return false;
+        return pushNativePenSamples(clipBatch);
+      },
+      beginHandoff: () => ctx.beginHandoffToSlot(target),
+      awaitHandoffCompletion: () => ctx.awaitHandoffCompletion(),
+      isPenUpPending: () => state.penUpPending,
+      isCancelled: () => state.cancelled,
+      emitReplay: (points) => {
+        const batch: NativeWebviewPenSample[] = points.map((p) => buildReplayPenSample(p, state.isEraser));
+        forwardNativeWebviewPenSamples(batch, true);
+      },
+    }).then((outcome) => {
+      if (crossPageStrokeRef.current === state) {
+        crossPageStrokeRef.current = null;
+      }
+      lastPenInPageWorldRef.current = null;
+      if (outcome === 'replayed' && !state.penUpPending) {
+        // The destination stroke is live on the engine — a later pointerup
+        // commits it (normal bridge end path).
+        activeNativePenAcceptedRef.current = true;
+        return;
+      }
+      // Pen already up (replayed with phase 3) or aborted/cancelled: the
+      // stroke sequence is over — run the native-stroke end cleanup.
+      activeNativePenAcceptedRef.current = false;
+      recoveryService.notifyNativeStrokeEnd();
+      if (useUiStore.getState().isDrawing) {
+        uiStoreActions.setIsDrawing(false);
+      }
+      if (tempEraserPrevToolRef.current !== null) {
+        const prev = tempEraserPrevToolRef.current;
+        tempEraserPrevToolRef.current = null;
+        toolStoreActions.selectTool(prev);
+      }
+      restoreTouchSwappedTool();
+    });
+  };
+
+  /**
+   * Phase 3 — cross-page stroke routing (pen hot path). Returns the samples
+   * to forward through the pen bridge NOW:
+   *  - the FULL batch when every point stays inside the active page (the
+   *    in-page path is byte-identical — same array reference, same forward
+   *    call as Phase 2B),
+   *  - the in-page prefix when a page crossing starts (the tail + crossing
+   *    point are buffered by the handoff sequence),
+   *  - [] while a handoff buffers incoming points.
+   * Single-page mode (no registered context) returns the batch untouched —
+   * zero overhead (one null check per pointermove batch).
+   */
+  const routePenSamplesAcrossPages = (
+    samples: NativeWebviewPenSample[],
+    pointerId: number
+  ): NativeWebviewPenSample[] => {
+    const xState = crossPageStrokeRef.current;
+    if (xState) {
+      if (xState.pointerId !== pointerId) return samples;
+      // Buffering window: every incoming point is buffered (never forwarded,
+      // never lost) until the handoff sequence replays or aborts it.
+      const dpr = getEffectivePhysicalDpr();
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        xState.buffer.push(
+          s.physX / dpr,
+          s.physY / dpr,
+          s.pressure,
+          s.tiltX,
+          s.tiltY,
+          s.twist,
+          s.timestampMs
+        );
+      }
+      return [];
+    }
+    const ctx = getNotebookStrokeHandoffContext();
+    if (!ctx || activeNativePenIsNavRef.current) return samples;
+    const layout = ctx.getLayout();
+    const active = ctx.getActiveRect();
+    const camera = ctx.getCamera();
+    const el = viewportRef.current;
+    if (!layout || !active || !camera || !el) return samples;
+    const vpRect = el.getBoundingClientRect();
+    const viewportLeft = vpRect.left;
+    const viewportTop = vpRect.top;
+    const dpr = getEffectivePhysicalDpr();
+    const forward: NativeWebviewPenSample[] = [];
+    let crossing: {
+      sample: NativeWebviewPenSample;
+      world: WorldPoint;
+      target: LayoutSlot;
+      lastInside: WorldPoint | null;
+    } | null = null;
+    let lastInside = lastPenInPageWorldRef.current;
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      const world = worldPointFromScreenPoint(
+        { x: s.physX / dpr - viewportLeft, y: s.physY / dpr - viewportTop },
+        camera,
+        active
+      );
+      if (isWorldPointInsideRect(world.x, world.y, active)) {
+        lastInside = world;
+        if (!crossing) forward.push(s);
+        continue;
+      }
+      if (crossing) continue; // tail of an in-progress crossing — buffered later
+      // Out of the active page — resolve the crossing target by SLOT:
+      // 1. exact slot containment (ALL slots — cross arms repeat pageIds),
+      // 2. the pageGap band between the active rect and an adjacent slot.
+      let target = hitTestSlotAtWorldPoint(world.x, world.y, layout.slots);
+      if (target && target.pageId === active.pageId) target = null;
+      if (!target) {
+        const gapTarget = findGapTargetSlot(world, active, layout.slots, layout.pageGap);
+        if (gapTarget && gapTarget.pageId !== active.pageId) target = gapTarget;
+      }
+      if (!target) {
+        // No neighbor across the boundary (gap void / same-page duplicate /
+        // outside the layout): drop the point — stray marks outside the
+        // active page are never drawn.
+        continue;
+      }
+      crossing = { sample: s, world, target, lastInside };
+    }
+    lastPenInPageWorldRef.current = lastInside;
+    if (!crossing) {
+      // Fully in-page (or every out-of-page point dropped): forward the kept
+      // samples. When nothing was dropped this IS the original batch.
+      return forward.length === samples.length ? samples : forward;
+    }
+    startCrossPageStrokeHandoff(pointerId, samples, forward, crossing);
+    return [];
+  };
+
   const scheduleNativeWebviewPenHover = (e: React.PointerEvent<HTMLElement>) => {
     const now = nowPerfMs();
     if (now < nativeHwTabletUntilMsRef.current) {
@@ -912,25 +1321,18 @@ export function useCanvasPointerHandlers({
     if (typeof window === 'undefined') return;
     const recordPen = (ev: PointerEvent) => {
       if (ev.pointerType !== 'pen') return;
-      const ts = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      lastPenActivityMsRef.current = ts;
       if (ev.type === 'pointerdown') {
-        isPenInContactRef.current = true;
+        notePenActivity('down');
       } else if (ev.type === 'pointerup' || ev.type === 'pointercancel') {
-        if (isPenInContactRef.current) {
-          lastPenContactEndMsRef.current = ts;
-        }
-        isPenInContactRef.current = false;
+        notePenActivity('up');
       } else if (ev.type === 'pointermove') {
-        const inContact = isPenEventInContact(ev);
-        if (inContact) {
-          isPenInContactRef.current = true;
-        } else if (isPenInContactRef.current) {
-          isPenInContactRef.current = false;
-          lastPenContactEndMsRef.current = ts;
-        }
+        notePenActivity(isPenEventInContact(ev) ? 'down' : 'hover');
       }
     };
+    resetPenActivity();
+    const unsubscribePenContact = subscribePenContactStart((source) =>
+      yieldTouchToPenRef.current(source)
+    );
     const trackNonCanvasPenDown = (ev: PointerEvent) => {
       if (ev.pointerType !== 'pen') return;
       const targetEl = ev.target instanceof Element ? ev.target : null;
@@ -961,7 +1363,7 @@ export function useCanvasPointerHandlers({
       nativeHwTabletUntilMsRef.current = 0;
       activeNativePenAcceptedRef.current = false;
       ignoredPenPointerIdsRef.current.clear();
-      isPenInContactRef.current = false;
+      clearPenContact();
       activeTouchIdsRef.current.clear();
       touchLongPressCleanupRef.current?.();
       touchLongPressCleanupRef.current = null;
@@ -1013,6 +1415,8 @@ export function useCanvasPointerHandlers({
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
     return () => {
+      unsubscribePenContact();
+      resetPenActivity();
       penBridgeDisposedRef.current = true;
       penBridgeQueueRef.current = [];
       touchBridgeQueueRef.current = [];
@@ -1045,7 +1449,13 @@ export function useCanvasPointerHandlers({
     if (!active || active === document.body) return;
     if (viewportRef.current?.contains(active)) return;
     const tag = active.tagName;
-    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') {
+    if (
+      tag === 'INPUT' ||
+      tag === 'SELECT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'BUTTON' ||
+      active.closest?.('[data-page-index]')
+    ) {
       active.blur();
     }
   };
@@ -1062,8 +1472,8 @@ export function useCanvasPointerHandlers({
           ? liquifySettings.size
           : tool === 'retouch' && retouchSettings
             ? retouchSettings.size
-            : tool === 'fill' && fillSettings?.method === 'paint-unfilled'
-              ? Math.max(2, Math.min(300, fillSettings.brushSize ?? 24))
+            : usesFillBrush(tool, fillSettings)
+              ? Math.max(2, Math.min(300, fillSettings?.brushSize ?? 24))
               : brushSettings.size,
       hardness:
         tool === 'retouch' && retouchSettings
@@ -1142,6 +1552,25 @@ export function useCanvasPointerHandlers({
       stopPropagation: () => {},
     } as unknown as React.PointerEvent<HTMLElement>;
     onPointerUp(cancelEv);
+  };
+
+  // The pen touched down: whatever a finger or a resting palm had started on the canvas stops.
+  yieldTouchToPenRef.current = (source) => {
+    if (activeTouchIdsRef.current.size === 0) return;
+    if (getPalmRejectionMode() === 'off') return;
+    touchLongPressCleanupRef.current?.();
+    touchLongPressCleanupRef.current = null;
+    navigation?.cancelActiveNavDrag?.();
+    if (source === 'native') {
+      // The engine already ended the finger stroke when the pen stroke began, and the stroke it
+      // runs now is the pen's: only drop the session on this side.
+      cancelActiveNativeTouchStroke(undefined, false);
+    }
+    const domPointerId = activeDomPointerIdRef.current;
+    if (domPointerId !== null && activeTouchIdsRef.current.has(domPointerId)) {
+      cancelActiveDomStroke();
+    }
+    activeTouchIdsRef.current.clear();
   };
 
   useEffect(() => {
@@ -1522,7 +1951,8 @@ export function useCanvasPointerHandlers({
     if (
       resolved.slot !== 'space' &&
       resolved.slot !== 'shiftSpace' &&
-      resolved.slot !== 'ctrlSpace'
+      resolved.slot !== 'ctrlSpace' &&
+      resolved.slot !== 'altSpace'
     ) {
       return false;
     }
@@ -1533,13 +1963,54 @@ export function useCanvasPointerHandlers({
     );
   };
 
+  const isTouchPanOnlyEnabledForActiveDoc = (): boolean => {
+    const appSettings = useUiStore.getState().appSettings;
+    const docState = useDocumentStore.getState();
+    const activeDoc = docState.activeDocumentId
+      ? docState.documents.find((d) => d.id === docState.activeDocumentId)
+      : undefined;
+    const isNotebookOrPdf =
+      activeDoc?.notebook != null || hasPdfLinkedLayers(activeDoc?.layers);
+    return resolveEffectiveTouchPanOnly(appSettings?.touchPanOnly, isNotebookOrPdf);
+  };
+
   // Viewport background pointer down (fallback if an unstopped event bubbles past interaction surface)
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.defaultPrevented || isWorkspaceInteractionActive()) return;
     releaseExternalFocus();
     if (quickPalettePos) setQuickPalettePos(null);
 
-    const modSettings = useUiStore.getState().appSettings.modifierKeys;
+    if (e.pointerType === 'touch' && e.button === 0 && isTouchPanOnlyEnabledForActiveDoc()) {
+      if (e.isPrimary && !activeTouchIdsRef.current.has(e.pointerId)) {
+        activeTouchIdsRef.current.clear();
+      }
+      activeTouchIdsRef.current.add(e.pointerId);
+      const touchNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const multiTouchActive = activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive();
+      const touchGestures = useUiStore.getState().appSettings.touchGestures;
+      if (
+        !shouldRejectTouchNavigation({
+          pointerType: e.pointerType,
+          mode: touchGestures.palmRejection,
+          nowMs: touchNowMs,
+          isPenInContact: getPenActivity().inContact,
+          lastPenContactEndMs: getPenActivity().lastContactEndMs,
+          contactWidth: e.width,
+          contactHeight: e.height,
+          isMultiTouchActive: multiTouchActive,
+        })
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        armTouchLongPress(e);
+        onStartPan(e);
+        return;
+      }
+    }
+
+    const uiState = useUiStore.getState();
+    const modSettings = uiState.appSettings.modifierKeys;
+    const activeModTool = uiState.isResizeCanvasModalOpen ? undefined : tool;
     const resolved = resolvePointerModifierAction(
       {
         button: e.button,
@@ -1550,7 +2021,8 @@ export function useCanvasPointerHandlers({
         altKey: e.altKey,
         isSpaceDown,
       },
-      modSettings
+      modSettings,
+      activeModTool
     );
     if (resolved) {
       if (useUiStore.getState().isResizeCanvasModalOpen) {
@@ -1584,7 +2056,9 @@ export function useCanvasPointerHandlers({
     releaseExternalFocus();
     if (quickPalettePos) setQuickPalettePos(null);
 
-    const modSettings = useUiStore.getState().appSettings.modifierKeys;
+    const uiState = useUiStore.getState();
+    const modSettings = uiState.appSettings.modifierKeys;
+    const activeModTool = uiState.isResizeCanvasModalOpen ? undefined : tool;
     const resolved = resolvePointerModifierAction(
       {
         button: e.button,
@@ -1595,7 +2069,8 @@ export function useCanvasPointerHandlers({
         altKey: e.altKey,
         isSpaceDown,
       },
-      modSettings
+      modSettings,
+      activeModTool
     );
 
     if (resolved) {
@@ -1632,10 +2107,32 @@ export function useCanvasPointerHandlers({
       return;
     }
 
+    // Continuous Scroll — pen/mouse pointerdown landing inside a visible
+    // neighbor page seamlessly activates that page (0-px frozen viewport)
+    // BEFORE any drawing state is set; the event is consumed so the tap
+    // never starts a stroke on the outgoing page.
+    if (
+      onNeighborPointerDown &&
+      (e.pointerType === 'pen' || e.pointerType === 'mouse') &&
+      e.button === 0 &&
+      onNeighborPointerDown(e.clientX, e.clientY)
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+
     if (e.pointerType === 'pen') {
-      lastPenActivityMsRef.current =
-        typeof performance !== 'undefined' ? performance.now() : Date.now();
-      isPenInContactRef.current = true;
+      const hadActiveTouch = activeTouchIdsRef.current.size > 0;
+      notePenActivity('down');
+      // Palm / pen priority: if a pen lands while a 1-finger touch pan is active
+      // (and `yieldTouchToPenRef` didn't already cancel it, e.g. palmRejection === 'off'),
+      // cancel the touch pan cleanly so the pen draws immediately.
+      if (hadActiveTouch && activeTouchIdsRef.current.size > 0) {
+        touchLongPressCleanupRef.current?.();
+        touchLongPressCleanupRef.current = null;
+        navigation?.cancelActiveNavDrag?.();
+      }
       restoreTouchSwappedTool();
     } else if (e.pointerType === 'touch') {
       // Per W3C Pointer Events, `isPrimary === true` on touch pointerdown starts a fresh contact
@@ -1674,7 +2171,10 @@ export function useCanvasPointerHandlers({
     const touchGestures = useUiStore.getState().appSettings.touchGestures;
 
     if (e.pointerType === 'touch') {
-      const singleAction = resolveEffectiveSingleSwipeAction(touchGestures);
+      const touchPanOnly = isTouchPanOnlyEnabledForActiveDoc();
+      const singleAction = touchPanOnly
+        ? 'move-canvas'
+        : resolveEffectiveSingleSwipeAction(touchGestures);
       const touchNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const multiTouchActive = activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive();
       const isDrawingSingleAction =
@@ -1688,8 +2188,8 @@ export function useCanvasPointerHandlers({
             pointerType: e.pointerType,
             mode: touchGestures.palmRejection,
             nowMs: touchNowMs,
-            isPenInContact: isPenInContactRef.current,
-            lastPenContactEndMs: lastPenContactEndMsRef.current,
+            isPenInContact: getPenActivity().inContact,
+            lastPenContactEndMs: getPenActivity().lastContactEndMs,
             contactWidth: e.width,
             contactHeight: e.height,
             isMultiTouchActive: multiTouchActive,
@@ -1736,7 +2236,8 @@ export function useCanvasPointerHandlers({
           mode: touchGestures.palmRejection,
           penProximityGuardMs: touchGestures.penProximityGuardMs,
           nowMs: touchNowMs,
-          lastPenActivityMs: lastPenActivityMsRef.current,
+          lastPenActivityMs: getPenActivity().lastActivityMs,
+          isPenInContact: getPenActivity().inContact,
           contactWidth: e.width,
           contactHeight: e.height,
           isMultiTouchActive: multiTouchActive,
@@ -1785,13 +2286,21 @@ export function useCanvasPointerHandlers({
               isMaskMode
             )
           : isNativeStrokeTool(effectiveTool))
-      : (nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(effectiveTool)));
+      : (nativeStrokeOwned ??
+        (nativeCanvasActive &&
+          isNativeStrokeTool(effectiveTool) &&
+          // Vector layers are DOM-owned: the native engine renders raster
+          // pixels only and cannot commit VectorStrokes. Routing a vector
+          // stroke through the pen bridge skips the live preview AND paints
+          // a raster brush mark instead of vector ink.
+          activeLayer?.type !== 'vector'));
 
     // When native DX12 `ink-engine` owns Brush/Decoration/Eraser strokes directly via lock-free SPSC
     // rings (WinTab/Windows Ink/native mouse/native touch), notify BOTH recoveryService and
     // uiStoreActions.setIsDrawing so checkpoints pause AND Focus Mode fades immediately (#5.9).
     if (isNativeOwned) {
       recoveryService.notifyNativeStrokeStart();
+      if (!isSelectionNativeTool) onNativeStrokeStart?.();
       if (!useUiStore.getState().isDrawing) {
         uiStoreActions.setIsDrawing(true);
       }
@@ -1852,6 +2361,27 @@ export function useCanvasPointerHandlers({
       const hasLivePressure =
         typeof e.pressure === 'number' && Number.isFinite(e.pressure) && e.pressure > 0.01;
       if (typeof e.buttons === 'number' && e.buttons === 0 && !hasLivePressure) {
+        // Phase 3 — a cross-page handoff is in flight: the handoff sequence
+        // owns the stroke end (destination replay + phase 3). Mark the pen-up
+        // pending and clear the bridge pointer state WITHOUT sending phase 3.
+        const xState = crossPageStrokeRef.current;
+        if (xState && xState.pointerId === e.pointerId) {
+          xState.penUpPending = true;
+          clearNativePenFallbackEndListener();
+          activeNativePenPointerIdRef.current = null;
+          activeNativePenIsNavRef.current = false;
+          activeNativePenAcceptedRef.current = false;
+          const target = (e.currentTarget as HTMLElement | null) ?? activeNativePenTargetRef.current;
+          activeNativePenTargetRef.current = null;
+          try {
+            if (target?.hasPointerCapture?.(e.pointerId)) {
+              target.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // Ignore synthetic capture release errors
+          }
+          return;
+        }
         endNativeWebviewPenBridge(e);
         recoveryService.notifyNativeStrokeEnd();
         if (useUiStore.getState().isDrawing) {
@@ -1878,7 +2408,13 @@ export function useCanvasPointerHandlers({
               ? coalesced.map((ev) => buildNativeWebviewPenSample(ev, 2, mods))
               : [buildNativeWebviewPenSample(e, 2, mods)];
           })();
-      forwardNativeWebviewPenSamples(samples, false);
+      // Phase 3 — cross-page stroke routing: in-page batches pass through
+      // byte-identical (same reference); a page crossing buffers the tail and
+      // starts the handoff sequence; the buffering window forwards nothing.
+      const routed = routePenSamplesAcrossPages(samples, e.pointerId);
+      if (routed.length > 0) {
+        forwardNativeWebviewPenSamples(routed, false);
+      }
       return;
     }
     if (activeNativeTouchPointerIdRef.current === e.pointerId && e.pointerType === 'touch') {
@@ -1920,7 +2456,10 @@ export function useCanvasPointerHandlers({
     ) {
       return;
     }
-    const isNativeOwned = nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(tool));
+    const isNativeOwned = nativeStrokeOwned ??
+      (nativeCanvasActive &&
+        isNativeStrokeTool(tool) &&
+        activeLayer?.type !== 'vector');
     if (isNativeOwned && activeDomPointerIdRef.current !== e.pointerId) {
       if (e.pointerType === 'pen') {
         if (!isPenEventInContact(e)) {
@@ -1936,7 +2475,8 @@ export function useCanvasPointerHandlers({
           // If WebView2 swallowed `pointerdown` during window activation / focus handoff,
           // seamlessly adopt the first in-contact `pointermove` as a fresh native pen stroke
           // instead of silently dropping the stroke until a mouse click occurs.
-          const modSettings = useUiStore.getState().appSettings.modifierKeys;
+          const uiState = useUiStore.getState();
+          const modSettings = uiState.appSettings.modifierKeys;
           const syntheticButton = (e.buttons & 32) !== 0 ? 5 : 0;
           const resolved = resolvePointerModifierAction(
             {
@@ -1948,7 +2488,8 @@ export function useCanvasPointerHandlers({
               altKey: e.altKey,
               isSpaceDown,
             },
-            modSettings
+            modSettings,
+            uiState.isResizeCanvasModalOpen ? undefined : tool
           );
           const isSpaceNav = resolved ? isNativeOwnedSpaceNav(resolved, e) : false;
           const isBlockingModifier =
@@ -1960,7 +2501,7 @@ export function useCanvasPointerHandlers({
           if (!isBlockingModifier) {
             e.preventDefault();
             releaseExternalFocus();
-            lastPenActivityMsRef.current = nowPerfMs();
+            notePenActivity('down');
             if (isSpaceNav) {
               beginNativeWebviewPenBridge(e, true);
             } else {
@@ -1989,6 +2530,29 @@ export function useCanvasPointerHandlers({
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLElement>) => {
     if (e.pointerType === 'touch') {
       activeTouchIdsRef.current.delete(e.pointerId);
+    }
+    // Phase 3 — a cross-page handoff is in flight: mark the pen-up pending;
+    // the handoff sequence emits the destination stroke's phase 3 and runs
+    // the end cleanup when the replay completes (or aborts). The bridge
+    // pointer state is cleared here WITHOUT sending phase 3 (the orchestrator
+    // owns the commit).
+    const xState = crossPageStrokeRef.current;
+    if (xState && xState.pointerId === e.pointerId) {
+      xState.penUpPending = true;
+      clearNativePenFallbackEndListener();
+      activeNativePenPointerIdRef.current = null;
+      activeNativePenIsNavRef.current = false;
+      activeNativePenAcceptedRef.current = false;
+      const target = (e.currentTarget as HTMLElement | null) ?? activeNativePenTargetRef.current;
+      activeNativePenTargetRef.current = null;
+      try {
+        if (target?.hasPointerCapture?.(e.pointerId)) {
+          target.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore synthetic capture release errors
+      }
+      return;
     }
     const endedNativePen = endNativeWebviewPenBridge(e);
     const endedNativeTouch = endNativeWebviewTouchBridge(e, false);
@@ -2040,6 +2604,27 @@ export function useCanvasPointerHandlers({
     if (e.pointerType === 'touch' && activeNativeTouchPointerIdRef.current === e.pointerId) {
       activeTouchIdsRef.current.delete(e.pointerId);
       endNativeWebviewTouchBridge(e, true);
+      return;
+    }
+    // Phase 3 — a cancelled cross-page stroke drops the buffered replay
+    // (the origin stroke stays committed at the boundary).
+    const xState = crossPageStrokeRef.current;
+    if (xState && xState.pointerId === e.pointerId) {
+      xState.cancelled = true;
+      xState.penUpPending = true;
+      clearNativePenFallbackEndListener();
+      activeNativePenPointerIdRef.current = null;
+      activeNativePenIsNavRef.current = false;
+      activeNativePenAcceptedRef.current = false;
+      const target = (e.currentTarget as HTMLElement | null) ?? activeNativePenTargetRef.current;
+      activeNativePenTargetRef.current = null;
+      try {
+        if (target?.hasPointerCapture?.(e.pointerId)) {
+          target.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore synthetic capture release errors
+      }
       return;
     }
     handleCanvasPointerUp(e);

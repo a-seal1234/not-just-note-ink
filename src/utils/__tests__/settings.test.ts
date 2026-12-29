@@ -10,6 +10,9 @@ import {
   hexToRgb,
   MODERN_ACCENTS,
   NICKNAME_STORAGE_KEY,
+  resolveEffectiveContinuousScroll,
+  resolveEffectiveLayoutMode,
+  resolveEffectiveCenterSize,
 } from '../../types/settings';
 import {
   DEFAULT_APPEARANCE_CONFIG,
@@ -39,6 +42,32 @@ describe('settings theme & accent system', () => {
     expect(settings.modernAccent).toBe('neutral');
     expect(settings.modernCustomColor).toBe('#e5e5e5');
     expect(resolveModernAccentColor(settings.modernAccent)).toBe(DEFAULT_ACCENT_HEX);
+  });
+
+  it('keeps the canvas drop shadow off by default and persists it when enabled', () => {
+    expect(loadAppSettings().showCanvasShadow).toBe(false);
+    // Settings saved before the option existed
+    localStorage.setItem('ink_studio_app_settings', JSON.stringify({ showCheckerboard: true }));
+    expect(loadAppSettings().showCanvasShadow).toBe(false);
+
+    saveAppSettings({ ...DEFAULT_APP_SETTINGS, showCanvasShadow: true });
+    expect(loadAppSettings().showCanvasShadow).toBe(true);
+  });
+
+  it('creates animation cels automatically unless the user turned it off', () => {
+    localStorage.setItem('ink_studio_app_settings', JSON.stringify({ showCheckerboard: true }));
+    expect(loadAppSettings().autoCreateAnimationCels).toBe(true);
+
+    saveAppSettings({ ...DEFAULT_APP_SETTINGS, autoCreateAnimationCels: false });
+    expect(loadAppSettings().autoCreateAnimationCels).toBe(false);
+  });
+
+  it('keeps animation cels in a folder only when the user asked for it', () => {
+    localStorage.setItem('ink_studio_app_settings', JSON.stringify({ showCheckerboard: true }));
+    expect(loadAppSettings().groupAnimationCels).toBe(false);
+
+    saveAppSettings({ ...DEFAULT_APP_SETTINGS, groupAnimationCels: true });
+    expect(loadAppSettings().groupAnimationCels).toBe(true);
   });
 
   it('correctly loads and persists modern theme with presets and coerces legacy vintage-manga', () => {
@@ -331,5 +360,90 @@ describe('settings theme & accent system', () => {
       })
     );
     expect(loadAppSettings().appearance.scrollbarSize).toBe('standard');
+  });
+});
+
+describe('resolveEffectiveContinuousScroll', () => {
+  it('defaults ON for notebooks when the setting is undefined', () => {
+    expect(resolveEffectiveContinuousScroll(undefined, true)).toBe(true);
+  });
+
+  it('defaults OFF for single-page documents when the setting is undefined', () => {
+    expect(resolveEffectiveContinuousScroll(undefined, false)).toBe(false);
+  });
+
+  it('an explicit true wins in single-page mode', () => {
+    expect(resolveEffectiveContinuousScroll(true, false)).toBe(true);
+  });
+
+  it('an explicit false wins in notebook mode', () => {
+    expect(resolveEffectiveContinuousScroll(false, true)).toBe(false);
+  });
+});
+
+describe('Continuous Scroll layout settings (Phase 2A)', () => {
+  beforeEach(() => {
+    const storage: Record<string, string> = {};
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => storage[k] || null,
+      setItem: (k: string, v: string) => {
+        storage[k] = String(v);
+      },
+      removeItem: (k: string) => {
+        delete storage[k];
+      },
+      clear: () => {
+        Object.keys(storage).forEach((k) => delete storage[k]);
+      },
+    };
+  });
+
+  it('defaults to the tri-state undefined (resolved defaults: linear / 3)', () => {
+    const defaults = loadAppSettings();
+    expect(defaults.layoutMode).toBeUndefined();
+    expect(defaults.centerSize).toBeUndefined();
+    expect(resolveEffectiveLayoutMode(defaults.layoutMode, true)).toBe('linear');
+    expect(resolveEffectiveCenterSize(defaults.centerSize)).toBe(3);
+  });
+
+  it('round-trips valid layoutMode and centerSize through save/load', () => {
+    saveAppSettings({
+      ...DEFAULT_APP_SETTINGS,
+      layoutMode: 'cross',
+      centerSize: 5,
+    });
+    const loaded = loadAppSettings();
+    expect(loaded.layoutMode).toBe('cross');
+    expect(loaded.centerSize).toBe(5);
+
+    saveAppSettings({ ...DEFAULT_APP_SETTINGS, layoutMode: 'grid', centerSize: 1 });
+    const loaded2 = loadAppSettings();
+    expect(loaded2.layoutMode).toBe('grid');
+    expect(loaded2.centerSize).toBe(1);
+  });
+
+  it('resolveEffectiveLayoutMode defaults to linear and is a no-op for single-page mode', () => {
+    expect(resolveEffectiveLayoutMode(undefined, true)).toBe('linear');
+    // Single-page canvases always resolve to 'linear' — controls are no-ops.
+    expect(resolveEffectiveLayoutMode(undefined, false)).toBe('linear');
+    expect(resolveEffectiveLayoutMode('cross', false)).toBe('linear');
+    expect(resolveEffectiveLayoutMode('grid', false)).toBe('linear');
+    // Notebook mode honours every valid arrangement.
+    expect(resolveEffectiveLayoutMode('linear', true)).toBe('linear');
+    expect(resolveEffectiveLayoutMode('spread', true)).toBe('spread');
+    expect(resolveEffectiveLayoutMode('grid', true)).toBe('grid');
+    expect(resolveEffectiveLayoutMode('cross', true)).toBe('cross');
+    // Invalid stored values (the ...parsed spread can leak them) → default.
+    expect(resolveEffectiveLayoutMode('diagonal' as never, true)).toBe('linear');
+  });
+
+  it('resolveEffectiveCenterSize defaults to 3 and rejects invalid sizes', () => {
+    expect(resolveEffectiveCenterSize(undefined)).toBe(3);
+    expect(resolveEffectiveCenterSize(1)).toBe(1);
+    expect(resolveEffectiveCenterSize(3)).toBe(3);
+    expect(resolveEffectiveCenterSize(5)).toBe(5);
+    expect(resolveEffectiveCenterSize(2 as never)).toBe(3);
+    expect(resolveEffectiveCenterSize('3' as never)).toBe(3);
+    expect(resolveEffectiveCenterSize(Number.NaN as never)).toBe(3);
   });
 });

@@ -64,9 +64,12 @@ export const JA_SETTINGS: TranslationDictionary = {
   'UI Scale': 'UIスケール',
   'Viewport Overlays': 'ビューポート表示',
   'Transparency Checkerboard': '透明部分の市松模様',
+  'Canvas Drop Shadow': 'キャンバスの影',
   'Cursor Coordinates': 'カーソル座標',
   'Stylus Pressure Readout': '筆圧インジケーター',
   'Application': 'アプリケーション',
+  'Confirm before deleting brushes': 'ブラシを削除する前に確認する',
+  'Deleting a whole group of brushes always asks': 'グループごと削除するときは常に確認します',
   'Confirm before closing Ink Studio': 'Ink Studio を閉じる前に確認する',
   'Ask for confirmation when closing the application with no unsaved canvases':
     '未保存のキャンバスがない状態でアプリを終了するときに確認メッセージを表示します',
@@ -132,6 +135,7 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Search commands or keys...': 'コマンドやキーを検索...',
   'Click any key badge to rebind. Supports Ctrl, {osKey} (OS), Shift, and Alt — including direct shortcuts for custom sub tools & groups.':
     'キーバッジをクリックして割り当てを変更できます。Ctrl・{osKey} (OS)・Shift・Altに対応し、カスタムサブツールやグループにも直接割り当てられます。',
+  'Show sub tools without a shortcut ({count})': 'ショートカット未設定のサブツールを表示（{count}）',
   'Reset all keybindings to defaults': 'すべてのショートカットを初期設定に戻す',
   'Shortcuts reset to defaults': 'ショートカットを初期設定に戻しました',
   'Recording shortcut — press any key combo with Ctrl, {osKey}, Shift, or Alt (Esc to cancel)':
@@ -164,7 +168,18 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Exported keyboard shortcuts': 'キーボードショートカットを書き出しました',
   'Failed to export keyboard shortcuts': 'キーボードショートカットの書き出しに失敗しました',
   'Invalid shortcuts file': '無効なショートカットファイルです',
-  'Imported keyboard shortcuts': 'キーボードショートカットを読み込みました',
+  'Ink Studio (default)': 'Ink Studio（初期設定）',
+  'Save as preset': 'プリセットとして保存',
+  'Preset name': 'プリセット名',
+  'Delete this preset': 'このプリセットを削除',
+  'Delete the shortcut preset "{name}"?': 'ショートカットプリセット「{name}」を削除しますか？',
+  'Shortcut preset applied: {name}': 'ショートカットプリセットを適用しました: {name}',
+  'Shortcut preset saved: {name}': 'ショートカットプリセットを保存しました: {name}',
+  'Shortcut preset imported: {name}': 'ショートカットプリセットを読み込みました: {name}',
+  'Shortcut preset deleted: {name}': 'ショートカットプリセットを削除しました: {name}',
+  'Failed to save shortcut preset': 'ショートカットプリセットを保存できませんでした',
+  'Shortcut presets': 'ショートカットプリセット',
+  'Presets and exported files also include modifier keys and the mouse wheel.': 'プリセットと書き出したファイルには、修飾キーとマウスホイールの設定も含まれます。',
   'Failed to import keyboard shortcuts': 'キーボードショートカットの読み込みに失敗しました',
   'Keyboard layout': 'キーボード配列',
   'Numpad': 'テンキー',
@@ -375,6 +390,7 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Clone active layer': '現在のレイヤーを複製',
   'Group Selected Layers': '選択レイヤーをフォルダー化',
   'Place selected layers in a folder': '選択中のレイヤーをフォルダーにまとめる',
+  'Delete the active or selected unlocked layers': 'ロックされていない選択中のレイヤーを削除',
   'Undo': '元に戻す',
   'Undo last canvas action': '直前の操作を取り消す',
   'Redo': 'やり直す',
@@ -452,6 +468,8 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Hold Ctrl + Space and drag': 'Ctrl + Spaceを押しながらドラッグ',
   'Shift + Space + Drag': 'Shift + Space + ドラッグ',
   'Hold Shift + Space and drag': 'Shift + Spaceを押しながらドラッグ',
+  'Alt + Space + Drag': 'Alt + Space + ドラッグ',
+  'Hold Alt + Space and drag': 'Alt + Spaceを押しながらドラッグ',
   'Ctrl + Alt + Drag': 'Ctrl + Alt + ドラッグ',
   'Interactive brush size (horizontal) & hardness (vertical)':
     '左右ドラッグでブラシサイズ、上下ドラッグで硬さを調整',
@@ -515,6 +533,9 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Workspace & Bars': 'ワークスペース・バー',
 
   // Look Presets & Descriptions
+  'Studio Grey': 'スタジオグレー',
+  'Medium grey panels with clear edges, visible fields and solid blue-grey selections':
+    '輪郭のはっきりした中間グレーのパネル、見やすい入力欄、青みグレーの選択表示',
   'Graphite Atelier': 'グラファイト・アトリエ',
   'Neutral charcoal dark studio calibrated for color-accurate painting':
     '正確な色判断のために調整されたニュートラルなチャコールダークテーマ',
@@ -642,6 +663,8 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Section titles': 'セクション見出し',
   'Hints and captions': 'ヒントと補足',
   'Toolbar and panel icons': 'ツールバーとパネルのアイコン',
+  'Dialog Icons': 'ダイアログのアイコン',
+  'Icons in dialogs and prompts': 'ダイアログと確認画面のアイコン',
   'Selection and highlights': '選択とハイライト',
   'Panel and control outlines': 'パネルとコントロールの枠線',
   'Keyboard focus outline': 'キーボードフォーカスの枠線',
@@ -818,8 +841,8 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Slim left tool rail, right Color/Brushes/Layers stack & top Options Bar':
     '左にスリムなツールバー、右にカラー・ブラシ・レイヤー、上部にオプションバーを配置',
   'Clip Studio': 'CLIP STUDIO 風',
-  'Classic CSP SubTool / Property / Size left + Navigator / Color / Layers right':
-    '左にサブツール・プロパティ・サイズ、右にナビゲーター・カラー・レイヤーを配置した定番構成',
+  'Classic CSP SubTool / Property / Color left + Navigator / Layers right':
+    '左にサブツール・プロパティ・カラー、右にナビゲーター・レイヤーを配置した定番構成',
   'Manga Studio': '漫画制作',
   'Inking-first panels with dedicated Quick Access & Brush Size stack':
     'クイックアクセスとブラシサイズを常設したペン入れ重視の漫画向けレイアウト',
@@ -1182,6 +1205,7 @@ export const JA_SETTINGS: TranslationDictionary = {
   'INK-7429-K8P2M9 or invite link (ws://, wss://, trycloudflare.com)':
     'INK-7429-K8P2M9 または招待リンク (ws://, wss://, trycloudflare.com)',
   'Room Passcode (if separate)': 'ルームパスコード（別入力の場合）',
+  'Enter the Room Passcode to join this room': 'このルームに参加するにはルームパスコードを入力してください',
   'Optional': '任意',
   'e.g. K8P2M9': '例: K8P2M9',
   'WebRTC P2P Room detected ({code})': 'WebRTC P2Pルームを検出しました ({code})',
@@ -1248,9 +1272,8 @@ export const JA_SETTINGS: TranslationDictionary = {
     'ペンタブレット・筆圧感知・リアルタイム同期に対応しています。',
 
   // Multiplayer & Collab Sync Hook Toasts & Messages
-  'Host disconnected — the P2P room has ended. Your canvas remains open locally.':
-    'ホストが切断されたためP2Pルームは終了しました。キャンバスはローカルに保持されています。',
-  'Unable to reconnect to collaborative session': '共同制作セッションに再接続できませんでした',
+  'Still no connection to the room. You can keep drawing: reconnection continues until you leave.':
+    'まだルームに接続できません。描画は続けられます。退出するまで再接続を試みます。',
   'Reconnected to collaborative session': '共同制作セッションに再接続しました',
   'Access denied': 'アクセスが拒否されました',
   'Your role was changed to Viewer (read-only)': '権限が「閲覧者（閲覧のみ）」に変更されました',

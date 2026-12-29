@@ -1,9 +1,20 @@
-import React, { useState, useRef } from 'react';
-import { useDocumentStore, useUiStore, useWorkspaceStore } from '../stores';
+import React, { useState, useRef, useCallback } from 'react';
+import { t } from '../i18n';
+import { useDocumentStore, useToolStore, useUiStore, useWorkspaceStore, uiStoreActions } from '../stores';
+import { hasPdfLinkedLayers } from '../types/editor';
+import { resolveSelectionCombineMode } from '../utils/toolParams';
+import { isActiveLayerHiddenOnEmptyFrame } from '../utils/animationEngine';
+import { isInSymbol } from '../utils/layerSymbols';
+import { usesFillBrush } from '../types/editor';
 import { FloatingBrushPill } from './FloatingBrushPill';
 import { CanvasResizeMarqueeBackdrop } from './CanvasResizeOverlay';
+import { PdfLinkedOverlay } from './PdfLinkedOverlay';
+import { CameraFrameBackdrop } from './CameraFrameOverlay';
+import { LayerMotionBackdrop } from './LayerMotionOverlay';
+import { ToneMoveBackdrop } from './tone/ToneMoveBackdrop';
 import {
   CanvasAreaProps,
+  SelectionCombineCursorMode,
   extractCoalescedEvents,
   getCursorStyle,
 } from './canvasArea/types';
@@ -14,10 +25,17 @@ import { useWasmCanvasMount } from './canvasArea/useWasmCanvasMount';
 import { WebEngineStatusBanner } from './canvasArea/WebEngineStatusBanner';
 import { WebEngineErrorOverlay } from './canvasArea/WebEngineErrorOverlay';
 import { CanvasArtboardOverlays } from './canvasArea/CanvasArtboardOverlays';
+import { VectorLivePreview } from './canvasArea/VectorLivePreview';
 import { CanvasViewportHud } from './canvasArea/CanvasViewportHud';
 import { NativeEngineRecoveryBanner } from './canvasArea/NativeEngineRecoveryBanner';
 import { GpuCrashFallbackNotice } from './canvasArea/GpuCrashFallbackNotice';
+import { NotebookFocusOverlay } from './NotebookFocusOverlay';
 import { useNativeEngineViewport } from '../hooks/useNativeEngineViewport';
+import { ModifierAction } from '../types/settings';
+import {
+  isSelectionCombineTool,
+  resolveHeldKeyModifierAction,
+} from '../utils/shortcutManager';
 
 export { extractCoalescedEvents };
 
@@ -34,6 +52,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     flipX = false,
     flipY = false,
     navigation,
+    onNeighborPointerDown,
     isSpaceDown,
     heldModifierAction = 'none',
     isRotateModifier,
@@ -50,6 +69,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     onPointerUp,
     layers,
     showCheckerboard = true,
+    showCanvasShadow = false,
     hasOpenDocument = true,
     tool = 'brush',
     fillSettings,
@@ -70,8 +90,27 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
   } = props;
 
   const isResizeCanvasOpen = useUiStore((s) => s.isResizeCanvasModalOpen);
+  const modifierKeys = useUiStore((s) => s.appSettings.modifierKeys);
   const activeEditTarget = useDocumentStore((s) => s.activeEditTarget);
+  const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
+  const hasPdfLayers = hasPdfLinkedLayers(layers);
+  const [pdfPageSizes, setPdfPageSizes] = useState<
+    Record<string, { widthPt: number; heightPt: number }>
+  >({});
+  const handlePdfPageSizeResolved = useCallback(
+    (sourceId: string, pageIndex: number, size: { widthPt: number; heightPt: number }) => {
+      const key = `${sourceId}:${pageIndex}`;
+      setPdfPageSizes((prev) => {
+        const cur = prev[key];
+        if (cur && cur.widthPt === size.widthPt && cur.heightPt === size.heightPt) {
+          return prev;
+        }
+        return { ...prev, [key]: size };
+      });
+    },
+    []
+  );
 
   const activeLayer = Array.isArray(layers)
     ? layers.find((l) => l.id === activeLayerId)
@@ -102,6 +141,35 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
   const isTransformActive = Boolean(props.transformSession?.active);
   const effectiveTool = isTransformActive ? 'transform' : tool;
 
+  const hasRawModifierFlags =
+    props.isCtrlDown !== undefined || props.isAltDown !== undefined;
+  const effectiveHeldModifierAction: ModifierAction = hasRawModifierFlags
+    ? resolveHeldKeyModifierAction(
+        {
+          ctrl: Boolean(props.isCtrlDown),
+          shift: Boolean(props.isShiftDown),
+          alt: Boolean(props.isAltDown),
+          space: Boolean(isSpaceDown),
+        },
+        modifierKeys,
+        isResizeCanvasOpen ? undefined : effectiveTool
+      )
+    : heldModifierAction;
+  const effectiveIsRotateModifier = hasRawModifierFlags
+    ? effectiveHeldModifierAction === 'rotate'
+    : isRotateModifier;
+  const selectionMode = useToolStore((s) => s.selectionMode);
+  const selectionCombineMode: SelectionCombineCursorMode =
+    !isResizeCanvasOpen &&
+    isSelectionCombineTool(effectiveTool) &&
+    !isSpaceDown &&
+    !props.isCtrlDown
+      ? resolveSelectionCombineMode(selectionMode, {
+          shiftKey: props.isShiftDown,
+          altKey: props.isAltDown,
+        })
+      : 'replace';
+
   const isNativeBrushOrEraser =
     effectiveTool === 'brush' || effectiveTool === 'decoration' || effectiveTool === 'eraser';
   const {
@@ -128,7 +196,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     isPanning,
     isRotating,
     isZoomDragging,
-    isRotateModifier,
+    isRotateModifier: effectiveIsRotateModifier,
     pan: livePan,
     zoom: liveZoom,
     rotation: liveRotation,
@@ -151,6 +219,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     lastPointerPosRef,
     cursorRingRef,
     pointerStatRef,
+    cursorRingActive,
   } = useCanvasEffects({
     viewportRef,
     brushSettings,
@@ -170,11 +239,11 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     isPanning,
     isRotating,
     isZoomDragging,
-    isRotateModifier,
+    isRotateModifier: effectiveIsRotateModifier,
     hasOpenDocument,
     showCursorCoordinates,
     showPressureInStatusBar,
-    heldModifierAction,
+    heldModifierAction: effectiveHeldModifierAction,
     isResizingBrush,
     setIsResizingBrush,
     quickPalettePos,
@@ -206,6 +275,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     liveFlipY,
     dimensions,
     showCheckerboard,
+    showCanvasShadow,
     hasOpenDocument,
     softProofSettings,
     valueCheckEnabled,
@@ -213,6 +283,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     brushOpacity: brushSettings.opacity,
     colorMode,
     nativeCanvasActive: nativeActive,
+    editingTextLayerId: props.textSession?.editingLayerId,
   });
 
   const {
@@ -233,6 +304,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     retouchSettings,
     tool: effectiveTool,
     navigation,
+    onNeighborPointerDown,
     pan,
     zoom,
     rotation,
@@ -255,21 +327,39 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     onPointerUp,
     nativeCanvasActive: nativeActive,
     nativeStrokeOwned,
+    onNativeStrokeStart: () => {
+      if (!animationTimeline) return;
+      if (animationTimeline.symbols?.some((s) => s.layerId === activeLayerId)) {
+        uiStoreActions.showToast(t('Choose or add a drawing of the symbol to draw here'));
+      } else if (
+        !useUiStore.getState().appSettings.autoCreateAnimationCels &&
+        !isInSymbol(animationTimeline, layers, activeLayerId) &&
+        isActiveLayerHiddenOnEmptyFrame(animationTimeline, activeLayerId, layers)
+      ) {
+        uiStoreActions.showToast(
+          t('This frame is empty. Add a cel or select another layer to draw here')
+        );
+      }
+    },
     activeLayer,
     isMaskMode,
   });
 
   const cursorStyleBase = {
     isResizingBrush,
-    heldModifierAction,
+    heldModifierAction: effectiveHeldModifierAction,
     isZoomDragging,
     isRotating,
-    isRotateModifier,
+    isRotateModifier: effectiveIsRotateModifier,
     isPanning,
     isSpaceDown,
     isResizeCanvasOpen,
     tool: effectiveTool,
     fillMethod: fillSettings?.method,
+    // TASK-214 follow-up: gate `cursor: none` on the custom brush cursor actually
+    // being active so a desktop mouse hover (buttons: 0) can never lose the cursor.
+    customCursorActive: cursorRingActive,
+    selectionCombineMode,
   };
 
   // Viewport bounds for positioning floating preview
@@ -309,9 +399,34 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
       effectiveTool === 'retouch' ||
       effectiveTool === 'select-pen' ||
       effectiveTool === 'select-eraser' ||
-      (effectiveTool === 'fill' && fillSettings?.method === 'paint-unfilled'));
+      usesFillBrush(effectiveTool, fillSettings));
 
   const canvasCursorStyle = getCursorStyle({ ...cursorStyleBase, isOverCanvas: true });
+  const isNavigationActive =
+    isSpaceDown ||
+    isPanning ||
+    isRotating ||
+    isZoomDragging ||
+    effectiveIsRotateModifier ||
+    effectiveHeldModifierAction === 'pan' ||
+    effectiveHeldModifierAction === 'rotate' ||
+    effectiveHeldModifierAction === 'zoom-drag';
+
+  const frameBackdropProps = {
+    timeline: animationTimeline,
+    onUpdateTimeline: props.onUpdateAnimationTimeline,
+    dimensions,
+    viewportRef,
+    navigation,
+    view: {
+      pan: livePan,
+      zoom: liveZoom,
+      rotation: liveRotation,
+      flipX: liveFlipX,
+      flipY: liveFlipY,
+    },
+    isNavigationActive,
+  };
 
   return (
     <main
@@ -344,6 +459,42 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
           zoom={zoom}
         />
       )}
+      {/* TASK-214 — PdfLinked underlay (below ink layers) & overlay (above ink layers) */}
+      {hasPdfLayers && (
+        <PdfLinkedOverlay
+          docId={activeDocumentId}
+          layers={layers}
+          dimensions={dimensions}
+          pan={livePan}
+          zoom={liveZoom}
+          rotation={liveRotation}
+          flipX={liveFlipX}
+          flipY={liveFlipY}
+          isLayerEffectivelyVisible={props.isLayerEffectivelyVisible}
+          getEffectiveOpacity={props.getEffectiveOpacity}
+          placement="underlay"
+          viewportRef={viewportRef}
+          onPageSizeResolved={handlePdfPageSizeResolved}
+        />
+      )}
+      {hasPdfLayers && (
+        <PdfLinkedOverlay
+          docId={activeDocumentId}
+          layers={layers}
+          dimensions={dimensions}
+          pan={livePan}
+          zoom={liveZoom}
+          rotation={liveRotation}
+          flipX={liveFlipX}
+          flipY={liveFlipY}
+          isLayerEffectivelyVisible={props.isLayerEffectivelyVisible}
+          getEffectiveOpacity={props.getEffectiveOpacity}
+          placement="overlay"
+          viewportRef={viewportRef}
+          onPageSizeResolved={handlePdfPageSizeResolved}
+        />
+      )}
+
       {/* Full-Viewport Transparent Interaction Surface (CSP-style: allows starting & dragging strokes,
           manga bleed frames, selections, shapes, and gradients freely across & outside canvas edges) */}
       <div
@@ -377,17 +528,12 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         flipX={liveFlipX}
         flipY={liveFlipY}
         isSpaceDown={isSpaceDown}
-        isNavigationActive={
-          isSpaceDown ||
-          isPanning ||
-          isRotating ||
-          isZoomDragging ||
-          isRotateModifier ||
-          heldModifierAction === 'pan' ||
-          heldModifierAction === 'rotate' ||
-          heldModifierAction === 'zoom-drag'
-        }
+        isNavigationActive={isNavigationActive}
       />
+
+      <CameraFrameBackdrop {...frameBackdropProps} />
+      <LayerMotionBackdrop {...frameBackdropProps} layers={layers} />
+      <ToneMoveBackdrop {...frameBackdropProps} layers={layers} activeLayerId={activeLayerId ?? null} />
 
       {/* Artboard Container with 2D Affine Transformation (Pan, Zoom, Rotation, and Non-Destructive View Flip) */}
       <CanvasArtboardOverlays
@@ -398,6 +544,18 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         liveRotation={liveRotation}
         liveFlipX={liveFlipX}
         liveFlipY={liveFlipY}
+        docId={activeDocumentId}
+        pdfPageSizes={pdfPageSizes}
+      />
+
+      {/* Live vector stroke preview (DPR Canvas2D overlay, rAF-driven) */}
+      <VectorLivePreview
+        dimensions={dimensions}
+        zoom={liveZoom}
+        pan={livePan}
+        rotation={liveRotation}
+        flipX={liveFlipX}
+        flipY={liveFlipY}
       />
 
       {/* SVG 1-bit Discrete Binary Threshold Filter for Manga WYSIWYG */}
@@ -446,6 +604,10 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         nativeCanvasActive={nativeActive}
         onClearNativeCanvas={onClearNativeCanvas}
       />
+
+      {/* Focus Cross — focus page highlight (display-only; hidden outside
+          `cross` arrangements / single-page mode via the hook's provider) */}
+      <NotebookFocusOverlay />
     </main>
   );
 });

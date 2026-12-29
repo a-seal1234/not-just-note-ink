@@ -17,6 +17,7 @@ vi.mock('../utils/nativeEngineBridge', async (importOriginal) => {
 
 import { useCanvasPointerHandlers } from '../components/canvasArea/useCanvasPointerHandlers';
 import { useCanvasNavigation } from '../hooks/useCanvasNavigation';
+import { notePenActivity, resetPenActivity } from '../utils/penActivity';
 
 class MiniElement {
   nodeType = 1;
@@ -670,6 +671,75 @@ describe('Stylus drawing vs accidental Hand/Pan regressions', () => {
       });
     } finally {
       nowSpy.mockRestore();
+    }
+  });
+
+  it('ignores a palm with several contacts while the native pen draws, and keeps two-finger tap undo otherwise', () => {
+    const viewportEl = dom.miniDoc.createElement('div');
+    const onUndo = vi.fn();
+    function NavHarness() {
+      const nav = useCanvasNavigation({
+        dimensions: { width: 800, height: 600, dpi: 300 },
+        activeDocumentId: 'doc-palm',
+        onUndo,
+      });
+      nav.viewportRef.current = viewportEl as any;
+      return null;
+    }
+
+    let fakeNow = performance.now() + 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    const touch = (type: string, pointerId: number) => {
+      const ev = Object.assign(new Event(type, { cancelable: true }), {
+        pointerType: 'touch',
+        pointerId,
+        clientX: 100 + pointerId * 40,
+        clientY: 200,
+        width: 12,
+        height: 12,
+        isPrimary: pointerId === 1,
+      });
+      act(() => {
+        (type === 'pointerdown' ? viewportEl : dom.miniWin).dispatchEvent(ev);
+      });
+    };
+    const down = () => [1, 2].forEach((id) => touch('pointerdown', id));
+    const up = () => [1, 2].forEach((id) => touch('pointerup', id));
+
+    resetPenActivity();
+    try {
+      root = createRoot(hostEl as any);
+      act(() => {
+        root!.render(<NavHarness />);
+      });
+
+      down();
+      up();
+      expect(onUndo).toHaveBeenCalledTimes(1);
+
+      // The palm lands while the pen draws.
+      notePenActivity('down', 'native');
+      down();
+      up();
+      notePenActivity('up', 'native');
+      expect(onUndo).toHaveBeenCalledTimes(1);
+
+      // The palm lands just before the pen.
+      fakeNow += 1000;
+      down();
+      notePenActivity('down', 'native');
+      up();
+      notePenActivity('up', 'native');
+      expect(onUndo).toHaveBeenCalledTimes(1);
+
+      // The pen is gone: the tap works again.
+      fakeNow += 1000;
+      down();
+      up();
+      expect(onUndo).toHaveBeenCalledTimes(2);
+    } finally {
+      nowSpy.mockRestore();
+      resetPenActivity();
     }
   });
 

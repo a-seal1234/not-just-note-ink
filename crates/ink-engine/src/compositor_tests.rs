@@ -36,7 +36,7 @@ use crate::compositor::{
 use crate::document::types::Point2D;
 use crate::document::{
     BlendMode, CanvasColorMode, CanvasDimensions, ComicFrame, Document, ExpressionColor,
-    LayerNode, LayerNodeMeta, LayerType, ToneDensityType, ToneDotShape,
+    LayerNode, LayerNodeMeta, LayerType, NeighborPageSlot, ToneDensityType, ToneDotShape,
 };
 use crate::gpu::GpuRenderer;
 use crate::stroke::DabInstance;
@@ -906,6 +906,95 @@ fn test_gpu_comic_frame_folder_clipping_fill_and_border() {
         border_px[0] < 15 && border_px[1] < 15 && border_px[2] < 15 && border_px[3] > 240,
         "Expected black comic frame border, got {border_px:?}"
     );
+}
+
+#[test]
+fn test_gpu_thin_frame_border_stays_visible_when_zoomed_out() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(200, 200) else {
+        return;
+    };
+
+    // A 4 px border at zoom 0.1 is 0.4 screen px wide and centered on pixel boundaries,
+    // where it covers no pixel center at all.
+    let mut doc = make_empty_doc("doc-thin-frame", 2000, 2000);
+    let mut ff_meta = LayerNodeMeta::new_folder("ff-1", "Panel");
+    ff_meta.layer_type = LayerType::FrameFolder;
+    ff_meta.blend_mode = BlendMode::Normal;
+    ff_meta.comic_frames = Some(vec![ComicFrame {
+        id: "frame-1".into(),
+        layer_id: "ff-1".into(),
+        polygon: vec![
+            Point2D { x: 500.0, y: 500.0 },
+            Point2D { x: 1500.0, y: 500.0 },
+            Point2D { x: 1500.0, y: 1500.0 },
+            Point2D { x: 500.0, y: 1500.0 },
+        ],
+        border_width: 4.0,
+        gutter_vertical: 10.0,
+        gutter_horizontal: 10.0,
+        clip_children: true,
+        fill_background: Some(false),
+        fill_color: None,
+        stroke_color: Some("#000000".into()),
+    }]);
+    let bg = LayerNodeMeta::new_raster("bg", "Paper");
+    for meta in [ff_meta, bg] {
+        doc.layers.push(LayerNode {
+            meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+    }
+    fill_layer_rect(&mut doc, "bg", RectI32::new(0, 0, 2000, 2000), [255, 255, 255, 255]);
+
+    let vp = ViewportRect { x_px: 0, y_px: 0, width_px: 200, height_px: 200, dpr: 1.0 };
+    let cam = CameraState { pan_x: 100.0, pan_y: 100.0, zoom: 0.1, ..Default::default() };
+    let display = CompositorDisplayConfig { show_checkerboard: false, ..Default::default() };
+    renderer.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+    let (w, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+
+    let darkest = |pts: [(u32, u32); 4]| {
+        pts.iter().map(|&(x, y)| pixel_at(&rgba, w, x, y)[0]).min().unwrap()
+    };
+    for (edge, pts) in [
+        ("left", [48, 49, 50, 51].map(|x| (x, 100))),
+        ("right", [148, 149, 150, 151].map(|x| (x, 100))),
+        ("top", [48, 49, 50, 51].map(|y| (100, y))),
+        ("bottom", [148, 149, 150, 151].map(|y| (100, y))),
+    ] {
+        let v = darkest(pts);
+        assert!((60..230).contains(&v), "{edge} edge must be partly dark, got {v}");
+    }
+    assert_eq!(pixel_at(&rgba, w, 100, 100), [255, 255, 255, 255]);
+}
+
+#[test]
+fn test_canvas_has_no_border_and_drop_shadow_is_opt_in() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(200, 200) else {
+        return;
+    };
+    let doc = make_empty_doc("doc-canvas-shadow", 100, 100);
+    let vp = ViewportRect { x_px: 0, y_px: 0, width_px: 200, height_px: 200, dpr: 1.0 };
+    let cam = CameraState { pan_x: 100.0, pan_y: 100.0, zoom: 1.0, ..Default::default() };
+    let mut sample = |show_canvas_shadow: Option<bool>, y: u32| {
+        let mut display = CompositorDisplayConfig { matte_color: [0.8, 0.8, 0.8, 1.0], ..Default::default() };
+        if let Some(show) = show_canvas_shadow {
+            display.show_canvas_shadow = show;
+        }
+        renderer.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+        let (w, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+        pixel_at(&rgba, w, 100, y)
+    };
+
+    assert_eq!(sample(None, 158), [204, 204, 204, 255], "plain matte by default");
+    // Rows 49 and 150 touch the canvas edge
+    for y in [49, 150] {
+        assert_eq!(sample(None, y), [204, 204, 204, 255], "no border line at row {y}");
+    }
+    let shaded = sample(Some(true), 158);
+    assert!(shaded[0] < 150, "shadow must darken the matte, got {shaded:?}");
+    assert_eq!(sample(Some(false), 158), [204, 204, 204, 255], "turning it off restores the matte");
 }
 
 #[test]
@@ -4654,4 +4743,147 @@ fn test_8bit_compositor_targets_quantize_cleanly_and_halve_surface_vram() {
         }
     }
     renderer.tile_pool_mut().invalidate_document(&doc.id);
+}
+
+/// Continuous Scroll regression: neighbor ghost pages must stay visible on EVERY frame —
+/// single-pass (camera moving / caching off), the stack-cache composite path (idle/settled
+/// frames where Step 4 rebuilds FinalScene), the Fast-Path-A idle present, and live-stroke
+/// frames — whenever `neighbor_slots` is non-empty. Write-mode ghost quads make the redraw
+/// pixel-idempotent across idle frames (no double-composite drift). Empty slots keep the
+/// zero-overhead contract: no ghost pixels, matte everywhere outside the doc rect.
+#[test]
+fn test_neighbor_ghosts_visible_on_single_pass_stack_cache_and_fast_paths() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(256, 256) else {
+        return;
+    };
+
+    // 128x128 doc with one white raster layer; viewport 256x256 so a neighbor page
+    // above the doc is partially visible.
+    let mut doc = make_empty_doc("doc-ghost-paths", 128, 128);
+    doc.layers.push(LayerNode {
+        meta: LayerNodeMeta::new_raster("base", "Base"),
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    doc.active_layer_id = Some("base".into());
+    fill_layer_rect(&mut doc, "base", RectI32::new(0, 0, 128, 128), [255, 255, 255, 255]);
+
+    // Neighbor page ABOVE the active page (active-doc px; 28px gap like the TS layout):
+    // doc [0,0,128,128] -> neighbor [0,-156,128,128]. Magenta paper backdrop, no texture.
+    doc.set_neighbor_page_slots(vec![NeighborPageSlot {
+        page_id: "nb-up".into(),
+        world_rect: [0.0, -156.0, 128.0, 128.0],
+        backdrop_rgba: [1.0, 0.0, 1.0, 1.0],
+        opacity: 1.0,
+    }])
+    .unwrap();
+
+    // Camera: pan = (128,128) centers the doc in the viewport at zoom 1 -> doc occupies
+    // screen [64..192]^2; the neighbor's screen band is y in [-92..36), so (96,16) lands
+    // inside the visible ghost strip, >1px from the doc border (no chrome interference).
+    let vp = ViewportRect { x_px: 0, y_px: 0, width_px: 256, height_px: 256, dpr: 1.0 };
+    let cam = CameraState { pan_x: 128.0, pan_y: 128.0, zoom: 1.0, ..Default::default() };
+
+    let is_ghost = |px: [u8; 4]| px[0] > 180 && px[1] < 80 && px[2] > 180;
+
+    // Frame 1: single-pass path (stack caching disabled) -> ghosts visible.
+    let display_single = CompositorDisplayConfig {
+        show_checkerboard: false,
+        layer_stack_caching: false,
+        ..Default::default()
+    };
+    renderer.render_document_frame(&doc, None, &display_single, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+    let (w, _, rgba1) = renderer.readback_headless_rgba8().unwrap();
+    let ghost1 = pixel_at(&rgba1, w, 96, 16);
+    assert!(is_ghost(ghost1), "single-pass frame must show neighbor ghosts, got {ghost1:?}");
+
+    // Frame 2: stack-cache path (caching on, camera stationary, ghosts unchanged).
+    // The first idle frame misses Fast Path A (last_final_scene_sig is None after the
+    // single-pass frame), so Step 4 rebuilds FinalScene and would wipe the ghost pixels —
+    // the pre-present ghost redraw must restore them.
+    let mut display_stack = CompositorDisplayConfig {
+        show_checkerboard: false,
+        layer_stack_caching: true,
+        ..Default::default()
+    };
+    renderer.render_document_frame(&doc, None, &display_stack, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+    let (_, _, rgba2) = renderer.readback_headless_rgba8().unwrap();
+    let ghost2 = pixel_at(&rgba2, w, 96, 16);
+    assert!(is_ghost(ghost2), "stack-cache frame must show neighbor ghosts, got {ghost2:?}");
+
+    // Frame 3: Fast Path A (everything unchanged) -> ghosts still visible AND
+    // pixel-identical to frame 2 (write-mode redraw is idempotent).
+    renderer.render_document_frame(&doc, None, &display_stack, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+    let (_, _, rgba3) = renderer.readback_headless_rgba8().unwrap();
+    let ghost3 = pixel_at(&rgba3, w, 96, 16);
+    assert!(is_ghost(ghost3), "Fast-Path-A frame must show neighbor ghosts, got {ghost3:?}");
+    assert_eq!(ghost3, ghost2, "idle ghost redraw must be pixel-identical (write mode)");
+
+    // Frame 4: live stroke on the stack path (dirty-rect scissor) -> ghosts still visible.
+    let dabs = [DabInstance {
+        center_doc: [64.0, 64.0],
+        radius_doc: 16.0,
+        hardness: 1.0,
+        color_rgba: [1.0, 0.0, 0.0, 1.0],
+    }];
+    renderer.render_document_frame(&doc, None, &display_stack, &vp, &cam, &dabs, false, true, &CursorConfig::default(), None, true);
+    let (_, _, rgba4) = renderer.readback_headless_rgba8().unwrap();
+    let ghost4 = pixel_at(&rgba4, w, 96, 16);
+    assert!(is_ghost(ghost4), "live-stroke frame must show neighbor ghosts, got {ghost4:?}");
+    renderer.clear_live_stroke();
+
+    // Control: the doc region stays white — ghost quads never leak inside the doc rect.
+    // (160,160) screen = doc (96,96), outside the red dab's [48..80]^2 doc footprint.
+    let doc_px = pixel_at(&rgba4, w, 160, 160);
+    assert!(
+        doc_px[0] > 200 && doc_px[1] > 200 && doc_px[2] > 200,
+        "doc region must stay white, got {doc_px:?}"
+    );
+
+    // Empty slots: zero-overhead contract — no ghost pixels outside the doc rect.
+    let mut doc_empty = make_empty_doc("doc-ghost-empty", 128, 128);
+    doc_empty.layers.push(LayerNode {
+        meta: LayerNodeMeta::new_raster("base", "Base"),
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    doc_empty.active_layer_id = Some("base".into());
+    fill_layer_rect(&mut doc_empty, "base", RectI32::new(0, 0, 128, 128), [255, 255, 255, 255]);
+    renderer.render_document_frame(&doc_empty, None, &display_single, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+    let (_, _, rgba5) = renderer.readback_headless_rgba8().unwrap();
+    let empty_px = pixel_at(&rgba5, w, 96, 16);
+    assert!(
+        !is_ghost(empty_px),
+        "empty neighbor_slots must not paint ghosts, got {empty_px:?}"
+    );
+}
+
+/// Phase 2A `cross` arms repeat pages: multiple slots MAY share one `page_id`
+/// (the texture map dedups pixel data per page_id, so shared references cost
+/// one GPU texture). The slot list must accept duplicate references; only an
+/// empty `page_id` stays rejected.
+#[test]
+fn test_neighbor_slots_accept_duplicate_page_ids() {
+    let mut doc = make_empty_doc("doc-dup-slots", 64, 64);
+    let mk = |world_rect: [f32; 4]| NeighborPageSlot {
+        page_id: "page-a".into(),
+        world_rect,
+        backdrop_rgba: [1.0, 1.0, 1.0, 1.0],
+        opacity: 1.0,
+    };
+    doc.set_neighbor_page_slots(vec![
+        mk([0.0, -92.0, 64.0, 64.0]),
+        mk([-92.0, 0.0, 64.0, 64.0]),
+    ])
+    .expect("duplicate page_ids must be accepted (shared ghost texture)");
+    assert_eq!(doc.neighbor_slots.len(), 2);
+
+    // Empty page_id is still rejected.
+    assert!(doc
+        .set_neighbor_page_slots(vec![NeighborPageSlot {
+            page_id: String::new(),
+            world_rect: [0.0, 0.0, 64.0, 64.0],
+            backdrop_rgba: [1.0, 1.0, 1.0, 1.0],
+            opacity: 1.0,
+        }])
+        .is_err());
 }

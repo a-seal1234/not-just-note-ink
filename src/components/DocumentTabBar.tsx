@@ -3,6 +3,8 @@ import { X, Plus, File } from 'lucide-react';
 import { DocumentTab } from '../types/editor';
 import { ThemePreset } from '../types/settings';
 import { isImeComposing, useI18n } from '../i18n';
+import { findPageIndexOfDocument, useProjectStore } from '../stores/useProjectStore';
+import { pageNumber } from '../utils/projectLayout';
 
 export interface DocumentTabBarProps {
   documents: DocumentTab[];
@@ -24,6 +26,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
   themePreset: _themePreset = 'modern',
 }) => {
   const { t } = useI18n();
+  const project = useProjectStore((s) => s.project);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState<string>('');
 
@@ -46,13 +49,17 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
       data-testid="document-tab-bar"
       data-chrome-bar="tabs"
       data-theme-preset="modern"
-      className="h-7 flex items-center px-1.5 select-none z-20 shrink-0 overflow-x-auto no-scrollbar bg-ui-header border-b border-ui-subtle"
+      className="relative h-7 flex items-center px-1.5 select-none z-20 shrink-0 overflow-x-auto no-scrollbar bg-ui-header border-b border-ui-subtle"
     >
       <div className="flex items-center space-x-1 h-full py-0.5">
         {documents.map((doc) => {
           const isActive = doc.id === activeDocumentId;
           const isDirty = Boolean(doc.isDirty);
-          const displayName = doc.name.replace(/\*+$/, '').trim() || t('Untitled');
+          const pageIndex = findPageIndexOfDocument(project, doc);
+          const displayName =
+            pageIndex >= 0
+              ? `${project!.title} · ${t('Page {n}', { n: pageNumber(project!.pages, pageIndex) })}`
+              : doc.name.replace(/\*+$/, '').trim() || t('Untitled');
 
           return (
             <div

@@ -6,7 +6,8 @@
 
 pub mod merge;
 
-use crate::document::types::{CanvasDimensions, LayerId, LayerNodeMeta};
+use crate::document::types::{CanvasDimensions, ComicFrame, LayerId, LayerNodeMeta, LayerType};
+use crate::selection::SparseSelectionMask;
 use crate::tiles::{CowTileDelta, SparseLayerGrid, TileCoord, TileKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -96,6 +97,160 @@ pub struct CanvasResizeDelta {
     pub after_dimensions: CanvasDimensions,
     pub before_grids: Vec<(LayerId, SparseLayerGrid)>,
     pub after_grids: Vec<(LayerId, SparseLayerGrid)>,
+    pub contents: Vec<ResizedContentDelta>,
+}
+
+/// Text, strokes and frames of a layer at their place on the resized canvas, as the app sends them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizedContent {
+    pub layer_id: LayerId,
+    pub text_data: Option<serde_json::Value>,
+    pub vector_strokes: Option<Vec<serde_json::Value>>,
+    pub comic_frames: Option<Vec<ComicFrame>>,
+}
+
+/// Content that a canvas resize moved, as (before, after).
+#[derive(Debug, Clone)]
+pub struct ResizedContentDelta {
+    pub layer_id: LayerId,
+    pub text: Option<(serde_json::Value, serde_json::Value)>,
+    pub frames: Option<(Vec<ComicFrame>, Vec<ComicFrame>)>,
+    pub strokes: Option<StrokeListDelta>,
+    /// Full typed vector state before/after the resize, for a wholesale swap on undo/redo.
+    pub strokes_state: Option<(Option<crate::vector::VectorLayerState>, Option<crate::vector::VectorLayerState>)>,
+}
+
+/// Selection mask before and after a step that moves it together with its pixels.
+/// Mask tiles are `Arc`s, so this stays cheap.
+#[derive(Debug, Clone)]
+pub struct SelectionDelta {
+    pub before: Option<SparseSelectionMask>,
+    pub after: Option<SparseSelectionMask>,
+}
+
+/// Strokes a step added to or removed from a vector layer. A changed stroke is in both lists.
+/// Only the difference is kept, so strokes that collaborators added in the meantime survive an undo.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrokeListDelta {
+    pub layer_id: LayerId,
+    pub(crate) change: StrokeListChange,
+}
+
+impl StrokeListDelta {
+    /// The added/removed strokes of this delta.
+    pub fn change(&self) -> &StrokeListChange {
+        &self.change
+    }
+}
+
+/// The strokes of a [`StrokeListDelta`], as the app sends them (`strokeListChange` in
+/// `vectorEngine.ts`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrokeListChange {
+    pub(crate) removed: Vec<ListedStroke>,
+    pub(crate) added: Vec<ListedStroke>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ListedStroke {
+    pub(crate) index: usize,
+    pub(crate) key: StrokeKey,
+    pub(crate) stroke: serde_json::Value,
+}
+
+/// Id of a stroke and how many strokes before it have the same one: ids can be missing or doubled.
+type StrokeKey = (String, usize);
+
+fn stroke_keys(strokes: &[serde_json::Value]) -> Vec<StrokeKey> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    strokes
+        .iter()
+        .map(|s| {
+            let id = s.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            let count = seen.entry(id).or_default();
+            *count += 1;
+            (id.to_string(), *count - 1)
+        })
+        .collect()
+}
+
+impl StrokeListDelta {
+    /// `None` when nothing changed.
+    pub fn new(layer_id: &str, change: StrokeListChange) -> Option<Self> {
+        (!change.removed.is_empty() || !change.added.is_empty())
+            .then(|| Self { layer_id: layer_id.to_string(), change })
+    }
+
+    /// `None` when both lists hold the same strokes.
+    pub fn between(
+        layer_id: &str,
+        before: &[serde_json::Value],
+        after: &[serde_json::Value],
+    ) -> Option<Self> {
+        let missing_in = |list: &[serde_json::Value], other: &[serde_json::Value]| {
+            let others: HashMap<StrokeKey, &serde_json::Value> =
+                stroke_keys(other).into_iter().zip(other).collect();
+            stroke_keys(list)
+                .into_iter()
+                .zip(list)
+                .enumerate()
+                .filter(|(_, (key, stroke))| others.get(key) != Some(stroke))
+                .map(|(index, (key, stroke))| ListedStroke { index, key, stroke: stroke.clone() })
+                .collect::<Vec<_>>()
+        };
+        let change = StrokeListChange {
+            removed: missing_in(before, after),
+            added: missing_in(after, before),
+        };
+        Self::new(layer_id, change)
+    }
+
+    /// The change that takes this one back.
+    pub fn inverse(&self) -> Self {
+        let StrokeListChange { removed, added } = self.change.clone();
+        let change = StrokeListChange { removed: added, added: removed };
+        Self { layer_id: self.layer_id.clone(), change }
+    }
+
+    pub fn apply(&self, strokes: &mut Vec<serde_json::Value>, is_undo: bool) {
+        let StrokeListChange { removed, added } = &self.change;
+        let restored = if is_undo { removed } else { added };
+        let touched: HashSet<&StrokeKey> =
+            removed.iter().chain(added).map(|s| &s.key).collect();
+        let mut keys = stroke_keys(strokes).into_iter();
+        strokes.retain(|_| keys.next().is_none_or(|key| !touched.contains(&key)));
+        for s in restored {
+            strokes.insert(s.index.min(strokes.len()), s.stroke.clone());
+        }
+    }
+}
+
+/// What a layer is besides its pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerContent {
+    pub name: String,
+    pub layer_type: LayerType,
+    pub text_data: Option<serde_json::Value>,
+    pub vector_strokes: Option<serde_json::Value>,
+}
+
+/// Content of a layer before and after a text edit or rasterizing. Only this layer is kept, so
+/// layers that collaborators added in the meantime survive an undo.
+#[derive(Debug, Clone)]
+pub struct ContentDelta {
+    pub layer_id: LayerId,
+    pub before: LayerContent,
+    pub after: LayerContent,
+    /// Digests of the raster tiles when the layer was rasterized. Empty for text edits.
+    pub rasterized: Vec<(TileCoord, u32)>,
+}
+
+impl ContentDelta {
+    pub fn is_rasterizing(&self) -> bool {
+        self.after.layer_type == LayerType::Raster
+    }
 }
 
 /// Full Rust-side CoW history entry (kept strictly in Rust memory; only `meta` crosses IPC).
@@ -107,6 +262,9 @@ pub struct HistoryEntry {
     pub canvas_resize_delta: Option<CanvasResizeDelta>,
     /// Arbitrary non-raster document state delta (rulers, animation, selection) for UI sync.
     pub document_state_delta: Option<serde_json::Value>,
+    pub selection_delta: Option<SelectionDelta>,
+    pub stroke_list_delta: Option<StrokeListDelta>,
+    pub content_delta: Option<ContentDelta>,
     pub peer_id: Option<String>,
     pub stroke_id: Option<String>,
     pub is_mask_edit: bool,
@@ -141,8 +299,12 @@ pub struct AppliedHistoryChange {
     pub changed_tiles: HashMap<LayerId, Vec<TileCoord>>,
     /// Layers whose non-destructive mask changed (mask tiles, `has_mask` or default value).
     pub changed_mask_layer_ids: HashSet<LayerId>,
+    /// What changed in the stroke lists of vector layers, in the order it was applied.
+    pub stroke_changes: Vec<StrokeListDelta>,
     /// Tiles where a peer's edits were kept (pixel-level 3-way merge or non-invertible skip).
     pub contested_tile_count: usize,
+    /// The document's selection was changed (restored, or a floating one was settled).
+    pub selection_changed: bool,
 }
 
 impl AppliedHistoryChange {
@@ -170,7 +332,9 @@ impl AppliedHistoryChange {
             self.changed_tiles.entry(lid).or_default().extend(coords);
         }
         self.changed_mask_layer_ids.extend(other.changed_mask_layer_ids);
+        self.stroke_changes.extend(other.stroke_changes);
         self.contested_tile_count += other.contested_tile_count;
+        self.selection_changed |= other.selection_changed;
     }
 
     /// Sorts + deduplicates tile lists and drops empty ones.
@@ -190,6 +354,8 @@ impl AppliedHistoryChange {
             && self.document_state_delta.is_none()
             && self.changed_tiles.is_empty()
             && self.changed_mask_layer_ids.is_empty()
+            && self.stroke_changes.is_empty()
+            && !self.selection_changed
     }
 }
 
@@ -273,6 +439,9 @@ impl HistoryStack {
             layer_tree_delta: None,
             canvas_resize_delta: None,
             document_state_delta: None,
+            selection_delta: None,
+            stroke_list_delta: None,
+            content_delta: None,
             peer_id: None,
             stroke_id: None,
             is_mask_edit: false,
@@ -381,6 +550,44 @@ impl HistoryStack {
         self.enforce_max_steps();
     }
 
+    /// Puts the first content of a new text layer into the step that added the layer, so that one
+    /// undo removes both and redo brings both back. `false` when there is no such step.
+    pub(crate) fn complete_added_text_layer(
+        &mut self,
+        meta: &LayerNodeMeta,
+        grid: &SparseLayerGrid,
+    ) -> bool {
+        if self.index + 1 != self.entries.len() as isize {
+            return false;
+        }
+        // Strokes of collaborators on other layers can have come in between
+        let Some(tree) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .take_while(|e| {
+                e.content_delta.is_none()
+                    && e.canvas_resize_delta.is_none()
+                    && e.tile_deltas.iter().all(|d| d.layer_id != meta.id)
+            })
+            .find_map(|e| e.layer_tree_delta.as_mut())
+        else {
+            return false;
+        };
+        if tree.before_layers.iter().any(|l| l.id == meta.id) {
+            return false;
+        }
+        let Some(added) =
+            tree.after_layers.iter_mut().find(|l| l.id == meta.id && l.text_data.is_none())
+        else {
+            return false;
+        };
+        *added = meta.clone();
+        tree.after_grids.retain(|(id, _)| *id != meta.id);
+        tree.after_grids.push((meta.id.clone(), grid.clone_cow()));
+        true
+    }
+
     fn enforce_max_steps(&mut self) {
         let mut evicted = false;
         while self.entries.len() > self.max_steps {
@@ -410,6 +617,7 @@ impl HistoryStack {
                 }
                 if let Some(ref mut cr) = base.canvas_resize_delta {
                     cr.before_grids.clear();
+                    cr.contents.clear();
                 }
             }
         }
@@ -610,6 +818,11 @@ impl HistoryStack {
                     out.push(a);
                 }
             }
+            if let Some(ref sd) = e.selection_delta {
+                for mask in sd.before.iter().chain(sd.after.iter()) {
+                    out.extend(mask.tiles.values());
+                }
+            }
             if let Some(ref lt) = e.layer_tree_delta {
                 for (_, g) in lt.before_grids.iter().chain(lt.after_grids.iter()) {
                     out.extend(g.tiles.values());
@@ -670,6 +883,9 @@ mod tests {
             layer_tree_delta: None,
             canvas_resize_delta: None,
             document_state_delta: None,
+            selection_delta: None,
+            stroke_list_delta: None,
+            content_delta: None,
             peer_id: peer.map(ToString::to_string),
             stroke_id: Some(id.to_string()),
             is_mask_edit: false,

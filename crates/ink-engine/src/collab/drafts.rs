@@ -17,6 +17,7 @@
 //! out-of-order chunks never produce NaN or spacing jumps: points are sanitized and the spacing
 //! carry is clamped.
 
+use crate::gpu_texture::EngineTextures;
 use crate::document::LayerId;
 use crate::stroke::{SymmetryBranch, SymmetryRulerConfig};
 use crate::tiles::{parse_hex_rgba8, TileCoord, TILE_SIZE};
@@ -34,6 +35,8 @@ use std::time::Instant;
 pub const DRAFT_FINISHED_TIMEOUT: Duration = Duration::from_secs(10);
 /// A draft with no chunk for this long is dropped (author vanished mid-stroke).
 pub const DRAFT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Finished strokes kept on layers a modal tool has: at most this many tiles, oldest go first.
+const MAX_LANDED_TILES: usize = 512;
 /// Guard against a lost-chunk gap turning into millions of dabs.
 const MAX_DABS_PER_SEGMENT: usize = 16_384;
 /// Tiles per atlas page (16 × 256 × 256 × 8 B = 8 MiB of `Rgba16Float`).
@@ -681,6 +684,7 @@ struct DraftSession {
     /// Tile -> global atlas slot (`page * DRAFT_PAGE_LAYERS + layer`).
     tiles: HashMap<TileCoord, u32>,
     finished_at: Option<Instant>,
+    landed_at: Option<Instant>,
     last_activity: Instant,
 }
 
@@ -781,6 +785,7 @@ impl RemotePeerDraftManager {
                 tip_hash: params.tip_hash.clone().filter(|h| !h.is_empty()),
                 tiles: HashMap::new(),
                 finished_at: None,
+                landed_at: None,
                 last_activity: Instant::now(),
             },
         );
@@ -1019,6 +1024,17 @@ impl RemotePeerDraftManager {
         }
     }
 
+    /// The tiles of `strokes` are in the document, or wait there for a modal tool.
+    pub fn hand_off(&mut self, strokes: &[(String, String)]) {
+        let drafts = self
+            .sessions
+            .iter_mut()
+            .map(|(k, s)| (k, s.layer_id.as_str(), s.seq, s.tiles.len(), &mut s.landed_at));
+        for k in drafts_to_drop(drafts, strokes) {
+            self.remove_session(&k);
+        }
+    }
+
     pub fn dispose_stroke(&mut self, peer_id: &str, stroke_id: &str) {
         self.remove_session(&(peer_id.to_string(), stroke_id.to_string()));
     }
@@ -1073,9 +1089,11 @@ impl RemotePeerDraftManager {
     pub fn expire_stale(&mut self, now: Instant) -> bool {
         let stale: Vec<(String, String)> = self
             .sessions
-            .iter()
-            .filter(|(_, s)| is_stale(s.finished_at, s.last_activity, now))
-            .map(|(k, _)| k.clone())
+            .iter_mut()
+            .filter_map(|(k, s)| {
+                is_stale(&s.layer_id, s.finished_at, &mut s.landed_at, s.last_activity, now).then_some(k)
+            })
+            .cloned()
             .collect();
         let any = !stale.is_empty();
         for k in stale {
@@ -1228,14 +1246,61 @@ impl RemotePeerDraftManager {
     }
 }
 
-fn is_stale(finished_at: Option<Instant>, last_activity: Instant, now: Instant) -> bool {
+/// Strokes to drop now that the tiles of `strokes` are here (or that a modal tool ended). On a
+/// layer such a tool has, the tiles wait for its end ([`super::LayerHold`]): the draft stays
+/// until then, so the peer's stroke does not vanish meanwhile. Each draft: key, layer, creation
+/// order, tile count, and since when its tiles are here.
+fn drafts_to_drop<'a>(
+    drafts: impl Iterator<Item = (&'a (String, String), &'a str, u64, usize, &'a mut Option<Instant>)>,
+    strokes: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut kept = Vec::new();
+    for (key, layer_id, seq, tiles, landed_at) in drafts {
+        if strokes.contains(key) {
+            *landed_at = Some(Instant::now());
+        }
+        if landed_at.is_none() {
+            continue;
+        }
+        if super::is_layer_held(layer_id) {
+            kept.push((seq, tiles, key.clone()));
+        } else {
+            out.push(key.clone());
+        }
+    }
+    kept.sort_unstable_by_key(|k| std::cmp::Reverse(k.0));
+    let mut total = 0;
+    for (_, tiles, key) in kept {
+        total += tiles;
+        if total > MAX_LANDED_TILES {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// `landed_at` starts counting once the modal tool lets go of the layer.
+fn is_stale(
+    layer_id: &str,
+    finished_at: Option<Instant>,
+    landed_at: &mut Option<Instant>,
+    last_activity: Instant,
+    now: Instant,
+) -> bool {
+    if let Some(t) = landed_at {
+        if super::is_layer_held(layer_id) {
+            *t = now;
+        }
+        return now.saturating_duration_since(*t) > DRAFT_FINISHED_TIMEOUT;
+    }
     finished_at.is_some_and(|t| now.saturating_duration_since(t) > DRAFT_FINISHED_TIMEOUT)
         || now.saturating_duration_since(last_activity) > DRAFT_IDLE_TIMEOUT
 }
 
 impl DraftPage {
     fn new(device: &wgpu::Device, gpu: &DraftGpu) -> Self {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-collab-draft-page"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1448,7 +1513,7 @@ impl DraftGpu {
             "ink-collab-draft-dab-insts",
             dab_inst_cap * std::mem::size_of::<DabInst>(),
         );
-        let fallback_tip = device.create_texture(&wgpu::TextureDescriptor {
+        let fallback_tip = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-collab-draft-fallback-tip"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -1623,6 +1688,7 @@ struct CpuDraftSession {
     /// Accumulated stroke coverage (0..255) per tile.
     tiles: HashMap<TileCoord, Box<[u8]>>,
     finished_at: Option<Instant>,
+    landed_at: Option<Instant>,
     last_activity: Instant,
 }
 
@@ -1700,6 +1766,7 @@ impl CpuRemoteDraftManager {
                 path: DraftPath::default(),
                 tiles: HashMap::new(),
                 finished_at: None,
+                landed_at: None,
                 last_activity: Instant::now(),
             },
         );
@@ -1744,6 +1811,17 @@ impl CpuRemoteDraftManager {
         }
     }
 
+    /// The tiles of `strokes` are in the document, or wait there for a modal tool.
+    pub fn hand_off(&mut self, strokes: &[(String, String)]) {
+        let drafts = self
+            .sessions
+            .iter_mut()
+            .map(|(k, s)| (k, s.layer_id.as_str(), s.seq, s.tiles.len(), &mut s.landed_at));
+        for k in drafts_to_drop(drafts, strokes) {
+            self.remove_session(&k);
+        }
+    }
+
     pub fn dispose_stroke(&mut self, peer_id: &str, stroke_id: &str) {
         self.remove_session(&(peer_id.to_string(), stroke_id.to_string()));
     }
@@ -1782,9 +1860,11 @@ impl CpuRemoteDraftManager {
     pub fn expire_stale(&mut self, now: Instant) -> bool {
         let stale: Vec<(String, String)> = self
             .sessions
-            .iter()
-            .filter(|(_, s)| is_stale(s.finished_at, s.last_activity, now))
-            .map(|(k, _)| k.clone())
+            .iter_mut()
+            .filter_map(|(k, s)| {
+                is_stale(&s.layer_id, s.finished_at, &mut s.landed_at, s.last_activity, now).then_some(k)
+            })
+            .cloned()
             .collect();
         let any = !stale.is_empty();
         for k in stale {

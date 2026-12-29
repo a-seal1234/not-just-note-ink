@@ -437,6 +437,7 @@ export function buildSaveableCspBrush(
     velocityCurve: bs.velocityCurve,
     brushDensity: bs.brushDensity,
     adjustDensityByGap: bs.adjustDensityByGap,
+    cspRules: bs.cspRules,
     blendTipsMode: bs.blendTipsMode,
     brushCombineMode: bs.brushCombineMode,
     sizeSensor: bs.sizeSensor,

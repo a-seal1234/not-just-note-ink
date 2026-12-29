@@ -32,17 +32,20 @@ import {
   TileResyncRequestMessage,
   MaskCompactRequestMessage,
   TileStreamMessage,
+  TileVerdictMessage,
   SelectiveUndoMessage,
   WireLayerItem,
 } from '../types/multiplayer';
 import {
   buildP2pShareUrl,
+  advancesResumeCursor,
   multiplayerService,
   parseCollabTarget,
   ParsedCollabTarget,
 } from '../services/multiplayerService';
 import type { WebRtcTurnConfig } from '../services/webrtcHostHub';
 import {
+  computeRoomAuthKey,
   computeRoomTopicHash,
   generateP2pRoomCredentials,
   normalizeRoomCode,
@@ -55,6 +58,7 @@ import {
 import { serializeLayerForWire } from '../utils/collabSyncUtils';
 import { shouldHostAnswerDocSyncRequest } from '../utils/collabResync';
 import {
+  localizeCollabMessage,
   normalizeRole,
   peerIdEquals,
   validateIncomingRemoteMutation,
@@ -79,8 +83,11 @@ import {
   applyTileSubRectPatch,
   serializeWireTilePacket,
 } from '../utils/collabTileCodec';
+import type { CollabDirtyLayer, CollabShadowOp } from '../utils/nativeEngineBridge';
 import {
+  isNativeCanvasActive,
   nativeCollabApplyTileDeltas,
+  nativeCollabShadow,
   nativeCollabChecksum,
   nativeCollabStateChecksum,
   runSerializedNativeCollabOp,
@@ -118,7 +125,8 @@ const PEER_COLORS = [
 
 export const RECONNECT_BASE_DELAY_MS = 1000;
 export const RECONNECT_MAX_DELAY_MS = 30000;
-export const RECONNECT_MAX_ATTEMPTS = 12;
+/** After this many failed attempts the user is told once; the attempts go on until they leave. */
+export const RECONNECT_NOTICE_ATTEMPT = 12;
 
 export function computeReconnectDelayMs(
   attempt: number,
@@ -336,7 +344,7 @@ export type PendingTileBatchEntry =
 export function coalesceIncomingTile(
   pending: Map<string, PendingTileBatchEntry>,
   tMsg: TileStreamMessage,
-  enqueueFull: (layerId: string, packet: Uint8Array) => void
+  enqueueFull: (layerId: string, packet: Uint8Array, seq?: number) => void
 ): void {
   const tileKey = `${tMsg.layerId}:${tMsg.tileX}:${tMsg.tileY}`;
   const isSubRect = Boolean(tMsg.subRect) || tMsg.codec === TILE_CODEC_SUBRECT_LZ4;
@@ -375,7 +383,7 @@ export function coalesceIncomingTile(
       });
     // Queued (not applied concurrently) so the patches that follow in the same frame are
     // guaranteed to land on top of this full tile.
-    enqueueFull(existing.msg.layerId, fullWire);
+    enqueueFull(existing.msg.layerId, fullWire, existing.msg.seq);
     pending.set(tileKey, { kind: 'subrects', patches: [tMsg] });
   } else if (existing?.kind === 'subrects') {
     existing.patches.push(tMsg);
@@ -384,6 +392,37 @@ export function coalesceIncomingTile(
   }
 }
 
+/** Sends tiles that hold local work the room lacks (merged under a peer's, or drawn offline). */
+export function sendDirtyTiles(dirty: CollabDirtyLayer[] | undefined): void {
+  for (const { layerId, coords, mask } of dirty ?? []) {
+    if (coords.length > 0) {
+      multiplayerService.streamNativeLayerTiles(layerId, {
+        coords: coords.map(([tx, ty]) => ({ tx, ty })),
+      });
+    }
+    if (mask) multiplayerService.sendNativeLayerMask(layerId);
+  }
+}
+
+/** Queues a shadow step behind every native collab op that is already on its way. */
+function queueShadowOp(op: CollabShadowOp, args?: { layerId?: string; version?: number }): void {
+  void runSerializedNativeCollabOp(() => nativeCollabShadow(op, args))
+    .then(sendDirtyTiles)
+    .catch((err) => console.warn(`[Multiplayer] Shadow step "${op}" failed:`, err));
+}
+
+async function startHostShadow(): Promise<void> {
+  if (!isNativeCanvasActive()) return;
+  try {
+    await runSerializedNativeCollabOp(() => nativeCollabShadow('host'));
+    multiplayerService.setTileVersioning(true);
+  } catch (err) {
+    console.warn('[Multiplayer] Tile versions are off for this session:', err);
+  }
+}
+
+/** No snapshot tile for this long: the snapshot is complete. */
+const SNAPSHOT_QUIET_MS = 3000;
 const DIAGNOSTICS_POLL_INTERVAL_MS = 1500;
 const AUDIT_RESYNC_COOLDOWN_MS = 15_000;
 
@@ -637,18 +676,32 @@ export function useMultiplayer({
     nativeTileApplyRef.current = new NativeTileApplyPipeline((batch, disposeStrokes) =>
       runSerializedNativeCollabOp(() =>
         nativeCollabApplyTileDeltas(batch, true, null, disposeStrokes)
-      )
+      ).then(sendDirtyTiles)
     );
   }
   const nativeTileApply = nativeTileApplyRef.current;
+
+  /** A document snapshot of the room was applied in this session. */
+  const hadDocSyncRef = useRef(false);
+  const snapshotDoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Once the snapshot is complete, offline edits on tiles the room has empty go out as well. */
+  const armSnapshotDone = useCallback(() => {
+    if (snapshotDoneTimerRef.current !== null) clearTimeout(snapshotDoneTimerRef.current);
+    snapshotDoneTimerRef.current = setTimeout(() => {
+      snapshotDoneTimerRef.current = null;
+      if (multiplayerService.isConnected() && multiplayerService.hasTileVersioning()) {
+        queueShadowOp('resume');
+      }
+    }, SNAPSHOT_QUIET_MS);
+  }, []);
 
   const pumpNativeTileApplies = useCallback(() => {
     nativeTileApply.pump();
   }, [nativeTileApply]);
 
   const enqueueNativeTileApply = useCallback(
-    (layerId: string, packet: Uint8Array) => {
-      nativeTileApply.enqueueTile(layerId, packet);
+    (layerId: string, packet: Uint8Array, seq?: number) => {
+      nativeTileApply.enqueueTile(layerId, packet, seq);
     },
     [nativeTileApply]
   );
@@ -725,7 +778,7 @@ export function useMultiplayer({
             version: tMsg.version,
             data: tMsg.data,
           });
-        enqueueNativeTileApply(tMsg.layerId, wirePacket);
+        enqueueNativeTileApply(tMsg.layerId, wirePacket, tMsg.seq);
         continue;
       }
 
@@ -746,7 +799,7 @@ export function useMultiplayer({
       for (let pIdx = 0; pIdx < patches.length; pIdx++) {
         const patchMsg = patches[pIdx];
         if (patchMsg.rawPacket) {
-          enqueueNativeTileApply(patchMsg.layerId, patchMsg.rawPacket);
+          enqueueNativeTileApply(patchMsg.layerId, patchMsg.rawPacket, patchMsg.seq);
         }
       }
     }
@@ -844,6 +897,13 @@ export function useMultiplayer({
   const resetSessionState = useCallback(() => {
     clearReconnectTimer();
     clearPendingTileBatch();
+    hadDocSyncRef.current = false;
+    if (snapshotDoneTimerRef.current !== null) clearTimeout(snapshotDoneTimerRef.current);
+    snapshotDoneTimerRef.current = null;
+    if (multiplayerService.hasTileVersioning()) {
+      multiplayerService.setTileVersioning(false);
+      queueShadowOp('end');
+    }
     isReconnectingInFlightRef.current = false;
     pendingReconnectCatchUpRef.current = false;
     reconnectAttemptRef.current = 0;
@@ -1021,15 +1081,10 @@ export function useMultiplayer({
       clearReconnectTimer();
 
       const nextAttempt = reconnectAttemptRef.current + 1;
-      if (nextAttempt > RECONNECT_MAX_ATTEMPTS) {
-        const wasWebRtcGuest = params.kind === 'webrtc-guest';
-        resetSessionState();
+      if (nextAttempt === RECONNECT_NOTICE_ATTEMPT + 1) {
         showToastRef.current(
-          wasWebRtcGuest
-            ? t('Host disconnected — the P2P room has ended. Your canvas remains open locally.')
-            : t('Unable to reconnect to collaborative session')
+          t('Still no connection to the room. You can keep drawing: reconnection continues until you leave.')
         );
-        return;
       }
 
       reconnectAttemptRef.current = nextAttempt;
@@ -1071,6 +1126,7 @@ export function useMultiplayer({
                 const { WebRtcGuestClient } = await import('../services/webrtcGuestClient');
                 const guestClient = new WebRtcGuestClient({
                   roomHash: targetParams.roomHash,
+                  roomAuthKey: computeRoomAuthKey(targetParams.roomCode, targetParams.roomSecret),
                   peerId: String(reconnectPeer.id),
                   customSignalingUrl,
                   turnConfig,
@@ -1106,7 +1162,7 @@ export function useMultiplayer({
           });
       }, delay);
     },
-    [clearReconnectTimer, resetSessionState]
+    [clearReconnectTimer]
   );
   scheduleReconnectRef.current = scheduleReconnect;
 
@@ -1266,7 +1322,12 @@ export function useMultiplayer({
       }
 
       // Track highest applied authoritative seq for reconnect catch-up
-      if (typeof msg.seq === 'number' && Number.isSafeInteger(msg.seq) && msg.seq > lastAppliedSeqRef.current) {
+      if (
+        typeof msg.seq === 'number' &&
+        Number.isSafeInteger(msg.seq) &&
+        msg.seq > lastAppliedSeqRef.current &&
+        advancesResumeCursor(msg.type)
+      ) {
         lastAppliedSeqRef.current = msg.seq;
       }
 
@@ -1321,7 +1382,7 @@ export function useMultiplayer({
             multiplayerService.disconnect();
             resetSessionState();
           }
-          showToastRef.current(denied.reason ? td(denied.reason) : t('Access denied'));
+          showToastRef.current(denied.reason ? localizeCollabMessage(denied.reason) : t('Access denied'));
           break;
         }
 
@@ -1364,7 +1425,7 @@ export function useMultiplayer({
             resetSessionState();
             showToastRef.current(
               modMsg.reason
-                ? td(modMsg.reason)
+                ? localizeCollabMessage(modMsg.reason)
                 : isBan
                   ? t('You have been banned from this room by the host')
                   : t('You were removed from this room by the host')
@@ -1488,6 +1549,7 @@ export function useMultiplayer({
               assignedLayerId,
               assignedRole,
               isReconnect: Boolean(msg.isReconnect),
+              tileVersions: true,
             };
 
             if (canIncremental) {
@@ -1504,12 +1566,42 @@ export function useMultiplayer({
               // Keep room-wide brush asset & tile dedupe caches intact for existing peers;
               // targeted snapshot streaming below passes `guestPeer.id` explicitly, and
               // newcomers fetch missing brush textures on demand via BRUSH_ASSET_REQUEST.
-              streamFullSnapshotToPeer(
-                guestPeer.id,
-                effectiveLayers,
+              const wireLayers = effectiveLayers.map(serializeLayerForWire);
+              const wireAnim = animationTimelineRef.current
+                ? { ...animationTimelineRef.current, isPlaying: false }
+                : null;
+              multiplayerService.sendMessage({
+                type: 'DOC_SYNC_RESPONSE',
+                targetPeerId: guestPeer.id,
+                roomName,
                 assignedLayerId,
-                Boolean(msg.isReconnect)
-              );
+                dimensions: dimensionsRef.current,
+                colorMode: colorModeRef.current,
+                layers: wireLayers,
+                perspectiveRuler: perspectiveRulerRef.current,
+                straightRuler: straightRulerRef.current,
+                animationTimeline: wireAnim,
+                tileVersions: true,
+              });
+
+              const maskedLayers = effectiveLayers.filter((l) => Boolean(l.hasMask || l.maskCanvas));
+              let pendingSnapshotStreams = 1 + maskedLayers.length;
+              const markSnapshotStreamDone = () => {
+                pendingSnapshotStreams -= 1;
+                if (pendingSnapshotStreams === 0) {
+                  multiplayerService.finishPeerSnapshot(guestPeer.id);
+                }
+              };
+
+              streamTilesPaced(effectiveLayers, guestPeer.id, markSnapshotStreamDone);
+
+              for (const layer of maskedLayers) {
+                multiplayerService.sendNativeLayerMask(
+                  layer.id,
+                  guestPeer.id,
+                  markSnapshotStreamDone
+                );
+              }
             }
 
             multiplayerService.sendMessage({
@@ -1553,6 +1645,11 @@ export function useMultiplayer({
           }
 
           const wasReconnect = Boolean(accMsg.isReconnect || pendingReconnectCatchUpRef.current);
+          pendingReconnectCatchUpRef.current = false;
+          if (wasReconnect && multiplayerService.hasTileVersioning()) {
+            // Whatever the room changed meanwhile is refused here and merged when it arrives.
+            queueShadowOp('resume');
+          }
 
           if (accMsg.assignedRole && !isHostRef.current) {
             applyLocalRole(normalizeRole(accMsg.assignedRole, false));
@@ -1932,11 +2029,21 @@ export function useMultiplayer({
             }
           }
           onRemoteLayerActionRef.current?.(msg);
+          if (msg.type === 'LAYER_CLEAR' && multiplayerService.hasTileVersioning()) {
+            queueShadowOp('reset', { layerId: msg.layerId, version: msg.seq ?? 0 });
+          }
           break;
         }
 
         case 'BINARY_MASK': {
-          onRemoteMaskDataRef.current?.(msg as LayerMaskDataMessage);
+          const mMsg = msg as LayerMaskDataMessage;
+          const isMergedByEngine = multiplayerService.hasTileVersioning();
+          onRemoteMaskDataRef.current?.(isMergedByEngine ? { ...mMsg, isMergedByEngine } : mMsg);
+          if (isMergedByEngine) {
+            nativeTileApply.enqueueMask(mMsg);
+            pumpNativeTileApplies();
+            if (snapshotDoneTimerRef.current !== null) armSnapshotDone();
+          }
           break;
         }
 
@@ -1975,6 +2082,9 @@ export function useMultiplayer({
           // Apply any queued pre-resize tiles before resizing so content isn't dropped or misplaced
           flushPendingTileBatch();
           onRemoteCanvasResizeRef.current?.(msg.dimensions, msg.options);
+          if (multiplayerService.hasTileVersioning()) {
+            queueShadowOp('reset', { version: msg.seq ?? 0 });
+          }
           break;
         }
 
@@ -1984,6 +2094,8 @@ export function useMultiplayer({
           }
           const isReconnectSync = Boolean(msg.isReconnect || pendingReconnectCatchUpRef.current);
           pendingReconnectCatchUpRef.current = false;
+          hadDocSyncRef.current = true;
+          if (multiplayerService.hasTileVersioning()) queueShadowOp('stash');
 
           const snapSeq = typeof msg.seq === 'number' ? msg.seq : 0;
           if (snapSeq > lastAppliedSeqRef.current) {
@@ -2012,6 +2124,13 @@ export function useMultiplayer({
               msg.animationTimeline ?? null,
               isReconnectSync
             );
+          }
+          multiplayerService.setTileVersioning(msg.tileVersions === true && isNativeCanvasActive());
+          if (multiplayerService.hasTileVersioning()) {
+            queueShadowOp('join');
+            armSnapshotDone();
+          } else {
+            queueShadowOp('end');
           }
           break;
         }
@@ -2042,6 +2161,17 @@ export function useMultiplayer({
 
           coalesceIncomingTile(pendingTileBatchRef.current, tMsg, enqueueNativeTileApply);
           scheduleTileBatchFlush();
+          if (snapshotDoneTimerRef.current !== null) armSnapshotDone();
+          break;
+        }
+
+        case 'TILE_VERDICT': {
+          const vMsg = msg as TileVerdictMessage;
+          const tileKey = `${vMsg.layerId}:${vMsg.tileX}:${vMsg.tileY}`;
+          // Never overtakes a tile that arrived before it.
+          if (vMsg.wholeLayer || pendingTileBatchRef.current.has(tileKey)) flushPendingTileBatch();
+          nativeTileApply.enqueueVerdict(vMsg);
+          pumpNativeTileApplies();
           break;
         }
 
@@ -2356,6 +2486,8 @@ export function useMultiplayer({
           isHost: true,
         };
 
+        // The host's own relay always checks versions; the shadow must exist before the first edit.
+        await startHostShadow();
         await multiplayerService.connect(wsUrl, hostPeer, resolvedRoomToken || undefined);
         setIsConnected(true);
         setConnectionStatus('connected');
@@ -2402,7 +2534,7 @@ export function useMultiplayer({
         console.error('Failed to start host session:', err);
         resetSessionState();
         const errMsg = err?.message || (typeof err === 'string' ? err : t('Connection error'));
-        showToast(t('Failed to start host: {error}', { error: errMsg }));
+        showToast(t('Failed to start host: {error}', { error: localizeCollabMessage(errMsg) }));
         throw err;
       }
     },
@@ -2444,6 +2576,7 @@ export function useMultiplayer({
         const { WebRtcHostHub } = await import('../services/webrtcHostHub');
         const hub = new WebRtcHostHub({
           roomHash: creds.roomHash,
+          roomAuthKey: creds.roomAuthKey,
           hostPeerId: String(hostPeer.id),
           customSignalingUrl,
           turnConfig,
@@ -2494,6 +2627,7 @@ export function useMultiplayer({
         multiplayerService.setLocalRole('host');
 
         sessionParamsRef.current = null;
+        await startHostShadow();
         multiplayerService.attachTransport(hub, hostPeer, { sendJoinRequest: false });
 
         setIsConnected(true);
@@ -2517,7 +2651,7 @@ export function useMultiplayer({
         console.error('Failed to start WebRTC P2P host session:', err);
         resetSessionState();
         const errMsg = err?.message || (typeof err === 'string' ? err : t('P2P connection error'));
-        showToast(t('Failed to start P2P room: {error}', { error: errMsg }));
+        showToast(t('Failed to start P2P room: {error}', { error: localizeCollabMessage(errMsg) }));
         throw err;
       }
     },
@@ -2635,7 +2769,7 @@ export function useMultiplayer({
         return true;
       } catch (err: any) {
         resetSessionState();
-        showToast(t('Failed to connect: {error}', { error: err?.message || String(err) }));
+        showToast(t('Failed to connect: {error}', { error: localizeCollabMessage(err?.message || String(err)) }));
         return false;
       }
     },
@@ -2652,6 +2786,12 @@ export function useMultiplayer({
       persistName: boolean = false,
       roomNameOverride?: string
     ): Promise<boolean> => {
+      const roomSecret = normalizeRoomSecret(rawRoomSecret);
+      if (!roomSecret) {
+        // Every room has a secret. Without it, anyone who guesses the 4-digit code could pose as host
+        showToast(t('Enter the Room Passcode to join this room'));
+        return false;
+      }
       try {
         clearReconnectTimer();
         intentionalDisconnectRef.current = false;
@@ -2660,7 +2800,6 @@ export function useMultiplayer({
         setConnectionStatus('connecting');
 
         const roomCode = normalizeRoomCode(rawRoomCode);
-        const roomSecret = normalizeRoomSecret(rawRoomSecret);
         const roomHash = computeRoomTopicHash(roomCode, roomSecret);
         const joinCode = roomSecret ? `${roomCode}-${roomSecret}` : roomCode;
         const resolvedRoomName = (roomNameOverride || roomCode).trim() || roomCode;
@@ -2708,6 +2847,7 @@ export function useMultiplayer({
         const { WebRtcGuestClient } = await import('../services/webrtcGuestClient');
         const guestClient = new WebRtcGuestClient({
           roomHash,
+          roomAuthKey: computeRoomAuthKey(roomCode, roomSecret),
           peerId: String(guestPeer.id),
           customSignalingUrl,
           turnConfig,
@@ -2744,7 +2884,7 @@ export function useMultiplayer({
         return true;
       } catch (err: any) {
         resetSessionState();
-        showToast(t('Failed to join P2P room: {error}', { error: err?.message || String(err) }));
+        showToast(t('Failed to join P2P room: {error}', { error: localizeCollabMessage(err?.message || String(err)) }));
         return false;
       }
     },

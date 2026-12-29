@@ -8,11 +8,13 @@
 //! - `preview.png` (stored without re-deflation)
 //! - `tiles/<safeKey>/<tx>_<ty>.bin` (`[format:u8][version:u32 LE][dataLen:u32 LE][rawTileBytes]`)
 //! - `masks/<safeKey>.bin` (`[width:u32 LE][height:u32 LE][alpha8Bytes]`)
+//! - `audio/<sha-256>.bin` (sound files of the animation timeline, stored as they are)
 
 use crate::document::{
     CanvasColorMode, CanvasDimensions, CanvasTextureConfig, Document, LayerNode, LayerNodeMeta,
 };
 use crate::history::unix_now_ms;
+use crate::io::audio_sources;
 use crate::io::png_codec;
 use crate::memory::ScratchBackend;
 use crate::tiles::{
@@ -25,23 +27,21 @@ use flate2::Compression;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-const TILE_BINARY_HEADER_BYTES: usize = 9;
+pub(crate) const TILE_BINARY_HEADER_BYTES: usize = 9;
 const MASK_BINARY_HEADER_BYTES: usize = 8;
-const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
-const MAX_DOCUMENT_DIM: u32 = 65536;
-const MAX_TILE_ENTRIES: usize = 120_000;
-const PREVIEW_MAX_DIM: u32 = 512;
-const STREAM_CHUNK_TILES: usize = 64;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_DIM: u32 = 65536;
+pub(crate) const MAX_TILE_ENTRIES: usize = 120_000;
+pub(crate) const PREVIEW_MAX_DIM: u32 = 512;
+const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const STREAM_CHUNK_TILES: usize = 64;
 
-#[cfg(not(target_arch = "wasm32"))]
 static STREAM_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn default_mask_value() -> u8 {
@@ -50,22 +50,22 @@ fn default_mask_value() -> u8 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PreviewManifestRef {
-    path: String,
-    width: u32,
-    height: u32,
+pub(crate) struct PreviewManifestRef {
+    pub(crate) path: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MaskManifestMeta {
-    width: u32,
-    height: u32,
-    format: String,
+pub(crate) struct MaskManifestMeta {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: String,
     #[serde(default = "default_mask_value")]
-    default_value: u8,
+    pub(crate) default_value: u8,
     #[serde(default)]
-    sparse: bool,
+    pub(crate) sparse: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,7 +75,7 @@ struct InkProjectManifest {
     app: String,
     version: String,
     tile_size: usize,
-    name: String,
+    pub(crate) name: String,
     dimensions: CanvasDimensions,
     color_mode: CanvasColorMode,
     layers: Vec<LayerNodeMeta>,
@@ -99,6 +99,9 @@ struct InkProjectManifest {
     /// raw 8-bit gray), so documents render identically on other machines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tone_textures: Vec<ToneTextureManifestEntry>,
+    /// Which rules the screentones were made for, see [`TONE_RULES`].
+    #[serde(default)]
+    tone_rules: u32,
     #[serde(default)]
     work_time_ms: u64,
     #[serde(default)]
@@ -109,16 +112,25 @@ struct InkProjectManifest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ToneTextureManifestEntry {
-    id: String,
+pub(crate) struct ToneTextureManifestEntry {
+    pub(crate) id: String,
     #[serde(default)]
-    name: String,
-    width: u32,
-    height: u32,
-    path: String,
+    pub(crate) name: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) path: String,
 }
 
-const MAX_TONE_TEXTURE_BYTES: usize = 2048 * 2048;
+/// Files without this number have tone angles that turn the other way.
+pub(super) const TONE_RULES: u32 = 1;
+
+pub(super) fn convert_old_tones(rules: u32, layers: &mut [crate::document::LayerNodeMeta]) {
+    if rules < TONE_RULES {
+        layers.iter_mut().for_each(crate::compositor::tone_maps::migrate_legacy_tone);
+    }
+}
+
+pub(crate) const MAX_TONE_TEXTURE_BYTES: usize = 2048 * 2048;
 
 /// Result of direct Rust `.ink` serialization.
 #[derive(Debug, Clone)]
@@ -140,7 +152,7 @@ pub struct StreamedInkSaveResult {
     pub mask_count: usize,
 }
 
-fn to_safe_zip_key(raw_id: &str, used: &mut HashSet<String>) -> String {
+pub(crate) fn to_safe_zip_key(raw_id: &str, used: &mut HashSet<String>) -> String {
     let mut base: String = raw_id
         .chars()
         .map(|c| {
@@ -178,15 +190,15 @@ fn is_safe_zip_path(path: &str) -> bool {
     true
 }
 
-struct PreparedZipEntry {
-    name: String,
+pub(crate) struct PreparedZipEntry {
+    pub(crate) name: String,
     compression_method: u16, // 0 = Store, 8 = Deflate
     crc32: u32,
     uncompressed_len: u32,
     compressed_data: Vec<u8>,
 }
 
-fn prepare_zip_entry(name: String, raw: &[u8], deflate_level: Option<u32>) -> Result<PreparedZipEntry, String> {
+pub(crate) fn prepare_zip_entry(name: String, raw: &[u8], deflate_level: Option<u32>) -> Result<PreparedZipEntry, String> {
     let uncompressed_len = u32::try_from(raw.len())
         .map_err(|_| format!("ZIP entry {name} exceeds 4 GB limit"))?;
     let crc32 = crc32fast::hash(raw);
@@ -212,7 +224,7 @@ fn prepare_zip_entry(name: String, raw: &[u8], deflate_level: Option<u32>) -> Re
 
 struct CentralDirRecord {
     local_offset: u64,
-    name: String,
+    pub(crate) name: String,
     compression_method: u16,
     crc32: u32,
     compressed_len: u64,
@@ -224,14 +236,14 @@ struct CentralDirRecord {
 /// Central Directory metadata (~72 bytes/entry) until `finish()`. Automatically upgrades to
 /// PKWARE ZIP64 when entry count >= 65,535 or offsets/sizes exceed 4 GiB, while keeping smaller
 /// archives 100% standard ZIP 2.0 byte-compatible.
-struct StreamingZipWriter<W: Write> {
+pub(crate) struct StreamingZipWriter<W: Write> {
     writer: W,
     bytes_written: u64,
     cd_records: Vec<CentralDirRecord>,
 }
 
 impl<W: Write> StreamingZipWriter<W> {
-    fn new(writer: W) -> Self {
+    pub(crate) fn new(writer: W) -> Self {
         Self {
             writer,
             bytes_written: 0,
@@ -250,7 +262,7 @@ impl<W: Write> StreamingZipWriter<W> {
         Ok(())
     }
 
-    fn write_entry(&mut self, entry: PreparedZipEntry) -> Result<(), String> {
+    pub(crate) fn write_entry(&mut self, entry: PreparedZipEntry) -> Result<(), String> {
         let local_offset = self.bytes_written;
         let name_bytes = entry.name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
@@ -305,7 +317,7 @@ impl<W: Write> StreamingZipWriter<W> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(W, u64), String> {
+    pub(crate) fn finish(mut self) -> Result<(W, u64), String> {
         let cd_offset = self.bytes_written;
         let entry_count = self.cd_records.len() as u64;
 
@@ -422,15 +434,15 @@ impl<W: Write> StreamingZipWriter<W> {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedZipEntryRef<'a> {
-    name: String,
-    compression_method: u16,
+pub(crate) struct ParsedZipEntryRef<'a> {
+    pub(crate) name: String,
+    pub(crate) compression_method: u16,
     crc32: u32,
     uncompressed_len: usize,
     compressed_slice: &'a [u8],
 }
 
-fn parse_zip_directory(bytes: &[u8]) -> Result<Vec<ParsedZipEntryRef<'_>>, String> {
+pub(crate) fn parse_zip_directory(bytes: &[u8]) -> Result<Vec<ParsedZipEntryRef<'_>>, String> {
     if bytes.len() < 22 {
         return Err("Invalid .ink ZIP archive: file too short".to_string());
     }
@@ -585,7 +597,7 @@ fn parse_zip_directory(bytes: &[u8]) -> Result<Vec<ParsedZipEntryRef<'_>>, Strin
     Ok(entries)
 }
 
-fn inflate_zip_entry(entry: &ParsedZipEntryRef<'_>, max_bytes: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn inflate_zip_entry(entry: &ParsedZipEntryRef<'_>, max_bytes: usize) -> Result<Vec<u8>, String> {
     if entry.uncompressed_len > max_bytes {
         return Err(format!(
             "Entry \"{}\" exceeds safety size limit ({} > {})",
@@ -624,14 +636,40 @@ fn inflate_zip_entry(entry: &ParsedZipEntryRef<'_>, max_bytes: usize) -> Result<
 pub fn extract_ink_preview(zip_bytes: &[u8]) -> Option<Vec<u8>> {
     let entries = parse_zip_directory(zip_bytes).ok()?;
     let preview = entries.iter().find(|e| e.name == "preview.png")?;
-    inflate_zip_entry(preview, 16 * 1024 * 1024).ok()
+    inflate_zip_entry(preview, MAX_PREVIEW_BYTES).ok()
 }
 
-struct TileWorkItem {
-    zip_path: String,
-    storage_format: TileFormat,
-    mono_threshold: u8,
-    tile: Arc<TileData>,
+/// Reads only the preview of an `.ink` file on disk. The writer stores `preview.png` first and
+/// uncompressed, so a page list never has to load whole documents. Archives with another entry
+/// order fall back to the full parser.
+pub fn read_ink_preview_from_file(path: &Path) -> Option<Vec<u8>> {
+    const NAME: &[u8] = b"preview.png";
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 30 + NAME.len()];
+    file.read_exact(&mut header).ok()?;
+    let u16_at = |i: usize| u16::from_le_bytes([header[i], header[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+    let stored_len = u32_at(18);
+    let is_leading_preview = &header[..4] == b"PK\x03\x04"
+        && u16_at(6) & 0x0008 == 0
+        && u16_at(8) == 0
+        && u16_at(26) as usize == NAME.len()
+        && &header[30..] == NAME
+        && stored_len <= MAX_PREVIEW_BYTES as u32;
+    if !is_leading_preview {
+        return extract_ink_preview(&std::fs::read(path).ok()?);
+    }
+    file.seek(SeekFrom::Current(u16_at(28) as i64)).ok()?;
+    let mut png = vec![0u8; stored_len as usize];
+    file.read_exact(&mut png).ok()?;
+    (crc32fast::hash(&png) == u32_at(14)).then_some(png)
+}
+
+pub(crate) struct TileWorkItem {
+    pub(crate) zip_path: String,
+    pub(crate) storage_format: TileFormat,
+    pub(crate) mono_threshold: u8,
+    pub(crate) tile: Arc<TileData>,
 }
 
 fn write_ink_to_writer<W: Write>(
@@ -799,6 +837,14 @@ fn write_ink_to_writer<W: Write>(
         zip.write_entry(prepare_zip_entry(path.clone(), &src.gray, Some(level))?)?;
     }
 
+    for id in audio_sources::referenced_ids(doc.animation_timeline.as_ref()) {
+        if let (Some(path), Some(bytes)) =
+            (audio_sources::zip_path(&id), audio_sources::audio_source(&id))
+        {
+            zip.write_entry(prepare_zip_entry(path, &bytes, None)?)?;
+        }
+    }
+
     // 3. Stream compact manifest.json (no base64 thumbnail bloat)
     let manifest = InkProjectManifest {
         format: "ink-v2".to_string(),
@@ -818,6 +864,7 @@ fn write_ink_to_writer<W: Write>(
         timelapse: doc.timelapse.clone(),
         canvas_texture: doc.canvas_texture.clone(),
         tone_textures: tone_texture_entries,
+        tone_rules: TONE_RULES,
         work_time_ms: doc.work_time_ms,
         preview: preview_manifest,
         saved_at: unix_now_ms(),
@@ -843,7 +890,6 @@ fn write_ink_to_writer<W: Write>(
     ))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
     match std::fs::rename(tmp_path, target_path) {
         Ok(()) => Ok(()),
@@ -892,7 +938,6 @@ fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> Result<(), String
 /// Streams a `.ink` v2 ZIP archive directly to `target_path` via a sibling temporary file
 /// and atomic rename, compressing sparse raster/impasto/mask tiles in bounded Rayon chunks
 /// with zero full-archive RAM buffering!
-#[cfg(not(target_arch = "wasm32"))]
 pub fn write_ink_document_to_file(
     doc: &Document,
     target_path: &Path,
@@ -954,6 +999,55 @@ pub fn write_ink_document_to_file(
     Ok(result)
 }
 
+/// The archive entries and a manifest with a new, empty recording, if the document has one.
+fn replace_recording<'a>(
+    zip_bytes: &'a [u8],
+    recording_id: &str,
+) -> Option<(Vec<ParsedZipEntryRef<'a>>, Vec<u8>)> {
+    let entries = parse_zip_directory(zip_bytes).ok()?;
+    let entry = entries.iter().find(|e| e.name == "manifest.json")?;
+    let raw = inflate_zip_entry(entry, MAX_MANIFEST_BYTES).ok()?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let timelapse = manifest.get_mut("timelapse")?.as_object_mut()?;
+    timelapse.get("recordingId")?;
+    // Without an id the app would look for a recording by file path and could find an old one.
+    timelapse.insert("recordingId".to_string(), recording_id.into());
+    timelapse.remove("nextIndex");
+    timelapse.insert("frameCount".to_string(), 0.into());
+    let manifest = serde_json::to_vec(&manifest).ok()?;
+    Some((entries, manifest))
+}
+
+/// Copies an `.ink` file for use as a separate document. The recording settings are kept, but the
+/// copy adds its frames to `recording_id` instead of the recording of the original.
+pub fn copy_ink_as_new_document(
+    source: &Path,
+    target: &Path,
+    recording_id: &str,
+) -> Result<(), String> {
+    let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+    let Some((entries, manifest)) = replace_recording(&bytes, recording_id) else {
+        return std::fs::write(target, &bytes).map_err(|e| e.to_string());
+    };
+    let file = File::create(target).map_err(|e| e.to_string())?;
+    let mut zip = StreamingZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+    for entry in entries {
+        zip.write_entry(if entry.name == "manifest.json" {
+            prepare_zip_entry(entry.name, &manifest, Some(6))?
+        } else {
+            PreparedZipEntry {
+                uncompressed_len: u32::try_from(entry.uncompressed_len)
+                    .map_err(|_| format!("ZIP entry {} exceeds 4 GB limit", entry.name))?,
+                name: entry.name,
+                compression_method: entry.compression_method,
+                crc32: entry.crc32,
+                compressed_data: entry.compressed_slice.to_vec(),
+            }
+        })?;
+    }
+    zip.finish().map(|_| ())
+}
+
 /// Serializes `doc` directly from Rust's sparse tile grids into a `.ink` v2 ZIP archive
 /// using Rayon multi-core parallel DEFLATE compression (zero JS pixel IPC!).
 pub fn serialize_ink_document(
@@ -985,13 +1079,23 @@ pub fn parse_ink_document(
         .find(|e| e.name == "manifest.json")
         .ok_or_else(|| "Invalid .ink project: missing manifest.json".to_string())?;
     let manifest_raw = inflate_zip_entry(manifest_entry, MAX_MANIFEST_BYTES)?;
-    let manifest: InkProjectManifest = serde_json::from_slice(&manifest_raw)
+    let mut manifest: InkProjectManifest = serde_json::from_slice(&manifest_raw)
         .map_err(|e| format!("Invalid .ink manifest.json: {e}"))?;
+    convert_old_tones(manifest.tone_rules, &mut manifest.layers);
 
     let width = manifest.dimensions.width;
     let height = manifest.dimensions.height;
     if width == 0 || height == 0 || width > MAX_DOCUMENT_DIM || height > MAX_DOCUMENT_DIM {
         return Err(format!("Invalid .ink dimensions: {width}x{height}"));
+    }
+
+    for entry in &entries {
+        if let Some(id) = audio_sources::id_from_zip_path(&entry.name) {
+            // A damaged sound must not keep the drawings from opening
+            if let Ok(bytes) = inflate_zip_entry(entry, audio_sources::MAX_AUDIO_SOURCE_BYTES) {
+                let _ = audio_sources::insert_audio_source(&id, bytes);
+            }
+        }
     }
 
     // Restore embedded user screentone textures before any layer renders.
@@ -1255,6 +1359,7 @@ pub fn parse_ink_document(
                 }
 
             let mut node = LayerNode { meta, grid };
+            node.restore_stroke_list();
             if node.meta.layer_type.has_tiles() {
                 if let Ok((tw, th, rgba)) = crate::io::compositor_cpu::render_layer_thumbnail_rgba(
                     &node, width, height, 64, 64, None,
@@ -1310,6 +1415,48 @@ pub fn parse_ink_document(
 }
 
 #[cfg(test)]
+mod tone_rules_tests {
+    use super::*;
+    use crate::document::{LayerNodeMeta, ToneDotShape};
+
+    #[test]
+    fn tones_of_older_files_are_converted_once() {
+        let mut meta = LayerNodeMeta::new_raster("a", "A");
+        meta.tone_enabled = Some(true);
+        meta.tone_angle = Some(30.0);
+        meta.tone_dot_shape = Some(ToneDotShape::Line);
+        let dimensions = crate::document::CanvasDimensions { width: 256, height: 256, dpi: 600 };
+        let mode = crate::document::CanvasColorMode::Color;
+        let mut doc = Document::new_blank("d", "D", dimensions, mode, "#ffffff", 60.0, 20);
+        let grid = crate::tiles::SparseLayerGrid::new(crate::tiles::TileFormat::Color32Bit);
+        doc.layers = vec![crate::document::LayerNode { meta, grid }];
+        let file = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+
+        // The same file as an older version wrote it
+        let mut writer = StreamingZipWriter::new(Vec::new());
+        for entry in parse_zip_directory(&file).unwrap() {
+            let mut data = inflate_zip_entry(&entry, 1 << 24).unwrap().to_vec();
+            if entry.name == "manifest.json" {
+                let mut manifest: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                let rules = manifest.as_object_mut().unwrap().remove("toneRules");
+                assert_eq!(rules, Some(TONE_RULES.into()));
+                data = serde_json::to_vec(&manifest).unwrap();
+            }
+            writer.write_entry(prepare_zip_entry(entry.name.to_string(), &data, None).unwrap()).unwrap();
+        }
+        let old_file = writer.finish().unwrap().0;
+
+        let tone = |file: &[u8]| {
+            let doc = parse_ink_document(file, "d", "d", 1).unwrap();
+            let meta = &doc.layers.iter().find(|l| l.meta.id == "a").unwrap().meta;
+            (meta.tone_angle, meta.tone_white)
+        };
+        assert_eq!(tone(&file), (Some(30.0), None));
+        assert_eq!(tone(&old_file), (Some(60.0), Some(false)));
+    }
+}
+
+#[cfg(test)]
 mod zip64_tests {
     use super::*;
 
@@ -1332,4 +1479,188 @@ mod zip64_tests {
         let last_bytes = inflate_zip_entry(&parsed[65_999], 64).unwrap();
         assert_eq!(last_bytes, (65_999u32).to_le_bytes());
     }
+}
+
+pub(crate) fn compress_tile_work_chunk(
+    chunk: &[TileWorkItem],
+    level: u32,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<Vec<PreparedZipEntry>, String> {
+    chunk
+        .par_iter()
+        .map(|item| {
+            let raw = item.tile.to_format_raw(
+                item.storage_format,
+                item.mono_threshold,
+                true, // Bayer-dither Rgba16Float -> Rgba8 on save boundary
+                scratch,
+            )?;
+            let mut record = Vec::with_capacity(TILE_BINARY_HEADER_BYTES + raw.len());
+            record.push(item.storage_format.to_ink_byte());
+            record.extend_from_slice(&(item.tile.version as u32).to_le_bytes());
+            record.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            record.extend_from_slice(&raw);
+            prepare_zip_entry(item.zip_path.clone(), &record, Some(level))
+        })
+        .collect()
+}
+
+/// Decodes a 9-byte-header tile binary payload shared by `.ink` and `.noteink` archives:
+/// `[format:u8][version:u32 LE][dataLen:u32 LE][rawTileBytes]`. `format_label` is the
+/// container name used in error messages (`.ink` / `.noteink`); `context` identifies the
+/// layer/tile for diagnostics.
+pub(crate) fn decode_tile_binary(
+    payload: &[u8],
+    format_label: &str,
+    context: &str,
+    kind: TileKind,
+) -> Result<TileData, String> {
+    if payload.len() < TILE_BINARY_HEADER_BYTES {
+        return Err(format!(
+            "Corrupted {format_label} tile ({context}): truncated header"
+        ));
+    }
+    let fmt = TileFormat::from_ink_byte(payload[0]).ok_or_else(|| {
+        format!(
+            "Corrupted {format_label} tile ({context}): unknown format {}",
+            payload[0]
+        )
+    })?;
+    let version = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as u64;
+    let data_len = u32::from_le_bytes(payload[5..9].try_into().unwrap()) as usize;
+    let expected = fmt.byte_size();
+    if data_len != expected || payload.len() != TILE_BINARY_HEADER_BYTES + expected {
+        return Err(format!(
+            "Corrupted {format_label} tile ({context}): length mismatch"
+        ));
+    }
+    let mut td = TileData::from_raw_auto_compact(
+        fmt,
+        kind,
+        payload[TILE_BINARY_HEADER_BYTES..].to_vec(),
+    );
+    if version > 0 {
+        td.version = version;
+        reserve_tile_version(version);
+    }
+    Ok(td)
+}
+
+/// Decodes an 8-byte-header dense mask binary payload shared by `.ink` and `.noteink`
+/// archives: `[width:u32 LE][height:u32 LE][alpha8Bytes]`.
+pub(crate) fn decode_mask_binary(
+    payload: &[u8],
+    format_label: &str,
+    context: &str,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if payload.len() < MASK_BINARY_HEADER_BYTES {
+        return Err(format!(
+            "Corrupted {format_label} mask ({context}): truncated header"
+        ));
+    }
+    let mw = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let mh = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    let expected = (mw as usize)
+        .checked_mul(mh as usize)
+        .ok_or_else(|| "Mask dimensions overflow".to_string())?;
+    if payload.len() != MASK_BINARY_HEADER_BYTES + expected {
+        return Err(format!(
+            "Corrupted {format_label} mask ({context}): length mismatch"
+        ));
+    }
+    Ok((mw, mh, payload[MASK_BINARY_HEADER_BYTES..].to_vec()))
+}
+
+/// Inputs for rebuilding one `LayerNode` from decoded archive tiles (shared by the
+/// `.ink` and `.noteink` parsers).
+pub(crate) struct LayerAssemblyInput {
+    pub(crate) meta: LayerNodeMeta,
+    pub(crate) format: TileFormat,
+    pub(crate) sparse_meta: Option<MaskManifestMeta>,
+    pub(crate) layer_tiles: Option<Vec<(TileCoord, TileData)>>,
+    pub(crate) impasto_tiles: Option<Vec<(TileCoord, TileData)>>,
+    pub(crate) sparse_mask_tiles: Option<Vec<(TileCoord, TileData)>>,
+    pub(crate) legacy_mask: Option<(u32, u32, Vec<u8>)>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// Rebuilds a `LayerNode` (sparse grid hydration + regenerated 64×64 thumbnails) from
+/// decoded archive tiles. Zero-copy: every `TileData` moves into `Arc::new(td)`.
+pub(crate) fn assemble_layer_node(input: LayerAssemblyInput) -> LayerNode {
+    let LayerAssemblyInput {
+        mut meta,
+        format,
+        sparse_meta,
+        layer_tiles,
+        impasto_tiles,
+        sparse_mask_tiles,
+        legacy_mask,
+        width,
+        height,
+    } = input;
+    let mut grid = SparseLayerGrid::new(format);
+    if let Some(layer_tiles) = layer_tiles {
+        if let Some((_, first)) = layer_tiles.first() {
+            grid.format = first.format;
+        }
+        for (coord, td) in layer_tiles {
+            grid.set_tile(coord, Arc::new(td));
+        }
+    }
+    if let Some(imp_tiles) = impasto_tiles {
+        for (coord, td) in imp_tiles {
+            grid.set_impasto_tile(coord, Arc::new(td));
+        }
+    }
+    if sparse_meta.is_some() || sparse_mask_tiles.is_some() {
+        let default_val = sparse_meta.map(|m| m.default_value).unwrap_or(255);
+        grid.init_mask(default_val);
+        if let Some(mtiles) = sparse_mask_tiles {
+            for (coord, td) in mtiles {
+                grid.set_mask_tile(coord, Arc::new(td));
+            }
+        }
+        meta.has_mask = true;
+        if meta.mask_enabled.is_none() {
+            meta.mask_enabled = Some(true);
+        }
+        if meta.mask_linked.is_none() {
+            meta.mask_linked = Some(true);
+        }
+        meta.mask_version = Some(grid.mask_version);
+    } else if let Some((mw, mh, mask_bytes)) = legacy_mask {
+        // Legacy dense `masks/{safeKey}.bin` archive fallback
+        grid.init_mask(255);
+        let _ = grid.write_mask8_rect(&mask_bytes, RectI32::new(0, 0, mw, mh), None);
+        meta.has_mask = true;
+        if meta.mask_enabled.is_none() {
+            meta.mask_enabled = Some(true);
+        }
+        if meta.mask_linked.is_none() {
+            meta.mask_linked = Some(true);
+        }
+        meta.mask_version = Some(grid.mask_version);
+    }
+    let mut node = LayerNode { meta, grid };
+    node.restore_stroke_list();
+    if node.meta.layer_type.has_tiles() {
+        if let Ok((tw, th, rgba)) = crate::io::compositor_cpu::render_layer_thumbnail_rgba(
+            &node, width, height, 64, 64, None,
+        ) {
+            if let Ok(png) = png_codec::encode_rgba8_to_png(tw, th, &rgba) {
+                node.meta.thumbnail_url = Some(png_codec::png_bytes_to_data_url(&png));
+            }
+        }
+    }
+    if node.grid.has_mask {
+        if let Ok((tw, th, rgba)) = crate::io::compositor_cpu::render_mask_thumbnail_rgba(
+            &node, width, height, 64, 64, None,
+        ) {
+            if let Ok(png) = png_codec::encode_rgba8_to_png(tw, th, &rgba) {
+                node.meta.mask_thumbnail_url = Some(png_codec::png_bytes_to_data_url(&png));
+            }
+        }
+    }
+    node
 }

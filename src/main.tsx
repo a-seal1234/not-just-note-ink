@@ -5,7 +5,12 @@ import "./utils/webErrorCapture";
 import { markIntentionalReload } from "./utils/reloadGuard";
 import { notifySplashAppReady, reportSplashProgress } from "./utils/splashBridge";
 import { ensureLanguageLoaded, getResolvedLanguage, t } from "./i18n";
+import { formatAppVersion } from "./utils/buildInfo";
 import "./index.css";
+
+// Automatic build version badge companion: one concise boot line so the exact
+// build (version, channel, commit count, sha) is always identifiable in logs.
+console.info("[not-just-note-ink]", formatAppVersion());
 
 // TASK-209: web build — request persistent OPFS storage at initialization so
 // document bytes survive browser eviction. Lazy dynamic import keeps the

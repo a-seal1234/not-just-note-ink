@@ -2,6 +2,8 @@
  * Safe browser storage helpers with QuotaExceededError detection and user toast notification.
  */
 
+import { t, td } from '../i18n';
+
 type QuotaNotifier = (message: string) => void;
 
 let quotaNotifier: QuotaNotifier | null = null;
@@ -29,8 +31,10 @@ export function isQuotaExceededError(err: unknown): boolean {
 
 export function notifyStorageQuotaExceeded(context?: string): void {
   const message = context
-    ? `Storage quota exceeded: could not save ${context}. Free up browser storage space.`
-    : 'Browser storage quota exceeded. Some local data could not be saved.';
+    ? t('Storage quota exceeded: could not save {item}. Free up browser storage space.', {
+        item: td(context),
+      })
+    : t('Browser storage quota exceeded. Some local data could not be saved.');
   if (quotaNotifier) {
     try {
       quotaNotifier(message);

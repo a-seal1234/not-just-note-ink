@@ -17,6 +17,7 @@ import {
   SoloLayerState,
   computeRestoreSolo,
   computeSoloToggle,
+  hasSameVisibility,
 } from '../utils/layerOrganization';
 import { computeLayerSelection } from './layerManager/layerTreeOps';
 import { LayerManagerContext, UseLayerManagerProps } from './layerManager/types';
@@ -29,16 +30,29 @@ import { useLayerDocumentOps } from './layerManager/useLayerDocumentOps';
 import { useLayerResize } from './layerManager/useLayerResize';
 import { useLayerClipboard } from './layerManager/useLayerClipboard';
 import { useLayerSpecialLayers } from './layerManager/useLayerSpecialLayers';
+import { useNotebookPageSwitch } from './layerManager/useNotebookPageSwitch';
 
 export {
   isBackgroundLayerId,
   getNextCollabLayerName,
   computeLayerSelection,
+  isLayerEffectivelyLocked,
+  hasLockedAncestor,
+  hasLockedDescendant,
+  isLayerProtectedFromDelete,
+  getEffectiveLockReason,
+  getDeleteLockReason,
+  areDeleteTargetsBlockedByLock,
+  type DeleteLockReason,
   computeBatchDeleteLayers,
   computeGroupLayers,
   getFolderDescendantIds,
   computeMergeFolderLayers,
   computeBatchReorderLayers,
+  computeMoveLayerToFolder,
+  normalizeLayerTreeOrder,
+  resolveLayerDropTarget,
+  type ResolvedLayerDropTarget,
   computeBatchVisibility,
   computeBatchLock,
   applyLayerTreeDelta,
@@ -290,6 +304,9 @@ export function useLayerManager({
     crud.addLayer,
     canvasRegistry.updateLayerThumbnail
   );
+  // TASK-214 — notebook page switching: engine-side persist/restore driven
+  // by DocumentTab.notebook.activePageIndex (effect-only, no return value).
+  useNotebookPageSwitch(ctx);
 
   useEffect(() => {
     const key = activeSessionId || '__default__';
@@ -353,7 +370,10 @@ export function useLayerManager({
   const applyLayerTreeDeltaWithSoloSync = useCallback<typeof specialLayers.applyLayerTreeDelta>(
     (delta, direction) => {
       const key = activeSessionIdRef.current || '__default__';
-      if (soloStatesBySessionRef.current.has(key)) {
+      if (
+        soloStatesBySessionRef.current.has(key) &&
+        !hasSameVisibility(delta.beforeLayers, delta.afterLayers)
+      ) {
         soloStatesBySessionRef.current.delete(key);
         setSoloLayerId(null);
       }
@@ -379,12 +399,7 @@ export function useLayerManager({
     moveSelectedLayers: crud.moveSelectedLayers,
     activeLayer,
     toggleTone: effects.toggleTone,
-    setToneFrequency: effects.setToneFrequency,
-    setToneAngle: effects.setToneAngle,
-    setToneDotShape: effects.setToneDotShape,
     setToneSettings: effects.setToneSettings,
-    setToneDensity: effects.setToneDensity,
-    setToneDensityType: effects.setToneDensityType,
     toggleLayerColor: effects.toggleLayerColor,
     setLayerColor: effects.setLayerColor,
     setLayerSubColor: effects.setLayerSubColor,
@@ -408,11 +423,14 @@ export function useLayerManager({
     copySelectionToClipboard: clipboard.copySelectionToClipboard,
     markSelectionCopied: clipboard.markSelectionCopied,
     pasteLayer: clipboard.pasteLayer,
+    adoptEngineLayer: clipboard.adoptEngineLayer,
     pasteLayerFromCanvas: clipboard.pasteLayerFromCanvas,
     fillScreentoneSelection: clipboard.fillScreentoneSelection,
     importImageFileAsLayer: clipboard.importImageFileAsLayer,
+    importSvgFileAsVectorLayer: clipboard.importSvgFileAsVectorLayer,
     pasteLayerFromFile: clipboard.pasteLayerFromFile,
     resizeCanvas: resize.resizeCanvas,
+    moveLayerContents: resize.moveLayerContents,
     toggleVisibility: propertiesAndMasks.toggleVisibility,
     soloLayerId,
     toggleSoloLayer,
@@ -450,9 +468,11 @@ export function useLayerManager({
     addAdjustmentLayer: propertiesAndMasks.addAdjustmentLayer,
     updateAdjustmentData: propertiesAndMasks.updateAdjustmentData,
     updateLayerStyles: propertiesAndMasks.updateLayerStyles,
+    previewLayerStyles: propertiesAndMasks.previewLayerStyles,
     upsertTextLayer: specialLayers.upsertTextLayer,
     createFrameFolder: specialLayers.createFrameFolder,
     divideFrameFolder: specialLayers.divideFrameFolder,
+    updateFrameFolders: specialLayers.updateFrameFolders,
     applyLayerTreeDelta: applyLayerTreeDeltaWithSoloSync,
     rasterizeLayer: specialLayers.rasterizeLayer,
   };

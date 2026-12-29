@@ -11,14 +11,20 @@ crc32fast = "1.5"
 crossbeam-channel = "0.5"
 flate2 = "1.0"
 half = "2.7"
+kurbo = "0.13"
 lz4_flex = "0.11"
 parking_lot = "0.12"
 pollster = "0.4"
 rayon = "1.10"
 rtrb = "0.4"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+vello_cpu = { version = "0.5", default-features = false, features = ["std", "u8_pipeline"] }
+vello_gpu = { version = "0.5", default-features = false, features = ["std", "wgpu"] }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu", "fragile-send-sync-non-atomic-wasm"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+vello_cpu = { version = "0.5", default-features = false, features = ["multithreading"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu"] }
@@ -37,6 +43,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
@@ -66,3 +73,7 @@ libc = "0.2"
 # no link-time or pkg-config dependency is added.
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
+libc = "0.2"

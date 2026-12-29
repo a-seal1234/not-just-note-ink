@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   Compass,
+  Library,
 } from 'lucide-react';
 import {
   Camera3DPreset,
@@ -19,9 +20,9 @@ import {
   TOOL_3D_BEHAVIOR_RULES,
   Tool3DMode,
 } from '../utils/tool3DRules';
-import { PosePresetName } from '../utils/mannequin3D';
 import { PRIMITIVE_3D_ITEMS } from '../utils/primitives3D';
 import { LightSourceWidget } from './LightSourceWidget';
+import { FigureControls } from './MannequinControls';
 import { Primitive3DIcon } from './Primitive3DIcon';
 import {
   scene3DBridge,
@@ -31,6 +32,7 @@ import {
   use3DStore,
   useDocumentStore,
   useUiStore,
+  workspaceStoreActions,
 } from '../stores';
 import { isImeComposing, useI18n } from '../i18n';
 
@@ -106,6 +108,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
   const isMannequinActive = use3DStore((s) => s.isMannequinActive);
   const activeIKHandle = use3DStore((s) => s.activeIKHandle);
   const showIKHandles = use3DStore((s) => s.showIKHandles);
+  const poseMode = use3DStore((s) => s.poseMode);
   const isBaking = use3DStore((s) => s.isBaking);
   const modelTransform = use3DStore((s) => s.modelTransform);
   const lighting = use3DStore((s) => s.lighting);
@@ -223,6 +226,15 @@ export const Tool3DPropertyInspector: React.FC = () => {
         >
           <Upload className="w-3 h-3 text-ui-accent" />
           <span>{t('Import 3D Model (.glb / .obj)')}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => workspaceStoreActions.focusOrOpenPanel('materials-3d')}
+          className="w-full flex items-center justify-center gap-1.5 py-1 rounded-ui-sm bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
+        >
+          <Library className="w-3 h-3 text-ui-accent" />
+          <span>{t('3D Materials')}</span>
         </button>
 
         {/* Quick 3D Primitives */}
@@ -803,87 +815,67 @@ export const Tool3DPropertyInspector: React.FC = () => {
         )}
 
         {activeTab === 'pose' && isMannequinActive && (
-          <>
-            <div className="space-y-1">
-              <span className="text-[10px] uppercase tracking-wider text-ui-muted">
-                {t('Pose Presets')}
-              </span>
-              <div className="grid grid-cols-2 gap-1">
-                {(
-                  [
-                    ['standing', 'Standing'],
-                    ['action', 'Action'],
-                    ['sitting', 'Seated'],
-                    ['fists', 'Fists'],
-                    ['relaxed_palm', 'Relaxed'],
-                  ] as Array<[PosePresetName, string]>
-                ).map(([preset, lbl]) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => scene3DBridge.applyPosePreset?.(preset)}
-                    className="py-1.5 px-2 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary text-left transition-colors cursor-pointer"
-                  >
-                    {td(lbl)}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-1.5 pt-1 border-t border-ui-subtle">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] uppercase tracking-wider text-ui-muted">
-                  {t('IK Limb Handles')}
-                </span>
-                {activeIKHandle && (
-                  <button
-                    type="button"
-                    onClick={() => scene3DBridge.selectIKTarget?.(null)}
-                    className="text-[10px] text-ui-muted hover:text-ui-primary cursor-pointer"
-                  >
-                    {t('Done')}
-                  </button>
+          <FigureControls
+            poseExtras={
+              <div className="space-y-1.5 pt-1 border-t border-ui-subtle">
+                {poseMode === 'limbs' && (
+                  <>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] uppercase tracking-wider text-ui-muted">
+                        {t('IK Limb Handles')}
+                      </span>
+                      {activeIKHandle && (
+                        <button
+                          type="button"
+                          onClick={() => scene3DBridge.selectIKTarget?.(null)}
+                          className="text-[10px] text-ui-muted hover:text-ui-primary cursor-pointer"
+                        >
+                          {t('Done')}
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-ui-muted leading-snug">
+                      {t('Click any colored joint sphere on the canvas or pick a limb below to drag it.')}
+                    </p>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          ['head', 'Head'],
+                          ['leftHand', 'L-Hand'],
+                          ['rightHand', 'R-Hand'],
+                          ['leftFoot', 'L-Foot'],
+                          ['rightFoot', 'R-Foot'],
+                        ] as const
+                      ).map(([limb, lbl]) => (
+                        <button
+                          key={limb}
+                          type="button"
+                          onClick={() =>
+                            scene3DBridge.selectIKTarget?.(activeIKHandle === limb ? null : limb)
+                          }
+                          className={`py-1 px-1 rounded-ui-xs text-[10px] border transition-colors cursor-pointer ${
+                            activeIKHandle === limb
+                              ? 'bg-ui-accent text-ui-accent-contrast border-transparent font-medium'
+                              : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
+                          }`}
+                        >
+                          {t(lbl)}
+                        </button>
+                      ))}
+                    </div>
+                  </>
                 )}
+                <label className="flex items-center justify-between text-[10px] text-ui-secondary pt-1 cursor-pointer">
+                  <span>{t('Show Joint Spheres')}</span>
+                  <input
+                    type="checkbox"
+                    checked={showIKHandles}
+                    onChange={(e) => store3DActions.setShowIKHandles(e.target.checked)}
+                  />
+                </label>
               </div>
-              <p className="text-[10px] text-ui-muted leading-snug">
-                {t('Click any colored joint sphere on the canvas or pick a limb below to drag it.')}
-              </p>
-              <div className="grid grid-cols-3 gap-1">
-                {(
-                  [
-                    ['head', 'Head'],
-                    ['leftHand', 'L-Hand'],
-                    ['rightHand', 'R-Hand'],
-                    ['leftFoot', 'L-Foot'],
-                    ['rightFoot', 'R-Foot'],
-                  ] as const
-                ).map(([limb, lbl]) => (
-                  <button
-                    key={limb}
-                    type="button"
-                    onClick={() =>
-                      scene3DBridge.selectIKTarget?.(activeIKHandle === limb ? null : limb)
-                    }
-                    className={`py-1 px-1 rounded-ui-xs text-[10px] border transition-colors cursor-pointer ${
-                      activeIKHandle === limb
-                        ? 'bg-ui-accent text-ui-accent-contrast border-transparent font-medium'
-                        : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
-                    }`}
-                  >
-                    {t(lbl)}
-                  </button>
-                ))}
-              </div>
-              <label className="flex items-center justify-between text-[10px] text-ui-secondary pt-1 cursor-pointer">
-                <span>{t('Show Joint Spheres')}</span>
-                <input
-                  type="checkbox"
-                  checked={showIKHandles}
-                  onChange={(e) => store3DActions.setShowIKHandles(e.target.checked)}
-                />
-              </label>
-            </div>
-          </>
+            }
+          />
         )}
 
         {/* Collapsible 3D Behavior Rules Reference */}

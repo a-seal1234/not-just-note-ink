@@ -1,9 +1,9 @@
 import { buildLayerTree } from '../layerTree';
-import { recoveryService } from '../../services/recoveryService';
 import { buildInkStudioXmpMetadata, sanitizeWorkTimeMs } from '../artworkTimeTracker';
 import {
   exportNativeDocumentImage,
   exportNativeDocumentImageToPath,
+  isTauriDesktopRuntime,
   saveNativeInkDocument,
   syncNativeDocumentMeta,
 } from '../nativeEngineBridge';
@@ -116,6 +116,14 @@ export async function exportImage(
     options: { fillWhiteBackground: fillWhite },
   });
   if (!encodedBytes) {
+    if (!isTauriDesktopRuntime()) {
+      // Web build: the window-engine image export is deferred to the Parity
+      // Audit round — tell the active user clearly what works instead of a
+      // cryptic native-engine error. Hybrid PDF export is the alternative.
+      throw new Error(
+        t('Image export is not available in the browser build yet — it needs the desktop engine. Use "Export PDF" for notebook documents; web image export is planned for a later parity round.')
+      );
+    }
     throw new Error(t('Native image export requires the Windows desktop Rust engine.'));
   }
 
@@ -404,9 +412,6 @@ export async function promptSaveAs(
         if (dir) {
           rememberSaveDir('project', dir);
         }
-        if (data.tabId) {
-          recoveryService.markCleanSaved(data.tabId).catch(console.warn);
-        }
 
         return {
           name: normalized.fileName,
@@ -430,10 +435,6 @@ export async function promptSaveAs(
       resolvedDefaultExt
     );
     downloadFile(serialized.data, suggestedName, serialized.mimeType);
-
-    if (data.tabId) {
-      recoveryService.markCleanSaved(data.tabId).catch(console.warn);
-    }
 
     return {
       name: suggestedName,
@@ -476,7 +477,6 @@ export async function saveToExistingHandle(
       workTimeMs: data.workTimeMs,
     }).catch((err) => console.warn('[SaveManager] Failed to sync doc meta before save:', err));
     const nativeSave = await saveNativeInkDocument(data.tabId, fileInfo.path!);
-    recoveryService.markCleanSaved(data.tabId).catch(console.warn);
     return {
       size: nativeSave.bytesWritten,
       previewDataUrl: nativeSave.previewDataUrl ?? undefined,
@@ -489,9 +489,6 @@ export async function saveToExistingHandle(
     fileInfo.path!
   );
   if (directBytes !== null) {
-    if (data.tabId) {
-      recoveryService.markCleanSaved(data.tabId).catch(console.warn);
-    }
     return { size: directBytes };
   }
 
@@ -503,10 +500,6 @@ export async function saveToExistingHandle(
       'x-path': encodeURIComponent(fileInfo.path!),
     },
   });
-
-  if (data.tabId) {
-    recoveryService.markCleanSaved(data.tabId).catch(console.warn);
-  }
 
   return {
     size: bytes.byteLength,

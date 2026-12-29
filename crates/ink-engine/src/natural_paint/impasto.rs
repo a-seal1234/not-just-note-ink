@@ -12,6 +12,7 @@
 //! - On stroke finish (`commit_to_layer`), writes updated tiles straight into `GpuTilePool`
 //!   and produces `(color_tiles, impasto_height_tiles)` for CoW `SparseLayerGrid` + Undo/Redo.
 
+use crate::gpu_texture::EngineTextures;
 use crate::compositor::layer_tree::{
     build_layer_tree, folder_is_true_pass_through, group_tree_nodes_for_compositing,
     layer_has_active_mask, LayerTreeNode,
@@ -28,6 +29,12 @@ use std::sync::{Arc, OnceLock};
 #[cfg(target_arch = "wasm32")]
 use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 
+
+// [NJN] Seam #5: WASM staging pool extracted to `impasto_wasm_njn.rs`.
+#[path = "impasto_wasm_njn.rs"]
+mod impasto_wasm_njn;
+#[cfg(target_arch = "wasm32")]
+use impasto_wasm_njn::NpStagingPool;
 const NP_UNIFORM_STRIDE: u64 = 256;
 
 /// Fullscreen 1-triangle hardware blit converting `R32Float` compute scratch -> `R16Float` height slice.
@@ -272,11 +279,12 @@ pub struct CommittedNaturalPaintBatch {
     pub impasto_tiles: Vec<(TileCoord, Vec<u8>, u64)>,
 }
 
+
 /// WASM (TASK-208 follow-up): one submitted NaturalPaint commit chunk awaiting its
 /// non-blocking `map_async` readback — mirrors the sparse-stroke `PendingWasmChunk`:
 /// the callback flips an `AtomicBool` and records the result in a `Mutex`, so polling
 /// never consumes and a chunk stays queued until its maps resolve. Each chunk owns
-/// FRESH staging buffers, so consecutive commits never contend.
+/// pooled staging buffers (TASK-214 perf), so consecutive commits never contend.
 #[cfg(target_arch = "wasm32")]
 struct AsyncCommitChunk {
     color_read_bytes: u64,
@@ -287,7 +295,11 @@ struct AsyncCommitChunk {
     dst_color_slots: Vec<u32>,
     dst_height_slots: Vec<u32>,
     color_staging: wgpu::Buffer,
+    /// Size bucket of the color staging buffer (for pool release).
+    color_staging_bucket: usize,
     height_staging: Option<wgpu::Buffer>,
+    /// Size bucket of the height staging buffer (for pool release).
+    height_staging_bucket: usize,
     ready_c: Arc<AtomicBool>,
     result_c: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>,
     ready_h: Option<Arc<AtomicBool>>,
@@ -399,6 +411,10 @@ pub struct NaturalPaintTilePools {
     /// WASM (TASK-208 follow-up): deferred NaturalPaint commits awaiting async readback.
     #[cfg(target_arch = "wasm32")]
     pending_np_commits: std::collections::VecDeque<PendingNaturalPaintCommit>,
+    /// WASM (TASK-214 perf): bounded free-list pool of reusable staging buffers
+    /// for the async commit path (replaces per-chunk create/destroy).
+    #[cfg(target_arch = "wasm32")]
+    np_staging_pool: NpStagingPool,
     np_commit_seq: u64,
 
     capacity: u32,
@@ -432,7 +448,7 @@ impl NaturalPaintTilePools {
             Self::create_rgba16f_scratch_sized(device, "ink-np-cmix-cov-scratch-dummy", 1);
         let (dummy_rgba16f_array_tex, dummy_rgba16f_array_view) =
             Self::create_dummy_rgba16f_array(device, "ink-np-dummy-rgba16f-array");
-        let dummy_rgba16f_2d_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let dummy_rgba16f_2d_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-dummy-rgba16f-2d"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -449,7 +465,7 @@ impl NaturalPaintTilePools {
         let dummy_rgba16f_2d_view =
             dummy_rgba16f_2d_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let height_scratch_r32f_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let height_scratch_r32f_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-height-scratch-r32f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -667,6 +683,8 @@ impl NaturalPaintTilePools {
             commit_rb_idx: 0,
             #[cfg(target_arch = "wasm32")]
             pending_np_commits: std::collections::VecDeque::new(),
+            #[cfg(target_arch = "wasm32")]
+            np_staging_pool: NpStagingPool::new(),
             np_commit_seq: 0,
             capacity: cap,
             atlas_gen: 1,
@@ -682,7 +700,7 @@ impl NaturalPaintTilePools {
         label: &str,
         dim: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let t = device.create_texture(&wgpu::TextureDescriptor {
+        let t = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: dim,
@@ -707,7 +725,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         label: &str,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: 1,
@@ -803,7 +821,7 @@ impl NaturalPaintTilePools {
         label: &str,
         dim: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let t = device.create_texture(&wgpu::TextureDescriptor {
+        let t = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: dim,
@@ -930,7 +948,7 @@ impl NaturalPaintTilePools {
         label: &str,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView, Vec<wgpu::TextureView>) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -969,7 +987,7 @@ impl NaturalPaintTilePools {
         label: &str,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView, Vec<wgpu::TextureView>) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1072,6 +1090,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         r32_to_r16_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::RenderPipeline {
+        let _stall = crate::shader_stall::compiling("r32_to_r16_pipe");
         let r32_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-r32-to-r16-wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(R32F_TO_R16F_BLIT_WGSL)),
@@ -1112,6 +1131,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         ground_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("ground_pipe");
         let ground_wgsl = build_ground_composite_wgsl();
         let ground_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-ground-wgsl"),
@@ -1136,6 +1156,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         pack_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("pack_pipe");
         let pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-pack-rgba8-wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(NP_PACK_RGBA8_WGSL)),
@@ -3406,22 +3427,18 @@ impl NaturalPaintTilePools {
             .as_ref()
             .expect("commit_rgba8_storage");
 
-        // Fresh staging per chunk (TASK-207 rule): consecutive commits never contend.
-        let color_staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-np-async-color-staging"),
-            size: color_read_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let height_staging = if commit_impasto {
-            Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-np-async-height-staging"),
-                size: height_read_bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }))
+        // Pooled staging per chunk (TASK-207/214 perf): consecutive commits never
+        // contend; buffers are recycled from the size-bucket free list.
+        let (color_staging, color_staging_bucket) = self
+            .np_staging_pool
+            .acquire(device, color_read_bytes, "ink-np-async-color-staging");
+        let (height_staging, height_staging_bucket) = if commit_impasto {
+            let (buf, bucket) = self
+                .np_staging_pool
+                .acquire(device, height_read_bytes, "ink-np-async-height-staging");
+            (Some(buf), bucket)
         } else {
-            None
+            (None, 0)
         };
 
         // 1. Single batched compute pass (16 tiles per dispatch, pure 2D) for GPU Bayer-dithered RGBA8 pack
@@ -3581,7 +3598,9 @@ impl NaturalPaintTilePools {
             dst_color_slots,
             dst_height_slots,
             color_staging,
+            color_staging_bucket,
             height_staging,
+            height_staging_bucket,
             ready_c,
             result_c,
             ready_h,
@@ -3691,6 +3710,13 @@ impl NaturalPaintTilePools {
             ) {
                 tile_pool.invalidate_layer(&pending.doc_id, &pending.layer_id);
                 return Some((pending.seq, Err(err)));
+            }
+            // TASK-214 perf: return the (now unmapped) staging buffers to the
+            // pool instead of leaking them; bounded free-list destroys overflow.
+            self.np_staging_pool
+                .release(fl.color_staging, fl.color_staging_bucket);
+            if let Some(hs) = fl.height_staging {
+                self.np_staging_pool.release(hs, fl.height_staging_bucket);
             }
         }
         // All chunks drained?

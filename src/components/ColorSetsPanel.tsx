@@ -31,6 +31,7 @@ import { saveFileWithDialog } from '../utils/fileSaveDialog';
 import {
   COLOR_SET_IMPORT_ACCEPT,
   isSupportedColorSetFilename,
+  localizeColorSetError,
 } from '../utils/colorSetImport';
 import {
   extractFilenameFromPath,
@@ -254,7 +255,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
               })
             );
           } else {
-            uiStoreActions.showToast(td(result.error));
+            uiStoreActions.showToast(localizeColorSetError(result.error));
           }
         } catch {
           uiStoreActions.showToast(t('Failed to read color set file.'));
@@ -314,7 +315,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
         }
       } else {
         uiStoreActions.showToast(
-          lastError ? td(lastError) : t('Failed to import color set files.')
+          lastError ? localizeColorSetError(lastError) : t('Failed to import color set files.')
         );
       }
     }, [t, td]);
@@ -463,7 +464,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                     );
                   }
                 } else if (lastError) {
-                  uiStoreActions.showToast(td(lastError));
+                  uiStoreActions.showToast(localizeColorSetError(lastError));
                 }
               })();
             }

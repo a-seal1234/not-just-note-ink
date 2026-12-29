@@ -493,4 +493,5 @@ export const ES_COLOR: TranslationDictionary = {
   // Contextual homonym disambiguations
   'subView::Reference': 'Referencia',
   'subView::Full': 'Completo',
+  'Transparent Color (C)': 'Color transparente (C)',
 };

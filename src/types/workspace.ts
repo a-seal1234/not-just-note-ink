@@ -9,15 +9,18 @@ export type DockPanelId =
   | 'navigator'
   | 'sub-view'
   | 'studio-3d'
+  | 'materials-3d'
   | 'info'
   | 'color'
   | 'color-sliders'
   | 'color-sets'
   | 'color-history'
   | 'layers'
+  | 'objects-3d'
   | 'history'
   | 'quick-access'
-  | 'auto-actions';
+  | 'auto-actions'
+  | 'pages';
 
 export type DockSide = 'left' | 'right' | 'bottom';
 
@@ -47,6 +50,8 @@ export type BuiltInWorkspacePresetId =
   | 'default-illustration'
   | 'photoshop-studio'
   | 'clip-studio'
+  | 'animate-studio'
+  | 'toonz-studio'
   | 'manga-studio'
   | 'minimalist-tablet';
 
@@ -56,6 +61,8 @@ export const BUILT_IN_WORKSPACE_PRESET_IDS: readonly BuiltInWorkspacePresetId[] 
   'default-illustration',
   'photoshop-studio',
   'clip-studio',
+  'animate-studio',
+  'toonz-studio',
   'manga-studio',
   'minimalist-tablet',
 ] as const;
@@ -189,6 +196,14 @@ export interface WorkspaceLayout {
   floatingPanels?: FloatingPanelState[];
 }
 
+export type HeaderButtonId =
+  | 'flip-h'
+  | 'flip-v'
+  | 'value-check'
+  | 'collab'
+  | 'focus-mode'
+  | 'appearance';
+
 export type CommandActionId =
   | 'undo'
   | 'redo'
@@ -214,6 +229,7 @@ export type CommandActionId =
   | 'transparent-ink'
   | 'eyedropper'
   | 'selection'
+  | 'symmetry'
   | 'fullscreen';
 
 export type FocusHudPresetId = 'atelier-hud' | 'pure-canvas' | 'custom';
@@ -251,7 +267,20 @@ export interface FocusHudConfig {
 
 export type NavigatorPreviewMode = 'color' | 'bw' | 'split';
 
-export type QuickAccessItemKind = 'command' | 'tool' | 'color' | 'brush';
+export type LayerActionBarPosition = 'bottom' | 'top';
+
+export type QuickAccessPanelTargetId =
+  | DockPanelId
+  | 'quick-brush'
+  | 'appearance-studio'
+  | 'brush-studio';
+
+export const EXTRA_QUICK_ACCESS_PANEL_IDS: readonly Exclude<
+  QuickAccessPanelTargetId,
+  DockPanelId
+>[] = ['quick-brush', 'appearance-studio', 'brush-studio'] as const;
+
+export type QuickAccessItemKind = 'command' | 'tool' | 'color' | 'brush' | 'panel' | 'menu';
 
 export interface QuickAccessItem {
   id: string;
@@ -261,6 +290,9 @@ export interface QuickAccessItem {
   toolId?: ToolType;
   color?: string;
   brushPresetId?: BrushPresetId;
+  panelId?: QuickAccessPanelTargetId;
+  menuItemId?: string;
+  menuCategory?: string;
 }
 
 export type QuickAccessViewMode = 'grid' | 'list';
@@ -305,6 +337,7 @@ export interface PersistedWorkspaceState {
   quickBrushPanel?: QuickBrushPanelState;
   focusHud?: FocusHudConfig;
   commandBarIds: CommandActionId[];
+  headerButtonIds?: HeaderButtonId[];
   showStatusBar: boolean;
   showDocumentTabs: boolean;
   showCommandBar: boolean;
@@ -313,9 +346,11 @@ export interface PersistedWorkspaceState {
   workspaceLocks?: WorkspaceLocks;
   navigatorPreviewMode?: NavigatorPreviewMode;
   navigatorSplitRatio?: number;
+  layerActionBarPosition?: LayerActionBarPosition;
   migratedPanels?: DockPanelId[];
   migratedQuickBrushDefaults?: boolean;
   migratedCommandBarSaveIncremental?: boolean;
+  migratedCommandBarFrequentDefaults?: boolean;
 }
 
 export interface DockPanelMeta {
@@ -339,15 +374,18 @@ export const ALL_DOCK_PANEL_IDS: DockPanelId[] = [
   'navigator',
   'sub-view',
   'studio-3d',
+  'materials-3d',
   'info',
   'color',
   'color-sliders',
   'color-sets',
   'color-history',
   'layers',
+  'objects-3d',
   'history',
   'quick-access',
   'auto-actions',
+  'pages',
 ];
 
 export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
@@ -393,7 +431,7 @@ export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
     shortTitle: 'Size',
     defaultSide: 'left',
     defaultWidth: 196,
-    minWidth: 148,
+    minWidth: 72,
     maxWidth: 340,
     defaultFloatWidth: 236,
     defaultFloatHeight: 280,
@@ -434,6 +472,30 @@ export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
     defaultFloatWidth: 360,
     defaultFloatHeight: 620,
     minFloatHeight: 340,
+  },
+  'objects-3d': {
+    id: 'objects-3d',
+    title: '3D Layers',
+    shortTitle: '3D Layers',
+    defaultSide: 'right',
+    defaultWidth: 224,
+    minWidth: 176,
+    maxWidth: 440,
+    defaultFloatWidth: 260,
+    defaultFloatHeight: 320,
+    minFloatHeight: 120,
+  },
+  'materials-3d': {
+    id: 'materials-3d',
+    title: '3D Materials',
+    shortTitle: 'Materials',
+    defaultSide: 'right',
+    defaultWidth: 224,
+    minWidth: 176,
+    maxWidth: 440,
+    defaultFloatWidth: 280,
+    defaultFloatHeight: 420,
+    minFloatHeight: 170,
   },
   info: {
     id: 'info',
@@ -543,6 +605,18 @@ export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
     defaultFloatHeight: 310,
     minFloatHeight: 160,
   },
+  pages: {
+    id: 'pages',
+    title: 'Pages',
+    shortTitle: 'Pages',
+    defaultSide: 'left',
+    defaultWidth: 160,
+    minWidth: 96,
+    maxWidth: 440,
+    defaultFloatWidth: 280,
+    defaultFloatHeight: 480,
+    minFloatHeight: 220,
+  },
 };
 
 export interface CommandCatalogEntry {
@@ -579,6 +653,7 @@ export const COMMAND_CATALOG: CommandCatalogEntry[] = [
   { id: 'transparent-ink', label: 'Transparent Ink', shortLabel: 'Transp', shortcut: 'C' },
   { id: 'eyedropper', label: 'Eyedropper', shortLabel: 'Pick', shortcut: 'I' },
   { id: 'selection', label: 'Lasso Selection', shortLabel: 'Select', shortcut: 'L' },
+  { id: 'symmetry', label: 'Symmetry Ruler', shortLabel: 'Symm' },
   { id: 'fullscreen', label: 'Toggle Fullscreen', shortLabel: 'Full', shortcut: 'F11' },
   { id: 'toggle-palettes', label: 'Focus Mode (Hide Palettes)', shortLabel: 'Focus', shortcut: 'Tab' },
   { id: 'toggle-quick-brushes', label: 'Quick Brush Panel', shortLabel: 'Brushes', shortcut: 'Shift+B' },
@@ -589,6 +664,8 @@ export const WORKSPACE_PRESET_LABELS: Record<WorkspacePresetId, string> = {
   'default-illustration': 'Default Illustration',
   'photoshop-studio': 'Photoshop Studio',
   'clip-studio': 'Clip Studio',
+  'animate-studio': 'Animate Studio',
+  'toonz-studio': 'Toonz Studio',
   'manga-studio': 'Manga Studio',
   'minimalist-tablet': 'Minimalist Tablet',
   custom: 'Custom',
@@ -597,7 +674,9 @@ export const WORKSPACE_PRESET_LABELS: Record<WorkspacePresetId, string> = {
 export const WORKSPACE_PRESET_DESCRIPTIONS: Record<BuiltInWorkspacePresetId, string> = {
   'default-illustration': 'Balanced Atelier layout with brushes left & color/layers right',
   'photoshop-studio': 'Slim left tool rail, right Color/Brushes/Layers stack & top Options Bar',
-  'clip-studio': 'Classic CSP SubTool / Property / Size left + Navigator / Color / Layers right',
+  'clip-studio': 'Classic CSP SubTool / Property / Color left + Navigator / Layers right',
+  'animate-studio': 'Everything on the right like in Adobe Animate: tools at the edge, properties next to them',
+  'toonz-studio': 'Like OpenToonz: tools left, options on top, color and palette right',
   'manga-studio': 'Inking-first panels with dedicated Quick Access & Brush Size stack',
   'minimalist-tablet': 'Collapsed icon rails for maximum pen-display canvas space',
 };

@@ -4,6 +4,7 @@ import type {
   TouchPaletteTapAction,
   TouchTapAction,
 } from '../types/touch';
+import { usesFillBrush } from '../types/editor';
 import { shortcutManager } from './shortcutManager';
 import { dispatchActionToast } from './nativeEngineBridge';
 import { toolStoreActions, useToolStore, workspaceStoreActions } from '../stores';
@@ -143,7 +144,7 @@ export function applyTouchBrushSizeScrub(startSize: number, totalDeltaX: number)
     toolStoreActions.updateRetouchSettings({ size: next });
     return next;
   }
-  if (toolState.tool === 'fill' && toolState.fillSettings.method === 'paint-unfilled') {
+  if (usesFillBrush(toolState.tool, toolState.fillSettings)) {
     const next = Math.max(2, Math.min(300, Math.round(safeStart * factor)));
     toolStoreActions.updateFillSettings({ brushSize: next });
     return next;
@@ -167,7 +168,7 @@ export function getActiveTouchScrubBaseSize(): number {
   const toolState = useToolStore.getState();
   if (toolState.tool === 'liquify') return toolState.liquifySettings.size;
   if (toolState.tool === 'retouch') return toolState.retouchSettings.size;
-  if (toolState.tool === 'fill' && toolState.fillSettings.method === 'paint-unfilled') {
+  if (usesFillBrush(toolState.tool, toolState.fillSettings)) {
     return toolState.fillSettings.brushSize ?? 24;
   }
   if (toolState.tool === 'shape') return toolState.shapeSettings.strokeWidth;

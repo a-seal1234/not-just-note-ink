@@ -9,6 +9,7 @@ import type {
   VectorKnot,
   VectorStroke,
 } from '../../types/editor';
+import { isPixelOnlyVectorLayer } from '../../types/editor';
 import {
   computeBezierPathBounds,
   findClosestPointOnBezierPath,
@@ -19,9 +20,12 @@ import {
 } from '../../utils/bezierEngine';
 import { documentStore } from '../../utils/documentStore';
 import {
+  isTauriDesktopRuntime,
   nativeRasterizeBezier,
   nativeRasterizeVectorLayer,
 } from '../../utils/nativeEngineBridge';
+import { bakeVectorStrokeRegionToGrid } from '../../utils/vectorLayerRenderer';
+import { syncVectorMesh } from '../../utils/vectorMeshSync';
 import { toNativeVectorStrokes } from './useVectorDrawing';
 import { multiplayerService } from '../../services/multiplayerService';
 import { interactiveToolBridge, toolStoreActions, useToolStore } from '../../stores';
@@ -76,6 +80,7 @@ function resolvePenFillColor(
 }
 
 export function usePenTool({
+  dimensions,
   activeLayer,
   activeLayerId,
   zoomRef,
@@ -145,6 +150,7 @@ export function usePenTool({
     if (
       !activeLayer ||
       (activeLayer.type !== 'raster' && activeLayer.type !== 'vector') ||
+      isPixelOnlyVectorLayer(activeLayer) ||
       activeLayer.locked ||
       !isLayerEffectivelyVisible(activeLayer)
     ) {
@@ -171,26 +177,30 @@ export function usePenTool({
     const syncedKnots: VectorKnot[] = session.knots.map((k) => ({
       ...k,
       width: strokeWidth,
-      handleIn: k.handleIn ? { ...k.handleIn } : null,
-      handleOut: k.handleOut ? { ...k.handleOut } : null,
+      handleIn: k.handleIn ? { ...k.handleIn } : undefined,
+      handleOut: k.handleOut ? { ...k.handleOut } : undefined,
     }));
     const bounds = computeBezierPathBounds(syncedKnots, session.closed);
-    const strokeId =
-      session.editingStrokeId ||
-      `bezier-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const editingVecNum = session.editingStrokeId ? Number(session.editingStrokeId) : 0;
 
     const bezierStroke: VectorStroke = {
-      id: strokeId,
+      vecNum: Number.isFinite(editingVecNum) && editingVecNum > 0 ? editingVecNum : 0,
       layerId: activeLayerId,
+      visible: true,
+      locked: false,
       tool: 'pen',
       curveType: 'bezier',
       closed: session.closed,
-      fillColor,
+      fillColor: fillColor ?? undefined,
       knots: syncedKnots,
       color: strokeColor,
       baseWidth: penSettings.strokeEnabled ? strokeWidth : 0,
       opacity: Math.max(0.05, Math.min(1, penSettings.opacity ?? 1)),
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
       bounds,
+      rev: 0,
     };
 
     flushPendingHistoryTasks?.();
@@ -199,22 +209,51 @@ export function usePenTool({
     if (activeLayer.type === 'vector') {
       const prevStrokes = [...(activeLayer.vectorStrokes || [])];
       const existingIdx = session.editingStrokeId
-        ? prevStrokes.findIndex((s) => s.id === session.editingStrokeId)
+        ? prevStrokes.findIndex((s) => String(s.vecNum) === session.editingStrokeId)
         : -1;
       const updatedStrokes =
         existingIdx >= 0
           ? prevStrokes.map((s, idx) => (idx === existingIdx ? bezierStroke : s))
           : [...prevStrokes, bezierStroke];
       activeLayer.vectorStrokes = updatedStrokes;
+      // Rust-first: sync the committed Bézier path to the engine's vector state so
+      // vello_gpu can render it (the raw-pointer batcher only covers free strokes).
+      void syncVectorMesh(docId || '', activeLayerId, updatedStrokes);
 
-      void nativeRasterizeVectorLayer(
-        activeLayerId,
-        toNativeVectorStrokes(updatedStrokes),
-        true,
-        docId
-      )
-        .then(() => updateLayerThumbnail(activeLayerId, true))
-        .catch(() => {});
+      if (isTauriDesktopRuntime()) {
+        void nativeRasterizeVectorLayer(
+          activeLayerId,
+          toNativeVectorStrokes(updatedStrokes),
+          true,
+          docId,
+          { before: prevStrokes, after: updatedStrokes }
+        )
+          .then(() => updateLayerThumbnail(activeLayerId, true))
+          .catch(() => {});
+      } else {
+        // Web: incremental bake of ONLY this stroke's dirty rect (bounds +
+        // pad) — the shared outline pipeline keeps screen and PDF alike.
+        const penPad = Math.ceil(Math.max(16, penSettings.strokeEnabled ? strokeWidth : 8));
+        void bakeVectorStrokeRegionToGrid({
+          layerId: activeLayerId,
+          strokes: updatedStrokes,
+          region: {
+            x: Math.max(0, Math.floor(bounds.minX - penPad)),
+            y: Math.max(0, Math.floor(bounds.minY - penPad)),
+            width:
+              Math.min(dimensions.width, Math.ceil(bounds.maxX + penPad)) -
+              Math.max(0, Math.floor(bounds.minX - penPad)),
+            height:
+              Math.min(dimensions.height, Math.ceil(bounds.maxY + penPad)) -
+              Math.max(0, Math.floor(bounds.minY - penPad)),
+          },
+          dimensions,
+          explicitDocId: docId,
+          label: existingIdx >= 0 ? 'edit Bézier path' : 'draw Bézier path',
+        })
+          .then(() => updateLayerThumbnail(activeLayerId, true))
+          .catch(() => {});
+      }
 
       pushHistoryStep(
         'pen',
@@ -226,7 +265,7 @@ export function usePenTool({
         undefined,
         { before: prevStrokes, after: updatedStrokes },
         undefined,
-        strokeId
+        session.editingStrokeId || String(bezierStroke.vecNum)
       );
       if (multiplayerService.isConnected()) {
         multiplayerService.sendLayerUpdate(activeLayerId, { vectorStrokes: updatedStrokes });
@@ -267,6 +306,7 @@ export function usePenTool({
   }, [
     activeLayer,
     activeLayerId,
+    dimensions,
     flushPendingHistoryTasks,
     isLayerEffectivelyVisible,
     pushHistoryStep,
@@ -319,8 +359,9 @@ export function usePenTool({
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+        interactiveToolBridge.cancelTextOpening ||
+        (target &&
+          (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT'))
       ) {
         return;
       }
@@ -349,6 +390,7 @@ export function usePenTool({
       if (
         !activeLayer ||
         (activeLayer.type !== 'raster' && activeLayer.type !== 'vector') ||
+        isPixelOnlyVectorLayer(activeLayer) ||
         activeLayer.locked ||
         !isLayerEffectivelyVisible(activeLayer)
       ) {
@@ -433,7 +475,7 @@ export function usePenTool({
         let bestStroke: VectorStroke | null = null;
         let bestDist = hitRadius * 1.4;
         for (const st of activeLayer.vectorStrokes) {
-          if (st.deleted || st.knots.length < 2) continue;
+          if (st.visible === false || st.knots.length < 2) continue;
           const hit = findClosestPointOnBezierPath(st.knots, pt, Boolean(st.closed));
           if (hit && hit.distance < bestDist) {
             bestDist = hit.distance;
@@ -442,11 +484,11 @@ export function usePenTool({
         }
         if (bestStroke) {
           setPenSession({
-            editingStrokeId: bestStroke.id,
+            editingStrokeId: String(bestStroke.vecNum),
             knots: bestStroke.knots.map((k) => ({
               ...k,
-              handleIn: k.handleIn ? { ...k.handleIn } : null,
-              handleOut: k.handleOut ? { ...k.handleOut } : null,
+              handleIn: k.handleIn ? { ...k.handleIn } : undefined,
+              handleOut: k.handleOut ? { ...k.handleOut } : undefined,
             })),
             closed: Boolean(bestStroke.closed),
             selectedAnchorIndex: 0,
@@ -495,8 +537,8 @@ export function usePenTool({
         pressure: 1,
         width: Math.max(0.5, penSettings.strokeWidth || 4),
         timestamp: now,
-        handleIn: null,
-        handleOut: null,
+        handleIn: undefined,
+        handleOut: undefined,
         handleType: 'corner',
       };
 
@@ -556,7 +598,7 @@ export function usePenTool({
                 ...k,
                 handleType: breakSym ? ('corner' as const) : ('symmetric' as const),
                 handleOut: { x: pt.x, y: pt.y },
-                handleIn: breakSym ? k.handleIn ?? null : { x: k.x - dx, y: k.y - dy },
+                handleIn: breakSym ? k.handleIn : { x: k.x - dx, y: k.y - dy },
               };
             });
             return { ...prev, knots: nextKnots, hoverPoint: pt };

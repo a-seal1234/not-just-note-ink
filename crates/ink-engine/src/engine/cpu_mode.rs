@@ -392,9 +392,7 @@ impl EngineCore {
             }
             EngineCommand::RemoteStrokesHandoff { strokes } => {
                 if let Some(cpu) = self.cpu.as_mut() {
-                    for (peer, stroke) in &strokes {
-                        cpu.remote_drafts.dispose_stroke(peer, stroke);
-                    }
+                    cpu.remote_drafts.hand_off(&strokes);
                 }
                 self.pending_doc_sync = true;
                 self.dirty = true;
@@ -558,13 +556,21 @@ impl EngineCore {
                         Some(id) => mgr.get_document(id),
                         None => mgr.active_document(),
                     };
-                    doc.map(|d| (d.clone_cow_snapshot(), scratch))
+                    doc.map(|d| (d.clone_cow_snapshot_for_tool(), scratch))
                 };
                 let res = match snap {
-                    Some((doc, scratch)) => cpu_flatten_document(&doc, Some(scratch.as_ref()), &options),
+                    Some((mut doc, scratch)) => doc
+                        .settle_snapshot_for_saving(Some(scratch.as_ref()))
+                        .and_then(|()| cpu_flatten_document(&doc, Some(scratch.as_ref()), &options)),
                     None => Err("No active document available for flatten".to_string()),
                 };
                 let _ = reply.send(res);
+            }
+            EngineCommand::RenderSnapshotFlattened { reply, .. } => {
+                let _ = reply.send(Err(
+                    "This needs a supported graphics card: the compatibility renderer cannot draw comic panels and adjustment layers"
+                        .to_string(),
+                ));
             }
             EngineCommand::RenderLayerThumbnail {
                 doc_id,
@@ -652,8 +658,18 @@ impl EngineCore {
         mono_layer: bool,
         is_mask_stroke: bool,
         is_selection_stroke: bool,
+        is_selection_erase: bool,
         brush: &NativeBrushConfig,
     ) {
+        if let Some(layer) = self
+            .documents
+            .write()
+            .get_document_mut(doc_id)
+            .and_then(|d| d.layer_mut(layer_id))
+        {
+            layer.grid.live_clean.clear();
+            layer.grid.live_clean_mask.clear();
+        }
         let (alpha_locked, selection, mask_default) = {
             let mgr = self.documents.read();
             match mgr.get_document(doc_id) {
@@ -681,7 +697,7 @@ impl EngineCore {
         };
         if let Some(cpu) = self.cpu.as_mut() {
             let tips = cpu.tips.resolve(brush);
-            cpu.stroke = Some(CpuStroke::new(
+            let mut stroke = CpuStroke::new(
                 brush,
                 tips,
                 target,
@@ -691,7 +707,9 @@ impl EngineCore {
                 mask_default,
                 doc_w,
                 doc_h,
-            ));
+            );
+            stroke.set_selection_erase(is_selection_erase);
+            cpu.stroke = Some(stroke);
         }
     }
 
@@ -748,6 +766,7 @@ impl EngineCore {
             .map(|(c, px)| (c, px, allocate_tile_version()))
             .collect();
         let mut mgr = self.documents.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
         let Some(doc) = mgr.get_document_mut(&active.doc_id) else {
             return;
         };
@@ -755,16 +774,47 @@ impl EngineCore {
             return;
         };
         if active.is_mask_stroke {
-            let _ = layer
-                .grid
-                .apply_gpu_committed_mask_tiles(&active.layer_id, committed, &active.before_mask_tiles);
+            for (c, _, _) in &committed {
+                let clean = active.before_mask_tiles.get(c).cloned().flatten();
+                layer.grid.live_clean_mask.entry(*c).or_insert(clean);
+            }
+            let written: Vec<TileCoord> = committed.iter().map(|t| t.0).collect();
+            let mut moved = super::tiles_changed_under_stroke(layer, active);
+            moved.retain(|c, _| written.contains(c));
+            let (mut deltas, _) = layer.grid.apply_gpu_committed_mask_tiles(
+                &active.layer_id,
+                committed,
+                &active.before_mask_tiles,
+            );
+            crate::collab::rebase_finished_mask_stroke(
+                &mut layer.grid,
+                &mut deltas,
+                &moved,
+                |c| active.before_mask_tiles.get(&c).cloned().flatten(),
+                Some(scratch.as_ref()),
+            );
         } else {
             let mono_thresh = layer.meta.mono_threshold.unwrap_or(128);
-            let _ = layer.grid.apply_gpu_committed_tiles(
+            for (c, _, _) in &committed {
+                let clean = active.before_tiles.get(c).cloned().flatten();
+                layer.grid.live_clean.entry(*c).or_insert(clean);
+            }
+            let written: Vec<TileCoord> = committed.iter().map(|t| t.0).collect();
+            let mut moved = super::tiles_changed_under_stroke(layer, active);
+            moved.retain(|c, _| written.contains(c));
+            let (mut deltas, mut cleared) = layer.grid.apply_gpu_committed_tiles(
                 &active.layer_id,
                 committed,
                 &active.before_tiles,
                 mono_thresh,
+            );
+            crate::collab::rebase_finished_stroke(
+                &mut layer.grid,
+                &mut deltas,
+                &mut cleared,
+                &moved,
+                |c| active.before_tiles.get(&c).cloned().flatten(),
+                Some(scratch.as_ref()),
             );
         }
     }
@@ -793,7 +843,9 @@ impl EngineCore {
         };
         if active.is_mask_stroke {
             for (c, before) in &active.before_mask_tiles {
-                match before {
+                // Peers may have painted here meanwhile: only the own stroke goes away.
+                let clean = layer.grid.live_clean_mask.get(c).cloned();
+                match clean.as_ref().unwrap_or(before) {
                     Some(t) => {
                         layer.grid.mask_tiles.insert(*c, Arc::clone(t));
                     }
@@ -805,7 +857,9 @@ impl EngineCore {
             layer.grid.mask_version = layer.grid.mask_version.wrapping_add(1);
         } else {
             for (c, before) in &active.before_tiles {
-                match before {
+                // Peers may have drawn here meanwhile: only the own stroke goes away.
+                let clean = layer.grid.live_clean.get(c).cloned();
+                match clean.as_ref().unwrap_or(before) {
                     Some(t) => {
                         layer.grid.tiles.insert(*c, Arc::clone(t));
                     }
@@ -817,6 +871,8 @@ impl EngineCore {
             }
             layer.grid.bump_version();
         }
+        layer.grid.live_clean_mask.clear();
+        layer.grid.live_clean.clear();
         self.dirty = true;
     }
 
@@ -944,6 +1000,7 @@ impl EngineCore {
 
         let post: Option<Post> = {
             let mut mgr = self.documents.write();
+            let scratch = Arc::clone(mgr.scratch_backend());
             let Some(doc) = mgr.get_document_mut(&active.doc_id) else {
                 self.dirty = true;
                 return;
@@ -971,23 +1028,42 @@ impl EngineCore {
                 .collect();
             let mask_changed = active.is_mask_stroke;
             let (deltas, cleared) = if mask_changed {
-                let (d, _) = layer.grid.apply_gpu_committed_mask_tiles_with_epochs(
+                let moved = super::tiles_changed_under_stroke(layer, &active);
+                let (mut d, _) = layer.grid.apply_gpu_committed_mask_tiles_with_epochs(
                     &active.layer_id,
                     committed,
                     &active.before_mask_tiles,
                     Some(&active.before_epochs),
                 );
+                crate::collab::rebase_finished_mask_stroke(
+                    &mut layer.grid,
+                    &mut d,
+                    &moved,
+                    |c| active.before_mask_tiles.get(&c).cloned().flatten(),
+                    Some(scratch.as_ref()),
+                );
+                layer.grid.live_clean_mask.clear();
                 layer.meta.mask_version = Some(layer.grid.mask_version);
                 (d, Vec::new())
             } else {
                 let mono_thresh = layer.meta.mono_threshold.unwrap_or(128);
-                let (d, cleared) = layer.grid.apply_gpu_committed_tiles_with_epochs(
+                let moved = super::tiles_changed_under_stroke(layer, &active);
+                let (mut d, mut cleared) = layer.grid.apply_gpu_committed_tiles_with_epochs(
                     &active.layer_id,
                     committed,
                     &active.before_tiles,
                     Some(&active.before_epochs),
                     mono_thresh,
                 );
+                crate::collab::rebase_finished_stroke(
+                    &mut layer.grid,
+                    &mut d,
+                    &mut cleared,
+                    &moved,
+                    |c| active.before_tiles.get(&c).cloned().flatten(),
+                    Some(scratch.as_ref()),
+                );
+                layer.grid.live_clean.clear();
                 for set in layer.grid.dirty_lods.iter_mut() {
                     set.clear();
                 }
@@ -1181,7 +1257,12 @@ impl EngineCore {
                 self.dirty = false;
                 self.skipped_retry_after_ms = 0.0;
                 self.consecutive_failed_rebuilds = 0;
-                if self.has_selection_cache.load(Ordering::Relaxed) {
+                if self.has_selection_cache.load(Ordering::Relaxed)
+                    || self
+                        .active_gpu_stroke
+                        .as_ref()
+                        .is_some_and(|s| s.is_selection_stroke)
+                {
                     if let Some(cpu) = self.cpu.as_mut() {
                         cpu.mark_marching_ants_rendered(clock::now_ms());
                     }

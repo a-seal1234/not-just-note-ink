@@ -467,7 +467,8 @@ describe('Zero-Rerender Camera Navigation & Non-Destructive View Flip', () => {
         y: panBeforeDrag.y + 150,
       });
 
-      // 3. Verify MIN_ZOOM = 0.01 and MAX_ZOOM = 32.0 clamping and resetRotation remain intact
+      // 3. Verify MIN_ZOOM / MAX_ZOOM clamping (imported constants — deep-zoom
+      //    range) and resetRotation remain intact
       act(() => {
         exposedNav!.setZoom(999);
       });

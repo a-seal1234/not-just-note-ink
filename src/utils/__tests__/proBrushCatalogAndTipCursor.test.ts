@@ -38,6 +38,7 @@ import {
   generateFineHbGraphiteTip,
   generateGildedTrowelKnifeTip,
   generateGouacheBrightChiselTip,
+  generateFudeBristleTip,
   generateHalfHardWedgeTip,
   generateLinenScumbleTuftSubTip,
   generateMechanicalLead03Tip,
@@ -420,11 +421,11 @@ describe('Pro v6 Brush Catalog, Tip Cursor Silhouettes, Surfaces & v5->v6 Migrat
     resetBrushSettingsCache();
   });
 
-  it('defines 50 unique built-in brushes populating all 5 categories with zero duplicates', () => {
-    expect(BUILTIN_BRUSHES).toHaveLength(50);
+  it('defines 61 unique built-in brushes populating all 6 categories with zero duplicates', () => {
+    expect(BUILTIN_BRUSHES).toHaveLength(61);
 
     const ids = BUILTIN_BRUSHES.map((b) => b.id);
-    expect(new Set(ids).size).toBe(50);
+    expect(new Set(ids).size).toBe(61);
 
     const countsByCategory = new Map<string, number>();
     for (const section of BUILTIN_BRUSH_SECTIONS) {
@@ -440,12 +441,14 @@ describe('Pro v6 Brush Catalog, Tip Cursor Silhouettes, Surfaces & v5->v6 Migrat
       'brush',
       'blend',
       'natural-paint',
+      'eraser',
     ]);
-    expect(countsByCategory.get('pen')).toBe(10);
+    expect(countsByCategory.get('pen')).toBe(13);
     expect(countsByCategory.get('sketch')).toBe(12);
-    expect(countsByCategory.get('brush')).toBe(8);
-    expect(countsByCategory.get('blend')).toBe(6);
+    expect(countsByCategory.get('brush')).toBe(12);
+    expect(countsByCategory.get('blend')).toBe(7);
     expect(countsByCategory.get('natural-paint')).toBe(14);
+    expect(countsByCategory.get('eraser')).toBe(3);
     expect(countsByCategory.has('texture-fx')).toBe(false);
 
     for (const section of BUILTIN_BRUSH_SECTIONS) {
@@ -598,6 +601,7 @@ describe('Pro v6 Brush Catalog, Tip Cursor Silhouettes, Surfaces & v5->v6 Migrat
       { name: 'linen-scumble-tuft-v2', fn: () => generateLinenScumbleTuftSubTip(2) },
       { name: 'feathered-hair-wisp', fn: generateFeatheredHairWispTip },
       { name: 'gouache-bright-chisel', fn: generateGouacheBrightChiselTip },
+      { name: 'fude-bristle', fn: generateFudeBristleTip },
       { name: 'organic-sponge-stipple-v0', fn: () => generateOrganicSpongeStippleSubTip(0) },
       { name: 'organic-sponge-stipple-v1', fn: () => generateOrganicSpongeStippleSubTip(1) },
       { name: 'organic-sponge-stipple-v2', fn: () => generateOrganicSpongeStippleSubTip(2) },

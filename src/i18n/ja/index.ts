@@ -7,6 +7,9 @@ import { JA_LAYERS } from './layers';
 import { JA_COLOR } from './color';
 import { JA_MANGA_AND_3D } from './mangaAnd3d';
 import { JA_SETTINGS } from './settings';
+import { JA_PROJECT } from './project';
+import { JA_MESSAGES } from './messages';
+import { JA_NJN } from './njn';
 
 export const JA_DICTIONARY_DOMAINS: Readonly<Record<string, TranslationDictionary>> = {
   common: JA_COMMON,
@@ -17,6 +20,9 @@ export const JA_DICTIONARY_DOMAINS: Readonly<Record<string, TranslationDictionar
   color: JA_COLOR,
   mangaAnd3d: JA_MANGA_AND_3D,
   settings: JA_SETTINGS,
+  project: JA_PROJECT,
+  messages: JA_MESSAGES,
+  njn: JA_NJN,
 };
 
 export const JA_DICTIONARY: TranslationDictionary = Object.assign(
@@ -28,7 +34,10 @@ export const JA_DICTIONARY: TranslationDictionary = Object.assign(
   JA_LAYERS,
   JA_COLOR,
   JA_MANGA_AND_3D,
-  JA_SETTINGS
+  JA_SETTINGS,
+  JA_PROJECT,
+  JA_MESSAGES,
+  JA_NJN
 );
 
 export {
@@ -40,4 +49,7 @@ export {
   JA_COLOR,
   JA_MANGA_AND_3D,
   JA_SETTINGS,
+  JA_PROJECT,
+  JA_MESSAGES,
+  JA_NJN,
 };

@@ -2,6 +2,7 @@ import React, { useRef, useCallback, useState, useEffect } from 'react';
 import {
   X,
   Box,
+  Boxes,
   Sun,
   Magnet,
   HelpCircle,
@@ -17,6 +18,9 @@ import {
   Redo2,
   Shapes,
   GripVertical,
+  PersonStanding,
+  Smile,
+  Library,
 } from 'lucide-react';
 import {
   Gizmo3DMode,
@@ -25,9 +29,10 @@ import {
 } from '../utils/tool3DRules';
 import { PRIMITIVE_3D_ITEMS, Primitive3DType } from '../utils/primitives3D';
 import { LightSourceWidget } from './LightSourceWidget';
+import { FigureControls } from './MannequinControls';
 import { Primitive3DIcon } from './Primitive3DIcon';
 import { notifyOccludersDirty } from './focus/focusHudUtils';
-import { store3DActions, use3DStore } from '../stores';
+import { store3DActions, use3DStore, workspaceStoreActions } from '../stores';
 import { useI18n } from '../i18n';
 
 export type Csp3DToolMode = Tool3DMode;
@@ -112,15 +117,18 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
   const activeMode = use3DStore((s) => s.activeMode);
   const gizmoMode = use3DStore((s) => s.gizmoMode);
   const loadedModelName = use3DStore((s) => s.loadedModelName);
+  const objectCount = use3DStore((s) => s.objects.length);
   const modelKind = use3DStore((s) => s.modelKind);
   const activePrimitiveType = use3DStore((s) => s.activePrimitiveType);
+  const isMannequinActive = use3DStore((s) => s.isMannequinActive);
+  const hasFace = use3DStore((s) => s.mannequinHasFace);
   const isBaking = use3DStore((s) => s.isBaking);
   const canUndo3D = use3DStore((s) => s.canUndo3D);
   const canRedo3D = use3DStore((s) => s.canRedo3D);
   const isReferenceVisible = use3DStore((s) => s.isReferenceVisible);
   const lighting = use3DStore((s) => s.lighting);
 
-  const [openPopover, setOpenPopover] = useState<'primitives' | 'light' | 'help' | null>(null);
+  const [openPopover, setOpenPopover] = useState<'primitives' | 'mannequin' | 'light' | 'help' | null>(null);
   const [barPos, setBarPos] = useState<{ x: number; y: number } | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
   const barDragCleanupRef = useRef<(() => void) | null>(null);
@@ -378,6 +386,28 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         <span className="truncate">{loadedModelName ? td(loadedModelName) : t('Import 3D')}</span>
       </button>
 
+      <button
+        type="button"
+        data-testid="toolbar-3d-materials-btn"
+        onClick={() => workspaceStoreActions.focusOrOpenPanel('materials-3d')}
+        title={t('Open the 3D Materials panel')}
+        className="flex items-center gap-1 px-2 py-1 rounded-ui-sm text-[11px] border bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
+      >
+        <Library className="w-3 h-3 shrink-0" />
+        <span>{t('Materials')}</span>
+      </button>
+
+      <button
+        type="button"
+        data-testid="toolbar-3d-objects-btn"
+        onClick={() => workspaceStoreActions.focusOrOpenPanel('objects-3d')}
+        title={t('Open the 3D Layers panel')}
+        className="flex items-center gap-1 px-2 py-1 rounded-ui-sm text-[11px] border bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
+      >
+        <Boxes className="w-3 h-3 shrink-0" />
+        <span className="font-ui-mono tabular-nums">{objectCount}</span>
+      </button>
+
       <div className="relative">
         <button
           type="button"
@@ -426,6 +456,35 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
                 </button>
               );
             })}
+          </div>
+        )}
+      </div>
+
+      <div className="relative">
+        <button
+          type="button"
+          onClick={() => setOpenPopover((p) => (p === 'mannequin' ? null : 'mannequin'))}
+          disabled={!isMannequinActive}
+          title={t('Pose, body shape, face, and fingers')}
+          data-testid="toolbar-3d-mannequin-btn"
+          className={`flex items-center gap-1 px-2 py-1 rounded-ui-sm text-[11px] border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default ${
+            openPopover === 'mannequin'
+              ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent-border font-medium'
+              : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
+          }`}
+        >
+          {hasFace ? <Smile className="w-3 h-3 shrink-0" /> : <PersonStanding className="w-3 h-3 shrink-0" />}
+          <span>{hasFace ? t('Face') : t('Pose')}</span>
+        </button>
+
+        {openPopover === 'mannequin' && isMannequinActive && (
+          // Opens to the left, so the sliders do not cover the model in the middle
+          <div
+            data-testid="toolbar-3d-mannequin-popover"
+            data-native-occluder="true"
+            className={`absolute ${popoverVerticalClass} right-0 w-72 max-h-[60vh] overflow-y-auto bg-ui-elevated border border-ui-default rounded-ui-md p-2 shadow-ui-popover z-50 space-y-2`}
+          >
+            <FigureControls />
           </div>
         )}
       </div>

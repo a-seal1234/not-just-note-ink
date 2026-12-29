@@ -35,16 +35,16 @@ describe('queryInstalledSystemFonts', () => {
     else g.window = prevWindow;
   });
 
-  it('uses the Local Font Access API when the WebView has it (WebView2) and never calls Rust', async () => {
-    w.__TAURI_INTERNALS__ = {};
+  it('uses the Local Font Access API in a plain browser and never calls Rust', async () => {
     w.queryLocalFonts = async () => [{ family: 'Segoe UI' }, { family: 'Arial' }, { family: 'Arial' }];
     const query = await loadQuery();
     expect(await query()).toEqual(['Arial', 'Segoe UI']);
     expect(mockTauriInvoke).not.toHaveBeenCalled();
   });
 
-  it('asks list_system_fonts in Tauri when queryLocalFonts is missing (WebKitGTK)', async () => {
+  it('asks list_system_fonts in Tauri, even when the WebView has queryLocalFonts (WebView2)', async () => {
     w.__TAURI_INTERNALS__ = {};
+    w.queryLocalFonts = async () => [];
     mockTauriInvoke.mockResolvedValue(['Cantarell', 'DejaVu Sans', '', 42]);
     const query = await loadQuery();
     expect(await query()).toEqual(['Cantarell', 'DejaVu Sans']);
@@ -52,6 +52,14 @@ describe('queryInstalledSystemFonts', () => {
     // Cached for the rest of the session.
     expect(await query()).toEqual(['Cantarell', 'DejaVu Sans']);
     expect(mockTauriInvoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to queryLocalFonts when the Rust command finds nothing', async () => {
+    w.__TAURI_INTERNALS__ = {};
+    w.queryLocalFonts = async () => [{ family: 'Arial' }];
+    mockTauriInvoke.mockResolvedValue([]);
+    const query = await loadQuery();
+    expect(await query()).toEqual(['Arial']);
   });
 
   it('returns an empty list in a plain browser without the API', async () => {

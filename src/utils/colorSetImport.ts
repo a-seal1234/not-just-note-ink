@@ -1,4 +1,5 @@
 import { unzlibSync } from 'fflate';
+import { tMessage } from '../i18n';
 
 export type ColorSetImportFormat = 'json' | 'cls' | 'png';
 
@@ -15,6 +16,19 @@ export interface ParsedColorSetError {
 }
 
 export type ParseColorSetResult = ParsedColorSet | ParsedColorSetError;
+
+/** Import errors that carry a value; the rest are looked up as whole sentences. */
+const COLOR_SET_ERROR_TEMPLATES: readonly string[] = [
+  'Unsupported PNG filter type: {value}',
+  'Unsupported PNG color type: {value}',
+  'Unsupported PNG bit depth: {value}',
+  'Unsupported color set format "{format}".',
+  'Maximum of {count} color sets reached. Delete a set before importing.',
+];
+
+export function localizeColorSetError(error: string): string {
+  return tMessage(error, COLOR_SET_ERROR_TEMPLATES);
+}
 
 export const COLOR_SET_IMPORT_ACCEPT = '.json,.cls,.png,application/json,image/png';
 export const SUPPORTED_COLOR_SET_EXTENSIONS = new Set(['.json', '.cls', '.png']);

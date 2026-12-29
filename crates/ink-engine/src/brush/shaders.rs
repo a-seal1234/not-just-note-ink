@@ -19,6 +19,7 @@
 
 use super::stroke_pages::paged_pool_wgsl;
 use crate::compositor::shaders::blend_modes::BLEND_MODES_WGSL;
+use crate::natural_paint::{PIGMENT_STROKE_WGSL, PIGMENT_WGSL};
 
 /// Shared WGSL paper grain sampling & 9-mode CSP paper texture modulation.
 pub const PAPER_GRAIN_WGSL: &str = r#"
@@ -194,6 +195,18 @@ fn apply_csp_paper_texture_mode(
             let micro_relief = mix(1.0, 0.74 + 0.38 * h, s * (0.85 - 0.38 * penetration));
             let tooth_factor = mix(1.0, tooth_catch * micro_relief, smoothstep(0.0, 0.20, s));
             mod_a = a_in * tooth_factor;
+        }
+        case 9u: {
+            // color-dodge: peaks turn solid, valleys keep the dab's own density
+            mod_a = min(1.0, a_in / max(0.02, 1.0 - h * eff_s));
+        }
+        case 10u: {
+            // hard-mix: solid paint where density and paper together pass the threshold
+            mod_a = mix(a_in, smoothstep(0.92, 1.08, a_in + h), eff_s);
+        }
+        case 11u: {
+            // height-linear: dense paint fills the paper, thin paint only its peaks
+            mod_a = a_in * 10.0 * eff_s - inv_h;
         }
         default: {
             mod_a = a_in * mix(1.0, h, eff_s);
@@ -472,6 +485,8 @@ fn vs_viewport(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
 
 {SUBPIXEL_FOOTPRINT_WGSL}
 
+{TIP_SAMPLE_WGSL}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     if (
@@ -495,15 +510,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
 
     if (u.flags0.x != 0u) {{
         // Textured tip (single or multi-subTip premultiplied mipmap array)
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {{
+        let edge_cov = tip_edge_coverage(in.local_unit, in.half_size, aa_level == 0u || mono_1bit);
+        if (edge_cov <= 0.0) {{
             discard;
         }}
         let max_layer = max(1u, u.flags2.y) - 1u;
         let layer_i = i32(clamp(u32(round(in.tip_params.x)), 0u, max_layer));
         let tip_dims = vec2<f32>(textureDimensions(tip_tex_array, 0));
         let dab_diam = max(vec2<f32>(0.5), in.half_size * 2.0);
-        let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
-        let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
+        let tex = sample_tip_filtered(tip_tex_array, tip_sampler, uv, layer_i, tip_dims, dab_diam);
         // flags0.x == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
         // flags0.x == 1u indicates a premultiplied Rgba8Unorm tip (color/dual-tone/non-white).
         // flags0.x == 3u is the same R8 alpha mask with black ink (Clip Studio alpha-only tips).
@@ -532,6 +547,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         }} else if (aa_level == 1u) {{
             shape_a = smoothstep(0.28, 0.72, shape_a);
         }}
+        shape_a *= edge_cov;
     }} else {{
         // Analytical circular / elliptical tip with exact ellipse SDF AA & C1 hardness
         shape_a = eval_analytical_ellipse_shape(
@@ -608,6 +624,56 @@ fn subpixel_footprint(half_size: vec2<f32>, enabled: bool) -> vec3<f32> {
 }
 "#;
 
+/// Shared WGSL helpers for textured tips: footprint-matched filtering and border coverage.
+///
+/// `sample_tip_filtered` averages up to 8 taps along the more minified tip axis, so a flattened
+/// dab (thickness < 100%) stays sharp along its long side instead of being blurred by the mip level
+/// its short side needs. Tips drawn at their own aspect ratio still cost one tap.
+///
+/// `tip_edge_coverage` is the exact box-filter coverage of the dab rectangle, so tips with ink up
+/// to the texture border get an anti-aliased outline at every angle and sub-pixel position.
+pub const TIP_SAMPLE_WGSL: &str = r#"
+fn sample_tip_filtered(
+    tex: texture_2d_array<f32>,
+    samp: sampler,
+    uv: vec2<f32>,
+    layer: i32,
+    tip_dims: vec2<f32>,
+    dab_diam: vec2<f32>,
+) -> vec4<f32> {
+    let texels_per_px = max(tip_dims / dab_diam, vec2<f32>(1e-4));
+    let major = max(texels_per_px.x, texels_per_px.y);
+    let minor = max(1.0, min(texels_per_px.x, texels_per_px.y));
+    let taps = i32(clamp(round(major / minor), 1.0, 8.0));
+    let lod = max(0.0, log2(max(major / f32(taps), minor)));
+    let step_uv = select(
+        vec2<f32>(0.0, 1.0 / dab_diam.y),
+        vec2<f32>(1.0 / dab_diam.x, 0.0),
+        texels_per_px.x >= texels_per_px.y,
+    );
+    var acc = vec4<f32>(0.0);
+    for (var i: i32 = 0; i < taps; i += 1) {
+        let t = (f32(i) + 0.5) / f32(taps) - 0.5;
+        acc += textureSampleLevel(tex, samp, uv + step_uv * t, layer, lod);
+    }
+    return acc / f32(taps);
+}
+
+fn tip_edge_coverage(local_unit: vec2<f32>, half_size: vec2<f32>, crisp: bool) -> f32 {
+    let lo = (vec2<f32>(1.0) + local_unit) * half_size;
+    let hi = (vec2<f32>(1.0) - local_unit) * half_size;
+    if (crisp) {
+        return select(0.0, 1.0, all(lo >= vec2<f32>(0.0)) && all(hi >= vec2<f32>(0.0)));
+    }
+    let c = clamp(
+        min(lo, vec2<f32>(0.5)) + min(hi, vec2<f32>(0.5)),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    return c.x * c.y;
+}
+"#;
+
 /// Programmable per-dab compute rasterizer into `256×256` `Rgba16Float` sparse stroke tiles.
 ///
 /// Uses flat dynamic-offset `DabComputeUniforms` (`dispatch_workgroups(16, 16, 1)`, no `wid.z`
@@ -671,6 +737,8 @@ struct GpuBrushDab {{
 
 {SUBPIXEL_FOOTPRINT_WGSL}
 
+{TIP_SAMPLE_WGSL}
+
 // 256-bit visibility mask of the current 256-dab chunk for this 16×16 workgroup.
 var<workgroup> wg_mask: array<atomic<u32>, 8>;
 var<workgroup> wg_dab_count: u32;
@@ -715,13 +783,14 @@ fn composite_dab(
     var rgb = dab.color_rgba.rgb;
     var shape_a = 0.0;
     if (u.flags0.x != 0u) {{
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {{
+        let edge_cov =
+            tip_edge_coverage(local_unit, vec2<f32>(hw, hh), aa_level == 0u || mono_1bit);
+        if (edge_cov <= 0.0) {{
             return acc;
         }}
         let layer_i = i32(clamp(u32(round(dab.rot_tip.z)), 0u, max_layer));
         let dab_diam = max(vec2<f32>(0.5), vec2<f32>(hw, hh) * 2.0);
-        let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
-        let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
+        let tex = sample_tip_filtered(tip_tex_array, tip_sampler, uv, layer_i, tip_dims, dab_diam);
         // flags0.x == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
         // flags0.x == 1u indicates a premultiplied Rgba8Unorm tip (color/dual-tone/non-white).
         // flags0.x == 3u is the same R8 alpha mask with black ink (Clip Studio alpha-only tips).
@@ -747,6 +816,7 @@ fn composite_dab(
         }} else if (aa_level == 1u) {{
             shape_a = smoothstep(0.28, 0.72, shape_a);
         }}
+        shape_a *= edge_cov;
     }} else {{
         shape_a = eval_analytical_ellipse_shape(
             local_unit,
@@ -1000,7 +1070,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// Shared WGSL helper implementing all 12 CSP Dual Brush composite modes (`DualBrushEngine.ts` parity).
+/// Shared WGSL helpers implementing the CSP Dual Brush composite modes (`DualBrushEngine.ts` parity):
+/// `combine_dual_alpha` for opacity and `combine_dual_rgb` for CSP's "Apply RGB value".
 pub const DUAL_BRUSH_COMBINE_WGSL: &str = r#"
 fn combine_dual_alpha(a1: f32, a2: f32, mode: u32) -> f32 {
     let p = clamp(a1, 0.0, 1.0);
@@ -1055,11 +1126,45 @@ fn combine_dual_alpha(a1: f32, a2: f32, mode: u32) -> f32 {
             if (p <= 0.0005) { return 0.0; }
             return step(1.0, p + s);
         }
+        case 12u: {
+            // add (glow), kept inside the main brush's silhouette
+            return clamp(p + s * min(1.0, p * 4.0), 0.0, 1.0);
+        }
+        case 13u: {
+            // color-dodge
+            return clamp(p / max(0.02, 1.0 - s), 0.0, 1.0);
+        }
+        case 14u: {
+            // height (linear): the second brush presses the paint down but never through; the 0.2 is
+            // matched by eye to Clip Studio
+            return p * (1.0 - 0.2 * s);
+        }
         default: {
             // 11: normal (unmasked primary over secondary union)
             return clamp(p + s * (1.0 - p), 0.0, 1.0);
         }
     }
+}
+
+// Straight color `p` of the stroke under color `s` of the second brush with coverage `a`.
+fn combine_dual_rgb(p: vec3<f32>, s: vec3<f32>, a: f32, mode: u32) -> vec3<f32> {
+    let one = vec3<f32>(1.0);
+    var c = s;
+    switch (mode) {
+        case 0u: { c = p * s; }
+        case 1u, 3u: { c = min(p, s); }
+        case 2u, 14u: { return max(vec3<f32>(0.0), p - s * a); }
+        case 4u: { c = max(vec3<f32>(0.0), p + s - one); }
+        case 5u, 6u: { c = one - min(one, (one - p) / max(vec3<f32>(0.005), s)); }
+        case 7u: { c = select(one - 2.0 * (one - p) * (one - s), 2.0 * p * s, p < vec3<f32>(0.5)); }
+        case 8u: { c = p + s - p * s; }
+        case 9u: { c = max(p, s); }
+        case 10u: { c = step(one, p + s); }
+        case 12u: { return min(one, p + s * a); }
+        case 13u: { return min(one, p / max(vec3<f32>(0.02), one - s * a)); }
+        default: {}
+    }
+    return clamp(mix(p, c, a), vec3<f32>(0.0), one);
 }
 "#;
 
@@ -1088,11 +1193,17 @@ struct StrokePostUniforms {{
     _pad0: f32,
     _pad1: f32,
     _pad2: f32,
+    // Per-stroke paper of the second brush:
+    // dual_paper0 = [size.x, size.y, scale, rot_rad], dual_paper1 = [brightness, contrast, strength, 0]
+    dual_paper0: vec4<f32>,
+    dual_paper1: vec4<f32>,
+    // dual_paper_flags = [apply, paper_mode, mapping_mode, invert | emphasize << 1]
+    dual_paper_flags: vec4<u32>,
     // slots = [primary_slot, secondary_slot, dual_enabled, dual_mode]
     slots: vec4<i32>,
     // paper_flags = [apply_stroke_paper, paper_mode, mapping_mode, invert_flag]
     paper_flags: vec4<u32>,
-    // extra_flags = [emphasize_density, mono_1bit, _pad, _pad]
+    // extra_flags = [emphasize_density, mono_1bit, dual_blends_color, inactive]
     extra_flags: vec4<u32>,
 }};
 
@@ -1106,48 +1217,18 @@ struct StrokePostBatch {{
 @group(0) @binding(3) var paper_tex: texture_2d<f32>;
 @group(0) @binding(4) var paper_sampler: sampler;
 @group(0) @binding(5) var out_tile: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var dual_paper_tex: texture_2d<f32>;
 
 {PAPER_GRAIN_WGSL}
 
 {DUAL_BRUSH_COMBINE_WGSL}
 
-@compute @workgroup_size(16, 16, 1)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let tile_col = gid.x >> 8u;
-    let tile_row = gid.y >> 8u;
-    if (tile_col >= 4u || tile_row >= 4u) {{
-        return;
-    }}
-    let tile_idx = tile_row * 4u + tile_col;
-    let u = batch.jobs[tile_idx];
-    if (u.extra_flags.w != 0u) {{
-        return;
-    }}
-    let local_x = gid.x & 255u;
-    let local_y = gid.y & 255u;
-    let xy = vec2<i32>(i32(local_x), i32(local_y));
-    let out_xy = vec2<i32>(i32(gid.x), i32(gid.y));
-    let p_px = select(vec4<f32>(0.0), primary_pool_load(xy, u.slots.x), u.slots.x >= 0);
-    let s_px = select(vec4<f32>(0.0), secondary_pool_load(xy, u.slots.y), u.slots.y >= 0);
-
-    var rgb = select(vec3<f32>(0.0), clamp(p_px.rgb / p_px.a, vec3<f32>(0.0), vec3<f32>(1.0)), p_px.a > 0.0005);
-    var out_a = p_px.a;
-
-    // 1. Dual Brush Combine (all 12 modes)
-    if (u.slots.z != 0) {{
-        let dual_mode = u32(max(0, u.slots.w));
-        let new_a = combine_dual_alpha(p_px.a, s_px.a, dual_mode);
-        if (p_px.a <= 0.0005 && s_px.a > 0.0005 && new_a > 0.0005) {{
-            // Screen / Lighten / Normal additive modes can introduce pixels where primary had 0
-            rgb = clamp(s_px.rgb / s_px.a, vec3<f32>(0.0), vec3<f32>(1.0));
-        }}
-        out_a = new_a;
-    }}
-
-    // 2. Per-Stroke Paper Grain (`paperTextureApplyEachPlot == false`)
-    // Uses continuous document-relative BrushAligned coordinates anchored to frozen `stroke_origin_doc`
-    // and frozen `stroke_angle_rad` (eliminating 256px tile seams & mid-stroke grain swimming!),
-    // and drives `emphasize_density` from per-pixel `out_a` rather than drifting global `avg_pressure`.
+// Per-stroke paper grain (`paperTextureApplyEachPlot == false`).
+// Uses continuous document-relative BrushAligned coordinates anchored to frozen `stroke_origin_doc`
+// and frozen `stroke_angle_rad` (eliminating 256px tile seams & mid-stroke grain swimming!),
+// and drives `emphasize_density` from per-pixel alpha rather than drifting global `avg_pressure`.
+fn stroke_paper_alpha(u: StrokePostUniforms, a_in: f32, local_x: u32, local_y: u32) -> f32 {{
+    var out_a = a_in;
     if (u.paper_flags.x != 0u && u.grain_strength > 0.001 && out_a > 0.0005) {{
         let doc_coord = u.tile_origin_doc + vec2<f32>(f32(local_x) + 0.5, f32(local_y) + 0.5);
         let rel = doc_coord - u.stroke_origin_doc;
@@ -1179,6 +1260,85 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             u.extra_flags.x,
             out_a,
         );
+    }}
+    return out_a;
+}}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let tile_col = gid.x >> 8u;
+    let tile_row = gid.y >> 8u;
+    if (tile_col >= 4u || tile_row >= 4u) {{
+        return;
+    }}
+    let tile_idx = tile_row * 4u + tile_col;
+    let u = batch.jobs[tile_idx];
+    if (u.extra_flags.w != 0u) {{
+        return;
+    }}
+    let local_x = gid.x & 255u;
+    let local_y = gid.y & 255u;
+    let xy = vec2<i32>(i32(local_x), i32(local_y));
+    let out_xy = vec2<i32>(i32(gid.x), i32(gid.y));
+    let p_px = select(vec4<f32>(0.0), primary_pool_load(xy, u.slots.x), u.slots.x >= 0);
+    let s_px = select(vec4<f32>(0.0), secondary_pool_load(xy, u.slots.y), u.slots.y >= 0);
+
+    var rgb = select(vec3<f32>(0.0), clamp(p_px.rgb / p_px.a, vec3<f32>(0.0), vec3<f32>(1.0)), p_px.a > 0.0005);
+    var out_a = p_px.a;
+
+    // Clip Studio lays the paper into the main brush first and then adds the second brush.
+    let paper_first = u.paper_flags.x == 2u;
+    if (paper_first) {{
+        out_a = stroke_paper_alpha(u, out_a, local_x, local_y);
+    }}
+
+    // 1. Dual Brush Combine
+    if (u.slots.z != 0) {{
+        let dual_mode = u32(max(0, u.slots.w));
+        var s_a = s_px.a;
+        if (u.dual_paper_flags.x != 0u && s_a > 0.0005) {{
+            let h = sample_paper_grain_height(
+                dual_paper_tex,
+                paper_sampler,
+                u.tile_origin_doc + vec2<f32>(f32(local_x) + 0.5, f32(local_y) + 0.5),
+                vec2<f32>(0.5),
+                u.stroke_angle_rad,
+                u.dual_paper0.xy,
+                u.dual_paper_flags.z,
+                u.dual_paper0.z,
+                u.dual_paper0.w,
+                vec2<f32>(0.0),
+                u.stroke_rand_offset,
+                u.dual_paper1.x,
+                u.dual_paper1.y,
+                u.dual_paper_flags.w & 1u,
+            );
+            s_a = apply_csp_paper_texture_mode(
+                s_a,
+                h,
+                u.dual_paper1.z,
+                u.dual_paper_flags.y,
+                u.dual_paper_flags.w >> 1u,
+                s_a,
+            );
+        }}
+        let s_rgb = clamp(s_px.rgb / max(s_px.a, 0.0005), vec3<f32>(0.0), vec3<f32>(1.0));
+        var new_a = out_a;
+        if (u.extra_flags.z != 0u) {{
+            rgb = combine_dual_rgb(rgb, s_rgb, s_a, dual_mode);
+        }} else {{
+            new_a = combine_dual_alpha(out_a, s_a, dual_mode);
+        }}
+        if (p_px.a <= 0.0005 && s_px.a > 0.0005 && new_a > 0.0005) {{
+            // Screen / Lighten / Normal additive modes can introduce pixels where primary had 0
+            rgb = s_rgb;
+        }}
+        out_a = new_a;
+    }}
+
+    // 2. Per-Stroke Paper Grain
+    if (!paper_first) {{
+        out_a = stroke_paper_alpha(u, out_a, local_x, local_y);
     }}
 
     if (u.extra_flags.y != 0u) {{
@@ -1438,7 +1598,7 @@ struct TileCommitUniforms {{
     slots: vec4<i32>,
     // flags = [combine_mode, is_eraser, alpha_locked, mono_1bit]
     flags: vec4<u32>,
-    // extra = [is_bg_eraser, sel_default_u8, _pad, _pad]
+    // extra = [is_bg_eraser, sel_default_u8, pigment_strength (f32 bits), _pad]
     extra: vec4<u32>,
     // params = [brush_opacity, bg_r, bg_g, bg_b]
     params: vec4<f32>,
@@ -1471,6 +1631,9 @@ fn bayer_4x4(xy: vec2<u32>) -> f32 {{
     // break up into a fine 4x4 pattern instead of 8-bit bands.
     return ((m[idx] + 0.5) / 16.0 - 0.5) * 0.875;
 }}
+
+{PIGMENT_WGSL}
+{PIGMENT_STROKE_WGSL}
 
 fn dither_channel_u8(val: f32, d: f32) -> u32 {{
     if (val <= 0.0001) {{ return 0u; }}
@@ -1533,6 +1696,7 @@ fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let is_eraser = u.flags.y != 0u || combine_mode == 30u;
         let alpha_locked = u.flags.z != 0u;
         let is_bg_eraser = u.extra.x != 0u;
+        let pigment = bitcast<f32>(u.extra.z);
 
         if (is_bg_eraser) {{
             // Background eraser paints background color onto canvas
@@ -1551,6 +1715,9 @@ fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 let new_a = clamp(dst_a * (1.0 - stroke_a), 0.0, 1.0);
                 out_straight = select(vec4<f32>(0.0), vec4<f32>(dst_rgb, new_a), new_a > 0.0005);
             }}
+        }} else if (merges_as_pigment(combine_mode, dst_a, pigment)) {{
+            out_straight = merge_pigment_stroke(
+                dst_rgb, dst_a, src_rgb, stroke_a, combine_mode, alpha_locked, pigment);
         }} else if (combine_mode == 29u) {{
             // Behind (destination-over): paint strictly into transparent areas behind existing ink
             if (!alpha_locked) {{

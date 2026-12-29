@@ -1,0 +1,48 @@
+{
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "splash",
+        "title": "Ink Studio",
+        "url": "splash.html",
+        "width": 720,
+        "height": 430,
+        "center": true,
+        "decorations": false,
+        "resizable": false,
+        "transparent": false,
+        "shadow": true,
+        "alwaysOnTop": true,
+        "visible": true,
+        "skipTaskbar": true,
+        "backgroundColor": "#080902"
+      },
+      {
+        "label": "main",
+        "title": "Ink Studio",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 900,
+        "minHeight": 600,
+        "maximized": true,
+        "decorations": false,
+        "transparent": true,
+        "backgroundColor": "#16161600",
+        "visible": false
+      }
+    ]
+  },
+  "bundle": {
+    "targets": [
+      "app",
+      "dmg"
+    ],
+    "category": "GraphicsAndDesign",
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "signingIdentity": "-",
+      "hardenedRuntime": false
+    }
+  }
+}

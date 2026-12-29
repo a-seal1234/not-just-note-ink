@@ -7,7 +7,6 @@ import {
   isDecorationPresetId,
 } from './presetBrushes';
 import {
-  ERASER_PRESET_ID,
   NEUTRAL_BRUSH_DEFAULTS,
   getEffectiveBrushSettings,
   getSavedBrushSettings,
@@ -24,10 +23,12 @@ import {
   getNavigableSubToolGroups,
   getOrderedDecorationSubToolIdsForTab,
   getOrderedSubToolIdsForTab,
+  getOrderedBrushIdsInBuiltinGroup,
   getValidBrushIdsInCustomGroup,
   isDecorationCustomGroup,
+  isEraserSubTool,
 } from './subToolGroups';
-import { toolStoreActions, useToolStore } from '../stores/useToolStore';
+import { selectActiveSubToolPresetId, toolStoreActions, useToolStore } from '../stores/useToolStore';
 import {
   subToolGroupStoreActions,
   useSubToolGroupStore,
@@ -49,6 +50,7 @@ export const TOOL_CYCLE_ORDER: readonly ToolType[] = [
   'select-wand',
   'select-pen',
   'fill',
+  'easy-fill',
   'gradient',
   'shape',
   'pen',
@@ -70,6 +72,7 @@ export const TOOL_DISPLAY_LABELS: Record<ToolType, string> = {
   'select-pen': 'Selection Pen',
   'select-eraser': 'Selection Eraser',
   fill: 'Fill Bucket',
+  'easy-fill': 'Easy Fill Brush',
   gradient: 'Gradient',
   retouch: 'Retouch',
   shape: 'Shapes',
@@ -102,7 +105,6 @@ export function resolveSubToolDisplayName(
   customBrushes: readonly CspBrush[] = getCachedCustomBrushes()
 ): string {
   const norm = migrateLegacyPresetId(presetId);
-  if (norm === ERASER_PRESET_ID || norm === 'eraser') return 'Eraser';
   const custom = customBrushes.find((b) => b.id === presetId || b.id === norm);
   if (custom) return custom.name;
   const builtin = ALL_BUILTIN_BRUSHES.find((b) => b.id === norm);
@@ -111,7 +113,7 @@ export function resolveSubToolDisplayName(
 }
 
 /**
- * Activates any subtool preset (built-in Brush, built-in Decoration, or custom CspBrush)
+ * Activates any subtool preset (built-in Brush, Decoration or Eraser, or custom CspBrush)
  * synchronously for immediate canvas response, while also hydrating custom brush images asynchronously.
  */
 export function activateSubToolPreset(
@@ -120,11 +122,6 @@ export function activateSubToolPreset(
 ): SubToolActivationResult | null {
   const norm = migrateLegacyPresetId(presetId);
   if (!norm) return null;
-
-  if (norm === ERASER_PRESET_ID || norm === 'eraser') {
-    toolStoreActions.selectTool('eraser');
-    return { presetId: ERASER_PRESET_ID, name: 'Eraser' };
-  }
 
   const customBrushes = customBrushesInput ? [...customBrushesInput] : getCachedCustomBrushes();
   const customMatch = customBrushes.find((b) => b.id === presetId || b.id === norm);
@@ -135,6 +132,13 @@ export function activateSubToolPreset(
   const displayName = customMatch ? customMatch.name : builtinMatch!.name;
 
   const groupState = useSubToolGroupStore.getState();
+  if (
+    isEraserSubTool(targetId, groupState.groups, groupState.brushGroupOverrides, customBrushes)
+  ) {
+    toolStoreActions.selectEraserPreset(targetId);
+    subToolGroupStoreActions.recordActiveBrush(targetId);
+    return { presetId: targetId, name: displayName };
+  }
   const ownerGroupId = getEffectiveBrushGroupId(
     targetId,
     groupState.groups,
@@ -236,9 +240,22 @@ export function stepSubTool(
   }
   if (ordered.length === 0) return null;
 
-  const currentPreset = migrateLegacyPresetId(currentState.activePresetId);
+  const activeId = selectActiveSubToolPresetId(currentState);
+  if (currentState.tool === 'eraser' && !ordered.includes(activeId)) {
+    // The open tab has no eraser in use: step through the erasers instead of jumping to a brush
+    const erasers = getOrderedBrushIdsInBuiltinGroup(
+      'eraser',
+      groups,
+      customBrushes,
+      brushGroupOverrides,
+      builtinGroupOrders
+    );
+    if (erasers.length > 0) ordered = erasers;
+  }
+
+  const currentPreset = migrateLegacyPresetId(activeId);
   const currentIdx = ordered.findIndex(
-    (id) => id === currentState.activePresetId || migrateLegacyPresetId(id) === currentPreset
+    (id) => id === activeId || migrateLegacyPresetId(id) === currentPreset
   );
 
   let nextIdx: number;
@@ -324,7 +341,12 @@ export function activateSubToolGroup(
       brushGroupOverrides,
       builtinGroupOrders
     );
-    const activated = ids[0] ? activateSubToolPreset(ids[0], customBrushes) : null;
+    const { activeEraserPresetId } = useToolStore.getState();
+    const preferred =
+      builtinSection.id === 'eraser' && ids.includes(activeEraserPresetId)
+        ? activeEraserPresetId
+        : ids[0];
+    const activated = preferred ? activateSubToolPreset(preferred, customBrushes) : null;
     return {
       groupId: builtinSection.id,
       groupName: builtinSection.label,

@@ -9,6 +9,9 @@ import {
 import { CanvasNavigationHandle } from '../../hooks/useCanvasNavigation';
 import { computeTipStampDimensions } from '../../utils/brushMath';
 import { buildCelVisibilityOverrides, getOnionSkinFrames } from '../../utils/animationEngine';
+import { planCelFolder } from '../../utils/celFolder';
+import { getDrawingVisibility, isInSymbol } from '../../utils/layerSymbols';
+import { getCanvasPoses } from '../../utils/layerMotion';
 import {
   RuntimePerformanceConfig,
   performanceManager,
@@ -23,7 +26,7 @@ import {
   subscribeNativeDeviceRecovered,
   subscribeNativeDiagnostics,
 } from '../../utils/nativeEngineBridge';
-import { useDocumentStore, useUiStore } from '../../stores';
+import { useDocumentStore, useLayerMotionStore, useUiStore } from '../../stores';
 import { getEffectivePhysicalDpr, INTERFACE_SCALE_APPLIED_EVENT, isWebKitGtkRuntime } from '../../utils/interfaceScale';
 import { nativeGpuApiName } from '../../utils/nativeGpuApi';
 import {
@@ -63,6 +66,7 @@ export interface UseCompositorViewportParams {
   liveFlipY: boolean;
   dimensions: CanvasDimensions;
   showCheckerboard: boolean;
+  showCanvasShadow?: boolean;
   hasOpenDocument: boolean;
   softProofSettings?: SoftProofSettings;
   valueCheckEnabled?: boolean;
@@ -70,6 +74,8 @@ export interface UseCompositorViewportParams {
   brushOpacity?: number;
   colorMode: CanvasColorMode;
   nativeCanvasActive?: boolean;
+  /** Text layer being edited: the editor overlay draws it, so the compositor must not. */
+  editingTextLayerId?: string | null;
 }
 
 function readCanvasMatteRgba(): [number, number, number, number] {
@@ -113,9 +119,12 @@ export function useCompositorViewport({
   liveFlipY,
   dimensions,
   showCheckerboard,
+  showCanvasShadow = false,
   softProofSettings,
   valueCheckEnabled = false,
+  activeLayerId,
   nativeCanvasActive = false,
+  editingTextLayerId = null,
 }: UseCompositorViewportParams): void {
   const [perfConfig, setPerfConfig] = useState<RuntimePerformanceConfig>(() =>
     performanceManager.getConfig()
@@ -190,21 +199,61 @@ export function useCompositorViewport({
     });
   }, [animationTimeline, validLayerIds]);
 
+  const selectedMotionLayerId = useLayerMotionStore((s) => s.selectedLayerId);
   const celVisibilityOverrides = useMemo<Record<string, boolean>>(() => {
-    if (!animationTimeline) return {};
-    return buildCelVisibilityOverrides(
-      animationTimeline,
-      animationTimeline.currentFrame,
-      validLayerIds
-    );
-  }, [animationTimeline, validLayerIds]);
+    let overrides: Record<string, boolean> = {};
+    if (animationTimeline) {
+      const { currentFrame, isPlaying } = animationTimeline;
+      const isDrawing = !isPlaying && !selectedMotionLayerId;
+      overrides = {
+        ...buildCelVisibilityOverrides(animationTimeline, currentFrame, validLayerIds),
+        ...getDrawingVisibility(
+          animationTimeline,
+          layers,
+          currentFrame,
+          isDrawing ? activeLayerId : null
+        ),
+      };
+    }
+    // View-only, so a save during the edit never stores the layer as hidden
+    return editingTextLayerId ? { ...overrides, [editingTextLayerId]: false } : overrides;
+  }, [
+    animationTimeline,
+    layers,
+    validLayerIds,
+    activeLayerId,
+    selectedMotionLayerId,
+    editingTextLayerId,
+  ]);
 
+  const motionDraft = useLayerMotionStore((s) => s.draft);
+  const layerPoses = useMemo(() => {
+    if (!animationTimeline) return {};
+    const selected =
+      motionDraft ??
+      animationTimeline.motions?.find((m) => m.layerId === selectedMotionLayerId) ??
+      null;
+    return getCanvasPoses(animationTimeline, layers, activeLayerId ? [activeLayerId] : [], selected);
+  }, [animationTimeline, layers, activeLayerId, selectedMotionLayerId, motionDraft]);
+
+  const autoCreateCels = useUiStore((s) => s.appSettings.autoCreateAnimationCels);
   const autoCreateCelForFrame = useMemo<number | null>(() => {
-    if (!animationTimeline || animationTimeline.isPlaying) return null;
+    if (!autoCreateCels || !animationTimeline || animationTimeline.isPlaying) return null;
+    if (isInSymbol(animationTimeline, layers, activeLayerId)) return null;
     const currentCelId = animationTimeline.cels[animationTimeline.currentFrame];
     if (currentCelId && validLayerIds.has(currentCelId)) return null;
     return animationTimeline.currentFrame;
-  }, [animationTimeline, validLayerIds]);
+  }, [autoCreateCels, animationTimeline, layers, activeLayerId, validLayerIds]);
+  const groupCels = useUiStore((s) => s.appSettings.groupAnimationCels);
+  const autoCreateCelFolder = useMemo(
+    () =>
+      (groupCels || animationTimeline?.trackId) &&
+      animationTimeline &&
+      autoCreateCelForFrame !== null
+        ? planCelFolder(layers, animationTimeline)
+        : null,
+    [groupCels, animationTimeline, autoCreateCelForFrame, layers]
+  );
 
   const [rawDpr, setRawDpr] = useState<number>(readRawDpr);
 
@@ -222,6 +271,7 @@ export function useCompositorViewport({
     };
   }, []);
 
+  const toneArea = useUiStore((s) => s.toneArea);
   const pushDisplayConfigRef = useRef<() => void>(() => {});
   pushDisplayConfigRef.current = () => {
     if (!nativeCanvasActive) return;
@@ -238,10 +288,14 @@ export function useCompositorViewport({
         gamutWarningColor: softProofSettings?.gamutWarningColor ?? '#808080',
       },
       valueCheckEnabled: Boolean(valueCheckEnabled),
+      toneArea,
       showPixelGrid: true,
+      showCanvasShadow,
       onionSkinFrames: nativeOnionSkinFrames,
       celVisibilityOverrides,
+      layerPoses,
       autoCreateCelForFrame,
+      autoCreateCelFolder,
       layerStackCaching: perfConfig.layerStackCaching,
       renderScale,
     });
@@ -254,11 +308,15 @@ export function useCompositorViewport({
     nativeCanvasActive,
     activeDocumentId,
     showCheckerboard,
+    showCanvasShadow,
     softProofSettings,
     valueCheckEnabled,
+    toneArea,
     nativeOnionSkinFrames,
     celVisibilityOverrides,
+    layerPoses,
     autoCreateCelForFrame,
+    autoCreateCelFolder,
     perfConfig.layerStackCaching,
     perfConfig.viewportResolutionScale,
     rawDpr,
@@ -350,14 +408,82 @@ export function useCompositorViewport({
   }, [navigation, artboardRef, cursorRingRef, cursorConfigRef, lastPointerPosRef]);
 
   useEffect(() => {
-    if (viewportRef.current) {
-      onViewportReady?.(viewportRef.current);
-      const raf = requestAnimationFrame(() => {
-        if (viewportRef.current) {
-          onViewportReady?.(viewportRef.current);
-        }
-      });
-      return () => cancelAnimationFrame(raf);
-    }
+    return scheduleViewportReadyNotifications(viewportRef, onViewportReady);
   }, [onViewportReady, viewportRef]);
+}
+
+/**
+ * Notify `onViewportReady` until the viewport reports a real (non-zero) size.
+ *
+ * Legacy contract: fire immediately on mount and once more on the next
+ * animation frame. Consumers (e.g. the adaptive camera fit in
+ * DocumentLifecycleManager.handleViewportReady) early-return while the
+ * viewport is still 0×0 — which is exactly what happens when the workspace
+ * mounts during a home→workspace transition — so a fire-once effect could
+ * silently drop the one-shot adaptive fit ("blank document renders
+ * completely white": the default camera zoom 1.0 / pan {0,0} is never
+ * replaced by a fitted view). This helper RE-ARMS until the viewport has a
+ * real size: a ResizeObserver on the element plus a bounded rAF backstop
+ * (covers a not-yet-attached ref and environments without ResizeObserver).
+ *
+ * Consumers are expected to be idempotent (the adaptive-fit consumer gates
+ * on its own needsAdaptiveFit flag). Returns a cleanup function; `maxTicks`
+ * bounds the rAF backstop so a permanently-0×0 viewport cannot spin forever.
+ */
+export function scheduleViewportReadyNotifications<T extends HTMLElement>(
+  viewportRef: { current: T | null },
+  onViewportReady: ((viewport: T) => void) | undefined,
+  maxTicks: number = 600
+): () => void {
+  let disposed = false;
+  let raf = 0;
+  let ro: ResizeObserver | null = null;
+
+  const notify = (): boolean => {
+    const vp = viewportRef.current;
+    if (!vp) return false;
+    onViewportReady?.(vp);
+    return vp.clientWidth > 0 && vp.clientHeight > 0;
+  };
+
+  const cleanup = () => {
+    disposed = true;
+    cancelAnimationFrame(raf);
+    if (ro) {
+      ro.disconnect();
+      ro = null;
+    }
+  };
+
+  const startReArm = () => {
+    if (disposed) return;
+    const vp = viewportRef.current;
+    if (vp && typeof ResizeObserver !== 'undefined' && !ro) {
+      ro = new ResizeObserver(() => {
+        if (disposed) return;
+        if (notify()) cleanup();
+      });
+      ro.observe(vp);
+    }
+    // rAF backstop: bounded so a permanently-0×0 viewport can't spin forever.
+    let ticks = 0;
+    const tick = () => {
+      if (disposed) return;
+      if (notify()) {
+        cleanup();
+        return;
+      }
+      if (++ticks < maxTicks) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+  };
+
+  // Legacy behavior first: immediate fire + one next-frame fire.
+  const readyNow = notify();
+  raf = requestAnimationFrame(() => {
+    if (disposed) return;
+    if (!notify() && !readyNow) startReArm();
+  });
+
+  return cleanup;
 }

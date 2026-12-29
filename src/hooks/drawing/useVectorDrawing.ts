@@ -8,9 +8,14 @@ import {
 } from '../../types/editor';
 import { documentStore } from '../../utils/documentStore';
 import {
+  isTauriDesktopRuntime,
   nativeRasterizeVectorLayer,
   type NativeVectorStrokePath,
 } from '../../utils/nativeEngineBridge';
+import {
+  applyTaperToKnots,
+  stabilizeVectorPoints,
+} from '../../utils/vectorStrokeGeometry';
 import { multiplayerService } from '../../services/multiplayerService';
 import {
   applyVectorEraser,
@@ -22,14 +27,14 @@ import { PushHistoryStepFn } from './types';
 
 export function toNativeVectorStrokes(strokes: VectorStroke[]): NativeVectorStrokePath[] {
   return strokes
-    .filter((s) => !s.deleted && s.knots.length > 0)
+    .filter((s) => s.visible !== false && s.knots.length > 0)
     .map((s) => ({
-      id: s.id,
+      id: s.name ?? String(s.vecNum),
       points: s.knots.map((k) => ({
         x: k.x,
         y: k.y,
         pressure: k.pressure ?? 1.0,
-        width: k.width,
+        width: k.width ?? 1.0,
       })),
       color: s.color === 'none' ? '#000000' : s.color,
       size: s.baseWidth || 4,
@@ -69,13 +74,33 @@ export function commitVectorStrokeOrErase({
   labelOverride,
   pushHistoryStep,
 }: CommitVectorStrokeArgs): VectorStroke | undefined {
-  const knots: VectorKnot[] = allPoints.map((pt, idx) => ({
-    x: pt.x,
-    y: pt.y,
-    pressure: pt.pressure,
-    width: pt.width || Math.max(0.5, (bs.size || 10) * pt.pressure),
-    timestamp: Date.now() + idx,
-  }));
+  // Brush smoothing/stabilization (panel values) shape the centerline BEFORE
+  // knots are committed — the same smoothed path is what the web bake AND the
+  // Hybrid PDF export render, so screen and file agree (parity goal 2).
+  const smoothedPoints = stabilizeVectorPoints(
+    allPoints,
+    bs.smoothing,
+    bs.stabilization
+  );
+  // Pressure chain (parity with the raster getCanvasPoint formula):
+  // usePressure/pressureCurveGamma/pressureInputMin/Max are applied upstream
+  // (getCanvasPoint → evaluatePenPressureCurve) and ride along on each Point's
+  // pressure/width; the fallback below mirrors that formula exactly so a
+  // point missing width still resolves the pressure-modulated size.
+  const minF = bs.minSizeFactor ?? 0.1;
+  const knots: VectorKnot[] = smoothedPoints.map((pt, idx) => {
+    const fallbackWidth =
+      bs.usePressure !== false
+        ? Math.max(0.5, (bs.size || 10) * (minF + (1 - minF) * (pt.pressure ?? 1)))
+        : Math.max(0.5, bs.size || 10);
+    return {
+      x: pt.x,
+      y: pt.y,
+      pressure: pt.pressure,
+      width: pt.width || fallbackWidth,
+      timestamp: Date.now() + idx,
+    };
+  });
   const prevStrokes = [...(activeLayer.vectorStrokes || [])];
   const docId = documentStore.getActiveDocumentId();
 
@@ -86,12 +111,17 @@ export function commitVectorStrokeOrErase({
     const updatedStrokes = eraserResult.updatedStrokes;
     activeLayer.vectorStrokes = updatedStrokes;
 
-    void nativeRasterizeVectorLayer(
-      currentLayerId,
-      toNativeVectorStrokes(updatedStrokes),
-      true,
-      docId
-    ).catch(() => {});
+    // The stroke-list change reaches Rust through this call on desktop;
+    // web GPU pass renders instead.
+    if (isTauriDesktopRuntime()) {
+      void nativeRasterizeVectorLayer(
+        currentLayerId,
+        toNativeVectorStrokes(updatedStrokes),
+        true,
+        docId,
+        { before: prevStrokes, after: updatedStrokes }
+      ).catch(() => {});
+    }
 
     pushHistoryStep(
       'eraser',
@@ -120,33 +150,51 @@ export function commitVectorStrokeOrErase({
 
   const simplifiedKnots = simplifyPathPoints(knots, 0.5);
   const strokeKnots = simplifiedKnots.length >= 2 ? simplifiedKnots : knots;
-  const bounds = computeStrokeBounds(strokeKnots);
+  // Taper (head/tail width modulation) scales the committed widths — stamped
+  // into the knots so the screen bake AND the PDF export resolve identical
+  // widths (parity goal 2).
+  const taperedKnots = applyTaperToKnots(strokeKnots, bs.taper);
+  const bounds = computeStrokeBounds(taperedKnots);
   const newStroke: VectorStroke = {
-    id: strokeId || `vec-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+    vecNum: 0,
     layerId: currentLayerId,
+    name: strokeId ?? undefined,
+    visible: true,
+    locked: false,
     tool: isPencil ? 'pencil' : 'brush',
-    knots: strokeKnots,
+    curveType: 'catmull-rom',
+    closed: false,
+    knots: taperedKnots,
     color: strokeColor,
     baseWidth: bs.size || 10,
     opacity: bs.opacity ?? 1.0,
+    capStyle: bs.vectorCapStyle ?? 'round',
+    joinStyle: bs.vectorJoinStyle ?? 'round',
+    transform: [1, 0, 0, 1, 0, 0],
     bounds,
+    rev: 0,
   };
 
   const updatedStrokes = [...prevStrokes, newStroke];
   activeLayer.vectorStrokes = updatedStrokes;
-
-  void nativeRasterizeVectorLayer(
-    currentLayerId,
-    toNativeVectorStrokes(updatedStrokes),
-    true,
-    docId
-  ).catch(() => {});
 
   const vPad = Math.ceil(Math.max(16, bs.size || 10));
   const vx = Math.max(0, Math.floor(bounds.minX - vPad));
   const vy = Math.max(0, Math.floor(bounds.minY - vPad));
   const vw = Math.max(0, Math.min(dims.width, Math.ceil(bounds.maxX + vPad)) - vx);
   const vh = Math.max(0, Math.min(dims.height, Math.ceil(bounds.maxY + vPad)) - vy);
+
+  // The stroke-list change reaches Rust through this call on desktop;
+  // web GPU pass renders instead.
+  if (isTauriDesktopRuntime()) {
+    void nativeRasterizeVectorLayer(
+      currentLayerId,
+      toNativeVectorStrokes(updatedStrokes),
+      true,
+      docId,
+      { before: prevStrokes, after: updatedStrokes }
+    ).catch(() => {});
+  }
 
   pushHistoryStep(
     isPencil ? 'pencil' : 'brush',
@@ -160,7 +208,7 @@ export function commitVectorStrokeOrErase({
     undefined,
     { before: prevStrokes, after: updatedStrokes },
     undefined,
-    newStroke.id
+    strokeId || String(newStroke.vecNum)
   );
 
   return newStroke;

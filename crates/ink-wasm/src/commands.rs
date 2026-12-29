@@ -19,6 +19,8 @@ use ink_engine::collab::{
 };
 use ink_engine::types::{CameraState, EngineCommand, NativeInputSample, ViewportRect};
 use ink_engine::TileCoord;
+// [NJN] Seam #1: NJN command payload.
+use ink_engine::NjnCommand;
 use serde_json::{json, Value};
 
 // ---- arg helpers (camelCase, Tauri IPC style) ----
@@ -171,6 +173,166 @@ pub fn ingest_dirty_rect(
     };
     app.handle.send_command(EngineCommand::SyncActiveDocument);
     result
+}
+
+/// Decoupled `PdfLinked` GPU quad upload (PR 6): writes transient RGBA8 bytes into a
+/// layer's `base` or `lod` quad slot without touching `SparseLayerGrid` or recording history.
+#[allow(clippy::too_many_arguments)]
+pub fn set_layer_quad(
+    app: &mut WasmApp,
+    doc_id: &str,
+    layer_id: &str,
+    slot: &str,
+    doc_rect: [f32; 4],
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let slot_enum = ink_engine::LayerQuadSlot::parse(slot)?;
+    let version = {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.set_layer_quad(layer_id, slot_enum, doc_rect, width, height, bytes.to_vec())?
+    };
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "version": version, "slot": slot_enum.as_str() }))
+}
+
+/// Clears one slot (`Some("base" | "lod")`) or both slots (`None`) of a layer's transient quad.
+pub fn clear_layer_quad(
+    app: &mut WasmApp,
+    doc_id: &str,
+    layer_id: &str,
+    slot: Option<&str>,
+) -> Result<Value, String> {
+    let slot_enum = match slot {
+        Some(s) if !s.is_empty() => Some(ink_engine::LayerQuadSlot::parse(s)?),
+        _ => None,
+    };
+    {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.clear_layer_quad(layer_id, slot_enum)?;
+    }
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "cleared": true }))
+}
+
+// ---------------------------------------------------------------------------
+// Continuous Scroll — World-Space layout + neighbor ghost slots (Phase 1)
+// ---------------------------------------------------------------------------
+
+/// One neighbor ghost slot as passed from JS (serde-wasm-bindgen).
+#[derive(serde::Deserialize)]
+pub struct NeighborSlotArg {
+    #[serde(rename = "pageId")]
+    pub page_id: String,
+    /// `[x, y, w, h]` in active-page-relative World-Space pixels.
+    #[serde(rename = "worldRect")]
+    pub world_rect: [f32; 4],
+    /// Straight RGBA paper backdrop `[r, g, b, a]` (0..1).
+    #[serde(rename = "backdrop")]
+    pub backdrop: [f32; 4],
+    pub opacity: f32,
+}
+
+/// Continuous Scroll — pushes the notebook's World-Space layout bounds (active-page-relative)
+/// to the engine. Engine-level bookkeeping: the camera pan is re-clamped so scrolling flows
+/// smoothly across all pages instead of the single-artboard bounds.
+pub fn set_world_layout(
+    app: &mut WasmApp,
+    bounds: [f32; 4],
+    active_rect: [f32; 4],
+) -> Result<Value, String> {
+    if bounds.iter().chain(active_rect.iter()).any(|v| !v.is_finite()) {
+        return Err("World layout bounds must be finite".to_string());
+    }
+    app.handle
+        .send_command(EngineCommand::Njn(NjnCommand::SetWorldLayout(Some(
+            ink_engine::WorldLayoutBounds {
+                bounds,
+                active_rect,
+            },
+        ))));
+    Ok(json!({ "applied": true }))
+}
+
+/// Continuous Scroll — clears the World-Space layout (back to single-page camera clamping).
+pub fn clear_world_layout(app: &mut WasmApp) -> Result<Value, String> {
+    app.handle.send_command(EngineCommand::Njn(NjnCommand::SetWorldLayout(None)));
+    Ok(json!({ "cleared": true }))
+}
+
+/// Continuous Scroll — replaces the document's neighbor ghost slot list (display-only;
+/// never serialized). Mirrors `set_layer_quad`'s zero-copy contract: geometry only —
+/// pixel data arrives separately via [`set_neighbor_slot_texture`].
+pub fn set_neighbor_page_slots(
+    app: &mut WasmApp,
+    doc_id: &str,
+    slots: &[NeighborSlotArg],
+) -> Result<Value, String> {
+    let count = slots.len();
+    let slots: Vec<ink_engine::NeighborPageSlot> = slots
+        .iter()
+        .map(|s| ink_engine::NeighborPageSlot {
+            page_id: s.page_id.clone(),
+            world_rect: s.world_rect,
+            backdrop_rgba: s.backdrop,
+            opacity: s.opacity,
+        })
+        .collect();
+    {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.set_neighbor_page_slots(slots)?;
+    }
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "slots": count }))
+}
+
+/// Continuous Scroll — uploads (or, with empty `bytes`, removes) the ghost preview texture
+/// for one neighbor page. Mirrors `set_layer_quad`'s zero-copy `&[u8]` borrow + versioning.
+pub fn set_neighbor_slot_texture(
+    app: &mut WasmApp,
+    doc_id: &str,
+    page_id: &str,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let version = {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.set_neighbor_slot_texture(page_id, width, height, bytes.to_vec())?
+    };
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "version": version, "pageId": page_id }))
+}
+
+/// Continuous Scroll — clears all ghost slots + pixel data for the document.
+pub fn clear_neighbor_page_slots(app: &mut WasmApp, doc_id: &str) -> Result<Value, String> {
+    {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.clear_neighbor_page_slots();
+    }
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(json!({ "cleared": true }))
 }
 
 pub fn parse_f32_samples(buf: &[f32], backend: u8) -> Result<Vec<NativeInputSample>, String> {
@@ -639,6 +801,7 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                     scale_content,
                     &bg_hex,
                     record_history,
+                    Vec::new(),
                     Some(scratch.as_ref()),
                 )
                 .map_err(|e| e.to_string())?;
@@ -788,6 +951,438 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 str_arg(&args, "strokeId"),
                 &bytes,
             )
+        }
+
+        // Decoupled `PdfLinked` quad upload — JSON-args fallback (web uses zero-copy `set_layer_quad`).
+        "native_engine_set_layer_quad" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let slot = str_arg(&args, "slot").ok_or("slot required")?;
+            let doc_rect: [f32; 4] = typed_arg(&args, "docRect")?.ok_or("docRect required")?;
+            let width = u32_arg(&args, "width", 0);
+            let height = u32_arg(&args, "height", 0);
+            let bytes: Vec<u8> = typed_arg(&args, "bytes")?.ok_or("bytes required")?;
+            set_layer_quad(app, &doc_id, &layer_id, &slot, doc_rect, width, height, &bytes)
+        }
+        "native_engine_clear_layer_quad" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let slot = str_arg(&args, "slot");
+            clear_layer_quad(app, &doc_id, &layer_id, slot.as_deref())
+        }
+
+        // Phase 2: Vector layer mesh upload (transient runtime mesh for GPU vector pass).
+        // ================= Phase 2 Hard Cutover: Rust-first vector runtime =================
+        "native_engine_vector_begin" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let temp_id = str_arg(&args, "tempId").ok_or("tempId required")?;
+            let style: ink_engine::vector::ActiveVectorToolStyle =
+                typed_arg(&args, "style")?.ok_or("style required")?;
+            let sample: ink_engine::vector::RawPointerSample =
+                typed_arg(&args, "sample")?.ok_or("sample required")?;
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeBegin {
+                doc_id,
+                layer_id,
+                temp_id,
+                style,
+                sample,
+            }));
+            Ok(json!(null))
+        }
+        "native_engine_vector_push_points" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let temp_id = str_arg(&args, "tempId").ok_or("tempId required")?;
+            let samples: Vec<ink_engine::vector::RawPointerSample> =
+                typed_arg(&args, "samples")?.ok_or("samples required")?;
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::VectorStrokePushPoints {
+                doc_id,
+                layer_id,
+                temp_id,
+                samples,
+            }));
+            Ok(json!(null))
+        }
+        "native_engine_vector_end" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let temp_id = str_arg(&args, "tempId").ok_or("tempId required")?;
+            let defer_to_host = args
+                .get("deferToHost")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeEnd {
+                doc_id,
+                layer_id,
+                temp_id,
+                defer_to_host,
+                reply: Some(reply_tx),
+            }));
+            #[cfg(target_arch = "wasm32")]
+            {
+                app.handle.wasm_drain_one();
+            }
+            let result = reply_rx.try_recv().ok();
+            match result {
+                Some(end_result) => serde_json::to_value(end_result).map_err(|e| e.to_string()),
+                None => Ok(json!(null)),
+            }
+        }
+        "native_engine_vector_cancel" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let temp_id = str_arg(&args, "tempId").ok_or("tempId required")?;
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeCancel {
+                doc_id,
+                layer_id,
+                temp_id,
+            }));
+            Ok(json!(null))
+        }
+        "native_engine_vector_promote_pending" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let temp_id = str_arg(&args, "tempId").ok_or("tempId required")?;
+            let vec_num: u64 = typed_arg(&args, "vecNum")?.ok_or("vecNum required")?;
+            let promoted = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let layer = doc
+                    .layer_mut(&layer_id)
+                    .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                let state = layer
+                    .meta
+                    .vector_strokes
+                    .as_mut()
+                    .ok_or("Vector state missing")?;
+                let promoted = state
+                    .promote_pending(&temp_id, vec_num)
+                    .map_err(|e| format!("promote_pending failed: {e:?}"))?;
+                layer.grid.bump_version();
+                promoted
+            };
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
+                doc_id,
+                layer_id,
+            }));
+            Ok(json!({ "vecNum": promoted.vec_num, "bounds": promoted.bounds, "rev": promoted.rev }))
+        }
+        "native_engine_vector_add_strokes" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let strokes: Vec<ink_engine::vector::VectorStroke> =
+                typed_arg(&args, "strokes")?.ok_or("strokes required")?;
+            let vec_nums = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let layer = doc
+                    .layer_mut(&layer_id)
+                    .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                let state = layer
+                    .meta
+                    .vector_strokes
+                    .get_or_insert_with(ink_engine::vector::VectorLayerState::new);
+                let nums = state.add_strokes(strokes);
+                layer.grid.bump_version();
+                nums
+            };
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
+                doc_id,
+                layer_id,
+            }));
+            Ok(json!({ "vecNums": vec_nums }))
+        }
+        "native_engine_vector_patch" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let vec_num: u64 = typed_arg(&args, "vecNum")?.ok_or("vecNum required")?;
+            let patch: ink_engine::vector::VectorStrokePatch =
+                typed_arg(&args, "patch")?.ok_or("patch required")?;
+            let rev = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let layer = doc
+                    .layer_mut(&layer_id)
+                    .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                let state = layer
+                    .meta
+                    .vector_strokes
+                    .as_mut()
+                    .ok_or("Vector state missing")?;
+                let rev = state.patch_stroke(vec_num, patch);
+                layer.grid.bump_version();
+                rev
+            };
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
+                doc_id,
+                layer_id,
+            }));
+            Ok(json!({ "rev": rev }))
+        }
+        "native_engine_vector_transform" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let vec_num: u64 = typed_arg(&args, "vecNum")?.ok_or("vecNum required")?;
+            let transform: [f64; 6] =
+                typed_arg(&args, "transform")?.ok_or("transform required")?;
+            let rev = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let layer = doc
+                    .layer_mut(&layer_id)
+                    .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                let state = layer
+                    .meta
+                    .vector_strokes
+                    .as_mut()
+                    .ok_or("Vector state missing")?;
+                let new_bounds = state
+                    .strokes
+                    .get(&vec_num)
+                    .map(|s| ink_engine::vector::compute_world_bounds(&s.knots, &transform, s.base_width))
+                    .unwrap_or_default();
+                let rev = state.transform_stroke(vec_num, transform, new_bounds);
+                layer.grid.bump_version();
+                rev
+            };
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
+                doc_id,
+                layer_id,
+            }));
+            Ok(json!({ "rev": rev }))
+        }
+        "native_engine_vector_update_geometry" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let vec_num: u64 = typed_arg(&args, "vecNum")?.ok_or("vecNum required")?;
+            let knots: Vec<ink_engine::vector::VectorKnot> =
+                typed_arg(&args, "knots")?.ok_or("knots required")?;
+            let closed = args
+                .get("closed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rev = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let layer = doc
+                    .layer_mut(&layer_id)
+                    .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                let state = layer
+                    .meta
+                    .vector_strokes
+                    .as_mut()
+                    .ok_or("Vector state missing")?;
+                let new_bounds = state
+                    .strokes
+                    .get(&vec_num)
+                    .map(|s| ink_engine::vector::compute_world_bounds(&knots, &s.transform, s.base_width))
+                    .unwrap_or_default();
+                let rev = state.update_geometry(vec_num, knots, closed, new_bounds);
+                layer.grid.bump_version();
+                rev
+            };
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
+                doc_id,
+                layer_id,
+            }));
+            Ok(json!({ "rev": rev }))
+        }
+        "native_engine_vector_delete" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let vec_num: u64 = typed_arg(&args, "vecNum")?.ok_or("vecNum required")?;
+            let deleted = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let layer = doc
+                    .layer_mut(&layer_id)
+                    .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                let deleted = layer
+                    .meta
+                    .vector_strokes
+                    .as_mut()
+                    .and_then(|s| s.delete_stroke(vec_num))
+                    .is_some();
+                if deleted {
+                    layer.grid.bump_version();
+                }
+                deleted
+            };
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
+                doc_id,
+                layer_id,
+            }));
+            Ok(json!({ "deleted": deleted }))
+        }
+        "native_engine_vector_reorder" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let vec_num: u64 = typed_arg(&args, "vecNum")?.ok_or("vecNum required")?;
+            let to_index: usize = typed_arg(&args, "toIndex")?.ok_or("toIndex required")?;
+            let moved = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let layer = doc
+                    .layer_mut(&layer_id)
+                    .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                let moved = layer
+                    .meta
+                    .vector_strokes
+                    .as_mut()
+                    .is_some_and(|s| s.reorder_stroke(vec_num, to_index));
+                if moved {
+                    layer.grid.bump_version();
+                }
+                moved
+            };
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
+                doc_id,
+                layer_id,
+            }));
+            Ok(json!({ "moved": moved }))
+        }
+        "native_engine_vector_undo" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let undone = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let layer = doc
+                    .layer_mut(&layer_id)
+                    .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                let undone = layer
+                    .meta
+                    .vector_strokes
+                    .as_mut()
+                    .and_then(|s| s.undo())
+                    .is_some();
+                if undone {
+                    layer.grid.bump_version();
+                }
+                undone
+            };
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
+                doc_id,
+                layer_id,
+            }));
+            Ok(json!({ "undone": undone }))
+        }
+        "native_engine_vector_redo" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let redone = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let layer = doc
+                    .layer_mut(&layer_id)
+                    .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                let redone = layer
+                    .meta
+                    .vector_strokes
+                    .as_mut()
+                    .and_then(|s| s.redo())
+                    .is_some();
+                if redone {
+                    layer.grid.bump_version();
+                }
+                redone
+            };
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
+                doc_id,
+                layer_id,
+            }));
+            Ok(json!({ "redone": redone }))
+        }
+        "native_engine_vector_get_summary" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let docs = app.handle.documents();
+            let mgr = docs.read();
+            let summary = mgr
+                .get_document(&doc_id)
+                .and_then(|d| d.layer(&layer_id))
+                .and_then(|l| l.meta.vector_strokes.as_ref())
+                .map(|s| s.summary())
+                .unwrap_or_else(|| ink_engine::vector::VectorLayerState::default().summary());
+            serde_json::to_value(summary).map_err(|e| e.to_string())
+        }
+        "native_engine_vector_get_stroke" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let vec_num: u64 = typed_arg(&args, "vecNum")?.ok_or("vecNum required")?;
+            let docs = app.handle.documents();
+            let mgr = docs.read();
+            let stroke = mgr
+                .get_document(&doc_id)
+                .and_then(|d| d.layer(&layer_id))
+                .and_then(|l| l.meta.vector_strokes.as_ref())
+                .and_then(|s| s.strokes.get(&vec_num));
+            match stroke {
+                Some(arc) => serde_json::to_value(arc.as_ref()).map_err(|e| e.to_string()),
+                None => Ok(json!(null)),
+            }
+        }
+        "native_engine_vector_hit_test" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let doc_x: f64 = typed_arg(&args, "docX")?.ok_or("docX required")?;
+            let doc_y: f64 = typed_arg(&args, "docY")?.ok_or("docY required")?;
+            let tolerance = args
+                .get("tolerance")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(6.0);
+            let docs = app.handle.documents();
+            let mgr = docs.read();
+            let hit = mgr
+                .get_document(&doc_id)
+                .and_then(|d| d.layer(&layer_id))
+                .and_then(|l| l.meta.vector_strokes.as_ref())
+                .and_then(|s| ink_engine::vector::hit_test_layer(s, doc_x, doc_y, tolerance));
+            Ok(json!(hit))
+        }
+        "native_engine_vector_export_layer" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let docs = app.handle.documents();
+            let mgr = docs.read();
+            let state = mgr
+                .get_document(&doc_id)
+                .and_then(|d| d.layer(&layer_id))
+                .and_then(|l| l.meta.vector_strokes.as_ref());
+            match state {
+                Some(s) => serde_json::to_value(s).map_err(|e| e.to_string()),
+                None => serde_json::to_value(ink_engine::vector::VectorLayerState::default())
+                    .map_err(|e| e.to_string()),
+            }
         }
 
         // ================= collab web parity (NET-1) =================

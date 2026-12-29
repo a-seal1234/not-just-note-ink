@@ -399,6 +399,7 @@ export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
         blendTipsMode: settings?.blendTipsMode,
         brushCombineMode: settings?.brushCombineMode,
         adjustDensityByGap: settings?.adjustDensityByGap,
+        cspRules: settings?.cspRules,
         antiAlias: settings?.antiAlias,
         pressureCurve: settings?.pressureCurve,
         pressureCurveGamma: settings?.pressureCurveGamma,

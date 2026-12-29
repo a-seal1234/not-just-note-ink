@@ -8,6 +8,14 @@ description = "WASM app bindings for the Ink Studio React UI (TASK-208)"
 crate-type = ["cdylib"]
 
 [package.metadata.wasm-pack.profile.release]
+# TASK-214 perf: wasm-opt DISABLED for dev/CI — it validates correctly but takes
+# >8 min on this 4.3 MB SIMD binary for only a ~3.5% size delta, which stalls
+# every release build. Validated SIMD-safe flags for RELEASE-ONLY use (when the
+# extra minutes are acceptable): ["-O2", "--enable-simd",
+# "--enable-nontrapping-float-to-int", "--enable-bulk-memory"]. simd128 is
+# already on via .cargo/config.toml `-C target-feature=+simd128`; the
+# nontrapping-float-to-int flag covers the engine's f64→i64 pressure/tilt math
+# (`i64.trunc_sat_f64_s`), and bulk-memory covers `memory.copy`.
 wasm-opt = false
 
 [dependencies]

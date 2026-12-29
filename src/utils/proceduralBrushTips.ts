@@ -2874,6 +2874,38 @@ export function generateCleanLinerDropTip(): string {
   });
 }
 
+/** Ink carried by each bristle clump of the fude tip, from one edge of the brush to the other. */
+const FUDE_BRISTLE_INK = [
+  0.1, 0.84, 0.9, 1, 0.21, 0.17, 1, 0.29, 0.53, 0.9, 0.87, 0.12, 0.78,
+];
+
+/**
+ * Fude Bristles (256x256):
+ * Rounded brush-pen footprint made of bristle clumps running along +X (the stroke direction).
+ * Overlapping dabs fill it solid at full density; at low density only the wettest clumps still
+ * mark, which leaves dry streaks along the stroke.
+ */
+export function generateFudeBristleTip(): string {
+  return buildCachedPng('tip:fude-bristle-256', HI_TIP_SIZE, (data, size) => {
+    const half = size * 0.5;
+    const clumps = FUDE_BRISTLE_INK.length - 2;
+
+    for (let y = 0; y < size; y++) {
+      const v = (y - half + 0.5) / (size * 0.47);
+      const pos = clamp01(v * 0.5 + 0.5) * clumps;
+      const i = Math.floor(pos);
+      const k = smoothstep(0.25, 0.75, pos - i);
+      const ink = FUDE_BRISTLE_INK[i] * (1 - k) + FUDE_BRISTLE_INK[i + 1] * k;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const u = (x - half + 0.5) / (size * 0.36);
+        const edge = 1 - smoothstep(0.95, 1.01, Math.hypot(u, v));
+        writeAlphaPixel(data, row + x * 4, edge * ink);
+      }
+    }
+  });
+}
+
 /**
  * Academic Charcoal Stick (256x256):
  * Wide snapped charcoal bar with jagged broken ends, diagonal carbon fissures,

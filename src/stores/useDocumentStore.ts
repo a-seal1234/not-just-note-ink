@@ -37,6 +37,14 @@ export interface DocumentStoreState {
   perspectiveRuler: PerspectiveRuler | null;
   straightRuler: StraightRuler | null;
   activeLockedAxis: ConstraintAxis | null;
+  /**
+   * Continuous Scroll — monotonically increasing counter bumped after every
+   * successful engine-side notebook page switch (the engine Document is
+   * REPLACED by the switch, wiping display-only neighbor ghost slots).
+   * Consumers (useNotebookContinuousScroll) re-push world layout state when
+   * it changes; it is never read for rendering decisions.
+   */
+  notebookSwitchEpoch: number;
 }
 
 const createInitialDocumentState = (): DocumentStoreState => ({
@@ -55,6 +63,7 @@ const createInitialDocumentState = (): DocumentStoreState => ({
   perspectiveRuler: null,
   straightRuler: null,
   activeLockedAxis: null,
+  notebookSwitchEpoch: 0,
 });
 
 export type DocumentHistoryRecorder = (
@@ -77,6 +86,17 @@ function cloneRulerValue<T>(val: T): T {
 }
 
 export const useDocumentStore = createStore<DocumentStoreState>(createInitialDocumentState);
+
+/** Edits per document, counted so that a save can tell whether more came while it ran. */
+const documentEditCounts = new Map<string, number>();
+
+export function getDocumentEditCount(id: string): number {
+  return documentEditCounts.get(id) ?? 0;
+}
+
+export function countDocumentEdit(id: string): void {
+  documentEditCounts.set(id, getDocumentEditCount(id) + 1);
+}
 
 export const documentStoreActions = {
   setRulerHistoryRecorder(recorder: DocumentHistoryRecorder | null): void {
@@ -167,6 +187,7 @@ export const documentStoreActions = {
 
   markDocumentDirty(id: string | null, isDirty: boolean): void {
     if (!id) return;
+    if (isDirty) countDocumentEdit(id);
     useDocumentStore.setState((prev) => {
       const target = prev.documents.find((d) => d.id === id);
       if (!target || Boolean(target.isDirty) === isDirty) return prev;
@@ -197,6 +218,17 @@ export const documentStoreActions = {
       return;
     }
     useDocumentStore.setState({ dimensions: normalized });
+  },
+
+  /**
+   * Continuous Scroll — signal that the engine-side notebook page switch
+   * completed (the engine Document was replaced; ghost slots/textures were
+   * wiped and must be re-pushed by useNotebookContinuousScroll).
+   */
+  bumpNotebookSwitchEpoch(): void {
+    useDocumentStore.setState((prev) => ({
+      notebookSwitchEpoch: prev.notebookSwitchEpoch + 1,
+    }));
   },
 
   setColorMode(colorMode: CanvasColorMode, syncDocId?: string | null): void {

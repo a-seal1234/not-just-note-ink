@@ -348,6 +348,7 @@ export interface UserBrushTip {
 
 const USER_TIPS_STORAGE_KEY = 'inkstudio:userBrushTips';
 export const MAX_USER_TIPS = 32;
+export const MAX_USER_TIP_NAME_LENGTH = 48;
 
 let userTipsCache: UserBrushTip[] | null = null;
 const userTipListeners = new Set<() => void>();
@@ -361,7 +362,7 @@ function sanitizeUserTips(raw: unknown): UserBrushTip[] {
     if (typeof rec.dataUrl !== 'string' || !rec.dataUrl.startsWith('data:image/')) continue;
     out.push({
       id: typeof rec.id === 'string' && rec.id ? rec.id : `tip-${out.length}-${Date.now()}`,
-      name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.slice(0, 48) : 'Sampled',
+      name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.slice(0, MAX_USER_TIP_NAME_LENGTH) : 'Sampled',
       dataUrl: rec.dataUrl,
       source: rec.source === 'canvas' ? 'canvas' : 'import',
       createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : 0,
@@ -416,7 +417,7 @@ export function addUserTip(input: { name: string; dataUrl: string; source: UserB
   if (duplicate) return duplicate;
   const tip: UserBrushTip = {
     id: `tip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-    name: input.name.trim().slice(0, 48) || 'Sampled',
+    name: input.name.trim().slice(0, MAX_USER_TIP_NAME_LENGTH) || 'Sampled',
     dataUrl: input.dataUrl,
     source: input.source,
     createdAt: Date.now(),
@@ -428,6 +429,15 @@ export function removeUserTip(id: string): void {
   const existing = getUserTips();
   const next = existing.filter((tip) => tip.id !== id);
   if (next.length !== existing.length) commitUserTips(next);
+}
+
+/** Renames a saved tip. Blank names are ignored. */
+export function renameUserTip(id: string, name: string): void {
+  const clean = name.trim().slice(0, MAX_USER_TIP_NAME_LENGTH);
+  const existing = getUserTips();
+  const target = existing.find((tip) => tip.id === id);
+  if (!clean || !target || target.name === clean) return;
+  commitUserTips(existing.map((tip) => (tip.id === id ? { ...tip, name: clean } : tip)));
 }
 
 export function subscribeUserTips(listener: () => void): () => void {
@@ -450,7 +460,7 @@ export function resetUserTipsCacheForTests(): void {
 export function nextUserTipName(source: UserBrushTip['source'], fileName?: string): string {
   if (source === 'import' && fileName) {
     const base = fileName.replace(/\.[a-z0-9]+$/i, '').trim();
-    if (base) return base.slice(0, 48);
+    if (base) return base.slice(0, MAX_USER_TIP_NAME_LENGTH);
   }
   const prefix = source === 'canvas' ? 'Canvas' : 'Sampled';
   const count = getUserTips().filter((tip) => tip.name.startsWith(prefix)).length;

@@ -47,6 +47,9 @@ struct RecoveryManifest {
     color_mode: CanvasColorMode,
     #[serde(default)]
     layers: Vec<LayerNodeMeta>,
+    /// Same as in the `.ink` manifest
+    #[serde(default)]
+    tone_rules: u32,
     #[serde(default)]
     active_layer_id: Option<String>,
     #[serde(default)]
@@ -84,7 +87,7 @@ struct VectorStrokeWalPayload {
     #[serde(default)]
     layer_id: Option<String>,
     #[serde(default)]
-    strokes: Vec<serde_json::Value>,
+    strokes: Option<crate::vector::VectorLayerState>,
 }
 
 fn deflate_fast(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -93,6 +96,15 @@ fn deflate_fast(raw: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("WAL deflate error: {e}"))?;
     enc.finish()
         .map_err(|e| format!("WAL deflate finish error: {e}"))
+}
+
+/// WAL payload with the current stroke list of a vector layer.
+pub fn encode_vector_strokes_to_wal_payload(
+    layer_id: &str,
+    strokes: &serde_json::Value,
+) -> Result<Vec<u8>, String> {
+    let json = serde_json::json!({ "layerId": layer_id, "strokes": strokes });
+    deflate_fast(&serde_json::to_vec(&json).map_err(|e| e.to_string())?)
 }
 
 fn inflate_or_raw(bytes: &[u8], expected_magic: &[u8]) -> Result<Vec<u8>, String> {
@@ -339,6 +351,7 @@ pub fn encode_document_checkpoint(
                 m
             })
             .collect(),
+        tone_rules: super::ink_format::TONE_RULES,
         active_layer_id: doc.active_layer_id.clone(),
         timestamp: crate::history::unix_now_ms(),
         work_time_ms: doc.work_time_ms,
@@ -368,8 +381,9 @@ pub fn replay_recovery_into_document(
     wal_entries: &[WalRawEntry],
     max_history_steps: usize,
 ) -> Result<(Document, usize, usize), String> {
-    let manifest: RecoveryManifest = serde_json::from_str(manifest_json)
+    let mut manifest: RecoveryManifest = serde_json::from_str(manifest_json)
         .map_err(|e| format!("Failed to parse recovery manifest: {e}"))?;
+    super::ink_format::convert_old_tones(manifest.tone_rules, &mut manifest.layers);
 
     let dims = CanvasDimensions {
         width: manifest.width.max(1),
@@ -419,12 +433,13 @@ pub fn replay_recovery_into_document(
                     if let Ok(vec_payload) =
                         serde_json::from_slice::<VectorStrokeWalPayload>(&raw_json)
                     {
-                        if let Some(lid) = vec_payload.layer_id.as_deref() {
+                        if let (Some(lid), Some(state)) =
+                            (vec_payload.layer_id.as_deref(), vec_payload.strokes)
+                        {
                             if let Some(layer_meta) =
                                 current_layers.iter_mut().find(|l| l.id == lid)
                             {
-                                layer_meta.vector_strokes =
-                                    Some(serde_json::Value::Array(vec_payload.strokes));
+                                layer_meta.vector_strokes = Some(state);
                                 strokes_replayed += 1;
                             }
                         }
@@ -438,15 +453,17 @@ pub fn replay_recovery_into_document(
                     {
                         if !mut_payload.layers.is_empty() {
                             // Preserve vectorStrokes when layer mutation WAL frames stripped them
-                            let prev_vectors: HashMap<String, serde_json::Value> = current_layers
-                                .iter()
-                                .filter_map(|l| {
-                                    l.vector_strokes
-                                        .as_ref()
-                                        .map(|vs| (l.id.clone(), vs.clone()))
-                                })
-                                .collect();
+                            let prev_vectors: HashMap<String, crate::vector::VectorLayerState> =
+                                current_layers
+                                    .iter()
+                                    .filter_map(|l| {
+                                        l.vector_strokes
+                                            .as_ref()
+                                            .map(|vs| (l.id.clone(), vs.clone()))
+                                    })
+                                    .collect();
                             let mut next_layers = mut_payload.layers;
+                            super::ink_format::convert_old_tones(manifest.tone_rules, &mut next_layers);
                             for l in &mut next_layers {
                                 if l.vector_strokes.is_none() {
                                     if let Some(vs) = prev_vectors.get(&l.id) {
@@ -476,7 +493,9 @@ pub fn replay_recovery_into_document(
             if meta.has_mask && !grid.has_mask {
                 grid.init_mask(255);
             }
-            LayerNode { meta, grid }
+            let mut node = LayerNode { meta, grid };
+            node.restore_stroke_list();
+            node
         })
         .collect();
 

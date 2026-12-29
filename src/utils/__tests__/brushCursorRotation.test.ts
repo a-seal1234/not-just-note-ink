@@ -91,6 +91,9 @@ describe('Rotating Brush Cursor & "This brush rotates" Setting', () => {
       'blender-ink-rough',
       'blender-marker-chisel',
       'blender-marker-bold',
+      'maru-pen',
+      'monoline-fineliner',
+      'fude-brush-pen',
     ]);
     for (const id of [
       'g-pen',

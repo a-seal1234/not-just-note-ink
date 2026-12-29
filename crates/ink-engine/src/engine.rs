@@ -6,11 +6,13 @@ use crate::brush::{
     CspAngleDynamicsMode, GpuBrushDab, NativeBrushConfig, RibbonRepeatMode, StrokeDabEmitter,
 };
 use crate::camera::{
-    doc_to_viewport_css, sanitize_camera_state, viewport_css_to_doc, NativeCameraNavigator,
+    doc_to_viewport_css, sanitize_camera_state, sanitize_camera_state_world,
+    viewport_css_to_doc, NativeCameraNavigator,
 };
 use crate::clock;
 use crate::compositor::{
-    calculate_visible_doc_bounds, CompositorDisplayConfig, DocBounds, FlattenOptions,
+    calculate_visible_doc_bounds, layer_pose::LayerPlacements, CompositorDisplayConfig, DocBounds,
+    FlattenOptions,
 };
 use crate::document::{CanvasColorMode, DocumentManager, ExpressionColor, LayerNodeMeta};
 use crate::gpu::{CursorProOptions, GpuRenderer, RenderOutcome};
@@ -23,6 +25,8 @@ use crate::natural_paint::{
     BristleRibbonSimulator, CommittedNaturalPaintBatch, GpuBristleCapsule,
     NaturalPaintCommitBegin, RibbonMeshBuilder, RibbonVertex,
 };
+// [NJN] Seam #1: NJN command payload (module declared below via #[path]).
+use crate::engine::njn::command::NjnCommand;
 use crate::ring::{create_input_rings, InputConsumers, InputProducers, WakeSignal};
 use crate::stroke::{
     polyline_to_bezier_segments, transform_screen_tilt_twist_to_doc, CommittedStrokePoint,
@@ -35,6 +39,7 @@ use crate::types::{
     BrushParams, CameraState, CursorConfig, CursorRotationSource, CursorShape, EngineCommand,
     EngineDiagnostics, EngineEvent, GpuInitPreferences, InteractionPolicy, ModifierAction,
     NativeInputSample, NativeNavEvent, SurfaceTarget, ThumbnailUpdate, ViewportRect, WheelNavMode,
+    WorldLayoutBounds,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::types::WasmCanvas;
@@ -50,8 +55,14 @@ use web_time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
+mod brush_prep;
 mod collab_live;
 mod cpu_mode;
+// [NJN] Seam #1: NJN-specific commands + handlers. Files live in `src/njn/`;
+// declared as a child of `engine` via #[path] so handlers can reach
+// EngineCore's private fields without widening their visibility.
+#[path = "njn/mod.rs"]
+pub mod njn;
 
 #[cfg(not(target_os = "linux"))]
 const CPU_INITIAL_PRESENT_LABEL: &str = "CPU raster → D3D11";
@@ -125,6 +136,7 @@ pub struct EnginePerfCounters {
     pub ns_commit_readback: AtomicU64,
     /// Commit sub-phase: applying committed tiles to the CPU grid + CoW history (doc write lock).
     pub ns_commit_apply: AtomicU64,
+    pub ns_commit_mipmaps: AtomicU64,
     /// Slowest single frame (acquire → present [→ GPU idle]).
     pub ns_frame_max: AtomicU64,
     pub profiled_frames: AtomicU64,
@@ -154,6 +166,7 @@ pub struct EnginePerfStages {
     pub ns_commit: u64,
     pub ns_commit_readback: u64,
     pub ns_commit_apply: u64,
+    pub ns_commit_mipmaps: u64,
     pub ns_frame_max: u64,
 }
 
@@ -203,17 +216,6 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    /// WASM single-thread: drain one command batch by calling `EngineCore::step()`.
-    /// Used by the inline request-reply APIs that would normally `recv_timeout` on a
-    /// channel back from the render thread.
-    #[cfg(target_arch = "wasm32")]
-    #[inline]
-    fn wasm_drain_one(&self) {
-        if let Some(core) = self.core.borrow_mut().as_mut() {
-            let _ = core.step();
-        }
-    }
-
     /// Spawns the dedicated DX12 engine thread and returns `(EngineHandle, InputProducers)`.
     pub fn spawn(
         target: SurfaceTarget,
@@ -231,7 +233,7 @@ impl EngineHandle {
         // WASM: L3 scratch disk paging disabled (no sync file I/O on main thread;
         // async OPFS comes in Phase 2 with OffscreenCanvas Worker).
         #[cfg(target_arch = "wasm32")]
-        let scratch: Arc<dyn ScratchBackend> = Arc::new(InMemoryScratchBackend::new());
+        let scratch: Arc<dyn ScratchBackend> = njn::wasm_runtime::wasm_scratch_backend();
         #[cfg(not(target_arch = "wasm32"))]
         let scratch: Arc<dyn ScratchBackend> = config
             .scratch_backend
@@ -289,6 +291,13 @@ impl EngineHandle {
                 config.gpu_preferences = gpu_prefs;
                 // Kept for the CPU fallback: `new_with_options` consumes the target.
                 let cpu_target = target.clone();
+                // A target without a CPU presenter always goes to the GPU: CPU mode there would
+                // leave the canvas blank.
+                let has_cpu_presenter = target.has_cpu_presenter();
+                if !has_cpu_presenter {
+                    gpu_prefs.force_cpu_renderer = false;
+                    config.gpu_preferences = gpu_prefs;
+                }
                 let gpu_result: Result<GpuRenderer, String> = if gpu_prefs.force_cpu_renderer {
                     Err("CPU renderer requested (software compatibility mode)".to_string())
                 } else {
@@ -313,7 +322,9 @@ impl EngineHandle {
                 // unless CPU mode was asked for explicitly.
                 let (renderer, cpu_backend) = match gpu_result {
                     Ok(r) => (Some(r), None),
-                    Err(err) if is_visual_target || gpu_prefs.force_cpu_renderer => {
+                    Err(err)
+                        if has_cpu_presenter && (is_visual_target || gpu_prefs.force_cpu_renderer) =>
+                    {
                         if !gpu_prefs.force_cpu_renderer {
                             eprintln!("[ink-engine] DX12 unavailable ({err}); using the CPU renderer");
                         }
@@ -468,128 +479,7 @@ impl EngineHandle {
         }
     }
 
-    /// WASM single-thread: creates the engine core directly (no dedicated thread).
-    /// The caller must `.await` this before the first `EngineCore::step()`.
-    #[cfg(target_arch = "wasm32")]
-    pub async fn spawn_wasm(
-        canvas: WasmCanvas,
-        config: EngineConfig,
-    ) -> Result<(Self, InputProducers), String> {
-        let wake = WakeSignal::new();
-        let (producers, consumers) = create_input_rings(&wake);
-        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<EngineCommand>();
-        let (event_tx, event_rx) = crossbeam_channel::unbounded::<EngineEvent>();
-        let hit_test = SharedHitTest::new();
-        // WASM: L3 scratch disk paging disabled (no sync file I/O on main thread).
-        let scratch: Arc<dyn ScratchBackend> = Arc::new(InMemoryScratchBackend::new());
-        let vram_budget = config.memory_budget.vram_budget_bytes;
-        let documents = Arc::new(RwLock::new(DocumentManager::new(
-            config.memory_budget,
-            scratch,
-        )));
-        // Create a blank document so the stroke engine has a target to draw on.
-        {
-            let mut mgr = documents.write();
-            let dimensions = crate::document::types::CanvasDimensions {
-                width: config.doc_width,
-                height: config.doc_height,
-                dpi: 300,
-            };
-            mgr.create_document(
-                "wasm-doc",
-                "WASM Spike",
-                dimensions,
-                crate::document::types::CanvasColorMode::Color,
-                "#FFFFFF",
-                0.0,
-            );
-        }
-        let gpu_pool_stats = Arc::new(RwLock::new(GpuPoolStats::default()));
-        let diagnostics = Arc::new(Mutex::new(EngineDiagnostics {
-            doc_width: config.doc_width,
-            doc_height: config.doc_height,
-            gpu_vram_budget_bytes: vram_budget,
-            ..Default::default()
-        }));
-        let perf_counters = Arc::new(EnginePerfCounters::default());
-        let stroke_active = Arc::new(AtomicBool::new(false));
-        let has_selection_cache = Arc::new(AtomicBool::new(false));
-        let dropped_events = Arc::new(AtomicU64::new(0));
-        let running = Arc::new(AtomicBool::new(true));
-
-        // Create the GPU renderer (async — WASM WebGPU).
-        let renderer = GpuRenderer::new_wasm(
-            canvas,
-            config.doc_width,
-            config.doc_height,
-            vram_budget,
-            config.gpu_preferences,
-        ).await?;
-
-        let is_visual_target = true;
-        let state = EngineCore::new(
-            Some(renderer),
-            None,
-            is_visual_target,
-            config,
-            consumers,
-            cmd_rx,
-            event_tx,
-            Arc::clone(&wake),
-            hit_test.clone(),
-            Arc::clone(&documents),
-            Arc::clone(&gpu_pool_stats),
-            Arc::clone(&diagnostics),
-            Arc::clone(&perf_counters),
-            Arc::clone(&stroke_active),
-            Arc::clone(&has_selection_cache),
-            Arc::clone(&dropped_events),
-            #[cfg(test)]
-            Arc::new(std::sync::atomic::AtomicU8::new(0)),
-            Arc::clone(&running),
-        );
-
-        // Initialize diagnostics with adapter info.
-        if let Some(ref r) = state.renderer.0 {
-            let pool_stats = r.gpu_pool_stats();
-            *gpu_pool_stats.write() = pool_stats;
-            if let Ok(mut g) = diagnostics.lock() {
-                g.ready = true;
-                g.adapter_name = r.adapter_name().to_string();
-                g.backend = crate::gpu::GPU_BACKEND_LABEL.to_string();
-            }
-        }
-
-        let handle = Self {
-            cmd_tx,
-            event_rx,
-            wake,
-            hit_test,
-            documents,
-            retouch_session: Arc::new(Mutex::new(crate::tools::RetouchSession::default())),
-            gpu_pool_stats,
-            diagnostics,
-            perf_counters,
-            stroke_active,
-            has_selection_cache,
-            dropped_events,
-            running,
-            thread: Mutex::new(None),
-            core: std::cell::RefCell::new(Some(Box::new(state))),
-        };
-
-        Ok((handle, producers))
-    }
-
-    /// WASM single-thread: drives one engine frame. Call from `requestAnimationFrame`.
-    #[cfg(target_arch = "wasm32")]
-    pub fn step(&self) -> bool {
-        if let Some(core) = self.core.borrow_mut().as_mut() {
-            core.step()
-        } else {
-            false
-        }
-    }
+    // [NJN] Seam #5: WASM spawn/drain runtime lives in `njn/wasm_runtime.rs`.
 
     /// Sends a typed command to the engine thread and immediately wakes it.
     /// Single source of truth for synchronous `SharedHitTest` updates (zero duplicate locks!).
@@ -882,6 +772,7 @@ impl EngineHandle {
             ns_commit: c.ns_commit.load(Ordering::Relaxed),
             ns_commit_readback: c.ns_commit_readback.load(Ordering::Relaxed),
             ns_commit_apply: c.ns_commit_apply.load(Ordering::Relaxed),
+            ns_commit_mipmaps: c.ns_commit_mipmaps.load(Ordering::Relaxed),
             ns_frame_max: c.ns_frame_max.load(Ordering::Relaxed),
         }
     }
@@ -902,6 +793,7 @@ impl EngineHandle {
             &c.ns_commit,
             &c.ns_commit_readback,
             &c.ns_commit_apply,
+            &c.ns_commit_mipmaps,
             &c.ns_frame_max,
         ] {
             a.store(0, Ordering::Relaxed);
@@ -1065,6 +957,25 @@ fn normalize_angle_deg(deg: f32) -> f32 {
 
 /// Exact unique raster tile coords a stroke commit changed (deltas + tiles that became empty),
 /// sorted row-major. Mask / impasto deltas are excluded: they never travel as raster tiles.
+/// Tiles a peer changed since this stroke first touched them, in their current state without the
+/// stroke.
+fn tiles_changed_under_stroke(
+    layer: &crate::document::LayerNode,
+    stroke: &ActiveGpuStroke,
+) -> HashMap<TileCoord, Option<Arc<TileData>>> {
+    let grid = &layer.grid;
+    let now = |c| match stroke.is_mask_stroke {
+        true => grid.mask_without_live_stroke(c),
+        false => grid.tile_without_live_stroke(c),
+    };
+    stroke
+        .before_epochs
+        .iter()
+        .filter(|(c, &seen)| layer.grid.remote_epochs.get(c).copied().unwrap_or(0) != seen)
+        .map(|(&c, _)| (c, now(c)))
+        .collect()
+}
+
 pub(crate) fn stroke_touched_raster_coords(
     deltas: &[crate::tiles::CowTileDelta],
     cleared: &[TileCoord],
@@ -1570,6 +1481,15 @@ pub struct EngineCore {
     /// Live stroke being streamed to collaborators (see `engine/collab_live.rs`).
     collab_live: Option<collab_live::CollabLiveStroke>,
     deferred_readback_cmds: VecDeque<EngineCommand>,
+    /// Phase 2: Transient vector meshes per (doc_id, layer_id) — runtime-only, never persisted.
+    vector_meshes: std::collections::HashMap<(String, String), crate::vector_mesh::VectorMeshData>,
+    /// Phase 2 Hard Cutover: Active raw-pointer vector stroke between Begin and End/Cancel.
+    in_flight_vector_stroke: Option<crate::vector::InFlightVectorStroke>,
+    /// Vector freehand input runs on the SAME `NativeStrokePipeline` as raster strokes:
+    /// stabilization, pressure calibration, corner snapping, catch-up & post-correction
+    /// are shared. Kept OUT of `InFlightVectorStroke` (which is `.clone()`d per mesh
+    /// rebuild) — it lives here on `EngineCore` only.
+    vector_stroke_pipeline: NativeStrokePipeline,
     /// Ephemeral brush tip/paper CPU cache snapshot extracted from `TipTextureCache` ONLY while
     /// a lost DX12 device is being dropped and rebuilt (`None` during normal operation — zero
     /// duplicate RAM vs `TipTextureCache`'s single bounded LRU CPU store!).
@@ -1581,10 +1501,15 @@ pub struct EngineCore {
     matte_color: [f32; 4],
     display_config: CompositorDisplayConfig,
     camera: CameraState,
+    /// Continuous Scroll: World-Space layout of the laid-out notebook pages used by
+    /// [`EngineCore::sanitize_and_clamp_camera`]. `None` = legacy single-artboard clamp.
+    world_layout: Option<WorldLayoutBounds>,
     cursor_cfg: CursorConfig,
     cursor_pro_options: CursorProOptions,
     brush_params: BrushParams,
     full_brush: NativeBrushConfig,
+    /// Textures and stroke memory of `full_brush` (see `engine/brush_prep.rs`).
+    brush_prep: brush_prep::BrushPrep,
     mask_mode: bool,
     brush_pressure_lut: Option<CompiledCurveLut>,
     global_pressure_curve: GlobalPressureCurve,
@@ -1772,6 +1697,9 @@ impl EngineCore {
             collab_points_enabled: false,
             collab_live: None,
             deferred_readback_cmds: VecDeque::new(),
+            vector_meshes: std::collections::HashMap::new(),
+            in_flight_vector_stroke: None,
+            vector_stroke_pipeline: NativeStrokePipeline::new(),
             pending_recovery_brush_cache: None,
             viewport: ViewportRect::default(),
             visible: false,
@@ -1783,10 +1711,12 @@ impl EngineCore {
                 ..Default::default()
             },
             camera: CameraState::default(),
+            world_layout: None,
             cursor_cfg: CursorConfig::default(),
             cursor_pro_options: CursorProOptions::default(),
             brush_params: default_params,
             full_brush,
+            brush_prep: brush_prep::BrushPrep::default(),
             mask_mode: false,
             brush_pressure_lut: None,
             global_pressure_curve: GlobalPressureCurve::default(),
@@ -1879,6 +1809,116 @@ impl EngineCore {
         if let Some(ref tx) = self.memory_pager_tx {
             let _ = tx.try_send(());
         }
+    }
+
+    /// Builds a `StrokePipelineConfig` for vector freehand input from the per-stroke
+    /// `ActiveVectorToolStyle`, falling back to the engine's full brush config.
+    fn build_vector_pipeline_config(
+        &self,
+        style: &crate::vector::ActiveVectorToolStyle,
+    ) -> (StrokePipelineConfig, StabilizerMode, f32) {
+        let brush = &self.full_brush;
+        let cfg = StrokePipelineConfig {
+            base_size: style.base_width.max(0.1),
+            min_size_factor: style.min_size_factor.unwrap_or(brush.min_size_factor),
+            use_pressure: style.use_pressure.unwrap_or(brush.use_pressure),
+            pressure_curve_gamma: style.pressure_curve_gamma.unwrap_or(brush.pressure_curve_gamma),
+            brush_pressure_lut: self.brush_pressure_lut.clone(),
+            pressure_smoothing: style.pressure_smoothing.unwrap_or(brush.pressure_smoothing),
+            pressure_input_min: style.pressure_input_min.unwrap_or(brush.pressure_input_min),
+            pressure_input_max: style.pressure_input_max.unwrap_or(brush.pressure_input_max),
+            ignore_global_pressure_curve: style
+                .ignore_global_pressure_curve
+                .unwrap_or(brush.ignore_global_pressure_curve),
+            global_pressure_curve: self.global_pressure_curve.clone(),
+            global_pressure_lut: self.global_pressure_lut.clone(),
+            stabilization: style.stabilization.clamp(0.0, 50.0),
+            sharp_corners: style.sharp_corners.unwrap_or(brush.sharp_corners),
+            post_correction: style.post_correction.unwrap_or(brush.post_correction),
+            smoothing: style.smoothing.unwrap_or(brush.smoothing),
+            enable_flick_taper: style.enable_flick_taper.unwrap_or(brush.enable_flick_taper),
+            natural_pressure_tips: style
+                .natural_pressure_tips
+                .unwrap_or_else(|| brush.natural_pressure_tips()),
+            zoom: (self.camera.zoom as f64).max(0.05),
+            straight_ruler: self.straight_ruler.clone(),
+            perspective_ruler: self.perspective_ruler.clone(),
+        };
+        let stab_mode = style.stabilizer_mode.unwrap_or(brush.stabilizer_mode);
+        let pull_r = style.pull_string_radius.unwrap_or(brush.pull_string_radius);
+        (cfg, stab_mode, pull_r)
+    }
+
+    /// Incrementally syncs `in_flight.knots` from the pipeline's committed points.
+    /// The pipeline is the single source of truth for live vector geometry (vello_gpu
+    /// renders these knots at the layer's correct z-order). Taking the pipeline as an
+    /// explicit reference keeps disjoint-field borrows legal at the call site.
+    fn sync_in_flight_vector_knots_from_pipeline(
+        pipeline: &NativeStrokePipeline,
+        in_flight: &mut crate::vector::InFlightVectorStroke,
+    ) {
+        let pts = pipeline.committed_points();
+        if pts.is_empty() {
+            return;
+        }
+        if in_flight.knots.len() == pts.len() {
+            // Same length: update the last knot in place (press-and-swell / stationary pressure).
+            let last = crate::vector::stroke_point_to_vector_knot(pts.last().unwrap());
+            if let Some(existing) = in_flight.knots.last_mut() {
+                *existing = last;
+            }
+        } else if in_flight.knots.len() < pts.len() {
+            let start = in_flight.knots.len();
+            if start > 0 {
+                let prev = crate::vector::stroke_point_to_vector_knot(&pts[start - 1]);
+                in_flight.knots[start - 1] = prev;
+            }
+            in_flight
+                .knots
+                .extend(pts[start..].iter().map(crate::vector::stroke_point_to_vector_knot));
+        } else {
+            // Rare shrink (e.g. post-correction rewrote the list): full rebuild.
+            in_flight.knots = pts
+                .iter()
+                .map(crate::vector::stroke_point_to_vector_knot)
+                .collect();
+        }
+    }
+
+    /// Marks `(doc_id, layer_id)` dirty after `VectorLayerState` or `in_flight_vector_stroke`
+    /// changes (`vello_gpu` renders directly from `Document` inside `WgpuCompositor`).
+    fn rebuild_vector_layer_mesh(&mut self, doc_id: &str, layer_id: &str) {
+        let has_content = {
+            let mut docs = self.documents.write();
+            if let Some(doc) = docs.get_document_mut(doc_id) {
+                if let Some(layer) = doc.layer_mut(layer_id) {
+                    layer.grid.bump_version();
+                    let in_flight = self
+                        .in_flight_vector_stroke
+                        .as_ref()
+                        .filter(|s| s.doc_id == doc_id && s.layer_id == layer_id);
+                    crate::vector::has_drawable_vector_geometry(
+                        layer.meta.vector_strokes.as_ref(),
+                        in_flight,
+                    )
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if let Some(r) = self.renderer.0.as_mut() {
+            r.set_in_flight_vector_stroke(self.in_flight_vector_stroke.clone());
+            if !has_content {
+                r.clear_vector_layer(doc_id, layer_id);
+            }
+        }
+        if !has_content {
+            self.vector_meshes
+                .remove(&(doc_id.to_string(), layer_id.to_string()));
+        }
+        self.dirty = true;
     }
 
     #[inline]
@@ -2146,6 +2186,17 @@ impl EngineCore {
     }
 
     fn sanitize_and_clamp_camera(&self, cam: CameraState) -> CameraState {
+        // Continuous Scroll: clamp against the full multi-page World-Space bounds so
+        // panning can travel across neighbor pages (zero change when `world_layout`
+        // is `None`, i.e. single-page / non-notebook documents).
+        if let Some(world) = self.world_layout {
+            return sanitize_camera_state_world(
+                cam,
+                world,
+                self.viewport.css_width(),
+                self.viewport.css_height(),
+            );
+        }
         let (doc_w, doc_h) = self.backend_doc_size();
         sanitize_camera_state(
             cam,
@@ -2418,6 +2469,7 @@ impl EngineCore {
 
             if should_auto_create_cel {
                 let frame_idx = self.display_config.auto_create_cel_for_frame.unwrap();
+                let folder = self.display_config.auto_create_cel_folder.take();
                 let doc_id_owned = doc.id.clone();
                 let doc_w = doc.dimensions.width.max(1);
                 let doc_h = doc.dimensions.height.max(1);
@@ -2447,7 +2499,7 @@ impl EngineCore {
                     let Some(doc_mut) = mgr_w.get_document_mut(&doc_id_owned) else {
                         return;
                     };
-                    let meta = doc_mut.add_layer(new_meta, Some(0), true, true);
+                    let meta = doc_mut.add_cel(new_meta, folder.as_ref());
                     if let Some(renderer) = self.renderer.0.as_mut() {
                         renderer.sync_document_lazy(doc_mut);
                     }
@@ -2462,19 +2514,21 @@ impl EngineCore {
                     doc_id: doc_id_owned.clone(),
                     frame_index: frame_idx,
                     layer: added_meta.clone(),
-                    insert_index: 0,
+                    folder,
                 });
                 let is_mono = color_mode == CanvasColorMode::Monochrome;
-                (doc_id_owned, added_meta.id, doc_w, doc_h, is_mono, false, None)
+                (doc_id_owned, added_meta.id, doc_w, doc_h, is_mono, false, false, None)
             } else {
                 let Some((layer_id, layer)) = active_layer_opt else {
                     return;
                 };
+                let poses = &self.display_config.layer_poses;
                 if !is_selection_stroke
                     && ((!is_mask_stroke && !layer.meta.layer_type.has_tiles())
                         || layer.meta.locked
                         || hidden_by_cel_override
-                        || !doc.is_layer_effectively_visible(&layer_id))
+                        || !doc.is_layer_effectively_visible(&layer_id)
+                        || LayerPlacements::is_moved(&doc.layers, poses, &layer_id))
                 {
                     return;
                 }
@@ -2495,13 +2549,22 @@ impl EngineCore {
                     doc.dimensions.height.max(1),
                     is_mono,
                     is_mask_stroke,
+                    layer.meta.layer_type == crate::document::LayerType::Vector,
                     layer_impasto_light,
                 )
             }
         };
 
-        let (doc_id, layer_id, doc_w, doc_h, mono_layer, is_mask_stroke, layer_impasto_light) =
-            target_info;
+        let (
+            doc_id,
+            layer_id,
+            doc_w,
+            doc_h,
+            mono_layer,
+            is_mask_stroke,
+            is_vector_layer,
+            layer_impasto_light,
+        ) = target_info;
 
         let mut stroke_brush = self.full_brush.clone();
         if inverted_eraser && !is_selection_stroke {
@@ -2542,6 +2605,17 @@ impl EngineCore {
             stroke_brush.impasto = None;
             stroke_brush.render_mode = crate::brush::BrushRenderMode::Stamp;
             stroke_brush.brush_combine_mode = crate::brush::CspBrushCombineMode::Normal;
+        }
+
+        // Only paint on a raster layer mixes as pigment: the strokes of a vector layer are drawn again
+        // from their paths, each on its own.
+        if is_selection_stroke
+            || is_mask_stroke
+            || (is_vector_layer
+                && !stroke_brush.is_natural_paint_brush()
+                && !stroke_brush.color_mixing)
+        {
+            stroke_brush.perceptual_mixing = false;
         }
 
         // Impasto relief is lit per layer, not per stroke: keep painting with the light the layer
@@ -2604,6 +2678,7 @@ impl EngineCore {
                 mono_layer,
                 is_mask_stroke,
                 is_selection_stroke,
+                is_selection_erase,
                 &stroke_brush,
             );
             ActiveStrokeKind::Stamp
@@ -2678,7 +2753,8 @@ impl EngineCore {
                 stroke_brush.clone(),
                 grain_offset,
             );
-            self.renderer.set_selection_brush_stroke(is_selection_stroke);
+            self.renderer
+                .set_selection_brush_stroke_mode(is_selection_stroke, is_selection_erase);
             ActiveStrokeKind::Stamp
         };
 
@@ -3378,8 +3454,10 @@ impl EngineCore {
                             active.brush.clone(),
                             p_emitter.stroke_grain_offset,
                         );
-                        self.renderer
-                            .set_selection_brush_stroke(active.is_selection_stroke);
+                        self.renderer.set_selection_brush_stroke_mode(
+                            active.is_selection_stroke,
+                            active.is_selection_erase,
+                        );
                         // The re-raster replaces the live dabs (their pending batch was dropped above).
                         self.active_stroke_dabs = p_dabs.len() as u64;
                         if !p_dabs.is_empty() || !s_dabs.is_empty() {
@@ -3405,8 +3483,10 @@ impl EngineCore {
                         active.brush.clone(),
                         grain_offset,
                     );
-                    self.renderer
-                        .set_selection_brush_stroke(active.is_selection_stroke);
+                    self.renderer.set_selection_brush_stroke_mode(
+                        active.is_selection_stroke,
+                        active.is_selection_erase,
+                    );
                     let (tw, th, sub_c) = self.renderer.resolve_ribbon_tip_dims(&active.brush);
                     let mut p_builder =
                         RibbonMeshBuilder::new(tw, th, sub_c, active.stroke_seed);
@@ -3691,11 +3771,13 @@ impl EngineCore {
             Mask {
                 batch: crate::brush::CommittedTileBatch,
                 scratch: Arc<dyn ScratchBackend>,
+                painted_on: HashMap<TileCoord, Arc<TileData>>,
             },
             Raster {
                 batch: crate::brush::CommittedTileBatch,
                 scratch: Arc<dyn ScratchBackend>,
                 mono_thresh: u8,
+                painted_on: SparseLayerGrid,
             },
         }
 
@@ -3834,7 +3916,11 @@ impl EngineCore {
                 self.renderer
                     .invalidate_layer_tiles(&active.doc_id, &mask_tmp_id);
                 match commit_res {
-                    Ok(batch) => GpuCommitResult::Mask { batch, scratch },
+                    Ok(batch) => GpuCommitResult::Mask {
+                        batch,
+                        scratch,
+                        painted_on: mask_tiles,
+                    },
                     Err(err) => {
                         eprintln!("[ink-engine] GPU mask stroke commit failed: {err}");
                         self.renderer.clear_live_stroke();
@@ -3861,6 +3947,7 @@ impl EngineCore {
                     batch,
                     scratch,
                     mono_thresh,
+                    painted_on: base_subset,
                 },
                 Err(err) => {
                     eprintln!("[ink-engine] GPU stroke commit failed: {err}");
@@ -3969,7 +4056,8 @@ impl EngineCore {
                                 TILE_SIZE as u32,
                             ));
                         }
-                        let (mut all_deltas, cleared) =
+                        let moved = tiles_changed_under_stroke(layer, &active);
+                        let (mut all_deltas, mut cleared) =
                             layer.grid.apply_gpu_committed_tiles_with_epochs(
                                 &active.layer_id,
                                 batch.color_tiles,
@@ -3977,6 +4065,15 @@ impl EngineCore {
                                 Some(&active.before_epochs),
                                 mono_thresh,
                             );
+                        // Natural media paint on a copy of the canvas taken at first touch.
+                        crate::collab::rebase_finished_stroke(
+                            &mut layer.grid,
+                            &mut all_deltas,
+                            &mut cleared,
+                            &moved,
+                            |c| active.before_tiles.get(&c).cloned().flatten(),
+                            Some(scratch.as_ref()),
+                        );
                         if !batch.impasto_tiles.is_empty() {
                             let before_imp = match &active.kind {
                                 ActiveStrokeKind::NaturalPaint {
@@ -4008,12 +4105,24 @@ impl EngineCore {
                             scratch,
                         )
                     }
-                    GpuCommitResult::Mask { batch, scratch } => {
-                        let (mask_deltas, _) = layer.grid.apply_gpu_committed_mask_tiles_with_epochs(
+                    GpuCommitResult::Mask {
+                        batch,
+                        scratch,
+                        painted_on,
+                    } => {
+                        let moved = tiles_changed_under_stroke(layer, &active);
+                        let (mut mask_deltas, _) = layer.grid.apply_gpu_committed_mask_tiles_with_epochs(
                             &active.layer_id,
                             batch.tiles,
                             &active.before_mask_tiles,
                             Some(&active.before_epochs),
+                        );
+                        crate::collab::rebase_finished_mask_stroke(
+                            &mut layer.grid,
+                            &mut mask_deltas,
+                            &moved,
+                            |c| painted_on.get(&c).cloned(),
+                            Some(scratch.as_ref()),
                         );
                         layer.meta.mask_version = Some(layer.grid.mask_version);
                         (
@@ -4029,14 +4138,26 @@ impl EngineCore {
                         batch,
                         scratch,
                         mono_thresh,
+                        painted_on,
                     } => {
                         let drect = batch.dirty_rect;
-                        let (deltas, cleared) = layer.grid.apply_gpu_committed_tiles_with_epochs(
-                            &active.layer_id,
-                            batch.tiles,
-                            &active.before_tiles,
-                            Some(&active.before_epochs),
-                            mono_thresh,
+                        let moved = tiles_changed_under_stroke(layer, &active);
+                        let (mut deltas, mut cleared) =
+                            layer.grid.apply_gpu_committed_tiles_with_epochs(
+                                &active.layer_id,
+                                batch.tiles,
+                                &active.before_tiles,
+                                Some(&active.before_epochs),
+                                mono_thresh,
+                            );
+                        // The GPU composited onto the tiles as they were at pen-up.
+                        crate::collab::rebase_finished_stroke(
+                            &mut layer.grid,
+                            &mut deltas,
+                            &mut cleared,
+                            &moved,
+                            |c| painted_on.tiles.get(&c).cloned(),
+                            Some(scratch.as_ref()),
                         );
                         let dlods =
                             layer.grid.dirty_lods.each_mut().map(|set| set.drain().collect());
@@ -4157,6 +4278,7 @@ impl EngineCore {
                     let active_lod = crate::compositor::select_lod_for_zoom(
                         self.camera.zoom * self.viewport.dpr.max(0.5),
                     );
+                    let t_mipmaps = Instant::now();
                     self.renderer.update_layer_mipmaps_for_active_lod(
                         &work.doc_id,
                         &work.layer_id,
@@ -4167,6 +4289,7 @@ impl EngineCore {
                         mono_thresh,
                         Some(work.scratch.as_ref()),
                     );
+                    add_elapsed_ns(&self.perf_counters.ns_commit_mipmaps, t_mipmaps);
                 }
             }
         }
@@ -4623,6 +4746,7 @@ impl EngineCore {
     }
 
     fn run_loop(&mut self) {
+        crate::shader_stall::mark_render_thread();
         while self.running.load(Ordering::Relaxed) {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.run_loop_iteration()
@@ -4795,8 +4919,12 @@ impl EngineCore {
 
             // Animate marching ants at Wave 2A's 18 Hz idle cadence (both GPU and CPU backends)
             // using lock-free cached selection presence (ZERO `documents.read()` per wake!).
-            let has_active_sel =
-                self.visible && self.has_selection_cache.load(Ordering::Relaxed);
+            let has_active_sel = self.visible
+                && (self.has_selection_cache.load(Ordering::Relaxed)
+                    || self
+                        .active_gpu_stroke
+                        .as_ref()
+                        .is_some_and(|s| s.is_selection_stroke));
             let should_redraw_ants = if self.surface_detached {
                 false
             } else if let Some(cpu) = self.cpu.as_ref() {
@@ -4826,6 +4954,7 @@ impl EngineCore {
             }
 
             self.flush_throttled_events(clock::now_ms());
+            self.finish_brush_prep_if_idle();
 
             // Drain at most ONE deferred offscreen readback (Brush Preview / Navigator / Timelapse)
             // only when no live stroke is in progress so live drawing is never stalled.
@@ -4887,18 +5016,30 @@ impl EngineCore {
                         None => mgr.active_document(),
                     };
                     match doc_opt {
-                        Some(doc) => Ok((doc.clone_cow_snapshot(), scratch)),
+                        Some(doc) => Ok((doc.clone_cow_snapshot_for_tool(), scratch)),
                         None => Err("No active document available for GPU flatten".to_string()),
                     }
                 };
                 let res = match snap_res {
-                    Ok((snapshot, scratch)) => self.renderer.render_document_flattened(
-                        &snapshot,
-                        Some(scratch.as_ref()),
-                        &options,
-                    ),
+                    Ok((mut snapshot, scratch)) => snapshot
+                        .settle_snapshot_for_saving(Some(scratch.as_ref()))
+                        .and_then(|()| {
+                            self.renderer.render_document_flattened(
+                                &snapshot,
+                                Some(scratch.as_ref()),
+                                &options,
+                            )
+                        }),
                     Err(e) => Err(e),
                 };
+                let _ = reply.send(res);
+            }
+            EngineCommand::RenderSnapshotFlattened { doc, options, reply } => {
+                let res = self.renderer.render_document_flattened(&doc, None, &options);
+                let no_active_docs = self.documents.read().active_document().is_none();
+                self.renderer.invalidate_document(&doc.id, no_active_docs);
+                *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
+                self.dirty = true;
                 let _ = reply.send(res);
             }
             EngineCommand::RenderLayerThumbnail {
@@ -4973,8 +5114,13 @@ impl EngineCore {
             // pending vec drained right after attach (see `parked_deferred`).
             if self.gpu_parked() {
                 match &cmd {
-                    EngineCommand::AttachSurface { .. }
-                    | EngineCommand::DetachSurface { .. }
+                    // [NJN] Seam #1: surface lifecycle + world layout stay
+                    // allowed while parked (they manage the parked state).
+                    EngineCommand::Njn(
+                        NjnCommand::AttachSurface { .. }
+                        | NjnCommand::DetachSurface { .. }
+                        | NjnCommand::SetWorldLayout(_),
+                    )
                     | EngineCommand::Shutdown
                     | EngineCommand::SetViewport(_)
                     | EngineCommand::SetCamera(_)
@@ -5078,7 +5224,11 @@ impl EngineCore {
                     }
                     self.dirty = true;
                 }
+                // [NJN] Seam #1: every NJN-specific command dispatches into
+                // `njn::handler` (`EngineCore::handle_njn_command`).
+                EngineCommand::Njn(cmd) => self.handle_njn_command(cmd),
                 cmd @ EngineCommand::RenderDocumentFlattened { .. }
+                | cmd @ EngineCommand::RenderSnapshotFlattened { .. }
                 | cmd @ EngineCommand::RenderLayerThumbnail { .. } => {
                     if self.is_any_stroke_active() {
                         self.deferred_readback_cmds.push_back(cmd);
@@ -5136,6 +5286,7 @@ impl EngineCore {
                         cfg.custom_tip_angle_dynamics, cfg.custom_tip_angle
                     );
                     self.full_brush = *cfg;
+                    self.request_brush_prep();
                 }
                 EngineCommand::CleanDirtyBrush(preset_key) => {
                     self.renderer.clean_dirty_brush(preset_key.as_deref());
@@ -5213,6 +5364,7 @@ impl EngineCore {
                     {
                         eprintln!("[ink-engine] upload_brush_texture failed: {err}");
                     } else {
+                        self.invalidate_brush_prep();
                         let evicted = self.renderer.drain_evicted_brush_texture_hashes();
                         if !evicted.is_empty() {
                             self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
@@ -5330,28 +5482,6 @@ impl EngineCore {
                 EngineCommand::RequestRepaint => {
                     if self.visible && self.viewport.width_px > 0 && self.viewport.height_px > 0 {
                         self.dirty = true;
-                    }
-                }
-                EngineCommand::DetachSurface { done } => {
-                    let res = self.detach_surface_now();
-                    let _ = done.send(res);
-                }
-                EngineCommand::AttachSurface { target, done } => {
-                    let res = self.attach_surface_now(target);
-                    let ok = res.is_ok();
-                    let _ = done.send(res);
-                    if ok {
-                        // Replay everything parked while detached, now that a
-                        // renderer exists again. Drain into a local vec first
-                        // (handling may detach again; then re-park the rest).
-                        let parked: Vec<EngineCommand> = self.parked_deferred.drain(..).collect();
-                        for c in parked {
-                            if self.gpu_parked() {
-                                self.parked_deferred.push_back(c);
-                            } else if let Some(reply_tx) = self.execute_parked_command(c) {
-                                let _ = reply_tx;
-                            }
-                        }
                     }
                 }
                 #[cfg(target_os = "linux")]
@@ -5966,6 +6096,7 @@ impl EngineCore {
     /// stroke commit before processing a new `phase == 1` sample, signaling the caller to keep
     /// this sample unconsumed so it replays immediately after post-present commit completes.
     fn process_tablet_sample(&mut self, sample: NativeInputSample) -> bool {
+        self.wake_brush_prep();
         if sample.backend == 1 || sample.backend == 2 {
             self.last_tablet_sample_ms = sample.timestamp_ms;
             if sample.backend == 1 {
@@ -6067,7 +6198,11 @@ impl EngineCore {
                 }
                 match sample.phase {
                     2 => {
-                        let snap_15_deg = (sample.buttons & (0x0200 | 0x0800)) != 0;
+                        let snap_15_deg = self.policy.modifier_keys.should_snap_rotation_15_deg(
+                            (sample.buttons & 0x0400) != 0,
+                            (sample.buttons & 0x0800) != 0,
+                            (sample.buttons & 0x0200) != 0,
+                        );
                         let prev_cam = self.camera;
                         if self.navigator.update(
                             local_css_x,
@@ -6722,7 +6857,12 @@ impl EngineCore {
                 self.needs_idle_gpu_poll = true;
 
                 let after_ms = clock::now_ms();
-                if self.has_selection_cache.load(Ordering::Relaxed) {
+                if self.has_selection_cache.load(Ordering::Relaxed)
+                    || self
+                        .active_gpu_stroke
+                        .as_ref()
+                        .is_some_and(|s| s.is_selection_stroke)
+                {
                     self.renderer.mark_marching_ants_rendered(after_ms);
                 }
                 let frame_ms = (after_ms - frame_start_ms).max(0.01) as f32;
@@ -6980,7 +7120,7 @@ impl EngineCore {
                 self.recent_device_lost_ms.len()
             ));
         }
-        if let Some(reason) = cpu_switch_reason {
+        if let Some(reason) = cpu_switch_reason.filter(|_| target.has_cpu_presenter()) {
             let reason = format!("{reason}; last loss: {}", self.last_device_lost_reason);
             self.switch_to_cpu_backend(target, doc_w, doc_h, reason);
             return;
@@ -7005,6 +7145,7 @@ impl EngineCore {
                     }
                     // Background shader prewarm compiles every deferred pipeline (15+ s of CPU
                     // on WARP) while the same cores are rasterizing: compile on demand there.
+                    self.invalidate_brush_prep();
                     if self.is_visual_target && !self.renderer.is_software_adapter() {
                         self.renderer.spawn_background_prewarm(Arc::clone(&self.running));
                     }
@@ -7158,6 +7299,7 @@ impl EngineCore {
                 && idle_elapsed_ms >= IDLE_VRAM_TRIM_HYSTERESIS_MS
             {
                 self.renderer.trim_deep_idle();
+                self.note_brush_memory_trimmed();
                 let evicted = self.renderer.drain_evicted_brush_texture_hashes();
                 if !evicted.is_empty() {
                     self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
@@ -7173,6 +7315,7 @@ impl EngineCore {
                         >= pool_stats.capacity_bytes.saturating_mul(9);
                 if vram_high {
                     self.renderer.trim_compositor_on_idle();
+                    self.note_brush_memory_trimmed();
                     let evicted = self.renderer.drain_evicted_brush_texture_hashes();
                     if !evicted.is_empty() {
                         self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));

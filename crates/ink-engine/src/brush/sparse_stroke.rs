@@ -19,6 +19,7 @@ use super::shaders::{
 };
 use super::stroke_pages;
 use super::tip_cache::{BrushTextureKind, TipTextureCache};
+use crate::gpu_texture::EngineTextures;
 use crate::document::{Document, ImpastoLayerLight, LayerNode};
 use crate::memory::{GpuTileKey, GpuTilePool, ScratchBackend};
 use crate::natural_paint::{
@@ -30,6 +31,12 @@ use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
+
+// [NJN] Seam #5: WASM staging pool extracted to `sparse_stroke_wasm_njn.rs`.
+#[path = "sparse_stroke_wasm_njn.rs"]
+mod sparse_stroke_wasm_njn;
+#[cfg(target_arch = "wasm32")]
+use sparse_stroke_wasm_njn::WasmStagingPool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Global count of GPU compute dispatches issued by the stamp brush engine (WASM debug counter).
@@ -129,6 +136,9 @@ struct StrokePostUniforms {
     _pad0: f32,
     _pad1: f32,
     _pad2: f32,
+    dual_paper0: [f32; 4],
+    dual_paper1: [f32; 4],
+    dual_paper_flags: [u32; 4],
     slots: [i32; 4],
     paper_flags: [u32; 4],
     extra_flags: [u32; 4],
@@ -222,7 +232,7 @@ impl SparseStrokePool {
     }
 
     fn alloc_page(device: &wgpu::Device, label: &'static str, capacity: u32) -> StrokePage {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -395,20 +405,51 @@ pub struct CommittedTileBatch {
     pub dirty_rect: RectI32,
 }
 
+/// Max size-bucket index of the WASM staging pools (`NUM_BUCKETS - 1`; bucket `i`
+/// holds `2^i`-byte buffers). Shared by [`WasmStagingPool`] and the NaturalPaint
+/// async commit pool (`natural_paint::impasto::NpStagingPool`).
+pub(crate) const STAGING_BUCKET_MAX: usize = 31;
+
+/// WASM (TASK-214 perf): size-bucket index for a staging buffer request.
+/// Bucket `i` holds buffers of size `2^i`; a request of `size` bytes maps to the
+/// smallest bucket whose capacity covers it. Pure function — unit-testable on
+/// any target (no GPU/wasm dependency). Shared with the NaturalPaint async
+/// commit pool (`natural_paint::impasto`).
+///
+/// The bucket count is derived from `u64::BITS`, NOT `usize::BITS`: on wasm32
+/// `usize` is 32 bits, and subtracting a u64 `leading_zeros` count (up to 64)
+/// from it underflows for every realistic chunk size — the wrapped index then
+/// panicked `WasmStagingPool::acquire` on every pen-up commit (real-device
+/// freeze: "index out of bounds: the len is 32 but the index is 4294967285").
+pub(crate) fn staging_bucket_for_size(size: u64) -> usize {
+    if size <= 1 {
+        return 0;
+    }
+    // Highest set bit of (size - 1) + 1 == ceil(log2(size)).
+    let bucket = u64::BITS - (size - 1).leading_zeros();
+    // Clamp into the pool range. Real chunks are bounded far below 2^31
+    // (max 16 tiles * 256 KB = 2^22), so this is a panic guard only.
+    bucket.min(STAGING_BUCKET_MAX as u32) as usize
+}
+
+
 /// WASM (TASK-207): one submitted commit chunk awaiting its non-blocking `map_async`
 /// readback.
 ///
 /// `ready` is set by the `map_async` callback when the JS event loop resolves the promise
 /// (which can only happen between Rust executions on the main thread);
 /// `EngineCore::poll_pending_wasm_commits` polls these every frame and drains them once
-/// ready. Never blocks: no OS thread, no `std::thread::sleep`. Each chunk owns a FRESH
-/// staging buffer, so consecutive commits (rapid back-to-back strokes) never contend.
+/// ready. Never blocks: no OS thread, no `std::thread::sleep`. Each chunk owns a
+/// pooled staging buffer (TASK-214 perf), so consecutive commits (rapid back-to-back
+/// strokes) never contend.
 #[cfg(target_arch = "wasm32")]
 struct PendingWasmChunk {
     commit_id: u64,
     doc_key: u32,
     layer_key: u32,
     staging: wgpu::Buffer,
+    /// Size bucket the staging buffer belongs to (for pool release).
+    staging_bucket: usize,
     total_readback_bytes: u64,
     ready: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>,
@@ -507,7 +548,7 @@ pub struct GpuBrushEngine {
     post_scratch_view: wgpu::TextureView,
     post_scratch_is_1024: bool,
     post_scratch_gen: u64,
-    cached_post_bg: Option<((u64, u64, u64, u64, u64), wgpu::BindGroup)>,
+    cached_post_bg: Option<((u64, u64, u64, u64, u64, u64), wgpu::BindGroup)>,
 
     // 2-pass seamless watercolor wet-edge compute pipelines (lazily compiled)
     wet_bgl: wgpu::BindGroupLayout,
@@ -582,6 +623,11 @@ pub struct GpuBrushEngine {
     /// WASM (TASK-207): true when the most recent commit call actually submitted chunk(s).
     #[cfg(target_arch = "wasm32")]
     wasm_last_commit_submitted: bool,
+    /// WASM (TASK-214 perf): bounded free-list pool of reusable `MAP_READ` staging
+    /// buffers (replaces per-chunk create/destroy with acquire/release by size bucket).
+    #[cfg(target_arch = "wasm32")]
+    wasm_staging_pool: WasmStagingPool,
+    is_selection_brush_erase: bool,
 }
 
 impl GpuBrushEngine {
@@ -791,6 +837,16 @@ impl GpuBrushEngine {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ], &[(1, 16), (2, 32)]),
         });
         let wet_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -937,7 +993,7 @@ impl GpuBrushEngine {
         });
 
         // 2. Tiny 1×1 dummy view bound to `padded_in` during wet-edge Pass 1
-        let wet_dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let wet_dummy_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-brush-wet-dummy-1x1"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -984,7 +1040,7 @@ impl GpuBrushEngine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let commit_dummy_sel_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let commit_dummy_sel_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-tile-commit-dummy-sel"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -1142,6 +1198,9 @@ impl GpuBrushEngine {
             last_wasm_commit_id: 0,
             #[cfg(target_arch = "wasm32")]
             wasm_last_commit_submitted: false,
+            #[cfg(target_arch = "wasm32")]
+            wasm_staging_pool: WasmStagingPool::new(),
+            is_selection_brush_erase: false,
         }
     }
 
@@ -1204,6 +1263,7 @@ impl GpuBrushEngine {
         dab_bgl: &wgpu::BindGroupLayout,
         viewport_format: wgpu::TextureFormat,
     ) -> DabRenderPipelines {
+        let _stall = crate::shader_stall::compiling("dab_pipelines");
         let dab_shader_src = build_brush_dab_wgsl();
         let dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-brush-dab-shader"),
@@ -1331,6 +1391,7 @@ impl GpuBrushEngine {
         device: &wgpu::Device,
         dab_compute_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("dab_compute_pipeline");
         let dab_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-brush-dab-compute-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_stroke_dab_compute_wgsl())),
@@ -1354,6 +1415,7 @@ impl GpuBrushEngine {
         device: &wgpu::Device,
         post_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("post_pipeline");
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-brush-post-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_stroke_post_tile_wgsl())),
@@ -1377,6 +1439,7 @@ impl GpuBrushEngine {
         device: &wgpu::Device,
         wet_bgl: &wgpu::BindGroupLayout,
     ) -> WetEdgePipelines {
+        let _stall = crate::shader_stall::compiling("wet_pipelines");
         let wet_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-brush-wet-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_wet_edge_tile_wgsl())),
@@ -1409,6 +1472,7 @@ impl GpuBrushEngine {
         device: &wgpu::Device,
         commit_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("commit_pipeline");
         let commit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-tile-commit-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_tile_commit_compute_wgsl())),
@@ -1582,11 +1646,25 @@ impl GpuBrushEngine {
     #[inline]
     pub fn set_selection_brush_stroke(&mut self, active: bool) {
         self.is_selection_brush_stroke = active;
+        if !active {
+            self.is_selection_brush_erase = false;
+        }
+    }
+
+    #[inline]
+    pub fn set_selection_brush_stroke_mode(&mut self, active: bool, erase: bool) {
+        self.is_selection_brush_stroke = active;
+        self.is_selection_brush_erase = active && erase;
     }
 
     #[inline]
     pub fn is_selection_brush_stroke(&self) -> bool {
         self.is_selection_brush_stroke
+    }
+
+    #[inline]
+    pub fn is_selection_brush_erase(&self) -> bool {
+        self.is_selection_brush_stroke && self.is_selection_brush_erase
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2004,7 +2082,7 @@ impl GpuBrushEngine {
                     false,
                     &sec_brush,
                     secondary_dabs,
-                    false,
+                    true,
                 );
             }
         }
@@ -2012,8 +2090,8 @@ impl GpuBrushEngine {
             let mode = brush
                 .dual_brush_config
                 .as_ref()
-                .map(|d| d.combine_mode)
-                .unwrap_or(DualBrushCompositeMode::Multiply);
+                .map(|d| (d.combine_mode, d.blend_color))
+                .unwrap_or_default();
             Some((
                 self.secondary_pool.page_views(&self.pool_dummy_page_view),
                 self.secondary_pool.gen,
@@ -2282,7 +2360,7 @@ impl GpuBrushEngine {
         self.dirty_post_tiles.clear();
         self.doc_width = doc_width.max(1);
         self.doc_height = doc_height.max(1);
-        self.mono_1bit = mono_1bit || brush.anti_alias == 0;
+        self.mono_1bit = mono_1bit || brush.raster_anti_alias() == 0;
         self.pin_active_brush_tips(&brush);
         self.active_brush = brush;
         self.stroke_rand_offset = stroke_rand_offset;
@@ -2294,6 +2372,34 @@ impl GpuBrushEngine {
         self.avg_pressure = 0.5;
         self.use_resolved_output = self.needs_post_pass();
         self.active = true;
+    }
+
+    /// Does the slow part of a brush's first stroke in advance: tip and paper uploads and the
+    /// first page of stroke memory. Only between strokes.
+    pub fn prepare_brush(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        brush: &NativeBrushConfig,
+    ) {
+        if self.active || self.natural_paint.is_active() {
+            return;
+        }
+        let secondary = brush.build_secondary_brush_config();
+        // The primary goes last, so it is the most recently used one and idle trimming keeps it.
+        for b in secondary.iter().chain(std::iter::once(brush)) {
+            let _ = self.tip_cache.resolve_tip_and_paper(
+                device,
+                queue,
+                b.tip_key.as_deref(),
+                &b.sub_tip_keys,
+                b.paper_texture_key.as_deref(),
+                b.surface_texture_id.as_deref(),
+            );
+        }
+        if !brush.is_natural_paint_brush() && !brush.is_color_mixing_stamp_brush() {
+            self.primary_pool.reserve_new_tiles(device, 1);
+        }
     }
 
     /// Resets stroke buffers after commit or cancel.
@@ -2588,8 +2694,12 @@ impl GpuBrushEngine {
             && (primary_brush.blend_tips_mode != CspBlendTipsMode::Normal
                 || primary_dabs.iter().any(|d| d.extra[0].abs() < 0.999)
                 || self.compute_stamp_is_cheaper(primary_dabs, primary_jobs.len()));
+        let secondary_blend = secondary_brush
+            .as_ref()
+            .map_or(CspBlendTipsMode::Normal, |b| b.blend_tips_mode);
         let secondary_use_compute = !secondary_jobs.is_empty()
-            && (secondary_dabs.iter().any(|d| d.extra[0].abs() < 0.999)
+            && (secondary_blend != CspBlendTipsMode::Normal
+                || secondary_dabs.iter().any(|d| d.extra[0].abs() < 0.999)
                 || self.compute_stamp_is_cheaper(secondary_dabs, secondary_jobs.len()));
 
         let mut prim_bg_slot: Option<usize> = None;
@@ -2660,7 +2770,7 @@ impl GpuBrushEngine {
                                 tip_mode,
                                 tip_layers,
                                 paper_size,
-                                false,
+                                true,
                             );
                             let off = (base_idx + j) * UNIFORM_STRIDE as usize;
                             let src = bytemuck::bytes_of(&u);
@@ -2682,7 +2792,7 @@ impl GpuBrushEngine {
         // Programmable compute rasterizer streams (Opacity ceiling / Darken / Compare):
         // ONE dispatch per stream covering every dirty tile, with per-workgroup dab culling.
         {
-            let primary_blend_code = match primary_brush.blend_tips_mode {
+            let blend_code = |mode: CspBlendTipsMode| match mode {
                 CspBlendTipsMode::Normal => 0u32,
                 CspBlendTipsMode::Darken => 1u32,
                 CspBlendTipsMode::Compare => 2u32,
@@ -2693,7 +2803,7 @@ impl GpuBrushEngine {
                     is_primary: true,
                     brush: &primary_brush,
                     jobs: &primary_jobs,
-                    blend_code: primary_blend_code,
+                    blend_code: blend_code(primary_brush.blend_tips_mode),
                     allow_per_dab_paper: true,
                 });
             }
@@ -2703,8 +2813,8 @@ impl GpuBrushEngine {
                         is_primary: false,
                         brush: sec_brush,
                         jobs: &secondary_jobs,
-                        blend_code: 0,
-                        allow_per_dab_paper: false,
+                        blend_code: blend_code(sec_brush.blend_tips_mode),
+                        allow_per_dab_paper: true,
                     });
                 }
             }
@@ -3033,7 +3143,7 @@ impl GpuBrushEngine {
         } else {
             TILE_SIZE as u32
         };
-        device.create_texture(&wgpu::TextureDescriptor {
+        device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(if multi_tile_1024 {
                 "ink-brush-post-scratch-1024"
             } else {
@@ -3059,7 +3169,7 @@ impl GpuBrushEngine {
         } else {
             (1u32, 1u32)
         };
-        device.create_texture(&wgpu::TextureDescriptor {
+        device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(if active {
                 "ink-brush-wet-padded-1024x320"
             } else {
@@ -3310,7 +3420,7 @@ impl GpuBrushEngine {
                 tip_mode,
                 u32::from(brush.is_color_tip),
                 u32::from(brush.is_dual_tone_tip),
-                brush.anti_alias.min(3) as u32,
+                brush.raster_anti_alias() as u32,
             ],
             flags1: [
                 u32::from(apply_per_dab),
@@ -3477,7 +3587,7 @@ impl GpuBrushEngine {
                 tip_mode,
                 u32::from(brush.is_color_tip),
                 u32::from(brush.is_dual_tone_tip),
-                brush.anti_alias.min(3) as u32,
+                brush.raster_anti_alias() as u32,
             ],
             flags1: [
                 u32::from(apply_per_dab),
@@ -3532,7 +3642,7 @@ impl GpuBrushEngine {
         self.ensure_instance_buf(device, flat_instances.len());
         queue.write_buffer(&self.dab_instance_buf, 0, bytemuck::cast_slice(&flat_instances));
 
-        let use_compute = (is_primary && brush.blend_tips_mode != CspBlendTipsMode::Normal)
+        let use_compute = brush.blend_tips_mode != CspBlendTipsMode::Normal
             || dabs.iter().any(|d| d.extra[0].abs() < 0.999);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3540,14 +3650,10 @@ impl GpuBrushEngine {
         });
 
         if use_compute {
-            let blend_code = if is_primary {
-                match brush.blend_tips_mode {
-                    CspBlendTipsMode::Normal => 0u32,
-                    CspBlendTipsMode::Darken => 1u32,
-                    CspBlendTipsMode::Compare => 2u32,
-                }
-            } else {
-                0u32
+            let blend_code = match brush.blend_tips_mode {
+                CspBlendTipsMode::Normal => 0u32,
+                CspBlendTipsMode::Darken => 1u32,
+                CspBlendTipsMode::Compare => 2u32,
             };
             let streams = [ComputeStreamReq {
                 is_primary,
@@ -3677,6 +3783,18 @@ impl GpuBrushEngine {
             .as_ref()
             .map(|d| d.combine_mode.as_u32() as i32)
             .unwrap_or(0);
+        let dual_blends_color = self
+            .active_brush
+            .dual_brush_config
+            .as_ref()
+            .is_some_and(|d| d.blend_color);
+        let dual_paper = if dual_enabled {
+            self.active_brush
+                .build_secondary_brush_config()
+                .filter(|b| b.effective_grain_strength() > 0.001 && !b.paper_texture_apply_each_plot)
+        } else {
+            None
+        };
         let apply_stroke_paper = self.active_brush.effective_grain_strength() > 0.001
             && !self.active_brush.paper_texture_apply_each_plot;
         let wet_active = self.active_brush.wet_edge > 0.01;
@@ -3745,6 +3863,11 @@ impl GpuBrushEngine {
                 );
                 ([p.width as f32, p.height as f32], p.id)
             };
+            let (dual_paper_size, dual_paper_id) = {
+                let key = dual_paper.as_ref().and_then(|b| b.paper_texture_key.as_deref());
+                let p = self.tip_cache.resolve_paper_texture(device, queue, key, None);
+                ([p.width as f32, p.height as f32], p.id)
+            };
 
             let elem_sz = std::mem::size_of::<StrokePostUniforms>();
             let mut inactive = StrokePostUniforms::zeroed();
@@ -3784,9 +3907,38 @@ impl GpuBrushEngine {
                         _pad0: 0.0,
                         _pad1: 0.0,
                         _pad2: 0.0,
+                        dual_paper0: dual_paper.as_ref().map_or([1.0; 4], |b| {
+                            [
+                                dual_paper_size[0],
+                                dual_paper_size[1],
+                                b.paper_texture_scale.clamp(0.05, 10.0),
+                                b.paper_texture_rotate.to_radians(),
+                            ]
+                        }),
+                        dual_paper1: dual_paper.as_ref().map_or([0.0; 4], |b| {
+                            [
+                                b.paper_texture_brightness,
+                                b.paper_texture_contrast,
+                                b.effective_grain_strength(),
+                                0.0,
+                            ]
+                        }),
+                        dual_paper_flags: dual_paper.as_ref().map_or([0; 4], |b| {
+                            [
+                                1,
+                                b.paper_texture_mode.as_u32(),
+                                b.grain_mapping_mode.as_u32(),
+                                u32::from(b.paper_texture_invert)
+                                    | u32::from(b.emphasize_density) << 1,
+                            ]
+                        }),
                         slots: [p_slot, s_slot, i32::from(dual_enabled), dual_mode],
                         paper_flags: [
-                            u32::from(apply_stroke_paper),
+                            if apply_stroke_paper && self.active_brush.csp_rules {
+                                2
+                            } else {
+                                u32::from(apply_stroke_paper)
+                            },
                             self.active_brush.paper_texture_mode.as_u32(),
                             self.active_brush.grain_mapping_mode.as_u32(),
                             u32::from(self.active_brush.paper_texture_invert),
@@ -3794,7 +3946,7 @@ impl GpuBrushEngine {
                         extra_flags: [
                             u32::from(self.active_brush.emphasize_density),
                             u32::from(self.mono_1bit),
-                            0,
+                            u32::from(dual_blends_color),
                             0,
                         ],
                     };
@@ -3814,9 +3966,20 @@ impl GpuBrushEngine {
                 self.primary_pool.gen,
                 self.secondary_pool.gen,
                 paper_id,
+                dual_paper_id,
                 self.post_scratch_gen,
             );
             if !matches!(&self.cached_post_bg, Some((k, _)) if *k == bg_key) {
+                let dual_paper_view = self
+                    .tip_cache
+                    .resolve_paper_texture(
+                        device,
+                        queue,
+                        dual_paper.as_ref().and_then(|b| b.paper_texture_key.as_deref()),
+                        None,
+                    )
+                    .view
+                    .clone();
                 let paper = self.tip_cache.resolve_paper_texture(
                     device,
                     queue,
@@ -3856,6 +4019,10 @@ impl GpuBrushEngine {
                         wgpu::BindGroupEntry {
                             binding: 5,
                             resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&dual_paper_view),
                         },
                     ], 1, 16, &primary_views), 2, 32, &secondary_views),
                 });
@@ -4404,6 +4571,7 @@ impl GpuBrushEngine {
         let mono_flag = u32::from(mono_layer);
         let brush_opacity = self.active_brush.opacity.clamp(0.0, 1.0);
         let bg_color = self.active_brush.bg_color;
+        let pigment = if mono_layer { 0.0 } else { self.active_brush.stroke_pigment_strength() };
 
         let active_sel = selection.filter(|s| s.is_active());
         let sel_default_u8 = active_sel
@@ -4625,7 +4793,7 @@ impl GpuBrushEngine {
                     let u = TileCommitUniforms {
                         slots: [base_slot, stroke_slot as i32, sel_slot, tile_i as i32],
                         flags: [combine_code, is_eraser, u32::from(alpha_locked), mono_flag],
-                        extra: [is_bg_eraser, sel_default_u8, 0, 0],
+                        extra: [is_bg_eraser, sel_default_u8, pigment.to_bits(), 0],
                         params: [brush_opacity, bg_color[0], bg_color[1], bg_color[2]],
                     };
                     let off = batch_base + k * elem_sz;
@@ -4727,19 +4895,15 @@ impl GpuBrushEngine {
 
             #[cfg(target_arch = "wasm32")]
             {
-                // WASM (TASK-207): fresh staging buffer per chunk + non-blocking
+                // WASM (TASK-207/214 perf): pooled staging buffer + non-blocking
                 // `map_async`. The callback only records the result and flips an
                 // `AtomicBool`; it fires on the JS event loop (between Rust executions),
                 // and `EngineCore::poll_pending_wasm_commits` drains ready chunks once per
-                // frame. No thread, no sleep; each commit owns its staging buffer, so a
-                // second stroke can start immediately even while the first one's readback
-                // is still in flight.
-                let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ink-tile-commit-rgba8-wasm-readback"),
-                    size: total_readback_bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                // frame. No thread, no sleep; each commit owns its staging buffer (recycled
+                // from the size-bucket pool), so a second stroke can start immediately even
+                // while the first one's readback is still in flight.
+                let (staging, staging_bucket) =
+                    self.wasm_staging_pool.acquire(device, total_readback_bytes);
                 encoder.copy_buffer_to_buffer(
                     &self.commit_rgba8_storage_buf,
                     0,
@@ -4782,6 +4946,7 @@ impl GpuBrushEngine {
                     doc_key,
                     layer_key,
                     staging,
+                    staging_bucket,
                     total_readback_bytes,
                     ready,
                     result,
@@ -4968,7 +5133,10 @@ impl GpuBrushEngine {
             for s in chunk.chunk_pins {
                 gpu_pool.unpin_slot(s);
             }
-            chunk.staging.destroy();
+            // TASK-214 perf: return the staging buffer to the pool instead of
+            // destroying it (bounded free-list; overflow buffers are destroyed).
+            self.wasm_staging_pool
+                .release(chunk.staging, chunk.staging_bucket);
 
             // Fold the chunk into its commit group; emit the group once it is complete.
             if let Some(gi) = group_idx {
@@ -5309,5 +5477,88 @@ impl GpuBrushEngine {
             .saturating_add(self.resolved_pool.allocated_vram_bytes())
             .saturating_add(commit_bytes)
             .saturating_add(self.natural_paint.pools.allocated_vram_bytes())
+    }
+}
+
+#[cfg(test)]
+mod wasm_staging_pool_tests {
+    use super::{staging_bucket_for_size, STAGING_BUCKET_MAX};
+
+    /// TASK-214 perf: the size-bucket function maps a byte request to the
+    /// smallest power-of-two bucket that covers it. Verified for the tile
+    /// commit sizes this engine actually produces (1..64 tiles × 256 KB).
+    #[test]
+    fn staging_bucket_covers_requested_size() {
+        let tile_bytes = 256 * 256 * 4; // TILE_SIZE^2 * RGBA8
+        for tiles in 1..=64usize {
+            let size = (tiles * tile_bytes) as u64;
+            let bucket = staging_bucket_for_size(size);
+            assert!(
+                (1u64 << bucket) >= size,
+                "bucket {bucket} ({} bytes) < requested {size}",
+                1u64 << bucket
+            );
+            // Smallest covering bucket: one step down must NOT cover.
+            if bucket > 0 {
+                assert!(
+                    (1u64 << (bucket - 1)) < size,
+                    "bucket {bucket} is not minimal for {size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn staging_bucket_edge_cases() {
+        assert_eq!(staging_bucket_for_size(0), 0);
+        assert_eq!(staging_bucket_for_size(1), 0);
+        assert_eq!(staging_bucket_for_size(2), 1);
+        assert_eq!(staging_bucket_for_size(3), 2);
+        assert_eq!(staging_bucket_for_size(256 * 256 * 4), 18); // 2^18 = 262144
+    }
+
+    /// Regression (real-device freeze): the bucket must be derived from u64
+    /// semantics, never `usize::BITS` — on wasm32 (32-bit `usize`) the old
+    /// formula wrapped to a huge index and panicked `WasmStagingPool::acquire`
+    /// on every pen-up commit ("len is 32 but the index is 4294967285").
+    /// The expected value is recomputed independently of the implementation.
+    #[test]
+    fn staging_bucket_stays_in_pool_range_for_all_realistic_sizes() {
+        let tile_bytes = 256 * 256 * 4;
+        let mut sizes: Vec<u64> = Vec::new();
+        for tiles in 1..=64usize {
+            sizes.push((tiles * tile_bytes) as u64);
+        }
+        for exp in 0..=31u32 {
+            sizes.push(1u64 << exp);
+            sizes.push((1u64 << exp) + 1);
+        }
+        for size in sizes {
+            let bucket = staging_bucket_for_size(size);
+            assert!(
+                bucket <= STAGING_BUCKET_MAX,
+                "bucket {bucket} out of pool range for size {size}"
+            );
+            let expected = if size <= 1 {
+                0
+            } else {
+                (64 - (size - 1).leading_zeros()) as usize
+            };
+            assert_eq!(
+                bucket,
+                expected.min(STAGING_BUCKET_MAX),
+                "wrong bucket for size {size}"
+            );
+        }
+    }
+
+    /// Sizes above 2^31 are unreachable (max chunk = 16 tiles × 256 KB = 2^22),
+    /// but must clamp into the pool range instead of panicking.
+    #[test]
+    fn staging_bucket_clamps_beyond_pool_range() {
+        assert_eq!(staging_bucket_for_size(1u64 << 31), 31);
+        assert_eq!(staging_bucket_for_size((1u64 << 31) + 1), STAGING_BUCKET_MAX);
+        assert_eq!(staging_bucket_for_size(1u64 << 40), STAGING_BUCKET_MAX);
+        assert_eq!(staging_bucket_for_size(u64::MAX), STAGING_BUCKET_MAX);
     }
 }

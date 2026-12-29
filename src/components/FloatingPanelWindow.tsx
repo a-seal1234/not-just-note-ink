@@ -25,6 +25,7 @@ import {
 import { getFloatingSizeBounds, resolveAdaptiveTabDensity } from '../utils/workspacePresets';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { useWorkspaceStore, workspaceStoreActions } from '../stores';
+import { useTabStripTouchAction } from '../hooks/useTabStripTouchAction';
 import { isImeComposing, useI18n } from '../i18n';
 
 export const FLOATING_HEADER_HEIGHT = 28;
@@ -42,10 +43,12 @@ export interface FloatingPanelWindowProps {
   ) => React.ReactNode;
   onStartHeaderDrag: (e: React.PointerEvent<HTMLDivElement>, floatingId: string) => void;
   onStartTabDrag: (
-    e: React.PointerEvent<HTMLButtonElement>,
+    e: React.PointerEvent<HTMLElement>,
     panelId: DockPanelId,
     floatingId: string
   ) => void;
+  isTransformActive?: boolean;
+  onTransformBlocked?: () => void;
 }
 
 type ResizeEdge = 'right' | 'left' | 'bottom' | 'bottom-right' | 'bottom-left';
@@ -60,6 +63,8 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     renderPanelBody,
     onStartHeaderDrag,
     onStartTabDrag,
+    isTransformActive = false,
+    onTransformBlocked,
   }) => {
     const { t, td } = useI18n();
     const workspaceLocks = useWorkspaceStore((s) => s.workspaceLocks);
@@ -68,6 +73,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
     const menuBtnRef = useRef<HTMLButtonElement>(null);
     const portalMenuRef = useRef<HTMLDivElement>(null);
+    const tabStripRef = useRef<HTMLDivElement>(null);
 
     const safePanelIds = Array.isArray(panel?.panelIds)
       ? panel.panelIds.filter((pid) => Boolean(DOCK_PANEL_META[pid]))
@@ -78,6 +84,9 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     const activeMeta = activePanelId ? DOCK_PANEL_META[activePanelId] : undefined;
     const isMultiTab = safePanelIds.length > 1;
     const isNarrow = panel.width < 150;
+    // Only the menu, which can collapse the panel too, and the close button fit
+    const isTiny = panel.width < 96;
+    useTabStripTouchAction(tabStripRef, 'x', safePanelIds.join('|'));
     const panelShortcutLabel = useDockPanelShortcutLabel(activePanelId);
 
     const computeMenuPosition = useCallback(() => {
@@ -239,6 +248,25 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
         data-collapsed={String(panel.collapsed)}
         role="region"
         aria-label={t('{title} Floating Panel', { title: td(activeMeta.title) })}
+        aria-disabled={isTransformActive || undefined}
+        onPointerDownCapture={
+          isTransformActive
+            ? (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onTransformBlocked?.();
+              }
+            : undefined
+        }
+        onClickCapture={
+          isTransformActive
+            ? (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onTransformBlocked?.();
+              }
+            : undefined
+        }
         onPointerDown={(e) => {
           e.stopPropagation();
           workspaceStoreActions.bringFloatingPanelToFront(panel.id);
@@ -251,7 +279,9 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
           height: panel.collapsed ? FLOATING_HEADER_HEIGHT : panel.height,
           zIndex,
         }}
-        className={`pointer-events-auto flex flex-col select-none rounded-ui-md bg-ui-floating text-ui-primary transition-shadow ${
+        className={`pointer-events-auto flex flex-col select-none rounded-ui-md bg-ui-floating text-ui-primary transition-[shadow,opacity] ${
+          isTransformActive ? 'opacity-45 cursor-not-allowed ' : ''
+        }${
           isMergeTabTarget
             ? 'border border-ui-accent ring-1 ring-ui-accent-border shadow-ui-popover'
             : isDragging && isDockTargetActive
@@ -330,6 +360,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
             );
             return (
             <div
+              ref={tabStripRef}
               data-tab-density={floatTabDensity}
               onWheel={(e) => {
                 const el = e.currentTarget;
@@ -425,25 +456,27 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 <Pin className="w-3 h-3" />
               </button>
             )}
-            <button
-              type="button"
-              data-testid={`floating-collapse-btn-${activePanelId}`}
-              onClick={() => workspaceStoreActions.toggleFloatingCollapsed(panel.id)}
-              title={panel.collapsed ? t('Expand Panel') : t('Hide / Collapse Panel')}
-              aria-label={
-                panel.collapsed
-                  ? t('Expand {title}', { title: td(activeMeta.title) })
-                  : t('Hide {title}', { title: td(activeMeta.title) })
-              }
-              aria-expanded={!panel.collapsed}
-              className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
-                panel.collapsed
-                  ? 'text-ui-accent bg-ui-control-active'
-                  : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
-              }`}
-            >
-              <Minus className="w-3 h-3" />
-            </button>
+            {!isTiny && (
+              <button
+                type="button"
+                data-testid={`floating-collapse-btn-${activePanelId}`}
+                onClick={() => workspaceStoreActions.toggleFloatingCollapsed(panel.id)}
+                title={panel.collapsed ? t('Expand Panel') : t('Hide / Collapse Panel')}
+                aria-label={
+                  panel.collapsed
+                    ? t('Expand {title}', { title: td(activeMeta.title) })
+                    : t('Hide {title}', { title: td(activeMeta.title) })
+                }
+                aria-expanded={!panel.collapsed}
+                className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
+                  panel.collapsed
+                    ? 'text-ui-accent bg-ui-control-active'
+                    : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
+                }`}
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+            )}
             <button
               type="button"
               data-testid={`floating-close-btn-${activePanelId}`}

@@ -255,6 +255,29 @@ export function doesCutSegmentCrossFrame(
   return maxT >= 0 && minT <= 1;
 }
 
+/** Snaps the end of a cut line to the nearest 15° step around its start, keeping its length. */
+export function constrainCutLineEnd(start: Point2D, end: Point2D): Point2D {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-4) return end;
+  const step = Math.PI / 12;
+  const steps = Math.round(Math.atan2(dy, dx) / step);
+  // Exact axis-aligned cuts, free of floating point drift
+  if (steps % 12 === 0) return { x: start.x + Math.sign(dx) * len, y: start.y };
+  if (steps % 6 === 0) return { x: start.x, y: start.y + Math.sign(dy) * len };
+  return {
+    x: start.x + Math.cos(steps * step) * len,
+    y: start.y + Math.sin(steps * step) * len,
+  };
+}
+
+/** Gutter widths for a cut in pixels; they replace the ones stored on the divided frame. */
+export interface CutGutters {
+  verticalPx: number;
+  horizontalPx: number;
+}
+
 /**
  * Bisect a comic frame polygon along a cut line into two child polygon frames.
  * Uses exact Sutherland-Hodgman half-plane clipping with automatic manga gutter spacing.
@@ -263,7 +286,8 @@ export function bisectComicFrame(
   frame: ComicFrame,
   cutStart: Point2D,
   cutEnd: Point2D,
-  dpi = 600
+  dpi = 600,
+  gutters?: CutGutters
 ): [ComicFrame, ComicFrame] | null {
   const poly = frame.polygon;
   if (poly.length < 3) return null;
@@ -292,8 +316,11 @@ export function bisectComicFrame(
   // horizontal cut separates top/bottom frames by gutterHorizontal.
   const isMoreVertical = Math.abs(cutDy) >= Math.abs(cutDx);
   const rawGutter = isMoreVertical
-    ? frame.gutterVertical ?? mmToPixels(MANGA_GUTTER_VERTICAL_MM, dpi)
-    : frame.gutterHorizontal ?? mmToPixels(MANGA_GUTTER_HORIZONTAL_MM, dpi);
+    ? gutters?.verticalPx ?? frame.gutterVertical ?? mmToPixels(MANGA_GUTTER_VERTICAL_MM, dpi)
+    : gutters?.horizontalPx ?? frame.gutterHorizontal ?? mmToPixels(MANGA_GUTTER_HORIZONTAL_MM, dpi);
+  // The halves remember the gutter between them; the other direction was not cut and stays as is
+  const gutterVertical = isMoreVertical ? rawGutter : frame.gutterVertical;
+  const gutterHorizontal = isMoreVertical ? frame.gutterHorizontal : rawGutter;
 
   const normal: Point2D = {
     x: -cutDy / cutLen,
@@ -332,8 +359,8 @@ export function bisectComicFrame(
     layerId: frame.layerId,
     polygon: polyPos,
     borderWidth: frame.borderWidth,
-    gutterVertical: frame.gutterVertical,
-    gutterHorizontal: frame.gutterHorizontal,
+    gutterVertical,
+    gutterHorizontal,
     clipChildren: frame.clipChildren,
     fillBackground: frame.fillBackground,
     fillColor: frame.fillColor,
@@ -345,8 +372,8 @@ export function bisectComicFrame(
     layerId: frame.layerId,
     polygon: polyNeg,
     borderWidth: frame.borderWidth,
-    gutterVertical: frame.gutterVertical,
-    gutterHorizontal: frame.gutterHorizontal,
+    gutterVertical,
+    gutterHorizontal,
     clipChildren: frame.clipChildren,
     fillBackground: frame.fillBackground,
     fillColor: frame.fillColor,
@@ -376,7 +403,8 @@ export function divideFramesInFolder(
   cutStart: Point2D,
   cutEnd: Point2D,
   dpi = 600,
-  mode: FrameDivideMode = 'same-folder'
+  mode: FrameDivideMode = 'same-folder',
+  gutters?: CutGutters
 ): DivideFrameFolderResult {
   let divided = false;
   const sameFolderFrames: ComicFrame[] = [];
@@ -385,7 +413,7 @@ export function divideFramesInFolder(
 
   for (const frame of frames) {
     if (doesCutSegmentCrossFrame(frame, cutStart, cutEnd)) {
-      const split = bisectComicFrame(frame, cutStart, cutEnd, dpi);
+      const split = bisectComicFrame(frame, cutStart, cutEnd, dpi, gutters);
       if (split) {
         divided = true;
         sameFolderFrames.push(split[0], split[1]);

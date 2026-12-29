@@ -30,7 +30,9 @@ import { formatRotationDegrees } from '../utils/canvasUtils';
 import { MenuBar } from './MenuBar';
 import { WindowControls } from './WindowControls';
 import { CommandBar, WorkspaceCommandHandlers } from './CommandBar';
+import { isMacWkWebViewRuntime } from '../utils/interfaceScale';
 import { useI18n } from '../i18n';
+import { useWorkspaceStore } from '../stores';
 
 export {
   SYMMETRY_RULER_STORAGE_KEY,
@@ -85,6 +87,11 @@ export interface HeaderProps {
   softProofSettings?: SoftProofSettings;
   appView?: 'home' | 'workspace';
   onSelectAppView?: (view: 'home' | 'workspace') => void;
+  /** Notebook Layout quick switcher (top bar) — rendered only for Notebook
+   *  documents; single-page Canvas mode passes nothing (hidden). */
+  notebookLayoutSwitcher?: React.ReactNode;
+  isTransformActive?: boolean;
+  onTransformBlocked?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = React.memo(({
@@ -123,10 +130,24 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   searchCommandsShortcut,
   themePreset = 'modern',
   softProofSettings,
+  isTransformActive = false,
+  onTransformBlocked,
   appView = 'workspace',
   onSelectAppView,
+  notebookLayoutSwitcher,
 }) => {
   const { t } = useI18n();
+  const useNativeMacMenuBar = isMacWkWebViewRuntime();
+  const headerButtonIds = useWorkspaceStore((s) => s.headerButtonIds);
+  // A button the user left off still shows while its mode is on, so it can be turned off.
+  const showValueCheckBtn = Boolean(onToggleValueCheck) && headerButtonIds.includes('value-check');
+  const showFlipHBtn = Boolean(onToggleFlipHorizontal) && headerButtonIds.includes('flip-h');
+  const showFlipVBtn = Boolean(onToggleFlipVertical) && headerButtonIds.includes('flip-v');
+  const showCollabBtn =
+    Boolean(onOpenCollabModal) &&
+    (headerButtonIds.includes('collab') || isCollabConnected || isCollabReconnecting);
+  const showFocusModeBtn = headerButtonIds.includes('focus-mode') || isFocusMode;
+  const showAppearanceBtn = headerButtonIds.includes('appearance') || isAppearanceStudioOpen;
   const propRotated = Math.abs(rotation % 360) > 0.05;
   const [liveRotated, setLiveRotated] = useState(propRotated);
   const latestRotationRef = useRef(rotation);
@@ -196,17 +217,30 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     ]
   );
 
+  const handleBlockedInteraction = (e: React.SyntheticEvent) => {
+    if (!isTransformActive) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onTransformBlocked?.();
+  };
+
   return (
     <header
       data-tauri-drag-region
       data-chrome-bar="header"
       data-theme-preset={themePreset}
+      data-transform-locked={isTransformActive ? 'true' : undefined}
       className="h-[36px] px-2 flex items-center justify-between gap-2 select-none z-40 shrink-0 bg-ui-header text-ui-primary border-b border-ui-subtle"
     >
       {/* Left: Brand Mark + Compact Home | Workspace Switcher + Menu Bar */}
       <div
-        className="flex items-center gap-1.5 min-w-0 shrink overflow-x-auto no-scrollbar"
+        className={`relative flex items-center gap-1.5 min-w-0 shrink overflow-x-auto no-scrollbar transition-opacity ${
+          isTransformActive ? 'opacity-45 cursor-not-allowed' : ''
+        }`}
         style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+        onPointerDownCapture={isTransformActive ? handleBlockedInteraction : undefined}
+        onClickCapture={isTransformActive ? handleBlockedInteraction : undefined}
+        aria-disabled={isTransformActive || undefined}
       >
         <div className="w-5 h-5 flex items-center justify-center shrink-0">
           <img
@@ -220,7 +254,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           role="tablist"
           aria-label={t('App View')}
           data-testid="header-view-switcher"
-          className="h-6 p-0.5 rounded-ui-sm bg-ui-input border border-ui-subtle flex items-center gap-0.5 shrink-0"
+          className="h-6 p-0.5 rounded-ui-sm bg-ui-input flex items-center gap-0.5 shrink-0"
         >
           <button
             type="button"
@@ -254,11 +288,20 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           </button>
         </div>
 
-        <MenuBar sections={menuSections} />
+        {!useNativeMacMenuBar && <MenuBar sections={menuSections} />}
       </div>
 
-      {/* Center: Customizable CSP Command Bar + Workspace Preset Selector */}
-      <div className="flex-1 min-w-0 overflow-hidden flex items-center justify-center px-1">
+      {/* Next to the left group: Customizable CSP Command Bar + Workspace Preset Selector */}
+      <div
+        data-tauri-drag-region
+        data-testid="header-command-area"
+        className={`relative flex-1 min-w-0 overflow-hidden flex items-center justify-start transition-opacity ${
+          isTransformActive ? 'opacity-45 cursor-not-allowed' : ''
+        }`}
+        onPointerDownCapture={isTransformActive ? handleBlockedInteraction : undefined}
+        onClickCapture={isTransformActive ? handleBlockedInteraction : undefined}
+        aria-disabled={isTransformActive || undefined}
+      >
         {appView === 'workspace' && hasOpenDocument && (
           <CommandBar handlers={resolvedHandlers} themePreset={themePreset} />
         )}
@@ -269,6 +312,14 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         className="flex items-center gap-1.5 shrink-0"
         style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
       >
+        <div
+          className={`flex items-center gap-1.5 shrink-0 transition-opacity ${
+            isTransformActive ? 'opacity-45 cursor-not-allowed' : ''
+          }`}
+          onPointerDownCapture={isTransformActive ? handleBlockedInteraction : undefined}
+          onClickCapture={isTransformActive ? handleBlockedInteraction : undefined}
+          aria-disabled={isTransformActive || undefined}
+        >
         {hasOpenDocument && colorMode !== 'color' && (
           <span className="text-[10px] font-ui-mono uppercase px-1.5 py-0.5 rounded-ui-xs bg-ui-input border border-ui-subtle text-ui-muted">
             {colorMode === 'monochrome' ? t('1-bit') : t('Gray')}
@@ -323,9 +374,12 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           </button>
         )}
 
+        {/* Notebook Layout quick switcher (Notebook documents only) */}
+        {hasOpenDocument && notebookLayoutSwitcher}
+
         {/* Compact Zoom Control */}
         <div
-          className={`h-6 flex items-center rounded-ui-sm px-0.5 bg-ui-input border border-ui-subtle ${
+          className={`h-6 flex items-center rounded-ui-sm px-0.5 bg-ui-input ${
             !hasOpenDocument ? 'opacity-40 pointer-events-none' : ''
           }`}
         >
@@ -358,13 +412,13 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         </div>
 
         {/* Non-Destructive View Flip & 1-Click Value Check Controls */}
-        {(onToggleFlipHorizontal || onToggleFlipVertical || onToggleValueCheck) && (
+        {(showFlipHBtn || showFlipVBtn || showValueCheckBtn) && (
           <div
-            className={`h-6 flex items-center rounded-ui-sm px-0.5 gap-0.5 bg-ui-input border border-ui-subtle ${
+            className={`h-6 flex items-center rounded-ui-sm px-0.5 gap-0.5 bg-ui-input ${
               !hasOpenDocument ? 'opacity-40 pointer-events-none' : ''
             }`}
           >
-            {onToggleValueCheck && (
+            {showValueCheckBtn && (
               <button
                 type="button"
                 data-testid="header-value-check-btn"
@@ -381,7 +435,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                 <Contrast className="w-3.5 h-3.5" />
               </button>
             )}
-            {onToggleFlipHorizontal && (
+            {showFlipHBtn && (
               <button
                 type="button"
                 onClick={onToggleFlipHorizontal}
@@ -397,7 +451,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                 <FlipHorizontal className="w-3.5 h-3.5" />
               </button>
             )}
-            {onToggleFlipVertical && (
+            {showFlipVBtn && (
               <button
                 type="button"
                 onClick={onToggleFlipVertical}
@@ -417,7 +471,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         )}
 
         {/* Collab Session Button */}
-        {onOpenCollabModal && (
+        {showCollabBtn && (
           <button
             type="button"
             onClick={onOpenCollabModal}
@@ -446,7 +500,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         )}
 
         {/* Focus Mode (Tab) Quick Toggle */}
-        {onToggleFocusMode && appView === 'workspace' && hasOpenDocument && (
+        {showFocusModeBtn && onToggleFocusMode && appView === 'workspace' && hasOpenDocument && (
           <button
             type="button"
             data-testid="header-focus-mode-btn"
@@ -469,7 +523,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         )}
 
         {/* Live Appearance Studio Toggle */}
-        {onToggleAppearanceStudio && (
+        {showAppearanceBtn && onToggleAppearanceStudio && (
           <button
             type="button"
             data-testid="header-appearance-btn"
@@ -523,6 +577,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             <Search className="w-3.5 h-3.5" />
           </button>
         )}
+        </div>
 
         <WindowControls themePreset={themePreset} />
       </div>

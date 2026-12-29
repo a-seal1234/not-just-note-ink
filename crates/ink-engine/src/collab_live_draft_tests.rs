@@ -651,3 +651,57 @@ fn author_cancel_is_announced_and_nothing_streams_without_collab() {
     handle.shutdown();
 }
 
+
+/// While a layer is being transformed the peers' tiles for it wait, so their finished strokes
+/// stay on screen as drafts until the tool lets go.
+#[test]
+fn finished_strokes_stay_visible_while_a_modal_tool_has_the_layer() {
+    use crate::collab::LayerHold;
+    let done = |s: &str| ("p".to_string(), s.to_string());
+    let mut m = CpuRemoteDraftManager::new();
+    let hold = LayerHold::new("doc-held-draft", vec!["held-draft-layer".to_string()]);
+    for (s, layer) in [("s1", "held-draft-layer"), ("s2", "free-draft-layer")] {
+        m.start_stroke(brush("p", s, layer, "#ff0000", 16.0));
+        m.push_chunk("p", s, &line(10.0, 100.0, 20.0, 5));
+        m.finish_stroke("p", s);
+    }
+    m.hand_off(&[done("s1"), done("s2")]);
+    assert!(m.layer_has_drafts("held-draft-layer"));
+    assert!(!m.layer_has_drafts("free-draft-layer"));
+    let later = Instant::now() + Duration::from_secs(600);
+    assert!(!m.expire_stale(later), "a long transform does not hide it");
+    drop(hold);
+    m.hand_off(&[]);
+    assert_eq!(m.active_session_count(), 0);
+}
+
+#[test]
+fn gpu_transform_preview_shows_peers_strokes_on_the_layer() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut r) = headless(W, H, W, H) else {
+        return;
+    };
+    for opacity in [1.0f32, 0.5] {
+        let (mut doc, low, top) = two_layer_doc("gpu-transform-draft");
+        fill(&mut doc, &low, 0, 0, W, H, [255, 255, 255, 255]);
+        fill(&mut doc, &top, 64, 64, 128, 128, [0, 0, 255, 255]);
+        doc.layer_mut(&top).unwrap().meta.opacity = opacity;
+        doc.active_layer_id = Some(top.clone());
+        r.transform_begin(&mut doc, crate::tools::TransformMode::Affine, None, None)
+            .expect("transform begins");
+        r.remote_stroke_start(brush("p", "s", &top, "#ff0000", 30.0));
+        r.remote_stroke_chunk("p", "s", &line(10.0, 246.0, 128.0, 20));
+        r.remote_stroke_finish("p", "s");
+        r.remote_strokes_handoff(&[("p".to_string(), "s".to_string())]);
+        let px = gpu_render(&mut r, &doc, true);
+        let beside = gpx(&px, 30, 128);
+        let expected = if opacity == 1.0 { [255, 0, 0] } else { [255, 128, 128] };
+        assert!(near(beside, expected), "opacity {opacity}: {beside:?}");
+        assert!(gpx(&px, 128, 128)[0] > 100, "over the artwork: {:?}", gpx(&px, 128, 128));
+        assert!(near(gpx(&px, 30, 30), [255, 255, 255]));
+        r.transform_cancel(Some(&mut doc));
+        r.remote_strokes_handoff(&[]);
+        let px = gpu_render(&mut r, &doc, true);
+        assert!(near(gpx(&px, 30, 128), [255, 255, 255]), "gone once its tiles may land");
+    }
+}

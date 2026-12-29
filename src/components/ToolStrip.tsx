@@ -5,15 +5,12 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ArrowLeftRight,
-  BoxSelect,
-  Lasso,
   PaintBucket,
+  PaintRoller,
   Type,
   Frame,
   Scaling,
   Pipette,
-  Wand2,
-  PenTool,
   MousePointer2,
   Shapes,
   Ruler,
@@ -23,9 +20,10 @@ import {
   Box,
   Sparkles,
 } from 'lucide-react';
-import { ToolType } from '../types/editor';
+import { ToolType, isSelectionTool } from '../types/editor';
 import { FINGER_ASSIGNABLE_TOOLS } from '../types/touch';
 import { LiquifyIcon } from './LiquifyIcon';
+import { SelectionToolIcon } from './SelectionToolIcon';
 import {
   useToolStore,
   toolStoreActions,
@@ -49,6 +47,8 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
   ({ onTransformSelection, onToggleTransparentColor, fluid = false }) => {
     const { t } = useI18n();
     const currentTool = useToolStore((s) => s.tool);
+    const lastSelectionTool = useToolStore((s) => s.lastSelectionTool);
+    const selectionTool = isSelectionTool(currentTool) ? currentTool : lastSelectionTool;
     const primaryColor = useToolStore((s) => s.primaryColor);
     const secondaryColor = useToolStore((s) => s.secondaryColor);
     const isTransparentColor = useToolStore((s) => s.isTransparentColor);
@@ -73,6 +73,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
 
     const toolItems: Array<{
       id: ToolType;
+      testId?: string;
       label: string;
       icon: React.ReactNode;
       dividerAfter?: boolean;
@@ -116,20 +117,18 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
         label: t('Transform (Ctrl+T)'),
         icon: <Scaling className="w-3.5 h-3.5" />,
         onClick: () => {
-          toolStoreActions.selectTool('transform');
           onTransformSelection?.();
         },
       },
-      { id: 'select-rect', label: t('Marquee (M)'), icon: <BoxSelect className="w-3.5 h-3.5" /> },
-      { id: 'select-lasso', label: t('Lasso (L)'), icon: <Lasso className="w-3.5 h-3.5" /> },
-      { id: 'select-wand', label: t('Magic Wand (W)'), icon: <Wand2 className="w-3.5 h-3.5" /> },
       {
-        id: 'select-pen',
-        label: t('Selection Pen'),
-        icon: <PenTool className="w-3.5 h-3.5" />,
+        id: selectionTool,
+        testId: 'selection',
+        label: t('Selection: Marquee (M) / Lasso (L) / Magic Wand (W) / Pen'),
+        icon: <SelectionToolIcon tool={selectionTool} className="w-3.5 h-3.5" />,
         dividerAfter: true,
       },
       { id: 'fill', label: t('Fill (G)'), icon: <PaintBucket className="w-3.5 h-3.5" /> },
+      { id: 'easy-fill', label: t('Easy Fill Brush'), icon: <PaintRoller className="w-3.5 h-3.5" /> },
       { id: 'gradient', label: t('Gradient: Linear / Radial / Mesh (Shift+G)'), icon: <Blend className="w-3.5 h-3.5" /> },
       { id: 'shape', label: t('Shapes (U)'), icon: <Shapes className="w-3.5 h-3.5" /> },
       { id: 'pen', label: t('Bézier Pen (P)'), icon: <Feather className="w-3.5 h-3.5" /> },
@@ -167,12 +166,14 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
             .map((item) => {
             const isActive = currentTool === item.id;
             const isFingerAssigned =
-              isDualFingerToolMode && touchGestures.fingerTool === item.id;
+              isDualFingerToolMode &&
+              (touchGestures.fingerTool === item.id ||
+                (item.testId === 'selection' && isSelectionTool(touchGestures.fingerTool)));
             return (
-              <React.Fragment key={item.id}>
+              <React.Fragment key={item.testId ?? item.id}>
                 <button
                   type="button"
-                  data-testid={`toolstrip-${item.id}-btn`}
+                  data-testid={`toolstrip-${item.testId ?? item.id}-btn`}
                   data-finger-tool={isFingerAssigned ? 'true' : undefined}
                   onPointerDown={(e) => {
                     lastPointerTypeRef.current = e.pointerType || 'mouse';
@@ -211,7 +212,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
                   {item.icon}
                   {isFingerAssigned && (
                     <span
-                      data-testid={`toolstrip-finger-badge-${item.id}`}
+                      data-testid={`toolstrip-finger-badge-${item.testId ?? item.id}`}
                       className="absolute right-0.5 bottom-0.5 w-1.5 h-1.5 rounded-full bg-ui-accent ring-1 ring-ui-panel"
                     />
                   )}

@@ -5,6 +5,7 @@ import {
   createDefaultPageFrame,
   createRectFrame,
   bisectComicFrame,
+  constrainCutLineEnd,
   divideFramesInFolder,
   isPointInsidePolygon,
   polygonArea,
@@ -141,6 +142,46 @@ describe('Comic Frame Engine (Koma-wari & Frame Border Folders)', () => {
     );
     expect(missRes.divided).toBe(false);
     expect(missRes.frames).toHaveLength(1);
+  });
+
+  it('uses the given gutters for a cut instead of the ones stored on the frame', () => {
+    const frame = createRectFrame('folder-1', 100, 100, 800, 800, {
+      gutterVerticalPx: 40,
+      gutterHorizontalPx: 80,
+    });
+    const gutters = { verticalPx: 10, horizontalPx: 200 };
+    const gapAlong = (axis: 'x' | 'y', frames: { polygon: { x: number; y: number }[] }[]) => {
+      const spans = frames
+        .map((f) => f.polygon.map((p) => p[axis]))
+        .map((v) => [Math.min(...v), Math.max(...v)])
+        .sort((a, b) => a[0] - b[0]);
+      return spans[1][0] - spans[0][1];
+    };
+
+    const rows = divideFramesInFolder(
+      [frame], { x: 50, y: 500 }, { x: 950, y: 500 }, 600, 'same-folder', gutters
+    ).frames;
+    expect(gapAlong('y', rows)).toBeCloseTo(200);
+    expect(rows.map((f) => [f.gutterVertical, f.gutterHorizontal])).toEqual([[40, 200], [40, 200]]);
+
+    const columns = divideFramesInFolder(
+      [frame], { x: 500, y: 50 }, { x: 500, y: 950 }, 600, 'split-folders', gutters
+    ).folderGroups.flat();
+    expect(gapAlong('x', columns)).toBeCloseTo(10);
+    expect(columns.map((f) => [f.gutterVertical, f.gutterHorizontal])).toEqual([[10, 80], [10, 80]]);
+  });
+
+  it('constrains the cut line end to 15 degree steps', () => {
+    const start = { x: 100, y: 100 };
+    const horizontal = constrainCutLineEnd(start, { x: -300, y: 120 });
+    expect(horizontal.y).toBe(100);
+    expect(horizontal.x).toBeCloseTo(100 - Math.hypot(400, 20));
+    const vertical = constrainCutLineEnd(start, { x: 110, y: 500 });
+    expect(vertical.x).toBe(100);
+    expect(vertical.y).toBeCloseTo(100 + Math.hypot(10, 400));
+    const diagonal = constrainCutLineEnd(start, { x: 300, y: 310 });
+    expect(diagonal.x - 100).toBeCloseTo(diagonal.y - 100);
+    expect(constrainCutLineEnd(start, start)).toEqual(start);
   });
 
   it('triangulates polygons and builds mitered border triangles for GPU stencil compositing', () => {

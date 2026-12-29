@@ -1,23 +1,25 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Crop, FlipVertical2, FolderOpen, Loader2, Trash2 } from 'lucide-react';
+import { Crop, FlipVertical2, FolderOpen, Loader2, Pencil, Trash2 } from 'lucide-react';
 import type { BrushSettings } from '../../types/editor';
 import { DEFAULT_BRISTLE_SETTINGS } from '../../types/editor';
 import { getPreloadedBuiltinTipImage } from '../../utils/presetBrushes';
 import {
   BUILTIN_TIP_TILES,
   MAX_USER_TIPS,
+  MAX_USER_TIP_NAME_LENGTH,
   UserBrushTip,
   addUserTip,
   createTipFromImageDataUrl,
   invertTipDataUrl,
   nextUserTipName,
   removeUserTip,
+  renameUserTip,
   useUserTips,
 } from '../../utils/brushTipLibrary';
 import { startCanvasTipCapture } from '../../utils/canvasTipCapture';
 import { selectHasOpenDocument, uiStoreActions, useDocumentStore } from '../../stores';
 import { readImageFileAsDataUrl, StudioSection } from './BrushStudioControls';
-import { useI18n } from '../../i18n';
+import { isImeComposing, useI18n } from '../../i18n';
 
 export interface BrushStudioTipTabProps {
   bs: BrushSettings;
@@ -35,44 +37,106 @@ const TipTile: React.FC<{
   testId: string;
   onDelete?: () => void;
   deleteLabel?: string;
-}> = ({ label, selected, onClick, children, testId, onDelete, deleteLabel }) => (
-  <div className="group relative">
-    <button
-      type="button"
-      data-testid={testId}
-      aria-pressed={selected}
-      title={label}
-      onClick={onClick}
-      className={`${TILE_CLASS} w-full ${
-        selected
-          ? 'border-ui-accent bg-ui-accent-subtle'
-          : 'border-ui-subtle bg-ui-input hover:border-ui-default hover:bg-ui-control-hover'
-      }`}
-    >
-      <span className="w-full aspect-square rounded-ui-xs bg-neutral-950 border border-ui-default flex items-center justify-center overflow-hidden">
-        {children}
-      </span>
-      <span
-        className={`w-full text-center text-[10px] truncate ${
-          selected ? 'text-ui-primary font-medium' : 'text-ui-secondary'
-        }`}
-      >
-        {label}
-      </span>
-    </button>
-    {onDelete && (
+  onRename?: (name: string) => void;
+  renameLabel?: string;
+}> = ({
+  label,
+  selected,
+  onClick,
+  children,
+  testId,
+  onDelete,
+  deleteLabel,
+  onRename,
+  renameLabel,
+}) => {
+  const [draftName, setDraftName] = useState<string | null>(null);
+  const renameCancelledRef = useRef(false);
+  const isRenaming = draftName !== null;
+  const commitRename = () => {
+    if (draftName !== null && !renameCancelledRef.current) onRename?.(draftName);
+    setDraftName(null);
+  };
+
+  return (
+    <div className="group relative">
       <button
         type="button"
-        onClick={onDelete}
-        aria-label={deleteLabel}
-        title={deleteLabel}
-        className="absolute top-0.5 right-0.5 w-5 h-5 rounded-ui-xs flex items-center justify-center bg-ui-elevated/90 border border-ui-subtle text-ui-muted hover:text-ui-danger opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+        data-testid={testId}
+        aria-pressed={selected}
+        title={label}
+        onClick={onClick}
+        className={`${TILE_CLASS} w-full ${
+          selected
+            ? 'border-ui-accent bg-ui-accent-subtle'
+            : 'border-ui-subtle bg-ui-input hover:border-ui-default hover:bg-ui-control-hover'
+        }`}
       >
-        <Trash2 className="w-3 h-3" />
+        <span className="w-full aspect-square rounded-ui-xs bg-neutral-950 border border-ui-default flex items-center justify-center overflow-hidden">
+          {children}
+        </span>
+        <span
+          className={`w-full text-center text-[10px] truncate ${isRenaming ? 'invisible' : ''} ${
+            selected ? 'text-ui-primary font-medium' : 'text-ui-secondary'
+          }`}
+        >
+          {label}
+        </span>
       </button>
-    )}
-  </div>
-);
+      {isRenaming && (
+        <input
+          autoFocus
+          type="text"
+          data-testid={`${testId}-name-input`}
+          aria-label={renameLabel}
+          value={draftName}
+          maxLength={MAX_USER_TIP_NAME_LENGTH}
+          onChange={(e) => setDraftName(e.target.value)}
+          onFocus={(e) => e.currentTarget.select()}
+          onBlur={commitRename}
+          onKeyDown={(e) => {
+            if (isImeComposing(e.nativeEvent)) return;
+            // Keep Escape from closing Brush Studio and letters from triggering shortcuts.
+            e.stopPropagation();
+            if (e.key === 'Enter') commitRename();
+            else if (e.key === 'Escape') {
+              // Removing the focused field can still fire blur, which would save the name.
+              renameCancelledRef.current = true;
+              setDraftName(null);
+            }
+          }}
+          className="absolute inset-x-0.5 bottom-0.5 h-5 px-1 rounded-ui-xs bg-ui-input border border-ui-accent text-center text-[10px] text-ui-primary focus:outline-none"
+        />
+      )}
+      {onRename && !isRenaming && (
+        <button
+          type="button"
+          data-testid={`${testId}-rename`}
+          onClick={() => {
+            renameCancelledRef.current = false;
+            setDraftName(label);
+          }}
+          aria-label={renameLabel}
+          title={renameLabel}
+          className="absolute top-0.5 left-0.5 w-5 h-5 rounded-ui-xs flex items-center justify-center bg-ui-elevated/90 border border-ui-subtle text-ui-muted hover:text-ui-primary opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+        >
+          <Pencil className="w-3 h-3" />
+        </button>
+      )}
+      {onDelete && (
+        <button
+          type="button"
+          onClick={onDelete}
+          aria-label={deleteLabel}
+          title={deleteLabel}
+          className="absolute top-0.5 right-0.5 w-5 h-5 rounded-ui-xs flex items-center justify-center bg-ui-elevated/90 border border-ui-subtle text-ui-muted hover:text-ui-danger opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+        >
+          <Trash2 className="w-3 h-3" />
+        </button>
+      )}
+    </div>
+  );
+};
 
 /**
  * Brush Studio "Tip" section: a tile gallery of ready-made tips, the artist's own sampled tips
@@ -212,6 +276,8 @@ export const BrushStudioTipTab: React.FC<BrushStudioTipTabProps> = ({ bs, onPatc
               onClick={() => applyTip(tip.dataUrl)}
               onDelete={() => removeUserTip(tip.id)}
               deleteLabel={t('Delete tip {name}', { name: tip.name })}
+              onRename={(name) => renameUserTip(tip.id, name)}
+              renameLabel={t('Rename tip {name}', { name: tip.name })}
             >
               <img src={tip.dataUrl} alt="" className="w-[78%] h-[78%] object-contain" draggable={false} />
             </TipTile>

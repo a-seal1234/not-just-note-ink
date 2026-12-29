@@ -56,6 +56,12 @@ export function isPointInSelection(
   return true;
 }
 
+/**
+ * Closest two freehand lasso points may be, in canvas pixels. Kept below one pixel so curves stay
+ * smooth when zoomed in, where a canvas pixel covers many screen pixels.
+ */
+export const LASSO_MIN_SPACING_PX = 0.5;
+
 export function computePolygonBounds(
   polygon: Array<{ x: number; y: number }>
 ): { x: number; y: number; width: number; height: number } {

@@ -528,7 +528,7 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
 
         {/* Canvas engine: hardware DX12 (falls back to the CPU renderer by itself) or forced CPU mode.
             Only the desktop canvas engine reads this; the interface API is set separately below. */}
-        {isDesktopTauri && (
+        {isDesktopTauri && hwInfo?.osPlatform !== 'macos' && (
         <div className="grid grid-cols-2 gap-1.5">
           {(
             [
@@ -735,7 +735,7 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
                 </div>
               )}
 
-              {isDesktopTauri && hwInfo?.osPlatform !== 'linux' && (
+              {isDesktopTauri && hwInfo?.osPlatform !== 'linux' && hwInfo?.osPlatform !== 'macos' && (
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-xs text-ui-primary">{t('Interface Graphics API (ANGLE)')}</span>
                   <select

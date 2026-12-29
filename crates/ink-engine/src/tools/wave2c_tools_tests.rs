@@ -1622,7 +1622,7 @@ fn test_wave2c_vector_centripetal_catmull_rom_no_overshoot_and_monotone_radius()
         hardness: 0.95,
         closed: false,
     };
-    let vres = rasterize_vector_layer(&mut doc, &lid, &[s1, s2], true, None).unwrap();
+    let vres = rasterize_vector_layer(&mut doc, &lid, &[s1, s2], None, true, None).unwrap();
     assert!(vres.modified);
     assert_eq!(read_pixel(&doc, &lid, 50, 128), [255, 0, 0, 255]);
     assert_eq!(read_pixel(&doc, &lid, 128, 50), [0, 0, 255, 255]);
@@ -1787,4 +1787,248 @@ fn test_wave2c_shape_dashed_rect_and_rounded_rect_continuous_perimeter() {
         255,
         "Dashed RoundedRect should paint smooth dash segment along curved corner arc"
     );
+}
+
+/// A screentone layer must stay dotted while it is being transformed: the live preview used to
+/// draw the layer's raw pixels, so a tone layer turned into its solid source colour.
+#[test]
+fn test_wave2c_transform_preview_keeps_screentone() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(128, 128, 128, 128) else {
+        return;
+    };
+
+    let mut doc = make_doc("xf-tone", 128, 128, "transparent");
+    let lid = doc.active_layer_id.clone().unwrap();
+    fill_layer_rect(&mut doc, &lid, 16, 16, 96, 96, [0, 0, 0, 255]);
+    if let Some(layer) = doc.layer_mut(&lid) {
+        layer.meta.tone_enabled = Some(true);
+        layer.meta.is_tone_layer = Some(true);
+        layer.meta.tone_density = Some(30.0);
+        layer.meta.tone_density_type = Some(crate::document::ToneDensityType::Specified);
+    }
+
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 128,
+        height_px: 128,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 64.0,
+        pan_y: 64.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let disp = CompositorDisplayConfig {
+        show_checkerboard: false,
+        matte_color: [1.0, 1.0, 1.0, 1.0],
+        ..Default::default()
+    };
+    let cursor = CursorConfig::default();
+    // Share of black pixels well inside the filled square.
+    let ink = |renderer: &mut GpuRenderer, doc: &Document| -> f32 {
+        renderer.render_document_frame(doc, None, &disp, &vp, &cam, &[], false, false, &cursor, None, true);
+        let (rw, _rh, frame) = renderer.readback_headless_rgba8().unwrap();
+        let mut dark = 0u32;
+        for y in 32..96usize {
+            for x in 32..96usize {
+                if frame[(y * rw as usize + x) * 4] < 128 {
+                    dark += 1;
+                }
+            }
+        }
+        dark as f32 / (64.0 * 64.0)
+    };
+
+    let committed = ink(&mut renderer, &doc);
+    assert!((0.15..0.45).contains(&committed), "tone before transform: {committed}");
+
+    // Whole-layer transform.
+    assert!(renderer
+        .transform_begin(&mut doc, TransformMode::Affine, None, None)
+        .unwrap()
+        .active);
+    let preview = ink(&mut renderer, &doc);
+    assert!((preview - committed).abs() < 0.05, "layer preview lost the tone: {committed} -> {preview}");
+    renderer.transform_cancel(Some(&mut doc));
+
+    // Selection transform (the rest of the layer stays in place).
+    crate::selection::select_rect(
+        &mut doc,
+        RectI32::new(16, 16, 96, 96),
+        crate::selection::SelectionCombineMode::Replace,
+    );
+    assert!(renderer
+        .transform_begin(&mut doc, TransformMode::Affine, None, None)
+        .unwrap()
+        .active);
+    let preview = ink(&mut renderer, &doc);
+    assert!((preview - committed).abs() < 0.05, "selection preview lost the tone: {committed} -> {preview}");
+}
+
+/// Several layers at once (a folder or a multi-selection): each keeps its own look.
+#[test]
+fn test_wave2c_transform_preview_tone_next_to_plain_layer() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(128, 128, 128, 128) else {
+        return;
+    };
+
+    let mut doc = make_doc("xf-tone-multi", 128, 128, "transparent");
+    let tone_id = doc.active_layer_id.clone().unwrap();
+    fill_layer_rect(&mut doc, &tone_id, 8, 16, 48, 96, [0, 0, 0, 255]);
+    if let Some(layer) = doc.layer_mut(&tone_id) {
+        layer.meta.tone_enabled = Some(true);
+        layer.meta.is_tone_layer = Some(true);
+        layer.meta.tone_density = Some(30.0);
+        layer.meta.tone_density_type = Some(crate::document::ToneDensityType::Specified);
+    }
+    doc.layers.push(crate::document::LayerNode {
+        meta: LayerNodeMeta::new_raster("plain", "Plain"),
+        grid: crate::tiles::SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    fill_layer_rect(&mut doc, "plain", 72, 16, 48, 96, [0, 0, 0, 255]);
+
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 128,
+        height_px: 128,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 64.0,
+        pan_y: 64.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let disp = CompositorDisplayConfig {
+        show_checkerboard: false,
+        matte_color: [1.0, 1.0, 1.0, 1.0],
+        ..Default::default()
+    };
+    let cursor = CursorConfig::default();
+    let ids = [tone_id, "plain".to_string()];
+    assert!(renderer
+        .transform_begin(&mut doc, TransformMode::Affine, Some(&ids), None)
+        .unwrap()
+        .active);
+    renderer.render_document_frame(&doc, None, &disp, &vp, &cam, &[], false, false, &cursor, None, true);
+    let (rw, _rh, frame) = renderer.readback_headless_rgba8().unwrap();
+    let ink = |x0: usize| -> f32 {
+        let mut dark = 0u32;
+        for y in 32..96usize {
+            for x in x0..x0 + 32 {
+                if frame[(y * rw as usize + x) * 4] < 128 {
+                    dark += 1;
+                }
+            }
+        }
+        dark as f32 / (32.0 * 64.0)
+    };
+    let (tone, plain) = (ink(16), ink(80));
+    assert!((0.15..0.45).contains(&tone), "tone layer in a group transform: {tone}");
+    assert!(plain > 0.99, "plain layer in a group transform: {plain}");
+}
+
+/// Fills shapes drawn with soft-edged lines on a reference layer above the target layer, like in
+/// issue 81. `sdf` is the distance to the middle of the line, negative inside the shape.
+fn enclose_soft_shape(
+    sdf: &dyn Fn(f32, f32) -> f32,
+    area_scale: i32,
+    close_gap: u32,
+) -> (Vec<u8>, Vec<f32>) {
+    const N: i32 = 200;
+    let mut doc = make_doc("enclose-soft", N as u32, N as u32, "#ffffff");
+    let fill_id = "fill-soft".to_string();
+    doc.add_layer(LayerNodeMeta::new_raster(&fill_id, "Fill"), Some(0), false, false);
+    let mut lines = LayerNodeMeta::new_raster("lines", "Lines");
+    lines.is_reference = Some(true);
+    doc.add_layer(lines, Some(0), false, false);
+
+    let mut buf = vec![0u8; (N * N * 4) as usize];
+    let mut dist = Vec::new();
+    for y in 0..N {
+        for x in 0..N {
+            let d = sdf(x as f32 + 0.5, y as f32 + 0.5);
+            dist.push(d);
+            // 4 px wide line whose rim fades over 2 px
+            let a = ((3.0 - d.abs()) / 2.0).clamp(0.0, 1.0);
+            buf[((y * N + x) * 4 + 3) as usize] = (a * 255.0).round() as u8;
+        }
+    }
+    doc.layer_mut("lines")
+        .unwrap()
+        .grid
+        .write_rgba8_rect(&buf, RectI32::new(0, 0, N as u32, N as u32), 128, None)
+        .unwrap();
+    let edge = N as f32 - 5.0;
+    enclose_and_fill_document(
+        &mut doc,
+        &EncloseFillParams {
+            points: vec![[5.0, 5.0], [edge, 5.0], [edge, edge], [5.0, edge]],
+            color: "#1f5e17".to_string(),
+            tolerance: 32,
+            area_scale,
+            close_gap: close_gap as _,
+            anti_alias: false,
+            opacity: 1.0,
+            enclose_target: EncloseTarget::AllEnclosed,
+            refer_mode: FillReferMode::ReferReference,
+            layer_id: Some(fill_id.clone()),
+        },
+        None,
+    )
+    .unwrap();
+    let rgba = doc
+        .layer(&fill_id)
+        .unwrap()
+        .grid
+        .read_rgba8_rect(RectI32::new(0, 0, N as u32, N as u32), false, None)
+        .unwrap();
+    (rgba.chunks_exact(4).map(|p| p[3]).collect(), dist)
+}
+
+#[test]
+fn test_enclose_fill_neither_bleeds_out_nor_leaves_a_gap() {
+    let circle = |x: f32, y: f32| (x - 100.0).hypot(y - 100.0) - 60.0;
+    let diamond = |x: f32, y: f32| ((x - 100.0).abs() + (y - 100.0).abs() - 70.0) * 0.707;
+    // Two overlapping circles: the notches between them are outside of the shape
+    let notched = |x: f32, y: f32| {
+        ((x - 70.0).hypot(y - 100.0) - 40.0).min((x - 130.0).hypot(y - 100.0) - 40.0)
+    };
+    let shapes: [(&str, &dyn Fn(f32, f32) -> f32); 3] =
+        [("circle", &circle), ("diamond", &diamond), ("notched", &notched)];
+    for (name, sdf) in shapes {
+        for area_scale in [-1, 0, 1, 3, 20] {
+            for close_gap in [0, 10, 20] {
+                let (alpha, dist) = enclose_soft_shape(sdf, area_scale, close_gap);
+                let case = format!("{name}, scale {area_scale}, gap {close_gap}");
+                let outside = (0..alpha.len()).filter(|&i| dist[i] > 1.0 && alpha[i] > 0).count();
+                assert_eq!(outside, 0, "{case}: painted outside of the line");
+                let gaps = (0..alpha.len()).filter(|&i| dist[i] < -2.6 && alpha[i] == 0).count();
+                assert_eq!(gaps, 0, "{case}: unpainted next to the line");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_enclose_fill_closes_gaps_in_small_shapes() {
+    // 15 px wide circle, smaller than the closed gap, open for 5 px on the right
+    let open_ring = |x: f32, y: f32| {
+        if x > 100.0 && (y - 100.0).abs() < 2.5 {
+            return 50.0;
+        }
+        (x - 100.0).hypot(y - 100.0) - 10.0
+    };
+    let (alpha, _) = enclose_soft_shape(&open_ring, 1, 20);
+    assert!(alpha[100 * 200 + 97] > 0, "the inside is filled");
+    assert_eq!(alpha[100 * 200 + 116], 0, "the gap does not leak");
 }

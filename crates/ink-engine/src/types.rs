@@ -180,6 +180,22 @@ impl Default for CameraState {
     }
 }
 
+/// World-Space layout of a multi-page notebook for Continuous-Scroll camera clamping.
+///
+/// All rects are in ACTIVE-document pixel space: `bounds` is the union of every laid-out
+/// page's World rect (see `computeNotebookWorldLayout` in `src/utils/notebookLayout.ts`),
+/// `active_rect` is the active page's own World rect. Mirrors `WorldBounds` +
+/// `PageWorldRect` pixel-for-pixel so the engine clamp and the TS
+/// `clampPanToWorldBounds` (`src/utils/notebookWorldCamera.ts`) agree exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldLayoutBounds {
+    /// Union of all page World rects `[x, y, width, height]`.
+    pub bounds: [f32; 4],
+    /// Active page World rect `[x, y, width, height]`.
+    pub active_rect: [f32; 4],
+}
+
 /// Active tool classification used to determine whether native GPU brush capture fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -391,6 +407,7 @@ pub struct ModifierKeyBindings {
     pub alt: ModifierAction,
     pub ctrl_space: ModifierAction,
     pub shift_space: ModifierAction,
+    pub alt_space: ModifierAction,
     pub ctrl_alt: ModifierAction,
     pub shift_alt: ModifierAction,
     pub right_click: ModifierAction,
@@ -408,6 +425,7 @@ impl Default for ModifierKeyBindings {
             alt: ModifierAction::Eyedropper,
             ctrl_space: ModifierAction::ZoomDrag,
             shift_space: ModifierAction::Rotate,
+            alt_space: ModifierAction::None,
             ctrl_alt: ModifierAction::BrushSize,
             shift_alt: ModifierAction::BrushSize,
             right_click: ModifierAction::Eyedropper,
@@ -434,6 +452,9 @@ impl ModifierKeyBindings {
         if space && shift && self.shift_space != ModifierAction::None {
             return self.shift_space;
         }
+        if space && alt && self.alt_space != ModifierAction::None {
+            return self.alt_space;
+        }
         if ctrl && alt && self.ctrl_alt != ModifierAction::None {
             return self.ctrl_alt;
         }
@@ -453,6 +474,18 @@ impl ModifierKeyBindings {
             return self.shift;
         }
         ModifierAction::None
+    }
+
+    /// Returns whether 15-degree rotation snapping should be active for `(space, ctrl, alt)`.
+    /// Alt/Ctrl snap rotation to 15° unless that modifier is itself bound to activate Rotate
+    /// (e.g. `alt_space = Rotate` or `ctrl_space = Rotate`).
+    #[inline]
+    pub fn should_snap_rotation_15_deg(&self, space: bool, ctrl: bool, alt: bool) -> bool {
+        let alt_activates_rotate = (space && self.alt_space == ModifierAction::Rotate)
+            || self.alt == ModifierAction::Rotate;
+        let ctrl_activates_rotate = (space && self.ctrl_space == ModifierAction::Rotate)
+            || self.ctrl == ModifierAction::Rotate;
+        (alt && !alt_activates_rotate) || (ctrl && !ctrl_activates_rotate)
     }
 }
 
@@ -632,7 +665,7 @@ pub type ViewportFrameReply = crossbeam_channel::Sender<Result<(u32, u32, Vec<u8
 
 /// Typed control commands sent from the host UI/window layer into `ink-engine`.
 ///
-/// No `Debug` derive: `AttachSurface` embeds a `SurfaceTarget` (raw handles, no `Debug`).
+/// No `Debug` derive: the `Njn` payload embeds a `SurfaceTarget` (raw handles, no `Debug`).
 #[derive(Clone)]
 pub enum EngineCommand {
     /// Updates the physical pixel cutout rect and effective DPI of the canvas viewport.
@@ -730,6 +763,14 @@ pub enum EngineCommand {
         options: crate::compositor::FlattenOptions,
         reply: Rgba8ImageReply,
     },
+    /// Flattens a document that is not open in the document manager (e.g. a comic page during a
+    /// batch export) and frees its GPU resources again. Needs the GPU renderer: the CPU one
+    /// leaves out comic frames and adjustment layers.
+    RenderSnapshotFlattened {
+        doc: std::sync::Arc<crate::document::Document>,
+        options: crate::compositor::FlattenOptions,
+        reply: Rgba8ImageReply,
+    },
     /// Executes a GPU-accurate single-layer thumbnail render on the DX12 render thread.
     RenderLayerThumbnail {
         doc_id: Option<String>,
@@ -749,24 +790,6 @@ pub enum EngineCommand {
     /// Requests a lightweight non-reconfiguring repaint of the current swapchain (e.g. on
     /// window reactivation) without calling `ResizeBuffers`.
     RequestRepaint,
-    /// Drops the live swapchain surface WITHOUT stopping the engine thread or losing the
-    /// document/history/GPU tile state (Android `SurfaceView` destroyed: app backgrounded,
-    /// screen off, rotation). The loop parks in a paused state — no presenting, no
-    /// busy-spin — until `AttachSurface`. The host must reply via `done` only after the
-    /// render thread has dropped the `wgpu::Surface` (so it may safely release its window
-    /// reference). Idempotent: detaching an already-detached engine is a no-op success.
-    DetachSurface {
-        done: crossbeam_channel::Sender<Result<(), String>>,
-    },
-    /// Creates a fresh swapchain surface on the given target and resumes presenting,
-    /// preserving the document/history/GPU state kept across `DetachSurface`. Reuses the
-    /// device-rebuild seam (`GpuRenderer::new_with_options` +
-    /// `surface_target_for_recovery` bookkeeping) instead of respawning the thread.
-    /// `done` replies `Ok(())` once the new surface is configured at the current viewport.
-    AttachSurface {
-        target: SurfaceTarget,
-        done: crossbeam_channel::Sender<Result<(), String>>,
-    },
     /// Commits any active native stroke, ends any active camera navigation gesture, clears
     /// stale stashed input events, and hides the live brush cursor (e.g. on host window
     /// deactivation / focus loss so returning to the app never resumes a wedged pen/nav state).
@@ -849,6 +872,10 @@ pub enum EngineCommand {
     /// the next frame it renders (and schedules one); the CPU renderer copies its last frame.
     #[cfg(target_os = "linux")]
     CaptureViewportFrame { reply: ViewportFrameReply },
+    /// [NJN] Seam #1: single variant carrying every NJN-specific command
+    /// (vector layers, notebook world layout, Android surface lifecycle).
+    /// Payload enum + handlers live in `src/njn/` (child module of `engine`).
+    Njn(crate::engine::njn::command::NjnCommand),
     /// Requests a graceful shutdown of the engine thread.
     Shutdown,
 }
@@ -1043,7 +1070,7 @@ pub enum EngineEvent {
         doc_id: String,
         frame_index: u32,
         layer: crate::document::LayerNodeMeta,
-        insert_index: usize,
+        folder: Option<crate::document::CelFolder>,
     },
     /// Emitted after OS DPI/display changes or window restore from minimize so the host UI
     /// re-measures physical viewport cutout bounds and occlusion rects even if CSS size is unchanged.
@@ -1178,6 +1205,16 @@ pub enum SurfaceTarget {
         width: u32,
         height: u32,
     },
+    /// macOS: the host's own `CAMetalLayer`, placed below the transparent `WKWebView`. The GPU
+    /// renderer creates its Metal swapchain on it. There is no CPU presenter for this target.
+    ///
+    /// # Safety Contract
+    /// - `layer_ptr` must be a live `CAMetalLayer*` that stays valid until
+    ///   `EngineHandle::shutdown()` has joined the render thread.
+    /// - The host owns the layer's frame and `contentsScale`; the renderer sets its drawable
+    ///   size when it configures the surface.
+    #[cfg(target_os = "macos")]
+    CoreAnimationLayer { layer_ptr: usize },
 }
 
 /// Raw Wayland pointers of the canvas surface (`wl_display*`, `wl_surface*`) stored as
@@ -1257,6 +1294,19 @@ impl SurfaceTarget {
             Self::AndroidNdk { .. } => true,
             #[cfg(target_arch = "wasm32")]
             Self::Canvas { .. } => true,
+            #[cfg(target_os = "macos")]
+            Self::CoreAnimationLayer { .. } => true,
+        }
+    }
+
+    /// `false` when the CPU renderer cannot show frames on this target, so a GPU failure must
+    /// be reported instead of falling back to it (which would leave the canvas blank).
+    #[inline]
+    pub fn has_cpu_presenter(&self) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::CoreAnimationLayer { .. } => false,
+            _ => true,
         }
     }
 
@@ -1311,5 +1361,31 @@ impl SurfaceTarget {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod modifier_key_tests {
+    use super::*;
+
+    #[test]
+    fn alt_space_resolves_and_deserializes() {
+        let defaults = ModifierKeyBindings::default();
+        assert_eq!(defaults.alt_space, ModifierAction::None);
+
+        let custom: ModifierKeyBindings =
+            serde_json::from_str(r#"{"altSpace": "rotate"}"#).expect("deserialize altSpace");
+        assert_eq!(custom.alt_space, ModifierAction::Rotate);
+        assert_eq!(
+            custom.resolve_keyboard_chord(true, false, false, true),
+            ModifierAction::Rotate
+        );
+        // Alt+Space bound to Rotate should NOT force 15° snapping while rotating with Alt+Space,
+        // while adding Ctrl still enables 15° snapping.
+        assert!(!custom.should_snap_rotation_15_deg(true, false, true));
+        assert!(custom.should_snap_rotation_15_deg(true, true, true));
+
+        // Default Shift+Space Rotate still snaps when Alt is held.
+        assert!(defaults.should_snap_rotation_15_deg(true, false, true));
     }
 }

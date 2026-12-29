@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import { useProjectStore } from '../../stores/useProjectStore';
+import type { ComicProject } from '../../types/project';
 import {
   loadRecentDocuments,
   saveRecentDocument,
@@ -55,6 +57,48 @@ describe('recentDocumentsManager', () => {
     const found = docs.find((d) => d.id === 'test-doc-123');
     expect(found).toBeDefined();
     expect(found?.title).toBe('Manga_Test.ink');
+  });
+
+  it('lists a comic project instead of its pages', async () => {
+    const save = (path: string, isStarred = false) =>
+      saveRecentDocument({ id: path, title: path, path, size: 1, isStarred });
+    for (const path of [
+      '/art/Book/pages/page_001.ink',
+      '/art/Book/Book.inkproj',
+      '/art/Book/pages/page_002.ink',
+      '/art/Book/cover.ink',
+      '/art/Other/pages/page_001.ink',
+      'D:\\Art\\Manga\\Manga.inkproj',
+      'D:\\art\\manga\\pages\\page_001.ink',
+    ]) {
+      await save(path);
+    }
+    await save('/art/Book/pages/page_003.ink', true);
+    const listed = (await loadRecentDocuments()).map((d) => d.path).sort();
+    expect(listed).toEqual([
+      '/art/Book/Book.inkproj',
+      '/art/Book/cover.ink',
+      '/art/Book/pages/page_003.ink',
+      '/art/Other/pages/page_001.ink',
+      'D:\\Art\\Manga\\Manga.inkproj',
+    ]);
+  });
+
+  it('leaves out pages of the open project even when the project is not listed', async () => {
+    const save = (path: string) =>
+      saveRecentDocument({ id: path, title: path, path, size: 1, isStarred: false });
+    const pages = [{ id: 'a', path: '/art/Open/pages/page_001.ink', missing: false }];
+    useProjectStore.setState({ project: { path: '/art/Open/Open.inkproj', pages } as ComicProject });
+    try {
+      await save('/art/Open/pages/page_001.ink');
+      await save('/art/single.ink');
+    } finally {
+      useProjectStore.reset();
+    }
+    expect((await loadRecentDocuments()).map((d) => d.path)).toEqual(['/art/single.ink']);
+    // Without its project a page is a file like any other
+    await save('/art/Open/pages/page_001.ink');
+    expect(await loadRecentDocuments()).toHaveLength(2);
   });
 
   it('toggles star state of documents', async () => {

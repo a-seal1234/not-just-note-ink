@@ -25,6 +25,7 @@ import {
   Copy,
   Box,
   Compass,
+  FileText,
   Link2,
   SlidersHorizontal,
   Frame,
@@ -37,8 +38,12 @@ import {
   Tag,
   X,
   Ban,
+  Spline,
+  ArrowUpToLine,
+  ArrowDownToLine,
 } from 'lucide-react';
 import {
+  AdjustmentType,
   HistoryItemMeta,
   LayerColorLabel,
   LayerItem,
@@ -47,13 +52,18 @@ import {
   CanvasColorMode,
   ExpressionColor,
   isFolderLikeLayer,
-  isDedicatedToneLayer,
 } from '../types/editor';
-import { HalftoneDotShape } from '../utils/screentoneEngine';
+import { ADJUSTMENT_TYPES } from '../utils/adjustmentTypes';
 import type { ToneLayerSettings } from '../types/editor';
 import { ToneSettingsPanel } from './tone/ToneSettingsPanel';
 import { BLEND_MODES } from '../utils/canvasUtils';
-import { isBackgroundLayerId } from '../hooks/layerManager/layerTreeOps';
+import {
+  areDeleteTargetsBlockedByLock,
+  isBackgroundLayerId,
+  isLayerEffectivelyLocked,
+  normalizeLayerTreeOrder,
+  resolveLayerDropTarget,
+} from '../hooks/layerManager/layerTreeOps';
 import {
   DEFAULT_LAYER_FILTER_CRITERIA,
   LAYER_COLOR_LABEL_PRESETS,
@@ -62,11 +72,27 @@ import {
   filterLayerTree,
   getLayerColorLabelPreset,
 } from '../utils/layerOrganization';
+import {
+  LayerTintSwatch,
+  addLayerTintSwatch,
+  isSameTintSwatchPair,
+  loadLayerTintSwatches,
+  removeLayerTintSwatch,
+  saveLayerTintSwatches,
+} from '../utils/layerTintSwatches';
 import { ColorPanel } from './ColorPanel';
+import { PdfLinkedLayerControls } from './PdfLinkedLayerControls';
 import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { positionContextMenu } from '../utils/contextMenuPosition';
-import { useToolStore, toolStoreActions, useUiStore } from '../stores';
+import {
+  useToolStore,
+  toolStoreActions,
+  useUiStore,
+  useWorkspaceStore,
+  workspaceStoreActions,
+} from '../stores';
+import { toggleToneMove, useToneMoveStore } from '../stores/useToneMoveStore';
 import type { LayerThumbSize } from '../types/appearance';
 import {
   HairlineTabs,
@@ -77,6 +103,7 @@ import {
   ToggleSwitch,
 } from './ui';
 import { isImeComposing, useI18n } from '../i18n';
+import { displayLayerName } from '../hooks/layerManager/layerTreeOps';
 import { BackgroundColorPopover } from './BackgroundColorPopover';
 
 interface RightSidebarColorSectionProps {
@@ -168,7 +195,7 @@ export interface RightSidebarProps {
   onToggleLayerSelection?: (id: string, isShift: boolean, isCtrl: boolean) => void;
   onGroupSelectedLayers?: () => void;
   onDeleteSelectedLayers?: () => void;
-  onAddLayer: (type?: 'raster' | 'folder') => void;
+  onAddLayer: (type?: 'raster' | 'folder' | 'vector') => void;
   onOpen3DLayer?: () => void;
   onDuplicateLayer: (id: string) => void;
   onDeleteLayer: (id: string) => void;
@@ -191,13 +218,13 @@ export interface RightSidebarProps {
   onMoveLayerToFolder: (id: string, targetFolderId: string | null) => void;
   activeEditTarget?: 'layer' | 'mask';
   onSelectEditTarget?: (target: 'layer' | 'mask') => void;
-  onAddLayerMask?: (layerId: string) => void;
+  onAddLayerMask?: (layerId: string, options?: { invert?: boolean }) => void;
   onRemoveLayerMask?: (layerId: string, apply?: boolean) => void;
   onToggleLayerMask?: (layerId: string) => void;
   onToggleMaskLinked?: (layerId: string) => void;
   onOpenAdjustmentModal?: (
     layerId?: string,
-    initialType?: 'curves' | 'gradient-map' | 'levels' | 'color-balance'
+    initialType?: AdjustmentType
   ) => void;
   onOpenLayerStylesModal?: (layerId: string) => void;
   onEditVectorLayer?: (layer: LayerItem) => void;
@@ -211,12 +238,7 @@ export interface RightSidebarProps {
   onReorderLayers?: (draggedId: string, targetId: string, position: 'above' | 'below' | 'inside') => void;
   onToggleReferenceLayer?: (id: string) => void;
   onToggleTone?: (id: string) => void;
-  onSetToneFrequency?: (id: string, frequency: number) => void;
-  onSetToneAngle?: (id: string, angle: number) => void;
-  onSetToneDotShape?: (id: string, dotShape: HalftoneDotShape) => void;
-  onSetToneSettings?: (id: string, patch: ToneLayerSettings) => void;
-  onSetToneDensity?: (id: string, density: number) => void;
-  onSetToneDensityType?: (id: string, densityType: 'specified' | 'image') => void;
+  onSetToneSettings?: (id: string, patch: ToneLayerSettings, isPreview?: boolean) => void;
   onCreateToneLayer?: () => void;
   onToggleLayerColor?: (id: string) => void;
   onSetLayerColor?: (id: string, color: string) => void;
@@ -226,6 +248,15 @@ export interface RightSidebarProps {
   onSetLayerMonoExpressMode?: (id: string, expressBlack: boolean, expressWhite: boolean) => void;
   onApplyExpressionColor?: (id: string) => void;
   onApplyLayerColor?: (id: string) => void;
+  /** TASK-214 — patches a `pdf-linked` layer's PdfLinkedMeta (crop/page/renderBg). */
+  onUpdatePdfLinkedLayer?: (
+    layerId: string,
+    patch: Partial<import('../types/editor').PdfLinkedMeta>
+  ) => void;
+  /** TASK-214 — creates a new `pdf-linked` layer from the notebook's PDF source. */
+  onAddPdfLinkedLayer?: () => void;
+  /** TASK-214 — page count of the referenced PDF source (clamps pageIndex). */
+  pdfSourcePageCount?: number;
   width?: number;
   onWidthChange?: (newWidth: number) => void;
   colorMode?: CanvasColorMode;
@@ -294,6 +325,7 @@ const LAYER_THUMB_METRICS: Record<
     eyeHitClass: string;
     eyeIconClass: string;
     alwaysShowSubMeta: boolean;
+    dropLineBaseLeftPx: number;
   }
 > = {
   compact: {
@@ -305,6 +337,7 @@ const LAYER_THUMB_METRICS: Record<
     eyeHitClass: 'w-6 -my-0.5 -ml-1',
     eyeIconClass: 'w-3.5 h-3.5',
     alwaysShowSubMeta: false,
+    dropLineBaseLeftPx: 32,
   },
   standard: {
     thumbPx: 34,
@@ -315,6 +348,7 @@ const LAYER_THUMB_METRICS: Record<
     eyeHitClass: 'w-7 -my-1 -ml-1',
     eyeIconClass: 'w-4 h-4',
     alwaysShowSubMeta: false,
+    dropLineBaseLeftPx: 36,
   },
   large: {
     thumbPx: 46,
@@ -325,6 +359,7 @@ const LAYER_THUMB_METRICS: Record<
     eyeHitClass: 'w-8 -my-1.5 -ml-1.5',
     eyeIconClass: 'w-[18px] h-[18px]',
     alwaysShowSubMeta: true,
+    dropLineBaseLeftPx: 42,
   },
 };
 
@@ -371,6 +406,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   onToggleClipping,
   onToggleCollapse,
   onRenameLayer,
+  onMoveLayer,
   onReorderLayers,
   activeEditTarget = 'layer',
   onSelectEditTarget,
@@ -388,11 +424,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   onTransformLayer,
   onToggleReferenceLayer,
   onToggleTone,
-  onSetToneFrequency,
-  onSetToneAngle,
-  onSetToneDotShape,
   onSetToneSettings,
-  onSetToneDensity,
   onCreateToneLayer,
   onToggleLayerColor,
   onSetLayerColor,
@@ -402,6 +434,9 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   onSetLayerMonoExpressMode,
   onApplyExpressionColor,
   onApplyLayerColor,
+  onUpdatePdfLinkedLayer,
+  onAddPdfLinkedLayer,
+  pdfSourcePageCount,
   width = 176,
   onWidthChange,
   hasOpenDocument = true,
@@ -424,6 +459,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   const [dropIndicator, setDropIndicator] = useState<{
     id: string;
     position: 'above' | 'below' | 'inside';
+    visualRowId?: string;
+    targetDepth?: number;
   } | null>(null);
 
   // Tucked collapsible accordions for advanced layer settings
@@ -445,11 +482,35 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
   const [contextMenu, setContextMenu] = useState<{ layerId: string; x: number; y: number } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const [actionBarMenu, setActionBarMenu] = useState<{ x: number; y: number } | null>(null);
+  const actionBarMenuRef = useRef<HTMLDivElement>(null);
   const [bgColorPicker, setBgColorPicker] = useState<{
     layerId: string;
     x: number;
     y: number;
   } | null>(null);
+
+  const [layerTintSwatches, setLayerTintSwatches] = useState<LayerTintSwatch[]>(() =>
+    loadLayerTintSwatches()
+  );
+
+  const handleAddLayerTintSwatch = useCallback((mainColor: string, subColor: string) => {
+    setLayerTintSwatches((prev) => {
+      const next = addLayerTintSwatch(prev, mainColor, subColor);
+      if (next.length !== prev.length) {
+        saveLayerTintSwatches(next);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleRemoveLayerTintSwatch = useCallback((swatchId: string) => {
+    setLayerTintSwatches((prev) => {
+      const next = removeLayerTintSwatch(prev, swatchId);
+      saveLayerTintSwatches(next);
+      return next;
+    });
+  }, []);
 
   // Custom accessible Blend Mode popover with live canvas hover preview & mouse-wheel cycling
   const [blendMenuOpen, setBlendMenuOpen] = useState(false);
@@ -589,6 +650,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     return () => notifyOccludersDirty();
   }, [
     Boolean(contextMenu),
+    Boolean(actionBarMenu),
     isColorLabelPickerOpen,
     colorLabelPopoverPos.left,
     colorLabelPopoverPos.top,
@@ -723,6 +785,30 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     return () => window.removeEventListener('resize', place);
   });
 
+  useEffect(() => {
+    if (!actionBarMenu) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (actionBarMenuRef.current && !actionBarMenuRef.current.contains(e.target as Node)) {
+        setActionBarMenu(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') setActionBarMenu(null);
+    };
+    window.addEventListener('pointerdown', handleOutsideClick);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutsideClick);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [actionBarMenu]);
+
+  useLayoutEffect(() => {
+    if (!actionBarMenu || !actionBarMenuRef.current) return;
+    positionContextMenu(actionBarMenuRef.current, actionBarMenu.x, actionBarMenu.y);
+  }, [actionBarMenu]);
+
   const [isResizing, setIsResizing] = useState(false);
   const startXRef = useRef(0);
   const startWidthRef = useRef(width);
@@ -767,6 +853,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     (s) => s.appSettings.appearance.layerThumbSize ?? 'standard'
   );
   const density = useUiStore((s) => s.appSettings.appearance.density ?? 'balanced');
+  const movingToneLayerId = useToneMoveStore((s) => s.layerId);
+  const layerActionBarPosition = useWorkspaceStore((s) => s.layerActionBarPosition);
   const thumbMetrics = LAYER_THUMB_METRICS[layerThumbSize] ?? LAYER_THUMB_METRICS.standard;
 
   const activeLayer = hasOpenDocument ? layers.find((l) => l.id === activeLayerId) || layers[0] : undefined;
@@ -784,7 +872,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     () => (soloLayerId ? layers.find((l) => l.id === soloLayerId) ?? null : null),
     [layers, soloLayerId]
   );
-  const filterResult = useMemo(() => filterLayerTree(layers, layerFilter), [layers, layerFilter]);
+  const displayLayers = useMemo(() => normalizeLayerTreeOrder(layers), [layers]);
+  const filterResult = useMemo(
+    () => filterLayerTree(displayLayers, layerFilter),
+    [displayLayers, layerFilter]
+  );
   const hasSecondaryFilter = layerFilter.colorLabel !== 'all' || layerFilter.kind !== 'all';
   const resetLayerFilter = () => {
     setLayerFilter(DEFAULT_LAYER_FILTER_CRITERIA);
@@ -803,7 +895,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   );
 
   // Build ancestor depth + collapsed visibility map for nested folder trees
-  const layerMapById = new Map(layers.map((l) => [l.id, l]));
+  const layerMapById = new Map(displayLayers.map((l) => [l.id, l]));
   const getLayerTreeInfo = (layer: LayerItem): { depth: number; hiddenByAncestor: boolean } => {
     let depth = 0;
     let hiddenByAncestor = false;
@@ -839,7 +931,12 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     startX: 0,
     startY: 0,
   });
-  const dropIndicatorRef = useRef<{ id: string; position: 'above' | 'below' | 'inside' } | null>(null);
+  const dropIndicatorRef = useRef<{
+    id: string;
+    position: 'above' | 'below' | 'inside';
+    visualRowId?: string;
+    targetDepth?: number;
+  } | null>(null);
   const justDraggedRef = useRef<boolean>(false);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
 
@@ -1084,14 +1181,27 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
       const rect = row.getBoundingClientRect();
       const yRatio = Math.max(0, Math.min(1, (moveEvt.clientY - rect.top) / Math.max(1, rect.height)));
-      let position: 'above' | 'below' | 'inside';
-      if (isFolderLikeLayer(targetLayer)) {
-        position = yRatio > 0.25 && yRatio < 0.75 ? 'inside' : yRatio <= 0.25 ? 'above' : 'below';
-      } else {
-        position = yRatio <= 0.5 ? 'above' : 'below';
-      }
+      const rowNodes = layerListContainerRef.current?.querySelectorAll?.('[data-layer-id]');
+      const isLastVisibleRow =
+        Boolean(rowNodes && rowNodes.length > 0 && rowNodes[rowNodes.length - 1] === row);
 
-      const nextIndicator = { id: targetId, position };
+      const resolved = resolveLayerDropTarget({
+        layers: normalizeLayerTreeOrder(currentLayers),
+        draggedIds,
+        hoveredLayerId: targetId,
+        yRatio,
+        isLastVisibleRow,
+        isPastBottomEdge: moveEvt.clientY > rect.bottom + 4,
+        visibleLayerIds: filterResult.isActive ? filterResult.visibleLayerIds : null,
+      });
+      if (!resolved) return;
+
+      const nextIndicator = {
+        id: resolved.targetId,
+        position: resolved.position,
+        visualRowId: resolved.visualRowId !== resolved.targetId ? resolved.visualRowId : undefined,
+        targetDepth: resolved.targetDepth,
+      };
       dropIndicatorRef.current = nextIndicator;
       setDropIndicator(nextIndicator);
     };
@@ -1125,6 +1235,158 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     window.addEventListener('blur', handleWindowAbort);
     window.addEventListener('keydown', handleKeyDown);
   };
+
+  const layerActionBarNode = (
+    <div
+      data-testid="layers-action-bar"
+      data-position={layerActionBarPosition}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setActionBarMenu({ x: e.clientX, y: e.clientY });
+      }}
+      className={`shrink-0 px-1.5 py-1 ${
+        layerActionBarPosition === 'top' ? 'border-b' : 'border-t'
+      } border-ui-subtle bg-ui-header flex items-center justify-between gap-1`}
+    >
+      <div className="flex items-center gap-0.5">
+        <IconButton
+          size="xs"
+          onClick={() => onAddLayer('raster')}
+          title={t('New Layer (Ctrl+Shift+N)')}
+          icon={<Plus className="w-3.5 h-3.5" />}
+        />
+        <IconButton
+          size="xs"
+          data-testid="add-vector-layer"
+          onClick={() => onAddLayer('vector')}
+          title={t('New Vector Layer')}
+          icon={<Spline className="w-3.5 h-3.5" />}
+          label="V"
+        />
+        <IconButton
+          size="xs"
+          onClick={() => {
+            if (onGroupSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
+              onGroupSelectedLayers();
+            } else {
+              onAddLayer('folder');
+            }
+          }}
+          title={t('New Folder / Group (Ctrl+G)')}
+          icon={<FolderPlus className="w-3 h-3" />}
+        />
+        {onAddPdfLinkedLayer && (
+          <IconButton
+            size="xs"
+            data-testid="add-pdf-linked-layer"
+            onClick={() => onAddPdfLinkedLayer()}
+            title={t('Link PDF Page as Layer')}
+            icon={<FileText className="w-3 h-3" />}
+          />
+        )}
+        {(onAddLayerMask || onToggleLayerMask) && (
+          <IconButton
+            size="xs"
+            disabled={!activeLayerCanHaveMask}
+            active={Boolean(activeLayerHasMask && activeLayer?.maskEnabled !== false)}
+            onClick={(e) => {
+              if (!activeLayer) return;
+              if (activeLayerHasMask) {
+                onToggleLayerMask?.(activeLayer.id);
+              } else {
+                onAddLayerMask?.(activeLayer.id, { invert: e.altKey });
+              }
+            }}
+            title={
+              activeLayerHasMask
+                ? activeLayer?.maskEnabled === false
+                  ? t('Enable Layer Mask')
+                  : t('Toggle Layer Mask')
+                : t('Add Layer Mask (Alt+click to invert)')
+            }
+            icon={<LayerMaskIcon className="w-3 h-3" />}
+          />
+        )}
+        {onOpenAdjustmentModal && (
+          <IconButton
+            size="xs"
+            onClick={() => onOpenAdjustmentModal(undefined, 'curves')}
+            title={t('New Adjustment Layer')}
+            icon={<SlidersHorizontal className="w-3 h-3" />}
+          />
+        )}
+        {onOpenLayerStylesModal && (
+          <IconButton
+            size="xs"
+            disabled={!activeLayerCanHaveStyles}
+            onClick={() => activeLayer && onOpenLayerStylesModal(activeLayer.id)}
+            title={t('Layer Styles (fx)')}
+            label="fx"
+            className="px-1 font-ui-mono"
+          />
+        )}
+      </div>
+
+      <div className="flex items-center gap-0.5">
+        {activeLayer && (
+          <IconButton
+            size="xs"
+            onClick={() => onDuplicateLayer(activeLayer.id)}
+            title={t('Duplicate Layer (Ctrl+J)')}
+            icon={<Copy className="w-3 h-3" />}
+          />
+        )}
+        {(() => {
+          const actionBarDeleteTargets =
+            selectedLayerIds && selectedLayerIds.length > 1
+              ? selectedLayerIds
+              : activeLayerId
+                ? [activeLayerId]
+                : [];
+          const isActionBarDeleteLocked = areDeleteTargetsBlockedByLock(
+            layers,
+            actionBarDeleteTargets,
+            activeLayerId
+          );
+          return (
+            <IconButton
+              size="xs"
+              variant="danger"
+              disabled={!activeLayer || isActionBarDeleteLocked}
+              onClick={() => {
+                if (isActionBarDeleteLocked) return;
+                if (onDeleteSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
+                  onDeleteSelectedLayers();
+                } else if (activeLayerId) {
+                  onDeleteLayer(activeLayerId);
+                }
+              }}
+              title={isActionBarDeleteLocked ? t('Unlock layer to delete') : t('Delete Layer')}
+              icon={<Trash2 className="w-3 h-3" />}
+            />
+          );
+        })()}
+        <IconButton
+          size="xs"
+          data-testid="layers-action-bar-position-toggle"
+          onClick={() => workspaceStoreActions.toggleLayerActionBarPosition()}
+          title={
+            layerActionBarPosition === 'top'
+              ? t('Move Layer Bar to Bottom')
+              : t('Move Layer Bar to Top')
+          }
+          icon={
+            layerActionBarPosition === 'top' ? (
+              <ArrowDownToLine className="w-3 h-3" />
+            ) : (
+              <ArrowUpToLine className="w-3 h-3" />
+            )
+          }
+        />
+      </div>
+    </div>
+  );
 
   return (
     <aside
@@ -1265,6 +1527,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
               </div>
             ) : (
               <>
+                {layerActionBarPosition === 'top' && layerActionBarNode}
+
                 {/* Sticky Layer Properties Header: Blend Mode + Opacity + Quick Flags Strip */}
                 {activeLayer && (
                   <div
@@ -1523,11 +1787,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                           <IconButton
                             size="xs"
                             active={activeLayerHasMask && activeLayer.maskEnabled !== false}
-                            onClick={() => {
+                            onClick={(e) => {
                               if (activeLayerHasMask) {
                                 onToggleLayerMask?.(activeLayer.id);
                               } else {
-                                onAddLayerMask?.(activeLayer.id);
+                                onAddLayerMask?.(activeLayer.id, { invert: e.altKey });
                               }
                             }}
                             title={
@@ -1535,7 +1799,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 ? activeLayer.maskEnabled === false
                                   ? t('Enable Layer Mask')
                                   : t('Disable Layer Mask')
-                                : t('Add Layer Mask')
+                                : t('Add Layer Mask (Alt+click to invert)')
                             }
                             icon={<LayerMaskIcon className="w-3 h-3" />}
                           />
@@ -1685,6 +1949,20 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       </div>
                     </div>
                   </div>
+                )}
+
+                {/* TASK-214 — PdfLinked layer controls (page/crop/renderBg/stacking) */}
+                {activeLayer && activeLayer.type === 'pdf-linked' && (
+                  <PdfLinkedLayerControls
+                    layer={activeLayer}
+                    sourcePageCount={pdfSourcePageCount}
+                    onUpdate={onUpdatePdfLinkedLayer}
+                    onMoveLayer={onMoveLayer}
+                    canMoveUp={layers.findIndex((l) => l.id === activeLayer.id) > 0}
+                    canMoveDown={
+                      layers.findIndex((l) => l.id === activeLayer.id) < layers.length - 1
+                    }
+                  />
                 )}
 
                 {/* Layer Search & Filter Organization Bar */}
@@ -1902,7 +2180,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       </button>
                     </div>
                   )}
-                  {layers.map((layer) => {
+                  {displayLayers.map((layer) => {
                     const { depth, hiddenByAncestor } = getLayerTreeInfo(layer);
                     if (filterResult.isActive) {
                       if (!filterResult.visibleLayerIds.has(layer.id)) return null;
@@ -1918,19 +2196,29 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                     const isActive = layer.id === activeLayerId;
                     const isSelected = selectedLayerIds ? selectedLayerIds.includes(layer.id) : isActive;
                     const isFolder = isFolderLikeLayer(layer);
+                    const isExpandedWithChildren =
+                      isFolder &&
+                      !layer.collapsed &&
+                      displayLayers.some(
+                        (l) =>
+                          l.parentId === layer.id &&
+                          (!filterResult.isActive || filterResult.visibleLayerIds.has(l.id))
+                      );
                     const isFrameFolder = layer.type === 'frame-folder';
-                    const isTarget = dropIndicator?.id === layer.id;
+                    const isTarget = Boolean(
+                      dropIndicator && (dropIndicator.visualRowId ?? dropIndicator.id) === layer.id
+                    );
                     const isExternalTarget =
                       Boolean(externalFileDropIndicator?.active) &&
                       externalFileDropIndicator?.targetLayerId === layer.id;
                     const isDropInside =
-                      (isTarget && dropIndicator.position === 'inside') ||
+                      (isTarget && dropIndicator?.position === 'inside') ||
                       (isExternalTarget && externalFileDropIndicator?.position === 'inside');
                     const isDropAbove =
-                      (isTarget && dropIndicator.position === 'above') ||
+                      (isTarget && dropIndicator?.position === 'above') ||
                       (isExternalTarget && externalFileDropIndicator?.position === 'above');
                     const isDropBelow =
-                      (isTarget && dropIndicator.position === 'below') ||
+                      (isTarget && dropIndicator?.position === 'below') ||
                       (isExternalTarget && externalFileDropIndicator?.position === 'below');
                     const isBeingDragged =
                       draggedLayerId === layer.id ||
@@ -1969,7 +2257,9 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       <div
                         key={layer.id}
                         data-layer-id={layer.id}
+                        data-layer-type={layer.type}
                         data-layer-folder={isFolder ? 'true' : 'false'}
+                        data-layer-expanded={isExpandedWithChildren ? 'true' : 'false'}
                         data-layer-depth={depth}
                         data-layer-active={isActive ? 'true' : 'false'}
                         data-layer-color-label={layer.colorLabel || 'none'}
@@ -2043,12 +2333,38 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                           />
                         )}
 
-                        {isDropAbove && (
-                          <div className="absolute -top-0.5 left-0 right-0 h-[2px] rounded-full z-30 pointer-events-none bg-ui-accent" />
-                        )}
-                        {isDropBelow && (
-                          <div className="absolute -bottom-0.5 left-0 right-0 h-[2px] rounded-full z-30 pointer-events-none bg-ui-accent" />
-                        )}
+                        {isDropAbove && (() => {
+                          const dropDepth = isTarget ? (dropIndicator?.targetDepth ?? depth) : depth;
+                          const leftPx =
+                            dropDepth > 0 ? thumbMetrics.dropLineBaseLeftPx + dropDepth * 12 : 0;
+                          return (
+                            <div
+                              data-drop-depth={dropDepth}
+                              style={{ left: `${leftPx}px`, right: 0 }}
+                              className="absolute -top-0.5 h-[2px] rounded-full z-30 pointer-events-none bg-ui-accent"
+                            >
+                              {dropDepth > 0 && (
+                                <span className="absolute -left-1 -top-[2px] w-1.5 h-1.5 rounded-full bg-ui-accent" />
+                              )}
+                            </div>
+                          );
+                        })()}
+                        {isDropBelow && (() => {
+                          const dropDepth = isTarget ? (dropIndicator?.targetDepth ?? depth) : depth;
+                          const leftPx =
+                            dropDepth > 0 ? thumbMetrics.dropLineBaseLeftPx + dropDepth * 12 : 0;
+                          return (
+                            <div
+                              data-drop-depth={dropDepth}
+                              style={{ left: `${leftPx}px`, right: 0 }}
+                              className="absolute -bottom-0.5 h-[2px] rounded-full z-30 pointer-events-none bg-ui-accent"
+                            >
+                              {dropDepth > 0 && (
+                                <span className="absolute -left-1 -top-[2px] w-1.5 h-1.5 rounded-full bg-ui-accent" />
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         {/* Fixed Left-Aligned Visibility Eye Rail (Drag to swipe across layers · Alt+Click = Solo) */}
                         <button
@@ -2391,12 +2707,12 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                   e.stopPropagation();
                                   startRename(layer);
                                 }}
-                                title={layer.name}
+                                title={displayLayerName(layer.name)}
                                 className={`text-[11px] leading-tight truncate ${
                                   isActive ? 'text-ui-primary font-medium' : ''
                                 } ${!layer.visible ? 'opacity-55' : ''}`}
                               >
-                                {layer.name}
+                                {displayLayerName(layer.name)}
                               </span>
                               {showSubMeta && (
                                 <span className="text-[9.5px] font-ui-mono tabular-nums text-ui-muted truncate leading-tight mt-0.5">
@@ -2409,6 +2725,28 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
                         {/* Compact Metadata Badges */}
                         <div className="flex items-center gap-1 shrink-0 text-[9px] font-ui-mono tabular-nums text-ui-muted">
+                          {layer.type === 'vector' && (
+                            <span
+                              data-testid="layer-type-vector"
+                              data-layer-kind="vector"
+                              title={t('Vector Layer')}
+                              aria-label={t('Vector Layer')}
+                              className="text-ui-accent font-semibold"
+                            >
+                              V
+                            </span>
+                          )}
+                          {layer.type === 'raster' && (
+                            <span
+                              data-testid="layer-type-raster"
+                              data-layer-kind="raster"
+                              title={t('Raster Layer')}
+                              aria-label={t('Raster Layer')}
+                              className="font-semibold"
+                            >
+                              R
+                            </span>
+                          )}
                           {isBackgroundLayerId(layer.id) && onSetBackgroundColor && (
                             <button
                               type="button"
@@ -2607,82 +2945,18 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                         </button>
                       )}
 
-                      {activeLayer.toneEnabled && (() => {
-                        const isToneLayer = isDedicatedToneLayer(activeLayer);
-                        return (
-                          <div className="space-y-2">
-                            {isToneLayer ? (
-                              <ScrubSlider
-                                label={t('Density')}
-                                size="xs"
-                                min={1}
-                                max={100}
-                                step={1}
-                                defaultValue={40}
-                                unit="%"
-                                value={activeLayer.toneDensity ?? 40}
-                                onChange={(v) =>
-                                  onSetToneDensity?.(activeLayer.id, Math.round(v))
-                                }
-                              />
-                            ) : (
-                              <div className="flex items-center justify-between text-[10px] text-ui-muted">
-                                <span>{t('Density')}</span>
-                                <span className="font-ui-mono text-ui-secondary">{t('Layer tones')}</span>
-                              </div>
-                            )}
-
-                            {onSetToneSettings ? (
-                              <ToneSettingsPanel
-                                value={activeLayer}
-                                onChange={(patch) => onSetToneSettings(activeLayer.id, patch)}
-                              />
-                            ) : (
-                              <>
-                                <ScrubSlider
-                                  label={t('Frequency')}
-                                  size="xs"
-                                  min={20}
-                                  max={85}
-                                  step={1}
-                                  defaultValue={60}
-                                  unit=" LPI"
-                                  value={activeLayer.toneFrequency ?? 60}
-                                  onChange={(v) =>
-                                    onSetToneFrequency?.(activeLayer.id, Math.round(v))
-                                  }
-                                />
-                                <ScrubSlider
-                                  label={t('Angle')}
-                                  size="xs"
-                                  min={0}
-                                  max={90}
-                                  step={1}
-                                  defaultValue={45}
-                                  unit="°"
-                                  value={activeLayer.toneAngle ?? 45}
-                                  onChange={(v) => onSetToneAngle?.(activeLayer.id, Math.round(v))}
-                                />
-                                <select
-                                  value={activeLayer.toneDotShape ?? 'circle'}
-                                  onChange={(e) =>
-                                    onSetToneDotShape?.(
-                                      activeLayer.id,
-                                      e.target.value as HalftoneDotShape
-                                    )
-                                  }
-                                  className="w-full h-6 px-1.5 text-[10px] bg-ui-input border border-ui-subtle rounded-ui-xs text-ui-primary"
-                                >
-                                  <option value="circle" className="bg-ui-elevated text-ui-primary">{t('Circle Dot')}</option>
-                                  <option value="euclidean" className="bg-ui-elevated text-ui-primary">{t('Euclidean Dot')}</option>
-                                  <option value="line" className="bg-ui-elevated text-ui-primary">{t('Line (Hatching)')}</option>
-                                  <option value="diamond" className="bg-ui-elevated text-ui-primary">{t('Diamond')}</option>
-                                </select>
-                              </>
-                            )}
-                          </div>
-                        );
-                      })()}
+                      {activeLayer.toneEnabled && onSetToneSettings && (
+                        <ToneSettingsPanel
+                          value={activeLayer}
+                          onChange={(patch) => onSetToneSettings(activeLayer.id, patch)}
+                          onMovePattern={() =>
+                            toggleToneMove(activeLayer.id, (toneOffsetX, toneOffsetY, isPreview) =>
+                              onSetToneSettings(activeLayer.id, { toneOffsetX, toneOffsetY }, isPreview)
+                            )
+                          }
+                          isMovingPattern={movingToneLayerId === activeLayer.id}
+                        />
+                      )}
 
                       <ToggleSwitch
                         size="xs"
@@ -2691,131 +2965,127 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                         onChange={() => onToggleLayerColor?.(activeLayer.id)}
                       />
 
-                      {activeLayer.layerColorEnabled && (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-[10px]">
-                            <span className="text-ui-muted">{t('Main')}</span>
-                            <input
-                              type="color"
-                              value={activeLayer.layerColor || '#1c73c2'}
-                              onChange={(e) => onSetLayerColor?.(activeLayer.id, e.target.value)}
-                              className="w-5 h-4 bg-transparent cursor-pointer"
-                            />
+                      {activeLayer.layerColorEnabled && (() => {
+                        const currentMainTint = activeLayer.layerColor || '#1c73c2';
+                        const currentSubTint = activeLayer.layerSubColor || '#ffffff';
+                        const currentPairExists = layerTintSwatches.some((s) =>
+                          isSameTintSwatchPair(s, currentMainTint, currentSubTint)
+                        );
+                        return (
+                          <div className="space-y-1.5" data-testid="layer-tint-controls">
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-ui-muted">{t('Main')}</span>
+                              <input
+                                type="color"
+                                aria-label={t('Main')}
+                                value={currentMainTint}
+                                onChange={(e) => onSetLayerColor?.(activeLayer.id, e.target.value)}
+                                className="w-5 h-4 bg-transparent cursor-pointer"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-ui-muted">{t('Sub')}</span>
+                              <input
+                                type="color"
+                                aria-label={t('Sub')}
+                                value={currentSubTint}
+                                onChange={(e) => onSetLayerSubColor?.(activeLayer.id, e.target.value)}
+                                className="w-5 h-4 bg-transparent cursor-pointer"
+                              />
+                            </div>
+
+                            {/* Custom Layer Tint Swatches (Main / Sub pairs) */}
+                            <div className="space-y-1 pt-0.5" data-testid="layer-tint-swatches">
+                              <div className="flex items-center justify-between text-[10px]">
+                                <span className="text-ui-muted">{t('Swatches')}</span>
+                                <button
+                                  type="button"
+                                  data-testid="layer-tint-add-swatch"
+                                  disabled={currentPairExists}
+                                  onClick={() =>
+                                    handleAddLayerTintSwatch(currentMainTint, currentSubTint)
+                                  }
+                                  title={t('Add current colors as swatch')}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[9.5px] text-ui-secondary hover:text-ui-primary disabled:opacity-45 disabled:cursor-default transition-colors cursor-pointer"
+                                >
+                                  <Plus className="w-2.5 h-2.5" />
+                                  <span>{t('Add')}</span>
+                                </button>
+                              </div>
+                              {layerTintSwatches.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {layerTintSwatches.map((swatch) => {
+                                    const isActive = isSameTintSwatchPair(
+                                      swatch,
+                                      currentMainTint,
+                                      currentSubTint
+                                    );
+                                    const swatchTitle = `${t('Main')}: ${swatch.mainColor.toUpperCase()} / ${t('Sub')}: ${swatch.subColor.toUpperCase()}`;
+                                    return (
+                                      <div
+                                        key={swatch.id}
+                                        data-testid={`layer-tint-swatch-${swatch.id}`}
+                                        className={`group inline-flex items-center rounded-ui-xs border transition-colors ${
+                                          isActive
+                                            ? 'border-ui-accent bg-ui-control-hover ring-1 ring-ui-accent/50'
+                                            : 'border-ui-subtle bg-ui-control hover:border-ui-default'
+                                        }`}
+                                      >
+                                        <button
+                                          type="button"
+                                          data-testid={`layer-tint-swatch-apply-${swatch.id}`}
+                                          title={swatchTitle}
+                                          aria-label={swatchTitle}
+                                          aria-pressed={isActive}
+                                          onClick={() => {
+                                            onSetLayerColor?.(activeLayer.id, swatch.mainColor);
+                                            onSetLayerSubColor?.(activeLayer.id, swatch.subColor);
+                                          }}
+                                          className="flex items-center gap-1 pl-1 pr-0.5 py-0.5 cursor-pointer"
+                                        >
+                                          <span
+                                            className="w-4 h-3.5 rounded-[2px] border border-black/30 shrink-0"
+                                            style={{
+                                              background: `linear-gradient(135deg, ${swatch.mainColor} 50%, ${swatch.subColor} 50%)`,
+                                            }}
+                                          />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid={`layer-tint-swatch-remove-${swatch.id}`}
+                                          title={t('Remove swatch')}
+                                          aria-label={t('Remove swatch')}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleRemoveLayerTintSwatch(swatch.id);
+                                          }}
+                                          className="px-0.5 py-0.5 text-ui-muted hover:text-ui-danger transition-colors cursor-pointer"
+                                        >
+                                          <X className="w-2.5 h-2.5" />
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => onApplyLayerColor?.(activeLayer.id)}
+                              className="w-full py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
+                            >
+                              {t('Apply Tint')}
+                            </button>
                           </div>
-                          <div className="flex items-center justify-between text-[10px]">
-                            <span className="text-ui-muted">{t('Sub')}</span>
-                            <input
-                              type="color"
-                              value={activeLayer.layerSubColor || '#ffffff'}
-                              onChange={(e) => onSetLayerSubColor?.(activeLayer.id, e.target.value)}
-                              className="w-5 h-4 bg-transparent cursor-pointer"
-                            />
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => onApplyLayerColor?.(activeLayer.id)}
-                            className="w-full py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
-                          >
-                            {t('Apply Tint')}
-                          </button>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </SectionDisclosure>
                   </div>
                 )}
 
-                {/* Crisp Bottom Action Bar: Add Layer, Add Folder, Mask, Adjustments, Layer Styles, Delete */}
-                <div
-                  data-testid="layers-bottom-action-bar"
-                  className="shrink-0 px-1.5 py-1 border-t border-ui-subtle bg-ui-header flex items-center justify-between gap-1"
-                >
-                  <div className="flex items-center gap-0.5">
-                    <IconButton
-                      size="xs"
-                      onClick={() => onAddLayer('raster')}
-                      title={t('New Layer (Ctrl+Shift+N)')}
-                      icon={<Plus className="w-3.5 h-3.5" />}
-                    />
-                    <IconButton
-                      size="xs"
-                      onClick={() => {
-                        if (onGroupSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
-                          onGroupSelectedLayers();
-                        } else {
-                          onAddLayer('folder');
-                        }
-                      }}
-                      title={t('New Folder / Group (Ctrl+G)')}
-                      icon={<FolderPlus className="w-3 h-3" />}
-                    />
-                    {(onAddLayerMask || onToggleLayerMask) && (
-                      <IconButton
-                        size="xs"
-                        disabled={!activeLayerCanHaveMask}
-                        active={Boolean(activeLayerHasMask && activeLayer?.maskEnabled !== false)}
-                        onClick={() => {
-                          if (!activeLayer) return;
-                          if (activeLayerHasMask) {
-                            onToggleLayerMask?.(activeLayer.id);
-                          } else {
-                            onAddLayerMask?.(activeLayer.id);
-                          }
-                        }}
-                        title={
-                          activeLayerHasMask
-                            ? activeLayer?.maskEnabled === false
-                              ? t('Enable Layer Mask')
-                              : t('Toggle Layer Mask')
-                            : t('Add Layer Mask')
-                        }
-                        icon={<LayerMaskIcon className="w-3 h-3" />}
-                      />
-                    )}
-                    {onOpenAdjustmentModal && (
-                      <IconButton
-                        size="xs"
-                        onClick={() => onOpenAdjustmentModal(undefined, 'curves')}
-                        title={t('New Adjustment Layer')}
-                        icon={<SlidersHorizontal className="w-3 h-3" />}
-                      />
-                    )}
-                    {onOpenLayerStylesModal && (
-                      <IconButton
-                        size="xs"
-                        disabled={!activeLayerCanHaveStyles}
-                        onClick={() => activeLayer && onOpenLayerStylesModal(activeLayer.id)}
-                        title={t('Layer Styles (fx)')}
-                        label="fx"
-                        className="px-1 font-ui-mono"
-                      />
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-0.5">
-                    {activeLayer && (
-                      <IconButton
-                        size="xs"
-                        onClick={() => onDuplicateLayer(activeLayer.id)}
-                        title={t('Duplicate Layer (Ctrl+J)')}
-                        icon={<Copy className="w-3 h-3" />}
-                      />
-                    )}
-                    <IconButton
-                      size="xs"
-                      variant="danger"
-                      disabled={!activeLayer}
-                      onClick={() => {
-                        if (onDeleteSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
-                          onDeleteSelectedLayers();
-                        } else if (activeLayerId) {
-                          onDeleteLayer(activeLayerId);
-                        }
-                      }}
-                      title={t('Delete Layer')}
-                      icon={<Trash2 className="w-3 h-3" />}
-                    />
-                  </div>
-                </div>
+                {/* Crisp Action Bar (bottom position; when set to 'top', rendered above layer properties) */}
+                {layerActionBarPosition !== 'top' && layerActionBarNode}
               </>
             )}
           </div>
@@ -2861,7 +3131,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
         {effectiveTab === 'layers' && hasOpenDocument && externalFileDropIndicator?.active && (
           <div
             data-testid="layers-file-drop-overlay"
-            className="pointer-events-none absolute inset-0 z-40 rounded-ui-xs border-2 border-dashed border-ui-accent bg-ui-accent-subtle flex items-end justify-center p-2"
+            className="pointer-events-none absolute inset-0 z-40 rounded-ui-xs border-2 border-dashed border-ui-accent bg-ui-accent/14 flex items-end justify-center p-2"
           >
             <span className="px-2 py-0.5 rounded-ui-xs bg-ui-floating border border-ui-accent-border text-[10px] font-medium text-ui-primary shadow-ui-floating">
               {t('Drop image to import layer')}
@@ -2882,6 +3152,16 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
               targetLayer.maskThumbnailUrl
           );
           const isAdj = targetLayer.type === 'adjustment';
+          const isMultiSelection = Boolean(
+            selectedLayerIds && selectedLayerIds.length > 1 && selectedLayerIds.includes(targetLayer.id)
+          );
+          const targetEffectivelyLocked = isLayerEffectivelyLocked(layers, targetLayer.id);
+          const contextDeleteTargets = isMultiSelection ? selectedLayerIds! : [targetLayer.id];
+          const isContextDeleteLocked = areDeleteTargetsBlockedByLock(
+            layers,
+            contextDeleteTargets,
+            targetLayer.id
+          );
 
           // Portal to <body>: each dock column is its own stacking context (z-10), so a
           // menu rendered inside it is painted under the neighbouring column.
@@ -2900,6 +3180,20 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
               <div className="px-2.5 py-1 text-[10px] text-ui-muted truncate">
                 {targetLayer.name}
               </div>
+
+              {onMergeDown && isMultiSelection && (
+                <button
+                  type="button"
+                  data-testid="context-menu-merge-selected"
+                  onClick={() => {
+                    onMergeDown();
+                    setContextMenu(null);
+                  }}
+                  className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-control-hover cursor-pointer"
+                >
+                  {t('Merge Selected Layers')}
+                </button>
+              )}
 
               {/* Layer Color Label Quick Picker */}
               {onSetLayerColorLabel && (
@@ -2993,8 +3287,10 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                   {!hasMask ? (
                     <button
                       type="button"
-                      onClick={() => {
-                        onAddLayerMask?.(targetLayer.id);
+                      title={t('Add Layer Mask (Alt+click to invert)')}
+                      onClick={(e) => {
+                        if (targetLayer.id !== activeLayerId) onSelectLayer(targetLayer.id);
+                        onAddLayerMask?.(targetLayer.id, { invert: e.altKey });
                         setContextMenu(null);
                       }}
                       className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-control-hover cursor-pointer"
@@ -3026,11 +3322,18 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       </button>
                       <button
                         type="button"
+                        disabled={targetEffectivelyLocked}
+                        title={targetEffectivelyLocked ? t('Unlock layer to delete') : undefined}
                         onClick={() => {
+                          if (targetEffectivelyLocked) return;
                           onRemoveLayerMask?.(targetLayer.id);
                           setContextMenu(null);
                         }}
-                        className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-danger/15 text-ui-danger cursor-pointer"
+                        className={`w-full text-left px-2.5 py-1 rounded-ui-xs ${
+                          targetEffectivelyLocked
+                            ? 'text-ui-disabled cursor-not-allowed'
+                            : 'hover:bg-ui-danger/15 text-ui-danger cursor-pointer'
+                        }`}
                       >
                         {t('Delete Mask')}
                       </button>
@@ -3071,7 +3374,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
               {onOpenAdjustmentModal && (
                 <>
-                  {(['curves', 'levels', 'gradient-map', 'color-balance'] as const).map((adjType) => (
+                  {ADJUSTMENT_TYPES.map((adjType) => (
                     <button
                       key={adjType}
                       type="button"
@@ -3174,7 +3477,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                         : t('Lock Transparent Pixels')}
                     </button>
                   )}
-                  {onMergeDown && targetLayer.type === 'raster' && (
+                  {onMergeDown && !isMultiSelection && targetLayer.type === 'raster' && (
                     <button
                       type="button"
                       data-testid="context-menu-merge-down"
@@ -3275,15 +3578,22 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
               {targetLayer.id !== 'layer-bg' && (
                 <button
                   type="button"
+                  disabled={isContextDeleteLocked}
+                  title={isContextDeleteLocked ? t('Unlock layer to delete') : undefined}
                   onClick={() => {
-                    if (onDeleteSelectedLayers && selectedLayerIds && selectedLayerIds.length > 1) {
+                    if (isContextDeleteLocked) return;
+                    if (onDeleteSelectedLayers && isMultiSelection) {
                       onDeleteSelectedLayers();
                     } else {
                       onDeleteLayer(targetLayer.id);
                     }
                     setContextMenu(null);
                   }}
-                  className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-danger/15 text-ui-danger cursor-pointer"
+                  className={`w-full text-left px-2.5 py-1 rounded-ui-xs ${
+                    isContextDeleteLocked
+                      ? 'text-ui-disabled cursor-not-allowed'
+                      : 'hover:bg-ui-danger/15 text-ui-danger cursor-pointer'
+                  }`}
                 >
                   {t('Delete')}
                 </button>
@@ -3292,6 +3602,44 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
             document.body
           );
         })()}
+
+      {/* Layer Action Bar Context Menu (Move to Top / Move to Bottom) */}
+      {actionBarMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={actionBarMenuRef}
+            data-testid="layers-action-bar-context-menu"
+            data-native-occluder="true"
+            style={{ left: actionBarMenu.x, top: actionBarMenu.y, zIndex: 1000 }}
+            className="fixed min-w-[164px] rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                workspaceStoreActions.setLayerActionBarPosition(
+                  layerActionBarPosition === 'top' ? 'bottom' : 'top'
+                );
+                setActionBarMenu(null);
+              }}
+              className="w-full flex items-center gap-2 text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-control-hover text-ui-secondary hover:text-ui-primary cursor-pointer"
+            >
+              {layerActionBarPosition === 'top' ? (
+                <>
+                  <ArrowDownToLine className="w-3 h-3 shrink-0" />
+                  <span>{t('Move to Bottom')}</span>
+                </>
+              ) : (
+                <>
+                  <ArrowUpToLine className="w-3 h-3 shrink-0" />
+                  <span>{t('Move to Top')}</span>
+                </>
+              )}
+            </button>
+          </div>,
+          document.body
+        )}
 
       {/* Quick Background Layer Color Picker Popover */}
       {bgColorPicker &&

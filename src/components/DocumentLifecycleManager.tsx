@@ -1,15 +1,37 @@
 import React, { useRef, useEffect, useCallback } from 'react';
 import {
+  AnimationTimeline,
   CanvasColorMode,
   CanvasDimensions,
   CanvasSelection,
   CanvasTextureSettings,
+  DocumentStateDelta,
   DocumentTab,
   LayerItem,
   LoadedDocument,
   NewCanvasOptions,
+  NotebookDocumentMeta,
+  PdfLinkedMeta,
   sanitizeCanvasTextureSettings,
 } from '../types/editor';
+import {
+  buildNotebookMetaFromOptions,
+  createPdfLinkedLayer,
+} from '../utils/notebookModel';
+// TASK-214 — notebook round-trip: doc-meta metadata carrier + `.noteink`
+// ZIP content detection (web save/reopen paths).
+import {
+  buildNotebookDocMeta,
+  extractNotebookFromDocMeta,
+} from '../utils/webStorage/notebookMeta';
+import { detectNoteinkFile } from '../utils/noteinkFileFormat';
+// TASK-214 — Page-1 thumbnail capture (OPFS `thumbnail.png` for Recent Projects).
+import { captureSaveThumbnail, ensurePageOneThumbnail } from '../utils/webThumbnail';
+// Type-only import: pdfIngest (and its static pdf-lib dependency) must stay
+// OUT of the main bundle (Invariant 1) — the runtime module is loaded via a
+// dynamic import at the single PDF-ingest call site below.
+import type { PdfIngestSourceMeta } from '../services/pdfIngest';
+import { getPdfRendererClient } from '../services/pdf';
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
 import { openFile } from '../utils/imageLoader';
 import {
@@ -29,8 +51,17 @@ import {
   saveRecentDocument,
 } from '../utils/recentDocumentsManager';
 import { enforceColorMode } from '../utils/colorUtils';
-import { importBrushFile, isSupportedBrushFileName } from '../utils/inkbBrushFormat';
+import {
+  describeBrushPackImport,
+  importBrushFile,
+  importBrushPack,
+  isBrushPackFileName,
+  isSupportedBrushFileName,
+} from '../utils/inkbBrushFormat';
 import { documentStore } from '../utils/documentStore';
+import {
+  getDeleteLockReason,
+} from '../hooks/layerManager/layerTreeOps';
 import {
   computeRecommendedSettings,
   NativeAdapterHint,
@@ -50,18 +81,22 @@ import { webDocumentStorage, WebStorageLockConflictError } from '../utils/webSto
 import { WAL_ENTRY_LAYER_MUTATION, WAL_ENTRY_VECTOR_STROKE } from '../utils/webStorage/walFormat';
 import { webSerializeInk } from '../utils/wasmEngineClient';
 import { isEngineBackendActive, isWebEngineMode, waitForWebEngineReady } from '../utils/engineTransport';
+import { isProjectPath, projectManager } from '../services/projectManager';
 import { multiplayerService } from '../services/multiplayerService';
 import {
   colorSetsStoreActions,
   documentStoreActions,
+  getDocumentEditCount,
   toolStoreActions,
   uiStoreActions,
   useDocumentStore,
   useToolStore,
   useUiStore,
 } from '../stores';
+import { findPageIndexOfDocument, useProjectStore } from '../stores/useProjectStore';
 import { PushHistoryStepFn } from '../hooks/drawing';
 import {
+  CanvasResizeGeometry,
   CanvasResizeResult,
   transformPerspectiveRulerForResize,
   transformStraightRulerForResize,
@@ -87,13 +122,19 @@ import {
   takePendingOpenFiles,
 } from '../utils/osFileOpen';
 import { extractFilenameFromPath, getExtensionLower } from '../utils/fileDropImport';
+import { transformCameraForResize } from '../utils/animationCamera';
+import { transformMotionsForResize } from '../utils/layerMotion';
 import {
   isDisabledAnimationTimelineMarker,
+  parkLoadedAnimationTimeline,
   recoverAnimationTimelineFromCelLayers,
   sanitizeLoadedAnimationTimeline,
 } from '../utils/animationEngine';
 import { getRememberedSaveDir, rememberSaveDir } from '../utils/fileSaveDialog';
 import {
+  addNativeLayer,
+  clearNativeNeighborPageSlots,
+  clearNativeWorldLayout,
   closeNativeDocument,
   flushNativeGpuPool,
   fromNativeLayerNodeMeta,
@@ -108,9 +149,11 @@ import {
   prepareNativeIncrementalSavePath,
   purgeNativeMemory,
   resizeNativeCanvas,
+  saveNativeClipDocument,
   saveNativeInkDocument,
   saveNativeInkDocumentIncremental,
   saveNativeInkDocumentWithDialog,
+  setNativeActiveLayer,
   setNativeCanvasTexture,
   setNativeMemoryBudget,
   subscribeNativeCanvasActive,
@@ -121,6 +164,7 @@ import {
   vramBudgetMbFromPreset,
 } from '../utils/nativeEngineBridge';
 import { t } from '../i18n';
+import { localizeCspImportWarning } from '../utils/cspImportWarnings';
 import { guardCollabEdit } from '../utils/collabEditGuard';
 
 // TASK-210 — replay uncheckpointed WAL frames (already inflated by
@@ -134,6 +178,9 @@ function replayWebWalEntries(
   let layers = baseLayers;
   let activeLayerId = '';
   const decoder = new TextDecoder();
+  // BUG #12: track the latest full vector-stroke snapshot per layer so
+  // WAL_ENTRY_LAYER_MUTATION (which strips vectorStrokes) never wipes them.
+  const vecSnapshot = new Map<string, unknown[]>();
   for (const entry of walEntries) {
     let data: Record<string, unknown>;
     try {
@@ -142,20 +189,28 @@ function replayWebWalEntries(
         : entry.payload;
       data = JSON.parse(decoder.decode(bytes)) as Record<string, unknown>;
     } catch {
-      continue; // corrupted entry → skip, keep replaying the rest
+      continue; // corrupted entry -> skip, keep replaying the rest
     }
     if (entry.entry_type === WAL_ENTRY_LAYER_MUTATION) {
-      if (Array.isArray(data.layers)) layers = data.layers as Array<Record<string, unknown>>;
+      if (Array.isArray(data.layers)) {
+        // Preserve vector strokes across the mutation: re-attach the latest
+        // per-layer snapshot so a rename/visibility/add-layer never wipes ink.
+        layers = (data.layers as Array<Record<string, unknown>>).map((l) => {
+          const id = typeof l.id === 'string' ? l.id : '';
+          const snap = vecSnapshot.get(id);
+          return snap ? { ...l, vectorStrokes: snap } : l;
+        });
+      }
       if (typeof data.activeLayerId === 'string') activeLayerId = data.activeLayerId;
     } else if (entry.entry_type === WAL_ENTRY_VECTOR_STROKE) {
       const layerId = typeof data.layerId === 'string' ? data.layerId : '';
       const strokes = Array.isArray(data.strokes) ? data.strokes : [];
+      // BUG #12: `strokes` is the FULL after-state of the layer (not a delta),
+      // so REPLACE - appending caused O(N^2) duplication and never applied erases.
+      vecSnapshot.set(layerId, strokes);
       const layer = layers.find((l) => l.id === layerId);
       if (layer) {
-        const existing = Array.isArray(layer.vectorStrokes)
-          ? (layer.vectorStrokes as unknown[])
-          : [];
-        layer.vectorStrokes = [...existing, ...strokes];
+        layer.vectorStrokes = strokes;
       }
     }
   }
@@ -197,6 +252,8 @@ function hasMeaningfulLayerEdit(prev: LayerItem[], next: LayerItem[]): boolean {
       a.toneTextureMix !== b.toneTextureMix ||
       a.toneTextureInvert !== b.toneTextureInvert ||
       a.toneReflectOpacity !== b.toneReflectOpacity ||
+      a.toneWhite !== b.toneWhite ||
+      a.tonePosterize !== b.tonePosterize ||
       a.layerColorEnabled !== b.layerColorEnabled ||
       a.layerColor !== b.layerColor ||
       a.expressionColor !== b.expressionColor ||
@@ -263,6 +320,13 @@ interface ProcessFileOptions {
   fileSizeHint?: number;
   /** When true, rethrows errors to the caller instead of showing an alertDialog (used by Recent fallback). */
   rethrowOnError?: boolean;
+  /**
+   * TASK-214 — restored frontend notebook model for a multi-page `.noteink`
+   * document (OPFS reopen via doc-meta, or `.noteink` ZIP content detection).
+   * Attached to the committed `DocumentTab` so `NotebookPageNav` / page
+   * switching / PdfLinked overlays work immediately after cold start.
+   */
+  notebook?: NotebookDocumentMeta | null;
 }
 
 interface NativePickOpenPathResponse {
@@ -302,15 +366,19 @@ const OPEN_FILE_DIALOG_FILTERS = [
       'svg',
       'inkb',
       'sut',
+      'sutg',
       'cls',
       'sora',
+      'inkproj',
+      'cmc',
     ],
   },
   { name: 'Ink Studio Project', extensions: ['ink'] },
+  { name: 'Comic Project', extensions: ['inkproj'] },
   { name: 'Photoshop Document', extensions: ['psd', 'psb'] },
-  { name: 'Clip Studio Paint', extensions: ['clip', 'csp', 'lip'] },
+  { name: 'Clip Studio Paint', extensions: ['clip', 'csp', 'lip', 'cmc'] },
   { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'svg'] },
-  { name: 'Brushes & Color Sets', extensions: ['inkb', 'sut', 'cls'] },
+  { name: 'Brushes & Color Sets', extensions: ['inkb', 'sut', 'sutg', 'cls'] },
 ];
 
 function resolveRecentFallbackMatch(
@@ -336,6 +404,7 @@ function resolveRecentFallbackMatch(
 
 const DIRECT_SAVE_EXTENSIONS = new Set([
   '.ink',
+  '.clip',
   '.psd',
   '.psb',
   '.png',
@@ -343,6 +412,11 @@ const DIRECT_SAVE_EXTENSIONS = new Set([
   '.jpeg',
   '.webp',
 ]);
+
+/** Extension for new files. `.clip` files are only written into the file they were opened from. */
+function newFileExtension(extension: string | undefined): string {
+  return !extension || ['.sora', '.clip'].includes(extension.toLowerCase()) ? '.ink' : extension;
+}
 
 function isRealNativeDiskPath(p: string | null | undefined): p is string {
   if (!p || typeof p !== 'string') return false;
@@ -367,6 +441,7 @@ const OPEN_FILE_PICKER_TYPES = [
         '.lip',
         '.inkb',
         '.sut',
+        '.sutg',
         '.sora',
       ],
       'image/png': ['.png'],
@@ -387,13 +462,22 @@ export interface UseDocumentLifecycleParams {
   getEffectiveOpacity: (layer: LayerItem) => number;
   isLayerEffectivelyVisible: (layer: LayerItem) => boolean;
   setActiveLayerId: (id: string) => void;
+  /**
+   * Layer-manager UI state setter. Document creation must keep the UI layer
+   * state identical to the layers committed with the document (TASK-214
+   * smoke-test fix): the overlay/text-select chrome and hybrid export read
+   * the LIVE UI layers, so a seeded PdfLinked layer that only lands in the
+   * store document would be invisible until a session reload.
+   */
+  setLayers: (layers: LayerItem[]) => void;
   resetToNewCanvas: (
     dims: CanvasDimensions,
     bgColor: string,
     mode: CanvasColorMode,
     defaultFreq: number,
     docId: string,
-    canvasTexture?: CanvasTextureSettings | null
+    canvasTexture?: CanvasTextureSettings | null,
+    workingLayerType?: 'raster' | 'vector'
   ) => { layers: LayerItem[]; activeLayerId: string };
   setDefaultToneFrequency: (freq: number) => void;
   clearDocument: () => void;
@@ -412,6 +496,8 @@ export interface UseDocumentLifecycleParams {
     newDims: CanvasDimensions,
     options: ResizeCanvasOptions
   ) => CanvasResizeResult | void;
+  /** Moves text, strokes and frames for a resize in the engine and returns the changed layers */
+  moveLayerContents: (geometry: CanvasResizeGeometry) => LayerItem[];
   copyLayer: (id: string) => LayerItem | null;
   pasteLayer: () => Promise<{
     success: boolean;
@@ -424,7 +510,8 @@ export interface UseDocumentLifecycleParams {
   onDeselectAfterPaste?: () => void;
   getSelection?: () => CanvasSelection | null;
   clearSelectionWithoutHistory?: () => void;
-  flushPendingHistoryTasks?: () => void;
+  /** Runs a change of the document behind the undo and redo steps before it */
+  runAfterHistory: (task: () => void) => void;
   deleteLayer: (id: string) => void;
   pasteLayerFromFile: (file: File) => Promise<string>;
   importImageFileAsLayer?: (file: File) => Promise<{ id: string; name: string }>;
@@ -432,6 +519,8 @@ export interface UseDocumentLifecycleParams {
   resetZoomAndCenter: (dims?: CanvasDimensions, options?: { silent?: boolean }) => void;
   resetHistory: (targetDocumentId?: string) => void;
   pushHistoryStep: PushHistoryStepFn;
+  /** Sets the timeline as part of another history step */
+  applyAnimationTimeline?: (timeline: AnimationTimeline) => void;
   showToast: (msg: string) => void;
 }
 
@@ -443,18 +532,20 @@ export function useDocumentLifecycle({
   getEffectiveOpacity: _getEffectiveOpacity,
   isLayerEffectivelyVisible: _isLayerEffectivelyVisible,
   setActiveLayerId,
+  setLayers,
   resetToNewCanvas,
   setDefaultToneFrequency,
   clearDocument,
   loadDocument,
   switchDocumentSession,
   resizeCanvas,
+  moveLayerContents,
   copyLayer,
   pasteLayer,
   onDeselectAfterPaste,
   getSelection,
   clearSelectionWithoutHistory,
-  flushPendingHistoryTasks,
+  runAfterHistory,
   deleteLayer,
   pasteLayerFromFile,
   importImageFileAsLayer,
@@ -462,6 +553,7 @@ export function useDocumentLifecycle({
   resetZoomAndCenter,
   resetHistory,
   pushHistoryStep,
+  applyAnimationTimeline,
   showToast,
 }: UseDocumentLifecycleParams) {
   const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
@@ -475,6 +567,8 @@ export function useDocumentLifecycle({
   const pendingFitDimsRef = useRef<CanvasDimensions | null>(null);
   const openFileQueueRef = useRef<Promise<void>>(Promise.resolve());
   const savingDocIdsRef = useRef<Set<string>>(new Set());
+  /** Per document: the rulers its user agreed to leave out of the `.clip` file. */
+  const clipRulerNoticeRef = useRef<Map<string, string>>(new Map());
   const layersRef = useRef<LayerItem[]>(layers);
   layersRef.current = layers;
   const activeLayerIdRef = useRef<string>(activeLayerId);
@@ -498,7 +592,7 @@ export function useDocumentLifecycle({
   );
 
   const handleCreateNewCanvas = useCallback(
-    (options: NewCanvasOptions) => {
+    async (options: NewCanvasOptions) => {
       if (useUiStore.getState().isResizeCanvasModalOpen) {
         uiStoreActions.setResizeCanvasModalOpen(false);
       }
@@ -526,7 +620,9 @@ export function useDocumentLifecycle({
           ? options.backgroundColor
           : '#ffffff';
       const safeCanvasTexture = sanitizeCanvasTextureSettings(options?.canvasTexture);
-      const newDims: CanvasDimensions = {
+      // TASK-214 follow-up: `let` — notebook mode may replace these with
+      // page 1's own per-page dimensions after ingest.
+      let newDims: CanvasDimensions = {
         width: safeWidth,
         height: safeHeight,
         dpi: safeDpi,
@@ -562,21 +658,163 @@ export function useDocumentLifecycle({
       const prevSnapshotActiveLayerId = canSnapshotPrev ? activeLayerIdRef.current : '';
 
       const newDocId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      // TASK-214 — "Start from PDF" wiring: the ONLY async step in document
+      // creation. Blank canvas / blank notebook paths never await anything
+      // (Invariant 1: 1-click New Blank Note stays synchronous and fast).
+      // The picked File is streamed into `sources/pdf/<sourceId>.pdf` via the
+      // chunked ingest; on failure NO document is created (no half-broken
+      // state) and the toast carries the reason. TASK-214 follow-up: ingest
+      // + notebook meta now run BEFORE any UI mutation so page 1's own
+      // dimensions can drive the engine canvas size.
+      let pdfIngestResult: PdfIngestSourceMeta | null = null;
+      if (options?.mode === 'notebook' && options?.pdfSource?.file) {
+        const pdfFile = options.pdfSource.file;
+        // PR 3: warm up pdfWorker + pdfium.wasm in parallel with OPFS ingest.
+        // Strictly lazy — only runs after the user explicitly selects/drops a PDF.
+        const pdfClient = getPdfRendererClient();
+        void pdfClient.warmup().catch(() => {
+          // Real init failures surface cleanly when page 1 renders.
+        });
+        // Prime in-memory bytes for page-1 render (avoid immediate OPFS read-back)
+        // when the PDF is within a safe RAM cap (64 MiB).
+        const PDF_INLINE_PRIME_MAX_BYTES = 64 * 1024 * 1024;
+        const inlineBytesPromise =
+          pdfFile.size > 0 &&
+          pdfFile.size <= PDF_INLINE_PRIME_MAX_BYTES &&
+          typeof pdfFile.arrayBuffer === 'function'
+            ? pdfFile.arrayBuffer().then(
+                (buf) => new Uint8Array(buf),
+                () => null
+              )
+            : Promise.resolve(null);
+        try {
+          // Dynamic import keeps pdfIngest (+ its pdf-lib dependency) out of
+          // the main bundle (Invariant 1); the chunk loads on first PDF import.
+          const { ingestPdfFile } = await import('../services/pdfIngest');
+          const [ingested, inlineBytes] = await Promise.all([
+            ingestPdfFile({
+              docId: newDocId,
+              file: pdfFile,
+              title: options.pdfSource.name,
+            }),
+            inlineBytesPromise,
+          ]);
+          pdfIngestResult = ingested;
+          if (inlineBytes && inlineBytes.byteLength > 0) {
+            // One-shot handoff: ensureSourceLoaded consumes & drops this ref immediately.
+            pdfClient.primeSourceBytes(newDocId, ingested.id, inlineBytes);
+          }
+        } catch (err) {
+          showToast(
+            t('PDF ingest failed: {reason}', {
+              reason: err instanceof Error ? err.message : String(err),
+            })
+          );
+          return;
+        }
+      }
+
+      // TASK-214 Slice 3 — notebook mode: attach the frontend `.noteink`
+      // meta (pages/sources) to the document tab. The engine still operates
+      // on one page at a time; notebook page 1 is the active canvas. The
+      // legacy canvas path (options.mode absent/'canvas') is untouched —
+      // Invariant 1: 1-click New Blank Note stays primary.
+      let notebookMeta: NotebookDocumentMeta | null = null;
+      let pdfLinkedSeed: PdfLinkedMeta | null = null;
+      if (options?.mode === 'notebook') {
+        const built = buildNotebookMetaFromOptions(options, {
+          // Real ingest result is authoritative: the PdfLinked seed layer
+          // references the stored sourceId, with sha256/pageCount recorded.
+          sourceId: pdfIngestResult?.id,
+          sha256: pdfIngestResult?.sha256,
+          pageCount: pdfIngestResult?.pageCount,
+          // TASK-214 follow-up — per-page MediaBox sizes (points) from ingest
+          // seed EVERY page with its own dimensions (auto-seed 1..pageCount).
+          pageDimensions: pdfIngestResult?.pageDimensions ?? null,
+        });
+        notebookMeta = built.meta;
+        pdfLinkedSeed = built.pdfLinkedLayerSeed;
+        // TASK-214 follow-up — the active canvas takes page 1's own
+        // dimensions (A4 portrait PDF → 893×1263 canvas instead of the
+        // user-chosen 1920×1080 landscape); pages without PDF dims keep the
+        // user-chosen size, so blank notebooks are unchanged.
+        const page1 = notebookMeta.pages[0]?.dimensions;
+        if (page1 && Number.isFinite(page1.width) && Number.isFinite(page1.height)) {
+          newDims = {
+            width: Math.max(1, Math.round(page1.width)),
+            height: Math.max(1, Math.round(page1.height)),
+            dpi: typeof page1.dpi === 'number' && Number.isFinite(page1.dpi) ? page1.dpi : safeDpi,
+          };
+        }
+        // TASK-214 — fire-and-forget Page-1 cover for the new PDF notebook:
+        // render page 1 from PDFium into OPFS `thumbnail.png` so Recent
+        // Projects shows a real cover before the first save/checkpoint.
+        // Best effort (the PDF source is already in OPFS via ingest) — the
+        // next save re-derives the thumbnail if this fails.
+        void ensurePageOneThumbnail(newDocId, notebookMeta);
+      }
+
       const { layers: initialLayers, activeLayerId: topId } = resetToNewCanvas(
         newDims,
         safeBackgroundColor,
         safeColorMode,
         defaultFreq,
         newDocId,
-        safeCanvasTexture
+        safeCanvasTexture,
+        // Notebook pages default to a Vector working layer; single-page
+        // canvases stay raster (see resetToNewCanvas).
+        options?.mode === 'notebook' ? 'vector' : 'raster'
       );
+
+      let finalLayers: LayerItem[] = Array.isArray(initialLayers) ? initialLayers : [];
+      if (options?.mode === 'notebook' && pdfLinkedSeed) {
+        const pdfLayer = createPdfLinkedLayer(pdfLinkedSeed, {
+          name: `${name} — PDF`,
+        });
+        // Stack the PDF page above the paper Background and below the
+        // working layer (layers array is top-first; Background is last).
+        const insertAt = Math.max(0, finalLayers.length - 1);
+        finalLayers = [
+          ...finalLayers.slice(0, insertAt),
+          pdfLayer,
+          ...finalLayers.slice(insertAt),
+        ];
+        // TASK-214 smoke-test fix: keep the layer-manager UI state identical
+        // to the layers committed with the document. resetToNewCanvas seeded
+        // the UI with the two raster layers only; the notebook block inserts
+        // the PdfLinked seed above them. The overlay/text-select chrome and
+        // hybrid export read the LIVE UI layers, so without this sync the
+        // seed would never render (and exports would drop the PDF page) —
+        // and the tab-switch snapshot would overwrite the store document
+        // with the stale 2-layer UI state.
+        if (finalLayers !== initialLayers) {
+          setLayers(finalLayers);
+          layersRef.current = finalLayers;
+        }
+        // TASK-214 follow-up (engine PDF layer): the new-canvas path only
+        // creates the engine's two default raster layers — sync the PdfLinked
+        // seed into the engine so the compositor can upload its render tiles
+        // underneath the ink. addNativeLayer awaits any in-flight document
+        // creation (resetToNewCanvas fires createNativeDocument async).
+        // Restore `topId` afterwards because `native_engine_add_layer`
+        // hardcodes `select_new = true` in both `ink-wasm` and `src-tauri`,
+        // which would otherwise leave the locked PdfLinked layer active on
+        // the engine side and silently drop strokes (`dabs: 0`).
+        void addNativeLayer(newDocId, pdfLayer, insertAt, false)
+          .then(() => setNativeActiveLayer(newDocId, topId))
+          .catch(() => {
+            // Transient bridge failure — JS layer state remains valid; the
+            // overlay retries the upload on the next zoom-tier change.
+          });
+      }
 
       const newDoc: DocumentTab = {
         id: newDocId,
         name,
         dimensions: newDims,
         colorMode: safeColorMode,
-        layers: Array.isArray(initialLayers) ? initialLayers : [],
+        layers: finalLayers,
         activeLayerId: topId,
         perspectiveRuler: null,
         straightRuler: null,
@@ -584,6 +822,7 @@ export function useDocumentLifecycle({
         defaultFrequency: defaultFreq,
         canvasTexture: safeCanvasTexture,
         workTimeMs: 0,
+        notebook: notebookMeta,
       };
 
       artworkTimeTracker.initDocument(newDocId, 0);
@@ -622,7 +861,7 @@ export function useDocumentLifecycle({
       resetHistory(newDocId);
       showToast(t('Created {name}', { name }));
     },
-    [resetHistory, resetToNewCanvas, resetZoomAndCenter, showToast]
+    [resetHistory, resetToNewCanvas, resetZoomAndCenter, setLayers, showToast]
   );
 
   const handlePreviewCanvasTexture = useCallback((next: CanvasTextureSettings | null) => {
@@ -680,8 +919,11 @@ export function useDocumentLifecycle({
   const handlePasteSelectedLayer = useCallback(async () => {
     // Collab: a paste creates a layer, which viewers may not do.
     if (!guardCollabEdit([])) return;
+    const docId = useDocumentStore.getState().activeDocumentId;
     const res = await pasteLayer();
     if (res.success && res.layerName) {
+      // The rest is about the document that is open now, not the one of the paste
+      if (useDocumentStore.getState().activeDocumentId !== docId) return;
       if (res.layerId && ((res.tileDeltas && res.tileDeltas.length > 0) || res.layerTreeDelta)) {
         pushHistoryStep(
           'selection-move',
@@ -709,6 +951,11 @@ export function useDocumentLifecycle({
   }, [onDeselectAfterPaste, onStartTransformImportedLayer, pasteLayer, pushHistoryStep, showToast]);
 
   const handleDeleteSelectedLayer = useCallback(() => {
+    const lockReason = getDeleteLockReason(layers, [activeLayerId]);
+    if (lockReason) {
+      showToast(lockReason === 'group' ? t('Group is locked') : t('Layer is locked'));
+      return;
+    }
     const rasterCount = layers.filter((l) => l.type === 'raster').length;
     if (rasterCount <= 1) {
       showToast(t('Cannot delete the only raster layer'));
@@ -734,6 +981,7 @@ export function useDocumentLifecycle({
         try {
           let layerName: string;
           let createdLayerId: string | null = null;
+          const docId = useDocumentStore.getState().activeDocumentId;
           if (importImageFileAsLayer) {
             const created = await importImageFileAsLayer(file);
             layerName = created.name;
@@ -741,6 +989,7 @@ export function useDocumentLifecycle({
           } else {
             layerName = await pasteLayerFromFile(file);
           }
+          if (useDocumentStore.getState().activeDocumentId !== docId) return;
           documentStoreActions.markDocumentDirty(useDocumentStore.getState().activeDocumentId, true);
           if (createdLayerId) {
             onStartTransformImportedLayer?.(createdLayerId);
@@ -782,15 +1031,8 @@ export function useDocumentLifecycle({
     [showToast]
   );
 
-  const handleResizeCanvas = useCallback(
+  const resizeCanvasNow = useCallback(
     (options: ResizeCanvasOptions) => {
-      if (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer') {
-        showToast(t('Viewers have read-only access'));
-        return;
-      }
-
-      flushPendingHistoryTasks?.();
-
       const storeState = useDocumentStore.getState();
       const curDims = storeState.dimensions;
       const activeId = storeState.activeDocumentId;
@@ -839,24 +1081,6 @@ export function useDocumentLifecycle({
         else offsetY = Math.round(dh / 2);
       }
 
-      if (useNativeResize && activeId) {
-        void resizeNativeCanvas({
-          docId: activeId,
-          dimensions: newDims,
-          offsetX,
-          offsetY,
-          scaleContent,
-          bgHex: options.backgroundColor || '#ffffff',
-          recordHistory: true,
-        });
-      }
-
-      if (clearSelectionWithoutHistory) {
-        clearSelectionWithoutHistory();
-      } else {
-        onDeselectAfterPaste?.();
-      }
-
       const scaleX = resizeRes ? resizeRes.scaleX : newDims.width / Math.max(1, curDims.width);
       const scaleY = resizeRes ? resizeRes.scaleY : newDims.height / Math.max(1, curDims.height);
       const afterPersp = transformPerspectiveRulerForResize(
@@ -875,6 +1099,64 @@ export function useDocumentLifecycle({
         scaleX,
         scaleY
       );
+      const beforeTimeline = storeState.animationTimeline;
+      const { camera, motions } = beforeTimeline ?? {};
+      const afterTimeline = beforeTimeline && (camera || motions) && {
+        ...beforeTimeline,
+        ...(camera && {
+          camera: transformCameraForResize(
+            camera,
+            newDims,
+            scaleContent,
+            offsetX,
+            offsetY,
+            scaleX,
+            scaleY
+          ),
+        }),
+        ...(motions && {
+          motions: transformMotionsForResize(
+            motions,
+            scaleContent,
+            offsetX,
+            offsetY,
+            scaleX,
+            scaleY
+          ),
+        }),
+      };
+      const documentStateDelta: DocumentStateDelta = {
+        ...(beforePersp
+          ? { beforePerspectiveRuler: beforePersp, afterPerspectiveRuler: afterPersp }
+          : {}),
+        ...(beforeStraight
+          ? { beforeStraightRuler: beforeStraight, afterStraightRuler: afterStraight }
+          : {}),
+        ...(afterTimeline
+          ? { beforeAnimationTimeline: beforeTimeline, afterAnimationTimeline: afterTimeline }
+          : {}),
+      };
+
+      if (useNativeResize && activeId) {
+        const resized = resizeNativeCanvas({
+          docId: activeId,
+          dimensions: newDims,
+          offsetX,
+          offsetY,
+          scaleContent,
+          bgHex: options.backgroundColor || '#ffffff',
+          recordHistory: true,
+          movedLayers: moveLayerContents({ scaleContent, offsetX, offsetY, scaleX, scaleY }),
+          ...(Object.keys(documentStateDelta).length > 0 ? { documentStateDelta } : {}),
+        }).catch((err) => console.warn('[DocumentLifecycle] Canvas resize failed:', err));
+        recoveryService.notifyCanvasResized(activeId, resized);
+      }
+
+      if (clearSelectionWithoutHistory) {
+        clearSelectionWithoutHistory();
+      } else {
+        onDeselectAfterPaste?.();
+      }
 
       documentStoreActions.setDimensions(newDims, activeId);
       if (beforePersp) {
@@ -883,6 +1165,7 @@ export function useDocumentLifecycle({
       if (beforeStraight) {
         documentStoreActions.setStraightRuler(afterStraight, { recordHistory: false });
       }
+      if (afterTimeline) applyAnimationTimeline?.(afterTimeline);
       documentStoreActions.markDocumentDirty(activeId, true);
 
       pendingFitDimsRef.current = newDims;
@@ -914,12 +1197,7 @@ export function useDocumentLifecycle({
           {
             beforeDimensions: beforeDims,
             afterDimensions: { ...newDims },
-            ...(beforePersp
-              ? { beforePerspectiveRuler: beforePersp, afterPerspectiveRuler: afterPersp }
-              : {}),
-            ...(beforeStraight
-              ? { beforeStraightRuler: beforeStraight, afterStraightRuler: afterStraight }
-              : {}),
+            ...documentStateDelta,
             ...(beforeSelection ? { beforeSelection, afterSelection: null } : {}),
           }
         );
@@ -937,15 +1215,31 @@ export function useDocumentLifecycle({
     },
     [
       activeLayerId,
+      applyAnimationTimeline,
       clearSelectionWithoutHistory,
-      flushPendingHistoryTasks,
       getSelection,
+      moveLayerContents,
       onDeselectAfterPaste,
       pushHistoryStep,
       resetZoomAndCenter,
       resizeCanvas,
       showToast,
     ]
+  );
+
+  const handleResizeCanvas = useCallback(
+    (options: ResizeCanvasOptions) => {
+      if (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer') {
+        showToast(t('Viewers have read-only access'));
+        return;
+      }
+      // Dimensions, content and rulers are read after the undo that may still change them
+      const docId = useDocumentStore.getState().activeDocumentId;
+      runAfterHistory(() => {
+        if (useDocumentStore.getState().activeDocumentId === docId) resizeCanvasNow(options);
+      });
+    },
+    [resizeCanvasNow, runAfterHistory, showToast]
   );
 
   const handleUpdateSettings = useCallback((newSettings: AppSettings) => {
@@ -1025,6 +1319,10 @@ export function useDocumentLifecycle({
       if (isSupportedBrushFileName(file.name)) {
         try {
           uiStoreActions.setLoading(true, t('Importing Brush: {name}...', { name: file.name }));
+          if (isBrushPackFileName(file.name)) {
+            showToast(describeBrushPackImport(await importBrushPack(file)));
+            return;
+          }
           const parsedBrush = await importBrushFile(file);
           if (parsedBrush.importWarnings && parsedBrush.importWarnings.length > 0) {
             const count = parsedBrush.importWarnings.length;
@@ -1032,7 +1330,7 @@ export function useDocumentLifecycle({
               count === 1
                 ? t('Imported "{name}" (Notice: {notice})', {
                     name: parsedBrush.name,
-                    notice: parsedBrush.importWarnings[0],
+                    notice: localizeCspImportWarning(parsedBrush.importWarnings[0]),
                   })
                 : t('Imported "{name}" with {count} CSP import notices — check inspector', {
                     name: parsedBrush.name,
@@ -1054,8 +1352,71 @@ export function useDocumentLifecycle({
         return;
       }
 
+      // TASK-214 — PDFs are notebook sources, not engine-openable containers.
+      // The generic opener below (openFile → open_ink_bytes) only understands
+      // .ink/.psd/.clip/raster formats, and on the welcome screen the wasm
+      // engine has never been spawned (no canvas mount yet), so routing a .pdf
+      // through it failed with "wasm engine init not started" (desktop + tablet
+      // report). Hand PDFs to the proven "Start from PDF" notebook flow
+      // instead: it ingests via the pdfium worker (no engine needed before the
+      // workspace mounts) and lands the user in a notebook whose page 1 is the
+      // PDF.
+      if (getExtensionLower(file.name) === '.pdf') {
+        // sanitizeDocumentStem does not know .pdf (it is not a saveable
+        // document extension), so strip it here before sanitizing.
+        const stem = sanitizeDocumentStem(file.name.replace(/\.pdf$/i, ''), 'Untitled');
+        await handleCreateNewCanvas({
+          name: stem,
+          width: 1920,
+          height: 1080,
+          dpi: 300,
+          aspectRatioPreset: '',
+          aspectRatioX: 1920,
+          aspectRatioY: 1080,
+          lockAspectRatio: false,
+          backgroundColor: '#ffffff',
+          colorMode: 'color',
+          mode: 'notebook',
+          pdfSource: { name: file.name, sizeBytes: file.size, file },
+        });
+        return;
+      }
+
+      // TASK-214 — `.noteink` round-trip: detect notebook bundles by CONTENT
+      // (ZIP magic + `noteink-v1` manifest.json), not just the display-name
+      // suffix. The OPFS reopen path passes `options.notebook` (the doc-meta
+      // carrier) and skips detection entirely; file opens without a known
+      // extension are probed so a suffix-less `.noteink` still routes here.
+      // When the bundle carries an engine-openable active-page snapshot
+      // (`pages/<pageId>.ink`), that snapshot becomes the open target and the
+      // notebook model rides along on the committed tab.
+      let noteinkNotebook: NotebookDocumentMeta | null = options?.notebook ?? null;
+      let noteinkPdfSources: Record<string, Uint8Array> | null = null;
+      let openTargetFile: File = file;
+      if (!noteinkNotebook) {
+        const detected = await detectNoteinkFile(file).catch(() => null);
+        if (detected?.activePageInk) {
+          noteinkNotebook = detected.notebook;
+          noteinkPdfSources = detected.pdfSources;
+          const noteinkStem = sanitizeDocumentStem(
+            file.name.replace(/\.noteink$/i, ''),
+            'Untitled'
+          );
+          openTargetFile = new File(
+            [detected.activePageInk as unknown as BlobPart],
+            `${noteinkStem}.ink`,
+            { type: 'application/octet-stream' }
+          );
+        }
+      }
+
       let nativeOpenedDocId: string | null = null;
       let committedNewDoc = false;
+      let insertedPlaceholderDocId: string | null = null;
+      let priorActiveIdBeforePlaceholder: string | null = null;
+      let priorAppViewBeforePlaceholder: 'home' | 'workspace' = useUiStore.getState().appView;
+      let priorSnapshotLayers: LayerItem[] | null = null;
+      let priorSnapshotActiveLayerId = '';
 
       try {
         uiStoreActions.setLoading(true, t('Loading {name}...', { name: file.name }));
@@ -1067,6 +1428,16 @@ export function useDocumentLifecycle({
           options?.docId && !alreadyOpenId
             ? options.docId
             : `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        // TASK-214 — re-ingest bundled `.noteink` PDF sources into OPFS under
+        // the new docId so PdfLinked overlays resolve them without re-importing
+        // the PDF. (OPFS reopens already carry sources/pdf/* under the same id.)
+        if (noteinkPdfSources) {
+          for (const [sourceId, bytes] of Object.entries(noteinkPdfSources)) {
+            await webDocumentStorage.writePdf(newDocId, bytes, sourceId).catch((err) => {
+              console.warn('[noteink] Failed to store bundled PDF source:', err);
+            });
+          }
+        }
         const fileHandle = options?.handle ?? undefined;
         const fileWithPath = file as FileWithOptionalPath;
         const candidateSourcePath = options?.sourcePath || fileWithPath.path || null;
@@ -1079,6 +1450,56 @@ export function useDocumentLifecycle({
         const isNativeZeroCopyFormat =
           isNativeZeroCopyOpenFormat(file.name) ||
           (realDiskPath !== null && isNativeZeroCopyOpenFormat(realDiskPath));
+
+        // Capture any unsynced layer state belonging to the currently active tab before switching
+        // (and before any cold-start placeholder tab replaces activeDocumentId).
+        priorActiveIdBeforePlaceholder = useDocumentStore.getState().activeDocumentId;
+        priorAppViewBeforePlaceholder = useUiStore.getState().appView;
+        const canSnapshotPrior =
+          Boolean(priorActiveIdBeforePlaceholder) &&
+          layersSessionIdRef.current === priorActiveIdBeforePlaceholder &&
+          layersRef.current.length > 0;
+        priorSnapshotLayers = canSnapshotPrior ? layersRef.current : null;
+        priorSnapshotActiveLayerId = canSnapshotPrior ? activeLayerIdRef.current : '';
+
+        // Cold-start web guard: on WelcomeScreen (before CanvasArea has ever mounted),
+        // `useWasmCanvasMount` has not yet called `startWebEngine(canvas)`, so calling
+        // `open_ink_bytes` / `native_engine_open_file_bytes` throws
+        // "wasm engine init not started". AppShell only mounts CanvasArea when
+        // `hasOpenDocument && appView === 'workspace'`, so commit a lightweight
+        // placeholder tab while `isLoadingFile` is true (blocking auto-hydration),
+        // switch to 'workspace', await engine readiness, and flip cachedNativeActive.
+        if (isWebEngineMode() && !isEngineBackendActive()) {
+          const placeholderName =
+            noteinkNotebook?.name?.trim() ||
+            sanitizeDocumentStem(file.name, 'Untitled') ||
+            'Untitled';
+          const placeholderTab: DocumentTab = {
+            id: newDocId,
+            name: placeholderName,
+            dimensions: { width: 800, height: 600, dpi: 72 },
+            colorMode: 'color',
+            layers: [],
+            activeLayerId: '',
+            perspectiveRuler: null,
+            straightRuler: null,
+            animation: null,
+            workTimeMs: 0,
+          };
+          insertedPlaceholderDocId = newDocId;
+          documentStoreActions.commitDocumentState({
+            documents: (prev) => [...prev.filter((d) => d.id !== newDocId), placeholderTab],
+            activeDocumentId: newDocId,
+            documentName: placeholderName,
+            activeLayerId: '',
+          });
+          uiStoreActions.setAppView('workspace');
+          const ready = await waitForWebEngineReady(20_000);
+          if (!ready) {
+            throw new Error('Web engine did not become ready in time');
+          }
+          await initNativeEngineBridge();
+        }
 
         let doc: LoadedDocument;
         let openedDirectlyInRust = false;
@@ -1127,9 +1548,10 @@ export function useDocumentLifecycle({
             timelapse: (nativeRes.doc.timelapse as any) ?? null,
             canvasTexture: sanitizeCanvasTextureSettings(nativeRes.doc.canvasTexture),
             workTimeMs: nativeRes.doc.workTimeMs,
+            skippedCorrectionLayers: nativeRes.skippedCorrectionLayers,
           };
         } else {
-          doc = await openFile(file, newDocId);
+          doc = await openFile(openTargetFile, newDocId);
           openedDirectlyInRust = isNativeCanvasActive();
           if (openedDirectlyInRust) {
             nativeOpenedDocId = newDocId;
@@ -1137,7 +1559,8 @@ export function useDocumentLifecycle({
         }
 
         const initialSavedInfo =
-          (fileHandle || realDiskPath) && DIRECT_SAVE_EXTENSIONS.has(openedExt)
+          (realDiskPath || (fileHandle && openedExt !== '.clip')) &&
+          DIRECT_SAVE_EXTENSIONS.has(openedExt)
             ? {
                 name: file.name,
                 ...(fileHandle ? { handle: fileHandle } : {}),
@@ -1148,6 +1571,7 @@ export function useDocumentLifecycle({
         const resolvedSourcePath = realDiskPath;
         const safeCanvasTexture = sanitizeCanvasTextureSettings(doc.canvasTexture);
         let resolvedAnimationTimeline = sanitizeLoadedAnimationTimeline(doc.animationTimeline);
+        parkLoadedAnimationTimeline(newDocId, doc.animationTimeline);
         // Rebuild a lost timeline from cel layers, unless the file says it was turned off.
         const recoveredOrphanedTimeline =
           !resolvedAnimationTimeline &&
@@ -1201,17 +1625,31 @@ export function useDocumentLifecycle({
         });
 
         // Capture any unsynced layer state belonging to the currently active tab before switching.
-        const prevActiveId = useDocumentStore.getState().activeDocumentId;
-        const canSnapshotPrev =
-          Boolean(prevActiveId) &&
-          layersSessionIdRef.current === prevActiveId &&
-          layersRef.current.length > 0;
-        const prevSnapshotLayers = canSnapshotPrev ? layersRef.current : null;
-        const prevSnapshotActiveLayerId = canSnapshotPrev ? activeLayerIdRef.current : '';
+        const prevActiveId = insertedPlaceholderDocId
+          ? priorActiveIdBeforePlaceholder
+          : useDocumentStore.getState().activeDocumentId;
+        const prevSnapshotLayers = insertedPlaceholderDocId
+          ? priorSnapshotLayers
+          : (() => {
+              const canSnapshotPrev =
+                Boolean(prevActiveId) &&
+                layersSessionIdRef.current === prevActiveId &&
+                layersRef.current.length > 0;
+              return canSnapshotPrev ? layersRef.current : null;
+            })();
+        const prevSnapshotActiveLayerId = insertedPlaceholderDocId
+          ? priorSnapshotActiveLayerId
+          : prevSnapshotLayers
+            ? activeLayerIdRef.current
+            : '';
 
+        // TASK-214 — the restored notebook model (OPFS doc-meta carrier or
+        // `.noteink` ZIP detection) rides the committed tab: NotebookPageNav,
+        // page switching and PdfLinked overlays all read `doc.notebook`.
+        const resolvedDocName = noteinkNotebook?.name?.trim() || doc.name;
         const newDoc: DocumentTab = {
           id: newDocId,
-          name: doc.name,
+          name: resolvedDocName,
           dimensions: doc.dimensions,
           colorMode: doc.colorMode,
           layers: doc.layers,
@@ -1223,6 +1661,7 @@ export function useDocumentLifecycle({
           sourcePath: resolvedSourcePath ?? undefined,
           savedFileInfo: initialSavedInfo ?? undefined,
           workTimeMs: restoredWorkTimeMs,
+          notebook: noteinkNotebook ?? undefined,
         };
 
         artworkTimeTracker.initDocument(newDocId, restoredWorkTimeMs);
@@ -1250,13 +1689,13 @@ export function useDocumentLifecycle({
                       : d
                   )
                 : prev;
-            return [...syncedPrev, newDoc];
+            return [...syncedPrev.filter((d) => d.id !== newDocId), newDoc];
           },
           activeDocumentId: newDocId,
           dimensions: doc.dimensions,
           colorMode: doc.colorMode,
           canvasTexture: safeCanvasTexture,
-          documentName: doc.name,
+          documentName: resolvedDocName,
           activeLayerId: resolvedActiveLayerId,
           savedFileInfo: initialSavedInfo,
           perspectiveRuler: doc.perspectiveRuler ?? null,
@@ -1273,7 +1712,7 @@ export function useDocumentLifecycle({
 
         saveRecentDocument({
           id: newDocId,
-          title: file.name,
+          title: noteinkNotebook ? resolvedDocName : file.name,
           path:
             resolvedSourcePath ||
             `C:\\Users\\Artist\\Documents\\InkStudio\\${file.name}`,
@@ -1300,7 +1739,35 @@ export function useDocumentLifecycle({
                 : t('Opened {name} — time-lapse resumed', { name: file.name })
               : t('Opened {name}', { name: file.name })
         );
+        if (doc.skippedCorrectionLayers) {
+          void uiStoreActions.alertDialogInTurn({
+            title: t('Correction Layers Left Out'),
+            message: t(
+              '{count} correction layer(s) of "{name}" were not imported. Colors can differ from Clip Studio Paint.',
+              { count: doc.skippedCorrectionLayers, name: file.name }
+            ),
+          });
+        }
       } catch (err: unknown) {
+        if (insertedPlaceholderDocId && !committedNewDoc) {
+          const remaining = useDocumentStore
+            .getState()
+            .documents.filter((d) => d.id !== insertedPlaceholderDocId);
+          const restoredActiveId =
+            priorActiveIdBeforePlaceholder &&
+            remaining.some((d) => d.id === priorActiveIdBeforePlaceholder)
+              ? priorActiveIdBeforePlaceholder
+              : remaining[remaining.length - 1]?.id ?? null;
+          documentStoreActions.commitDocumentState({
+            documents: remaining,
+            activeDocumentId: restoredActiveId,
+          });
+          if (remaining.length === 0) {
+            uiStoreActions.setAppView('home');
+          } else {
+            uiStoreActions.setAppView(priorAppViewBeforePlaceholder);
+          }
+        }
         if (nativeOpenedDocId && !committedNewDoc && isNativeCanvasActive()) {
           const fallbackActiveId = useDocumentStore.getState().activeDocumentId;
           if (fallbackActiveId && fallbackActiveId !== nativeOpenedDocId) {
@@ -1313,7 +1780,7 @@ export function useDocumentLifecycle({
         }
         console.error('Failed to open file:', err);
         const errMsg = err instanceof Error ? err.message : String(err);
-        void uiStoreActions.alertDialog({
+        void uiStoreActions.alertDialogInTurn({
           title: t('Could Not Open File'),
           message: t('Could not open "{name}".', { name: file.name }),
           detail: errMsg || t('Unsupported or corrupted file.'),
@@ -1325,7 +1792,7 @@ export function useDocumentLifecycle({
         }
       }
     },
-    [loadDocument, resetHistory, resetZoomAndCenter, showToast]
+    [handleCreateNewCanvas, loadDocument, resetHistory, resetZoomAndCenter, showToast]
   );
 
   const handleSelectDocument = useCallback(
@@ -1407,7 +1874,16 @@ export function useDocumentLifecycle({
 
   const closeDocumentImmediate = useCallback(
     (id: string) => {
+      clipRulerNoticeRef.current.delete(id);
       const storeState = useDocumentStore.getState();
+      // Continuous Scroll — EngineCore's world layout is engine-global: when
+      // closing a notebook document, clear the world clamp and ghost slots
+      // immediately so stale bounds never constrain the next document.
+      const closingDoc = storeState.documents.find((d) => d.id === id);
+      if (closingDoc?.notebook) {
+        void clearNativeWorldLayout().catch(() => {});
+        void clearNativeNeighborPageSlots(id).catch(() => {});
+      }
       const curActiveId = storeState.activeDocumentId;
       if (id === curActiveId && useUiStore.getState().isResizeCanvasModalOpen) {
         uiStoreActions.setResizeCanvasModalOpen(false);
@@ -1473,7 +1949,8 @@ export function useDocumentLifecycle({
           straightRuler: null,
           animationTimeline: null,
         });
-        uiStoreActions.setAppView('home');
+        // The page list of an open project stays in reach.
+        uiStoreActions.setAppView(useProjectStore.getState().project ? 'workspace' : 'home');
       }
       if (id) {
         artworkTimeTracker.removeDocument(id);
@@ -1632,6 +2109,7 @@ export function useDocumentLifecycle({
         const restoredPersp = (restoredMeta.perspectiveRuler as any) ?? null;
         const restoredStraight = (restoredMeta.straightRuler as any) ?? null;
         let restoredAnim = sanitizeLoadedAnimationTimeline(restoredMeta.animationTimeline as any);
+        parkLoadedAnimationTimeline(session.session_id, restoredMeta.animationTimeline);
         if (
           !restoredAnim &&
           !isDisabledAnimationTimelineMarker(restoredMeta.animationTimeline) &&
@@ -1857,6 +2335,10 @@ export function useDocumentLifecycle({
             if (dir) {
               rememberSaveDir('project', dir);
             }
+            if (isProjectPath(chosenPath)) {
+              await projectManager.open(chosenPath);
+              return;
+            }
             const existing = findOpenDocumentBySourcePath(
               useDocumentStore.getState().documents,
               chosenPath
@@ -1893,7 +2375,7 @@ export function useDocumentLifecycle({
               } catch (readErr: unknown) {
                 console.error('Failed to open selected file:', chosenPath, readErr);
                 const errMsg = readErr instanceof Error ? readErr.message : String(readErr);
-                void uiStoreActions.alertDialog({
+                void uiStoreActions.alertDialogInTurn({
                   title: t('Could Not Open File'),
                   message: t('Could not open "{name}".', { name: chosenFileName || chosenPath }),
                   detail: errMsg || t('File could not be read.'),
@@ -1990,6 +2472,9 @@ export function useDocumentLifecycle({
       if (!targetDoc) return 'error';
 
       savingDocIdsRef.current.add(docId);
+      // Edits that arrive while the save runs may be missing in the file
+      const editCount = getDocumentEditCount(docId);
+      const isUpToDate = () => getDocumentEditCount(docId) === editCount;
       try {
         const isActive = storeState.activeDocumentId === docId;
         const docLayers = isActive ? layersRef.current : targetDoc.layers;
@@ -2036,10 +2521,7 @@ export function useDocumentLifecycle({
           onProgress,
         };
 
-        const preferredExt =
-          docSavedInfo?.extension && docSavedInfo.extension.toLowerCase() !== '.sora'
-            ? docSavedInfo.extension
-            : '.ink';
+        const preferredExt = newFileExtension(docSavedInfo?.extension);
         const initialDir = getParentDirectory(docSavedInfo?.path ?? targetDoc.sourcePath);
 
         const applySavedMetadata = (
@@ -2070,12 +2552,13 @@ export function useDocumentLifecycle({
                     colorMode: docColorMode,
                     ...(updateHandle ? { savedFileInfo: info } : {}),
                     ...(info.path ? { sourcePath: info.path } : {}),
-                    isDirty: false,
+                    isDirty: !isUpToDate(),
                     workTimeMs: docWorkTimeMs,
                   }
                 : d
             )
           );
+          if (isUpToDate()) void recoveryService.markCleanSaved(docId).catch(console.warn);
           globalTimelapseManager.linkDocumentSave(docId, {
             documentName: info.name,
             sourcePath: info.path || `InkStudio\\${info.name}`,
@@ -2097,9 +2580,65 @@ export function useDocumentLifecycle({
           showToast(t('Saved to {name}', { name: info.name }));
         };
 
-        const hasDirectTarget = Boolean(
-          docSavedInfo?.handle || isRealNativeDiskPath(docSavedInfo?.path)
-        );
+        const isClip = docSavedInfo?.extension.toLowerCase() === '.clip';
+        const hasDirectTarget =
+          !isClip && Boolean(docSavedInfo?.handle || isRealNativeDiskPath(docSavedInfo?.path));
+
+        // `.clip`: writes the drawing into the original file. What it cannot store goes to `.ink`.
+        const clipTarget = isClip ? docSavedInfo?.path : undefined;
+        if (clipTarget && isRealNativeDiskPath(clipTarget)) {
+          // Asked before saving: closing a document drops its rulers right after
+          const rulers = [
+            docData.perspectiveRuler && 'perspective',
+            docData.straightRuler && 'straight',
+          ]
+            .filter(Boolean)
+            .join();
+          if (!rulers) clipRulerNoticeRef.current.delete(docId);
+          if (rulers && clipRulerNoticeRef.current.get(docId) !== rulers) {
+            uiStoreActions.setLoading(false, '');
+            const proceed = await uiStoreActions.confirmDialog({
+              title: t('Rulers are not stored in .clip files'),
+              message: t('To keep the rulers, cancel and save a copy as an .ink file.'),
+              confirmLabel: t('Save without rulers'),
+            });
+            if (!proceed) return 'canceled';
+            clipRulerNoticeRef.current.set(docId, rulers);
+          }
+          try {
+            uiStoreActions.setLoading(true, t('Saving {name}...', { name: docSavedInfo!.name }));
+            // A timeline from a collaborator is only known here, not to the engine
+            if (docData.animationTimeline && !isDisabledAnimationTimelineMarker(docData.animationTimeline)) {
+              throw new Error(t('An animation timeline cannot be stored in a .clip file'));
+            }
+            const saved = await saveNativeClipDocument(docId, clipTarget);
+            applySavedMetadata(
+              {
+                name: docSavedInfo!.name,
+                path: clipTarget,
+                extension: '.clip',
+                size: saved.bytesWritten,
+                previewDataUrl: saved.previewDataUrl ?? undefined,
+              },
+              false
+            );
+            return 'saved';
+          } catch (err: unknown) {
+            uiStoreActions.setLoading(false, '');
+            const reason = err instanceof Error ? err.message : String(err);
+            const saveAsInk = await uiStoreActions.confirmDialog({
+              title: t('Save Failed'),
+              message: t('"{name}" was not changed. Save the drawing as an .ink file instead?', {
+                name: docSavedInfo!.name,
+              }),
+              detail: reason,
+              confirmLabel: t('Save As .ink'),
+            });
+            if (!saveAsInk) return 'canceled';
+          } finally {
+            uiStoreActions.setLoading(false, '');
+          }
+        }
 
         // TASK-210 — web branch: persist to OPFS (catalog + manifest + best-effort
         // `.ink` raster snapshot tied into the same pointer commit point) instead
@@ -2155,9 +2694,48 @@ export function useDocumentLifecycle({
               straightRuler: docData.straightRuler ?? null,
               animationTimeline: docData.animationTimeline ?? null,
             };
+            // TASK-214 — persist the notebook model alongside the ink snapshot
+            // so multi-page state survives OPFS save + reopen (doc-meta carrier).
+            const notebookMetaPayload = buildNotebookDocMeta({
+              name: cleanNameForSave,
+              dimensions: docDims,
+              notebook: targetDoc.notebook ?? null,
+            });
+            // TASK-214 — page consistency: when saving on Page 2+, also write
+            // the active page's ink to `pages/<activePageId>.ink` so pages
+            // never overwrite each other on reopen (the snapshot carries the
+            // active page; `pages/*.ink` carries the inactive pages).
+            if (targetDoc.notebook && targetDoc.notebook.pages.length > 0) {
+              const nbPages = targetDoc.notebook.pages;
+              const activeIndex = Math.max(
+                0,
+                Math.min(nbPages.length - 1, targetDoc.notebook.activePageIndex ?? 0)
+              );
+              const activePage = nbPages[activeIndex];
+              if (activePage && activeIndex > 0) {
+                try {
+                  await webDocumentStorage.writePageInk(docId, activePage.id, inkBytes);
+                } catch (err) {
+                  console.warn('[webStorage] Failed to persist active page ink:', err);
+                }
+              }
+            }
+            // TASK-214 — Page-1 cover thumbnail (Recent Projects). The
+            // Page-1 guard lives inside captureSaveThumbnail: viewing Page 2+
+            // never overwrites an existing Page-1 cover.
+            const thumbnail = await captureSaveThumbnail(docId, {
+              notebook: targetDoc.notebook ?? null,
+              inkBytes,
+            });
             await webDocumentStorage.saveDocument(
               docId,
-              { manifest, title: cleanNameForSave, inkBytes },
+              {
+                manifest,
+                title: cleanNameForSave,
+                inkBytes,
+                meta: notebookMetaPayload,
+                thumbnail,
+              },
               { truncateWal: true }
             );
             applySavedMetadata(
@@ -2231,7 +2809,6 @@ export function useDocumentLifecycle({
               },
               true
             );
-            void recoveryService.markCleanSaved(docId);
             return 'saved';
           } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -2323,20 +2900,19 @@ export function useDocumentLifecycle({
     const onProgress = (p: SaveProgress) => {
       uiStoreActions.setLoading(true, `${p.message} (${p.percent}%)`);
     };
+    const targetDocId = currentId || activeDocumentId;
+    const editCount = getDocumentEditCount(targetDocId ?? '');
+    const isUpToDate = () => getDocumentEditCount(targetDocId ?? '') === editCount;
     const docData = buildSaveData(onProgress);
 
     try {
-      const defaultExt =
-        savedFileInfo?.extension && savedFileInfo.extension.toLowerCase() !== '.sora'
-          ? savedFileInfo.extension
-          : '.ink';
+      const defaultExt = newFileExtension(savedFileInfo?.extension);
       const activeDoc = useDocumentStore
         .getState()
         .documents.find((d) => d.id === activeDocumentId);
       const initialDir = getParentDirectory(savedFileInfo?.path ?? activeDoc?.sourcePath);
 
       const info = await promptSaveAs(docData, defaultExt, true, { initialDir });
-      const targetDocId = currentId || activeDocumentId;
       if (useDocumentStore.getState().activeDocumentId === targetDocId) {
         documentStoreActions.setSavedFileInfo(info);
         documentStoreActions.setDocumentName(info.name);
@@ -2351,13 +2927,13 @@ export function useDocumentLifecycle({
                 colorMode: docData.colorMode,
                 savedFileInfo: info,
                 ...(info.path ? { sourcePath: info.path } : {}),
-                isDirty: false,
+                isDirty: !isUpToDate(),
                 workTimeMs: docData.workTimeMs,
               }
             : d
         )
       );
-      if (targetDocId) {
+      if (targetDocId && isUpToDate()) {
         void recoveryService.markCleanSaved(targetDocId).catch(console.warn);
       }
       globalTimelapseManager.linkDocumentSave(targetDocId, {
@@ -2398,20 +2974,24 @@ export function useDocumentLifecycle({
     const storeState = useDocumentStore.getState();
     const currentId = storeState.activeDocumentId || activeDocumentId;
     if (!currentId || savingDocIdsRef.current.has(currentId)) return;
+    const activeDoc = storeState.documents.find((d) => d.id === currentId);
+    // The copy would take the name of the next page, and the tab would leave the project
+    if (findPageIndexOfDocument(useProjectStore.getState().project, activeDoc) >= 0) {
+      showToast(t('Pages of a comic project have no incremental copies. Duplicate the page instead.'));
+      return;
+    }
     savingDocIdsRef.current.add(currentId);
 
     const onProgress = (p: SaveProgress) => {
       uiStoreActions.setLoading(true, `${p.message} (${p.percent}%)`);
     };
+    const editCount = getDocumentEditCount(currentId);
+    const isUpToDate = () => getDocumentEditCount(currentId) === editCount;
     const docData = buildSaveData(onProgress);
 
     try {
-      const activeDoc = storeState.documents.find((d) => d.id === currentId);
       const docSavedInfo = storeState.savedFileInfo ?? activeDoc?.savedFileInfo ?? null;
-      const preferredExt =
-        docSavedInfo?.extension && docSavedInfo.extension.toLowerCase() !== '.sora'
-          ? docSavedInfo.extension
-          : '.ink';
+      const preferredExt = newFileExtension(docSavedInfo?.extension);
       const sourcePath = isRealNativeDiskPath(docSavedInfo?.path)
         ? docSavedInfo!.path!
         : isRealNativeDiskPath(activeDoc?.sourcePath)
@@ -2441,13 +3021,13 @@ export function useDocumentLifecycle({
                   colorMode: docData.colorMode,
                   savedFileInfo: info,
                   ...(info.path ? { sourcePath: info.path } : {}),
-                  isDirty: false,
+                  isDirty: !isUpToDate(),
                   workTimeMs: docData.workTimeMs,
                 }
               : d
           )
         );
-        void recoveryService.markCleanSaved(currentId).catch(console.warn);
+        if (isUpToDate()) void recoveryService.markCleanSaved(currentId).catch(console.warn);
         globalTimelapseManager.linkDocumentSave(currentId, {
           documentName: info.name,
           sourcePath: info.path || `InkStudio\\${info.name}`,
@@ -2578,6 +3158,10 @@ export function useDocumentLifecycle({
 
   const handleSelectWelcomeDocument = useCallback(
     async (doc: RecentDocument) => {
+      if (isProjectPath(doc.path)) {
+        await projectManager.open(doc.path);
+        return;
+      }
       const openDocs = useDocumentStore.getState().documents;
       const openDoc =
         openDocs.find((d) => d.id === doc.id) ??
@@ -2610,7 +3194,7 @@ export function useDocumentLifecycle({
                 errMsg
               );
             if (!isDiskAccessError) {
-              void uiStoreActions.alertDialog({
+              void uiStoreActions.alertDialogInTurn({
                 title: t('Could Not Open File'),
                 message: t('Could not open "{name}".', { name: doc.title || doc.path }),
                 detail: errMsg || t('Unsupported or corrupted file.'),
@@ -2682,6 +3266,10 @@ export function useDocumentLifecycle({
   // TASK-210 — open a stored OPFS document from the web catalog: read its
   // `.ink` raster snapshot and route it through the standard file-open flow
   // (handleProcessFile → openNativeDocumentBytes → open_ink_bytes on web).
+  // TASK-214 — the notebook model rides `doc-meta.json` (the carrier that
+  // travels WITH the bundle), so a multi-page `.noteink` document is restored
+  // with all pages / active page / PdfLinked sources even when the OPFS
+  // display name lacks the `.noteink` suffix or the catalog was wiped.
   const handleOpenSavedDocument = useCallback(
     async (docId: string, title: string) => {
       // TASK-210 — if this document is already open in a tab, switch to it
@@ -2697,10 +3285,19 @@ export function useDocumentLifecycle({
           showToast(t('This saved document has no raster snapshot to open'));
           return;
         }
+        // Defensive: a missing/corrupt doc-meta degrades to a plain
+        // single-page open (the document still opens — no notebook chrome).
+        let notebook: NotebookDocumentMeta | null = null;
+        try {
+          const docMeta = await webDocumentStorage.readDocumentMeta(docId);
+          notebook = extractNotebookFromDocMeta(docMeta?.meta);
+        } catch (err) {
+          console.warn('[webStorage] doc-meta read failed; opening as single page:', err);
+        }
         const file = new File([stored.inkBytes as unknown as BlobPart], `${docId}.ink`, {
           type: 'application/octet-stream',
         });
-        await handleProcessFile(file, { docId });
+        await handleProcessFile(file, { docId, notebook });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         void uiStoreActions.alertDialog({
@@ -2715,10 +3312,15 @@ export function useDocumentLifecycle({
 
   const handleOpenFilePaths = useCallback(
     (paths: readonly string[]): Promise<void> => {
-      const validPaths = paths.filter(
+      const requested = paths.filter(
         (p): p is string => typeof p === 'string' && p.trim().length > 0
       );
-      if (validPaths.length === 0) return Promise.resolve();
+      // Only one project can be open. It opens its page through this queue, so it stays out of it.
+      const projectPath = requested.filter(isProjectPath).pop();
+      const validPaths = requested.filter((p) => !isProjectPath(p));
+      if (validPaths.length === 0) {
+        return projectPath ? projectManager.open(projectPath) : Promise.resolve();
+      }
 
       const run = async () => {
         for (const filePath of validPaths) {
@@ -2748,7 +3350,7 @@ export function useDocumentLifecycle({
             } catch (err: unknown) {
               console.error('Failed to open file from OS path:', filePath, err);
               const errMsg = err instanceof Error ? err.message : String(err);
-              void uiStoreActions.alertDialog({
+              void uiStoreActions.alertDialogInTurn({
                 title: t('Could Not Open File'),
                 message: t('Could not open "{name}".', { name: filePath }),
                 detail: errMsg || t('File could not be read.'),
@@ -2760,7 +3362,7 @@ export function useDocumentLifecycle({
 
       const next = openFileQueueRef.current.then(run, run);
       openFileQueueRef.current = next;
-      return next;
+      return projectPath ? next.then(() => projectManager.open(projectPath)) : next;
     },
     [handleProcessFile, handleSelectDocument, showToast]
   );
@@ -2815,7 +3417,8 @@ export interface DocumentLifecycleManagerProps {
     mode: CanvasColorMode,
     defaultFreq: number,
     docId: string,
-    canvasTexture?: CanvasTextureSettings | null
+    canvasTexture?: CanvasTextureSettings | null,
+    workingLayerType?: 'raster' | 'vector'
   ) => { layers: LayerItem[]; activeLayerId: string };
   onSelectDocument: (id: string) => void;
   onOpenFilePaths?: (paths: readonly string[]) => Promise<void>;
@@ -2903,7 +3506,10 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
             activeTab.colorMode,
             activeTab.defaultFrequency || 60,
             activeTab.id,
-            activeTab.canvasTexture ?? null
+            activeTab.canvasTexture ?? null,
+            // Keep the hydration seed consistent with the create-time default:
+            // notebook docs get the Vector working layer, canvases stay raster.
+            activeTab.notebook ? 'vector' : 'raster'
           );
           documentStoreActions.setDocuments((prev) =>
             prev.map((d) =>
@@ -3169,6 +3775,9 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
           canvasTexture: isStillActive
             ? storeState.canvasTexture ?? null
             : doc?.canvasTexture ?? null,
+          // TASK-214 — the notebook model rides every manifest so web
+          // checkpoints/initSession rebuild doc-meta without dropping pages.
+          notebook: doc?.notebook ?? null,
         };
       });
     }, [activeDocumentId]);

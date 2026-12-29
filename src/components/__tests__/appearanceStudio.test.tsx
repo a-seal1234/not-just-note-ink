@@ -768,6 +768,13 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
     // Colors live in the Surface tab, grouped; open Text & Icons
     act(() => clickEl(dom.container.findByAttr('data-testid', 'appearance-color-group-toggle-text')!));
 
+    // The Icons row drives the muted icon token that toolbar and panel icons use
+    act(() => setInputText(dom.container.findByAttr('data-testid', 'token-input---ui-icon-muted')!, '#f0f0f0'));
+    expect(dom.mockDoc.documentElement.style.getPropertyValue('--ui-icon-muted')).toBe('#f0f0f0');
+    act(() => clickEl(dom.container.findByAttr('data-testid', 'token-reset---ui-icon-muted')!));
+    expect(dom.mockDoc.documentElement.style.getPropertyValue('--ui-icon-muted')).not.toBe('#f0f0f0');
+    expect(dom.container.findByAttr('data-testid', 'token-input---ui-icon-default')).not.toBeNull();
+
     // Override Primary Text to low-contrast dark grey -> triggers Low contrast warning
     const primaryTextInput = dom.container.findByAttr('data-testid', 'token-input---ui-text-primary')!;
     act(() => setInputText(primaryTextInput, '#262626'));

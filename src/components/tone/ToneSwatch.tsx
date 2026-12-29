@@ -11,8 +11,6 @@ const swatchCache = new Map<string, ImageData | null>();
 const inflight = new Map<string, Promise<ImageData | null>>();
 const MAX_CACHE = 400;
 
-const CPU_SHAPES = new Set(['circle', 'euclidean', 'line', 'diamond']);
-
 function renderCpuFallback(req: NativeToneSwatchRequest): ImageData | null {
   if (typeof document === 'undefined') return null;
   const w = Math.max(1, Math.round(req.width));
@@ -37,11 +35,10 @@ function renderCpuFallback(req: NativeToneSwatchRequest): ImageData | null {
   applyScreentoneCPU(src, dst, {
     frequency: req.frequency,
     angle: req.angle,
-    dotShape: CPU_SHAPES.has(req.dotShape) ? req.dotShape : 'circle',
+    dotShape: req.dotShape,
+    densityType: req.densityType,
     dpi: (req.dpi ?? 600) * (req.zoom ?? 1),
-    densityType: 'specified',
-    specifiedDensity: req.gradient ? 1 : (req.density ?? 0.4),
-    antiAliasing: false,
+    density: req.gradient ? 1 : (req.density ?? 0.4),
   });
   return dst.getContext('2d')?.getImageData(0, 0, w, h) ?? null;
 }

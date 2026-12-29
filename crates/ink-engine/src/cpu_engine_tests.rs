@@ -5,9 +5,11 @@
 
 use crate::brush::NativeBrushConfig;
 use crate::clock;
-use crate::compositor::FlattenOptions;
+use crate::compositor::{CompositorDisplayConfig, FlattenOptions};
 use crate::cpu::viewport::{CpuViewParams, CpuViewportRenderer, SampleQuality};
-use crate::document::{CanvasColorMode, CanvasDimensions, DocumentManager, LayerNodeMeta};
+use crate::document::{
+    CanvasColorMode, CanvasDimensions, CelFolder, Document, DocumentManager, LayerNodeMeta,
+};
 use crate::engine::{EngineConfig, EngineHandle};
 use crate::memory::{InMemoryScratchBackend, MemoryBudgetConfig};
 use crate::ring::InputProducers;
@@ -162,6 +164,70 @@ fn cpu_engine_reports_software_adapter_and_presents_frames() {
 }
 
 #[test]
+fn drawing_on_an_empty_frame_adds_a_cel_to_its_folder() {
+    let (handle, mut producers) = spawn_cpu_engine(512, 512);
+    let first = {
+        let docs = handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr.active_document_mut().unwrap();
+        let first = doc.active_layer_id.clone().unwrap();
+        doc.add_layer(LayerNodeMeta::new_raster("ink", "Ink"), Some(0), true, false);
+        first
+    };
+    let folder = CelFolder { id: "cels".into(), name: "Cels".into(), members: vec![first.clone()] };
+    let mut draw = |frame: u32, hidden: &str| {
+        for _ in handle.events().try_iter() {}
+        handle.send_command(EngineCommand::SetDisplayConfig(CompositorDisplayConfig {
+            cel_visibility_overrides: [(hidden.to_string(), false)].into(),
+            auto_create_cel_for_frame: Some(frame),
+            auto_create_cel_folder: Some(folder.clone()),
+            ..Default::default()
+        }));
+        std::thread::sleep(Duration::from_millis(60));
+        push_samples(&mut producers, &horizontal_stroke(200.0, true));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut cel, mut committed) = (None, false);
+        while !committed && Instant::now() < deadline {
+            for event in handle.events().try_iter() {
+                match event {
+                    EngineEvent::AutoCreatedCel { layer, folder, .. } => cel = Some((layer, folder)),
+                    EngineEvent::StrokeCommitted { .. } => committed = true,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        assert!(committed, "stroke must commit");
+        let (layer, used) = cel.expect("a cel for the empty frame");
+        assert_eq!(used.as_ref(), Some(&folder));
+        assert_eq!(layer.parent_id.as_deref(), Some("cels"));
+        assert_eq!(active_pixel(&handle, 140, 200)[3], 255);
+        layer.id
+    };
+    let ids = || {
+        let docs = handle.documents();
+        let mgr = docs.read();
+        let layers = &mgr.active_document().unwrap().layers;
+        layers.iter().map(|l| l.meta.id.clone()).collect::<Vec<_>>()
+    };
+
+    handle.documents().write().active_document_mut().unwrap().active_layer_id = Some(first.clone());
+    let second = draw(1, &first);
+    let third = draw(2, &second);
+    let expected = ["ink", "cels", third.as_str(), second.as_str(), first.as_str()];
+    assert_eq!(ids()[..5], expected);
+
+    // The stroke, then the cel together with the folder
+    let undo = || handle.documents().write().active_document_mut().unwrap().undo();
+    for _ in 0..4 {
+        undo();
+    }
+    assert_eq!(ids()[..2], ["ink", first.as_str()]);
+    handle.shutdown();
+}
+
+#[test]
 fn cpu_engine_paints_round_brush_and_undoes() {
     let (handle, mut producers) = spawn_cpu_engine(512, 512);
     for _ in handle.events().try_iter() {}
@@ -290,6 +356,25 @@ fn cpu_engine_eraser_and_flatten_and_brush_preview() {
     assert_eq!((w, h), (64, 64));
     assert_eq!(rgba.len(), 64 * 64 * 4);
 
+    // A page that is not open needs the GPU renderer.
+    let page = Document::new_blank(
+        "page",
+        "Page",
+        CanvasDimensions { width: 64, height: 64, dpi: 72 },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        1,
+    );
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    handle.send_command(EngineCommand::RenderSnapshotFlattened {
+        doc: Arc::new(page),
+        options: FlattenOptions::default(),
+        reply: tx,
+    });
+    let refused = rx.recv_timeout(Duration::from_secs(5)).expect("reply");
+    assert!(refused.unwrap_err().contains("graphics card"));
+
     let (tx, rx) = crossbeam_channel::bounded(1);
     handle.send_command(EngineCommand::RenderBrushPreview {
         brush: Box::new(NativeBrushConfig::default()),
@@ -303,6 +388,31 @@ fn cpu_engine_eraser_and_flatten_and_brush_preview() {
         .expect("CPU brush preview");
     assert_eq!(prgba.len(), (pw * ph * 4) as usize);
     assert!(prgba.chunks_exact(4).any(|p| p[3] > 128));
+    handle.shutdown();
+}
+
+#[test]
+fn cpu_engine_flatten_shows_art_that_is_lifted_with_a_selection() {
+    let (handle, _producers) = spawn_cpu_engine(512, 512);
+    let red = [230, 30, 40, 255];
+    let docs = handle.documents();
+    let id = {
+        let mut mgr = docs.write();
+        let doc = mgr.active_document_mut().unwrap();
+        let layer_id = doc.active_layer_id.clone().unwrap();
+        let grid = &mut doc.layer_mut(&layer_id).unwrap().grid;
+        grid.write_rgba8_rect(&red.repeat(100), RectI32::new(50, 50, 10, 10), 128, None).unwrap();
+        doc.selection = Some(crate::selection::SparseSelectionMask::new_all(512, 512));
+        crate::selection::ops::lift_floating_selection(doc, &layer_id, None).unwrap();
+        let fl = doc.selection.as_ref().unwrap().floating.as_ref().unwrap();
+        let (x, y) = (fl.x + 300, fl.y + 200);
+        crate::selection::ops::move_floating_selection(doc, x, y);
+        doc.id.clone()
+    };
+    let (w, _, rgba) = handle.render_document_flattened(Some(id), FlattenOptions::default()).unwrap();
+    let at = |x: usize, y: usize| &rgba[4 * (y * w as usize + x)..][..4];
+    assert_eq!(at(355, 255), red);
+    assert_ne!(at(55, 55), red);
     handle.shutdown();
 }
 
@@ -480,4 +590,55 @@ fn cpu_viewport_frame_time_profile() {
     // 20000 px canvas zoomed out to fit, and at 100 %.
     profile_canvas(20000, 0.05);
     profile_canvas(20000, 1.0);
+}
+
+/// A peer's tile that lands while the pen is down must survive pen-up, and undo must take back
+/// only the own stroke.
+#[test]
+fn cpu_engine_peer_tile_during_a_stroke_survives_commit_and_undo() {
+    use crate::collab::{apply_room_tile, encode_tile_packet_for};
+    let (handle, mut producers) = spawn_cpu_engine(256, 256);
+    let docs = handle.documents();
+    let lid = docs.read().get_document("cpu-doc").unwrap().active_layer_id.clone().unwrap();
+    let pixel = |x: i32, y: i32| -> Vec<u8> {
+        docs.read()
+            .get_document("cpu-doc")
+            .unwrap()
+            .layer(&lid)
+            .unwrap()
+            .grid
+            .read_rgba8_rect(RectI32::new(x, y, 1, 1), false, None)
+            .unwrap()
+    };
+
+    push_samples(&mut producers, &horizontal_stroke(60.0, false));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(pixel(140, 60)[0] > 200, "the live stroke is in the layer");
+
+    // The peer's version of the same tile: a blue bar at the bottom, no red stroke.
+    let c = TileCoord::new(0, 0);
+    let mut raw = vec![0u8; BYTES_32BIT];
+    raw[200 * TILE_SIZE * 4..230 * TILE_SIZE * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .fill([0, 0, 255, 255]);
+    let peer = TileData::from_raw_auto_compact(TileFormat::Color32Bit, TileKind::Raster, raw);
+    let pkt = encode_tile_packet_for(c, Some(&peer), TileFormat::Color32Bit, None).unwrap();
+    {
+        let mut mgr = docs.write();
+        let doc = mgr.get_document_mut("cpu-doc").unwrap();
+        apply_room_tile(doc, &lid, &pkt, 1, None).unwrap();
+    }
+    assert_eq!(pixel(100, 210), [0, 0, 255, 255]);
+    assert!(pixel(140, 60)[0] > 200, "the stroke stays visible while drawing");
+
+    push_samples(&mut producers, &[(220.0, 60.0, 2), (220.0, 60.0, 3)]);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(pixel(100, 210), [0, 0, 255, 255], "pen-up erased the peer's stroke");
+    assert!(pixel(140, 60)[0] > 200);
+
+    docs.write().get_document_mut("cpu-doc").unwrap().undo();
+    assert_eq!(pixel(100, 210), [0, 0, 255, 255], "undo erased the peer's stroke");
+    assert_eq!(pixel(140, 60)[3], 0, "undo takes the own stroke back");
+    handle.shutdown();
 }

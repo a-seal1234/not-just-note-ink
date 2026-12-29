@@ -1,4 +1,5 @@
 import { ToolType } from '../types/editor';
+import { areMannequinStatesEqual, type MannequinState } from './mannequinBody';
 
 export type Tool3DMode =
   | 'smart'
@@ -66,6 +67,8 @@ export interface Behavior3DRuleDoc {
  */
 export const TOOL_3D_BEHAVIOR_RULES: readonly Behavior3DRuleDoc[] = [
   { gesture: 'Left-Drag Model / Gizmo', action: 'Rotate, Move, or Scale object' },
+  { gesture: 'Click a Model', action: 'Select it when there are several' },
+  { gesture: 'Delete', action: 'Remove the selected model' },
   { gesture: 'Left-Drag Background', action: 'Orbit 3D camera (Smart mode)' },
   { gesture: 'Right-Drag or Wheel', action: 'Zoom 3D camera in / out' },
   { gesture: 'Middle-Drag', action: 'Pan 3D camera' },
@@ -287,10 +290,21 @@ export interface BonePoseSnapshot {
   p?: [number, number, number];
 }
 
+export interface Object3DSnapshot {
+  id: string;
+  name: string;
+  visible: boolean;
+  position: [number, number, number];
+  quaternion: [number, number, number, number];
+  scale: [number, number, number];
+  bones?: Record<string, BonePoseSnapshot>;
+  mannequin?: MannequinState;
+}
+
 export interface Scene3DSnapshot {
-  modelPosition: [number, number, number];
-  modelQuaternion: [number, number, number, number];
-  modelScale: [number, number, number];
+  /** Models on the stage, oldest first */
+  objects: Object3DSnapshot[];
+  activeObjectId: string | null;
   cameraPosition: [number, number, number];
   cameraTarget: [number, number, number];
   cameraFov: number;
@@ -301,45 +315,6 @@ export interface Scene3DSnapshot {
   toonOutline: boolean;
   opacity: number;
   showGrid: boolean;
-  bones?: Record<string, BonePoseSnapshot>;
-}
-
-function cloneSnapshot(s: Scene3DSnapshot): Scene3DSnapshot {
-  const bonesCopy: Record<string, BonePoseSnapshot> | undefined = s.bones
-    ? Object.fromEntries(
-        Object.entries(s.bones).map(([k, v]) => [
-          k,
-          {
-            q: [...v.q] as [number, number, number, number],
-            ...(v.p ? { p: [...v.p] as [number, number, number] } : {}),
-          },
-        ])
-      )
-    : undefined;
-
-  return {
-    modelPosition: [...s.modelPosition],
-    modelQuaternion: [...s.modelQuaternion],
-    modelScale: [...s.modelScale],
-    cameraPosition: [...s.cameraPosition],
-    cameraTarget: [...s.cameraTarget],
-    cameraFov: s.cameraFov,
-    perspective: s.perspective,
-    lighting: {
-      keyLight: { ...s.lighting.keyLight },
-      rimLight: { ...s.lighting.rimLight },
-      ambientIntensity: s.lighting.ambientIntensity,
-      ambientColor: s.lighting.ambientColor,
-      castGroundShadow: s.lighting.castGroundShadow,
-      shadowOpacity: s.lighting.shadowOpacity,
-    },
-    shadingMode: s.shadingMode,
-    materialRoughness: s.materialRoughness,
-    toonOutline: s.toonOutline,
-    opacity: s.opacity,
-    showGrid: s.showGrid,
-    ...(bonesCopy ? { bones: bonesCopy } : {}),
-  };
 }
 
 function approxArrEqual(a: readonly number[], b: readonly number[], eps = 1e-4): boolean {
@@ -350,11 +325,33 @@ function approxArrEqual(a: readonly number[], b: readonly number[], eps = 1e-4):
   return true;
 }
 
+function areObjectSnapshotsEqual(a: Object3DSnapshot, b: Object3DSnapshot): boolean {
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.visible !== b.visible ||
+    !approxArrEqual(a.position, b.position) ||
+    !approxArrEqual(a.quaternion, b.quaternion) ||
+    !approxArrEqual(a.scale, b.scale) ||
+    !areMannequinStatesEqual(a.mannequin, b.mannequin)
+  ) {
+    return false;
+  }
+  const aBones = a.bones ?? {};
+  const bBones = b.bones ?? {};
+  const keys = Object.keys(aBones);
+  if (keys.length !== Object.keys(bBones).length) return false;
+  return keys.every((key) => {
+    const ba = aBones[key];
+    const bb = bBones[key];
+    if (!bb || !approxArrEqual(ba.q, bb.q) || Boolean(ba.p) !== Boolean(bb.p)) return false;
+    return !ba.p || !bb.p || approxArrEqual(ba.p, bb.p);
+  });
+}
+
+/** Which model is selected doesn't count: picking another one is not an undo step. */
 export function areScene3DSnapshotsEqual(a: Scene3DSnapshot, b: Scene3DSnapshot): boolean {
   if (
-    !approxArrEqual(a.modelPosition, b.modelPosition) ||
-    !approxArrEqual(a.modelQuaternion, b.modelQuaternion) ||
-    !approxArrEqual(a.modelScale, b.modelScale) ||
     !approxArrEqual(a.cameraPosition, b.cameraPosition) ||
     !approxArrEqual(a.cameraTarget, b.cameraTarget) ||
     Math.abs(a.cameraFov - b.cameraFov) > 1e-3 ||
@@ -390,21 +387,10 @@ export function areScene3DSnapshotsEqual(a: Scene3DSnapshot, b: Scene3DSnapshot)
     return false;
   }
 
-  const aKeys = a.bones ? Object.keys(a.bones) : [];
-  const bKeys = b.bones ? Object.keys(b.bones) : [];
-  if (aKeys.length !== bKeys.length) return false;
-  if (a.bones && b.bones) {
-    for (const key of aKeys) {
-      const ba = a.bones[key];
-      const bb = b.bones[key];
-      if (!bb) return false;
-      if (!approxArrEqual(ba.q, bb.q)) return false;
-      if (ba.p && bb.p && !approxArrEqual(ba.p, bb.p)) return false;
-      if (Boolean(ba.p) !== Boolean(bb.p)) return false;
-    }
-  }
-
-  return true;
+  return (
+    a.objects.length === b.objects.length &&
+    a.objects.every((obj, i) => areObjectSnapshotsEqual(obj, b.objects[i]))
+  );
 }
 
 /**
@@ -421,7 +407,7 @@ export class Scene3DHistoryStack {
   }
 
   reset(initialSnapshot: Scene3DSnapshot): void {
-    this.entries = [cloneSnapshot(initialSnapshot)];
+    this.entries = [structuredClone(initialSnapshot)];
     this.index = 0;
   }
 
@@ -437,7 +423,7 @@ export class Scene3DHistoryStack {
     if (this.index < this.entries.length - 1) {
       this.entries = this.entries.slice(0, this.index + 1);
     }
-    this.entries.push(cloneSnapshot(snapshot));
+    this.entries.push(structuredClone(snapshot));
     if (this.entries.length > this.maxEntries) {
       this.entries.shift();
     }
@@ -456,13 +442,18 @@ export class Scene3DHistoryStack {
   undo(): Scene3DSnapshot | null {
     if (!this.canUndo()) return null;
     this.index -= 1;
-    return cloneSnapshot(this.entries[this.index]);
+    return structuredClone(this.entries[this.index]);
   }
 
   redo(): Scene3DSnapshot | null {
     if (!this.canRedo()) return null;
     this.index += 1;
-    return cloneSnapshot(this.entries[this.index]);
+    return structuredClone(this.entries[this.index]);
+  }
+
+  /** Every model some undo or redo step still needs */
+  objectIds(): Set<string> {
+    return new Set(this.entries.flatMap((e) => e.objects.map((o) => o.id)));
   }
 
   get length(): number {

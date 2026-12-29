@@ -18,9 +18,9 @@ use ink_engine::selection::ops::{
 };
 use ink_engine::selection::{
     clear_outside_selection, clear_selection_pixels, copy_selection, cut_selection,
-    fill_selection_color, move_selection_to_new_layer, paste_selection, select_lasso,
-    select_layer_alpha, select_magic_wand, select_rect, SelectionCombineMode, SelectionFillResult,
-    SelectionMetaSnapshot, SparseSelectionMask, WandReferMode,
+    fill_selection_color, fill_selection_mask, move_selection_to_new_layer, paste_selection,
+    select_lasso, select_layer_alpha, select_magic_wand, select_rect, MaskFillRegion,
+    SelectionCombineMode, SelectionFillResult, SelectionMetaSnapshot, SparseSelectionMask, WandReferMode,
 };
 use ink_engine::tiles::{parse_hex_rgba8, RectI32, TileCoord};
 use ink_engine::tools::{
@@ -28,7 +28,7 @@ use ink_engine::tools::{
     compute_layer_histogram, enclose_and_fill_document, flood_fill_document, lasso_fill_document,
     paint_unfilled_document, pick_color_document_for_layer_with_radius, rasterize_bezier_path,
     rasterize_vector_layer,
-    recognize_quick_shape, render_gradient_rgba8, render_image_op_preview_rgba, render_shape_rgba8,
+    recognize_quick_shape, render_gradient_rgba8, render_image_op_layer_preview_rgba, render_shape_rgba8,
     shape_bounds, BezierPathParams, EncloseFillParams, FillOutcome, FilterApplyResult,
     FloodFillParams, GradientCommitResult, GradientParams, ImageOpSpec, LassoFillParams,
     LayerHistogram, LiquifyStepParams, PaintUnfilledParams, PickedColorDto, QuickShapeResult,
@@ -75,6 +75,16 @@ fn emit_selection_event(app: &tauri::AppHandle, doc_id: String, selection: &Sele
             selection: selection.clone(),
         },
     );
+}
+
+/// Tells the UI about the selection a history step (undo, redo, jump) left behind.
+pub(crate) fn emit_history_selection(
+    app: &tauri::AppHandle,
+    res: &native_docs::NativeHistoryMutationResult,
+) {
+    if let Some(selection) = &res.selection {
+        emit_selection_event(app, res.doc.id.clone(), selection);
+    }
 }
 
 /// Tells previews (Navigator) that `doc_id`'s pixels changed without a local history entry.
@@ -782,6 +792,7 @@ pub async fn native_selection_clear_pixels(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     layer_id: Option<String>,
+    target_mask: Option<bool>,
 ) -> Result<SelectionFillResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
         native_engine::barrier_flush_active_stroke(true);
@@ -797,7 +808,19 @@ pub async fn native_selection_clear_pixels(
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
             let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
-            let r = clear_selection_pixels(doc, &lid, Some(scratch.as_ref()))?;
+            let r = if target_mask.unwrap_or(false) {
+                fill_selection_mask(
+                    doc,
+                    &lid,
+                    0,
+                    1.0,
+                    MaskFillRegion::Inside,
+                    "Clear Selection",
+                    Some(scratch.as_ref()),
+                )?
+            } else {
+                clear_selection_pixels(doc, &lid, Some(scratch.as_ref()))?
+            };
             let collab = collab_finish(&did, doc, probe, None);
             (r, lid, collab)
         };
@@ -816,6 +839,7 @@ pub async fn native_selection_clear_outside(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     layer_id: Option<String>,
+    target_mask: Option<bool>,
 ) -> Result<SelectionFillResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
         native_engine::barrier_flush_active_stroke(true);
@@ -831,7 +855,19 @@ pub async fn native_selection_clear_outside(
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
             let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
-            let r = clear_outside_selection(doc, &lid, Some(scratch.as_ref()))?;
+            let r = if target_mask.unwrap_or(false) {
+                fill_selection_mask(
+                    doc,
+                    &lid,
+                    0,
+                    1.0,
+                    MaskFillRegion::Outside,
+                    "Delete Outside Selection",
+                    Some(scratch.as_ref()),
+                )?
+            } else {
+                clear_outside_selection(doc, &lid, Some(scratch.as_ref()))?
+            };
             let collab = collab_finish(&did, doc, probe, None);
             (r, lid, collab)
         };
@@ -852,6 +888,7 @@ pub async fn native_selection_fill_color(
     layer_id: Option<String>,
     color: String,
     opacity: Option<f32>,
+    target_mask: Option<bool>,
 ) -> Result<SelectionFillResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
         native_engine::barrier_flush_active_stroke(true);
@@ -868,13 +905,31 @@ pub async fn native_selection_fill_color(
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
             let probe = collab_probe(doc, Some(std::slice::from_ref(&lid)));
-            let r = fill_selection_color(
-                doc,
-                &lid,
-                rgba8,
-                opacity.unwrap_or(1.0),
-                Some(scratch.as_ref()),
-            )?;
+            let r = if target_mask.unwrap_or(false) {
+                // Masks store luminance, like brush strokes painted on them.
+                let mut value = [0u8; 1];
+                ink_engine::tiles::pack_rgba8_to_mask8(
+                    &[rgba8[0], rgba8[1], rgba8[2], 255],
+                    &mut value,
+                );
+                fill_selection_mask(
+                    doc,
+                    &lid,
+                    value[0],
+                    opacity.unwrap_or(1.0) * f32::from(rgba8[3]) / 255.0,
+                    MaskFillRegion::Inside,
+                    "Fill Selection",
+                    Some(scratch.as_ref()),
+                )?
+            } else {
+                fill_selection_color(
+                    doc,
+                    &lid,
+                    rgba8,
+                    opacity.unwrap_or(1.0),
+                    Some(scratch.as_ref()),
+                )?
+            };
             let collab = collab_finish(&did, doc, probe, None);
             (r, lid, collab)
         };
@@ -1685,7 +1740,7 @@ pub async fn native_image_op_preview(
                 (doc.clone_cow_snapshot_for_tool(), scratch)
             };
             let (lid, rect, rgba) = crate::system_perf::run_on_worker_pool(|| {
-                render_image_op_preview_rgba(
+                render_image_op_layer_preview_rgba(
                     &doc_snap,
                     layer_id.as_deref(),
                     &op,
@@ -1772,7 +1827,7 @@ pub async fn native_rasterize_vector_layer(
         let rec = record_history.unwrap_or(true);
         run_off_lock_single_layer_op(
             &did_clone,
-            |doc, scratch| rasterize_vector_layer(doc, &layer_id, &strokes, rec, scratch),
+            |doc, scratch| rasterize_vector_layer(doc, &layer_id, &strokes, None, rec, scratch),
             |r| r.modified.then_some(r.layer_id.as_str()),
         )
     })
@@ -1927,29 +1982,14 @@ pub async fn native_collab_apply_tile_delta(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<AppliedTileDeltaInfo, String> {
-    let doc_id_hdr = request
-        .headers()
-        .get("x-doc-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty());
-    let layer_id = request
-        .headers()
-        .get("x-layer-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing x-layer-id header".to_string())?;
-    let bump_epoch = request
-        .headers()
-        .get("x-bump-epoch")
-        .and_then(|v| v.to_str().ok())
+    // Android delivers raw-body invokes as a JSON envelope; the crate-root
+    // helpers accept both the real IPC headers/body and that envelope.
+    let doc_id_hdr = crate::header_opt_str(&request, "x-doc-id").filter(|s| !s.is_empty());
+    let layer_id = crate::header_str(&request, "x-layer-id")?;
+    let bump_epoch = crate::header_value(&request, "x-bump-epoch")
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
-    let body = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
-        _ => return Err("Expected raw binary tile delta body".to_string()),
-    };
+    let body = crate::raw_body(&request)?.into_owned();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<AppliedTileDeltaInfo, String> {
         let did = resolve_doc_id(doc_id_hdr.as_deref())?;
@@ -1992,29 +2032,16 @@ pub async fn native_collab_apply_tile_deltas(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<u32, String> {
-    let doc_id_hdr = request
-        .headers()
-        .get("x-doc-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty());
-    let bump_epoch = request
-        .headers()
-        .get("x-bump-epoch")
-        .and_then(|v| v.to_str().ok())
+    // Android delivers raw-body invokes as a JSON envelope; the crate-root
+    // helpers accept both the real IPC headers/body and that envelope.
+    let doc_id_hdr = crate::header_opt_str(&request, "x-doc-id").filter(|s| !s.is_empty());
+    let bump_epoch = crate::header_value(&request, "x-bump-epoch")
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
-    let mut dispose_strokes: Vec<(String, String)> = request
-        .headers()
-        .get("x-dispose-strokes")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
+    let mut dispose_strokes: Vec<(String, String)> = crate::header_opt_str(&request, "x-dispose-strokes")
         .and_then(|s| serde_json::from_str::<Vec<(String, String)>>(&s).ok())
         .unwrap_or_default();
-    let body = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
-        _ => return Err("Expected raw binary tile delta batch body".to_string()),
-    };
+    let body = crate::raw_body(&request)?.into_owned();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<u32, String> {
         let entries = parse_tile_delta_batch(&body)?;
@@ -2126,23 +2153,11 @@ pub async fn native_collab_apply_mask(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    let doc_id_hdr = request
-        .headers()
-        .get("x-doc-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty());
-    let layer_id = request
-        .headers()
-        .get("x-layer-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing x-layer-id header".to_string())?;
-    let body = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
-        _ => return Err("Expected raw binary layer mask body".to_string()),
-    };
+    // Android delivers raw-body invokes as a JSON envelope; the crate-root
+    // helpers accept both the real IPC headers/body and that envelope.
+    let doc_id_hdr = crate::header_opt_str(&request, "x-doc-id").filter(|s| !s.is_empty());
+    let layer_id = crate::header_str(&request, "x-layer-id")?;
+    let body = crate::raw_body(&request)?.into_owned();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let did = resolve_doc_id(doc_id_hdr.as_deref())?;
@@ -2354,4 +2369,442 @@ pub async fn native_engine_read_layer_mask_rgba(
     .await
     .map_err(|e| format!("Read layer mask worker failed: {e}"))??;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+// ================= Phase 2 Hard Cutover: Rust-first vector runtime =================
+// Bug #7 fix: all four commands now route through the engine (EngineCommand::VectorStroke*),
+// which owns the in-flight stroke state and uses its LIVE CameraState for canvas→doc
+// conversion. The old detached `ACTIVE_VECTOR_IN_FLIGHT` static + `CameraState::default()`
+// camera are gone — the engine's real camera and in-flight state are the single source
+// of truth, identical to the WASM path.
+
+#[tauri::command]
+pub fn native_engine_vector_begin(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+    style: ink_engine::vector::ActiveVectorToolStyle,
+    sample: ink_engine::vector::RawPointerSample,
+) -> Result<(), String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    native_engine::vector_stroke_begin(did, layer_id, temp_id, style, sample);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_engine_vector_push_points(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+    samples: Vec<ink_engine::vector::RawPointerSample>,
+) -> Result<(), String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    native_engine::vector_stroke_push_points(did, layer_id, temp_id, samples);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_engine_vector_end(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+    defer_to_host: Option<bool>,
+) -> Result<Option<ink_engine::vector::VectorStrokeEndResult>, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let defer = defer_to_host.unwrap_or(false);
+    Ok(native_engine::vector_stroke_end(did, layer_id, temp_id, defer))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_cancel(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+) -> Result<(), String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    native_engine::vector_stroke_cancel(did, layer_id, temp_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn native_engine_vector_promote_pending(
+    doc_id: Option<String>,
+    layer_id: String,
+    temp_id: String,
+    vec_num: u64,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let promoted = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .ok_or("Vector state missing")?;
+        let promoted = state
+            .promote_pending(&temp_id, vec_num)
+            .map_err(|e| format!("promote_pending failed: {e:?}"))?;
+        layer.grid.bump_version();
+        promoted
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "vecNum": promoted.vec_num, "bounds": promoted.bounds, "rev": promoted.rev }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_add_strokes(
+    doc_id: Option<String>,
+    layer_id: String,
+    strokes: Vec<ink_engine::vector::VectorStroke>,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let vec_nums = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .get_or_insert_with(ink_engine::vector::VectorLayerState::new);
+        let nums = state.add_strokes(strokes);
+        layer.grid.bump_version();
+        nums
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "vecNums": vec_nums }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_patch(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+    patch: ink_engine::vector::VectorStrokePatch,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let rev = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .ok_or("Vector state missing")?;
+        let rev = state.patch_stroke(vec_num, patch);
+        layer.grid.bump_version();
+        rev
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "rev": rev }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_transform(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+    transform: [f64; 6],
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let rev = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .ok_or("Vector state missing")?;
+        let new_bounds = state
+            .strokes
+            .get(&vec_num)
+            .map(|s| ink_engine::vector::compute_world_bounds(&s.knots, &transform, s.base_width))
+            .unwrap_or_default();
+        let rev = state.transform_stroke(vec_num, transform, new_bounds);
+        layer.grid.bump_version();
+        rev
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "rev": rev }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_update_geometry(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+    knots: Vec<ink_engine::vector::VectorKnot>,
+    closed: bool,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let rev = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .ok_or("Vector state missing")?;
+        let new_bounds = state
+            .strokes
+            .get(&vec_num)
+            .map(|s| ink_engine::vector::compute_world_bounds(&knots, &s.transform, s.base_width))
+            .unwrap_or_default();
+        let rev = state.update_geometry(vec_num, knots, closed, new_bounds);
+        layer.grid.bump_version();
+        rev
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "rev": rev }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_delete(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let deleted = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let deleted = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .and_then(|s| s.delete_stroke(vec_num))
+            .is_some();
+        if deleted {
+            layer.grid.bump_version();
+        }
+        deleted
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "deleted": deleted }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_reorder(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+    to_index: usize,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let moved = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let moved = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .is_some_and(|s| s.reorder_stroke(vec_num, to_index));
+        if moved {
+            layer.grid.bump_version();
+        }
+        moved
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "moved": moved }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_undo(
+    doc_id: Option<String>,
+    layer_id: String,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let undone = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let undone = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .and_then(|s| s.undo())
+            .is_some();
+        if undone {
+            layer.grid.bump_version();
+        }
+        undone
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "undone": undone }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_redo(
+    doc_id: Option<String>,
+    layer_id: String,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let redone = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let redone = layer
+            .meta
+            .vector_strokes
+            .as_mut()
+            .and_then(|s| s.redo())
+            .is_some();
+        if redone {
+            layer.grid.bump_version();
+        }
+        redone
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({ "redone": redone }))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_get_summary(
+    doc_id: Option<String>,
+    layer_id: String,
+) -> Result<ink_engine::vector::VectorLayerSummary, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let mgr = docs.read();
+    Ok(mgr
+        .get_document(&did)
+        .and_then(|d| d.layer(&layer_id))
+        .and_then(|l| l.meta.vector_strokes.as_ref())
+        .map(|s| s.summary())
+        .unwrap_or_else(|| ink_engine::vector::VectorLayerState::default().summary()))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_get_stroke(
+    doc_id: Option<String>,
+    layer_id: String,
+    vec_num: u64,
+) -> Result<Option<ink_engine::vector::VectorStroke>, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let mgr = docs.read();
+    Ok(mgr
+        .get_document(&did)
+        .and_then(|d| d.layer(&layer_id))
+        .and_then(|l| l.meta.vector_strokes.as_ref())
+        .and_then(|s| s.strokes.get(&vec_num))
+        .map(|arc| (**arc).clone()))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_hit_test(
+    doc_id: Option<String>,
+    layer_id: String,
+    doc_x: f64,
+    doc_y: f64,
+    tolerance: Option<f64>,
+) -> Result<Option<u64>, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let tol = tolerance.unwrap_or(6.0);
+    let docs = native_docs::documents_handle();
+    let mgr = docs.read();
+    Ok(mgr
+        .get_document(&did)
+        .and_then(|d| d.layer(&layer_id))
+        .and_then(|l| l.meta.vector_strokes.as_ref())
+        .and_then(|s| ink_engine::vector::hit_test_layer(s, doc_x, doc_y, tol)))
+}
+
+#[tauri::command]
+pub fn native_engine_vector_export_layer(
+    doc_id: Option<String>,
+    layer_id: String,
+) -> Result<ink_engine::vector::VectorLayerState, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let mgr = docs.read();
+    Ok(mgr
+        .get_document(&did)
+        .and_then(|d| d.layer(&layer_id))
+        .and_then(|l| l.meta.vector_strokes.as_ref())
+        .cloned()
+        .unwrap_or_default())
+}
+
+// ── Upstream v2.4.0 command stubs ──
+
+#[tauri::command]
+pub async fn native_easy_fill_preview(_doc_id: Option<String>, _params: serde_json::Value, _options: serde_json::Value) -> Result<tauri::ipc::Response, String> {
+    Err("native_easy_fill_preview: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_easy_fill_doc(_app: tauri::AppHandle, _doc_id: Option<String>, _params: serde_json::Value) -> Result<serde_json::Value, String> {
+    Err("native_easy_fill_doc: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_collab_shadow(_op: String, _doc_id: Option<String>, _layer_id: Option<String>, _version: Option<u32>) -> Result<Vec<serde_json::Value>, String> {
+    Err("native_collab_shadow: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_engine_render_prores_frame(_doc_id: Option<String>, _options: Option<serde_json::Value>) -> Result<tauri::ipc::Response, String> {
+    Err("native_engine_render_prores_frame: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_engine_layer_content_bounds(_doc_id: Option<String>, _layer_ids: Vec<String>) -> Result<Option<ink_engine::tiles::RectI32>, String> {
+    Err("native_engine_layer_content_bounds: not yet ported".into())
+}
+
+#[tauri::command]
+pub async fn native_engine_painted_layers(_doc_id: Option<String>, _points: Vec<serde_json::Value>) -> Result<Vec<String>, String> {
+    Err("native_engine_painted_layers: not yet ported".into())
 }

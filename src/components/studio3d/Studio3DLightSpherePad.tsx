@@ -64,7 +64,7 @@ export const Studio3DLightSpherePad: React.FC<Studio3DLightSpherePadProps> = Rea
     onEndDrag,
     onFlipHemisphere,
   }) => {
-    const { t } = useI18n();
+    const { t, td } = useI18n();
     const padRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const bufferRef = useRef<HTMLCanvasElement | null>(null);
@@ -551,7 +551,7 @@ export const Studio3DLightSpherePad: React.FC<Studio3DLightSpherePadProps> = Rea
         <div className="flex-1 min-w-0 flex flex-col gap-1.5 text-[10px]">
           <div className="flex items-center justify-between gap-1">
             <span className="font-medium text-ui-primary truncate">
-              {selectedLight ? selectedLight.name : t('No Light')}
+              {selectedLight ? td(selectedLight.name, 'studio3dLight') : t('No Light')}
             </span>
             {selectedLight && (
               <span

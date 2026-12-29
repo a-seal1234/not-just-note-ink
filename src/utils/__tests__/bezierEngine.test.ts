@@ -81,7 +81,7 @@ describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
         pressure: 1,
         width: 4,
         timestamp: 0,
-        handleIn: null,
+        handleIn: undefined,
         handleOut: { x: 0, y: 100 },
         handleType: 'corner',
       },
@@ -92,7 +92,7 @@ describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
         width: 4,
         timestamp: 1,
         handleIn: { x: 100, y: 100 },
-        handleOut: null,
+        handleOut: undefined,
         handleType: 'corner',
       },
     ];
@@ -142,8 +142,8 @@ describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
 
     // Toggling smooth/corner removes handles, toggling again restores auto-tangents
     const toggledCorner = toggleBezierAnchorSmooth([knot], 0, false);
-    expect(toggledCorner[0].handleIn).toBeNull();
-    expect(toggledCorner[0].handleOut).toBeNull();
+    expect(toggledCorner[0].handleIn).toBeUndefined();
+    expect(toggledCorner[0].handleOut).toBeUndefined();
   });
 
   it('integrates true Bézier strokes with VectorStroke bounds, tessellation, and SVG path', () => {
@@ -154,7 +154,7 @@ describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
         pressure: 1,
         width: 4,
         timestamp: 0,
-        handleIn: null,
+        handleIn: undefined,
         handleOut: { x: 0, y: 100 },
         handleType: 'corner',
       },
@@ -165,7 +165,7 @@ describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
         width: 4,
         timestamp: 1,
         handleIn: { x: 100, y: 100 },
-        handleOut: null,
+        handleOut: undefined,
         handleType: 'corner',
       },
     ];
@@ -174,8 +174,10 @@ describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
     expect(bounds.maxY).toBeCloseTo(77, 1); // 75 + halfWidth(2)
 
     const stroke: VectorStroke = {
-      id: 'bezier-1',
+      vecNum: 1,
       layerId: 'vec-1',
+      visible: true,
+      locked: false,
       tool: 'pen',
       curveType: 'bezier',
       closed: false,
@@ -183,7 +185,11 @@ describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
       color: '#000000',
       baseWidth: 4,
       opacity: 1,
+      capStyle: 'round',
+      joinStyle: 'round',
+      transform: [1, 0, 0, 1, 0, 0],
       bounds,
+      rev: 0,
     };
 
     const tess = tessellateStroke(stroke, 8);

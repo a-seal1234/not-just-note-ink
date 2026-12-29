@@ -2056,7 +2056,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
         {/* Bottom-left subtle active model & scene badge */}
         {selectedItem && (
           <div className="pointer-events-none absolute bottom-1.5 left-1.5 z-10 flex items-center gap-1.5 px-1.5 py-0.5 rounded-ui-xs bg-ui-void/65 backdrop-blur-xs border border-ui-subtle/60 text-[9.5px] text-ui-secondary">
-            <span className="truncate max-w-[140px]">{selectedItem.name}</span>
+            <span className="truncate max-w-[140px]">{td(selectedItem.name)}</span>
             {items.length > 1 && (
               <span className="font-ui-mono text-[9px] text-ui-accent">
                 +{items.length - 1}

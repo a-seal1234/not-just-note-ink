@@ -15,7 +15,12 @@
  *                           travels WITH the document (survives bundle export/import)
  *   strokes.json            vector strokes JSON (existing format)
  *   tiles/<key>.bin         raster tile records (existing binary tile format)
- *   source.pdf              original PDF bytes (byte-range readable)
+ *   source.pdf              LEGACY single-source PDF bytes (TASK-214 transition:
+ *                           still read/written for docs saved before multi-source;
+ *                           new ingests go to sources/pdf/<sourceId>.pdf)
+ *   sources/pdf/<sourceId>.pdf
+ *                           TASK-214 — multi-source ingested PDFs (byte-range
+ *                           readable; OUTSIDE snapshots/WAL per DESIGN.md §4.1)
  *   wal.bin                 append-only INKW recovery frames (existing WAL format)
  *   thumbnail.png           optional preview for the catalog
  *
@@ -51,7 +56,21 @@ export const OPFS_SNAPSHOT_EXT = '.ink';
 export const OPFS_DOC_META_FILE = 'doc-meta.json';
 export const OPFS_STROKES_FILE = 'strokes.json';
 export const OPFS_TILES_DIR = 'tiles';
+/**
+ * LEGACY single-source PDF file (pre-TASK-214 documents). Kept readable AND
+ * writable during the transition: `payload.pdf` / `writePdf(docId, bytes)`
+ * without a sourceId still target this file. New ingests use
+ * `sources/pdf/<sourceId>.pdf` (see `pdfSourceRelPath`).
+ */
 export const OPFS_PDF_FILE = 'source.pdf';
+/** TASK-214 — multi-source PDF storage root: `sources/pdf/<sourceId>.pdf`. */
+export const OPFS_SOURCES_DIR = 'sources';
+export const OPFS_PDF_SOURCES_DIR = 'sources/pdf';
+/**
+ * TASK-214 — per-page ink snapshots for notebook page switching:
+ * `pages/<pageId>.ink` (engine serialize_ink bytes of one page's state).
+ */
+export const OPFS_PAGES_DIR = 'pages';
 export const OPFS_WAL_FILE = 'wal.bin';
 export const OPFS_THUMBNAIL_FILE = 'thumbnail.png';
 
@@ -77,8 +96,20 @@ export interface WebDocumentPayload {
   strokes?: unknown | null;
   /** Raster tile records: key like 'layer1/0_0.bin' → existing tile binary bytes. */
   tiles?: Record<string, Uint8Array> | null;
-  /** Original PDF bytes (stored as source.pdf, byte-range readable). */
+  /**
+   * LEGACY single-source PDF bytes (stored as `source.pdf`, byte-range
+   * readable). Kept for transition compatibility with pre-TASK-214 documents;
+   * new ingests should use `pdfSources` instead.
+   */
   pdf?: Uint8Array | null;
+  /**
+   * TASK-214 — multi-source PDFs keyed by `sourceId` (the `sources[].id` of
+   * the noteink manifest). Each entry is written to
+   * `sources/pdf/<sourceId>.pdf` and stays byte-range readable; source bytes
+   * live OUTSIDE snapshots/WAL (DESIGN.md §4.1). Skipped entirely when the
+   * save options carry `includeSources: false` (recovery checkpoints).
+   */
+  pdfSources?: Record<string, Uint8Array> | null;
   /**
    * TASK-210 — `.ink` v2 ZIP raster snapshot (opaque bytes from the engine's
    * `serialize_ink` binding). When present it is written as a generation-numbered
@@ -102,8 +133,18 @@ export interface LoadedWebDocument {
   inkBytes: Uint8Array | null;
   /** TASK-210 — which snapshot file the pointer resolves to (null when none). */
   snapshotFile: string | null;
+  /**
+   * LEGACY single-source PDF (`source.pdf`) presence — kept for transition
+   * compatibility. For multi-source documents check `pdfSources` instead.
+   */
   hasPdf: boolean;
   pdfSize: number;
+  /**
+   * TASK-214 — multi-source PDFs: sourceId → byte size. The bytes are NOT
+   * loaded here (they stay byte-range readable via `readPdfRange(docId, …,
+   * sourceId)`); an entry exists iff `sources/pdf/<sourceId>.pdf` is stored.
+   */
+  pdfSources: Record<string, number>;
   /** Uncheckpointed WAL frames pending replay by the consumer. */
   walFrameCount: number;
   walCorruptedTail: boolean;
@@ -199,6 +240,49 @@ export function sanitizeRelPath(relPath: string): string | null {
   const segments = relPath.split('/').map((seg) => sanitizeStorageKey(seg));
   if (segments.some((seg) => !seg)) return null;
   return segments.join('/');
+}
+
+/**
+ * TASK-214 — file name of a multi-source PDF: `<sourceId>.pdf` with the
+ * sourceId sanitized through the same rules as docIds/keys. Throws for an
+ * empty sourceId (a source must be identifiable in `manifest.sources[]`).
+ */
+export function pdfSourceFileName(sourceId: string): string {
+  const trimmed = String(sourceId ?? '').trim();
+  if (!trimmed) {
+    throw new WebStorageError('INTERNAL', 'pdf sourceId is required');
+  }
+  return `${sanitizeStorageKey(trimmed)}.pdf`;
+}
+
+/**
+ * TASK-214 — relative path of a multi-source PDF inside a document
+ * directory: `sources/pdf/<sourceId>.pdf` (DESIGN.md §4.1). Mirrors the
+ * `.noteink` ZIP entry path (`noteinkSourcePdfPath` in utils/notebookModel).
+ */
+export function pdfSourceRelPath(sourceId: string): string {
+  return `${OPFS_PDF_SOURCES_DIR}/${pdfSourceFileName(sourceId)}`;
+}
+
+/**
+ * TASK-214 — relative path of one notebook page's ink snapshot inside a
+ * document directory: `pages/<sanitized pageId>.ink`.
+ */
+export function pageInkRelPath(pageId: string): string {
+  return `${OPFS_PAGES_DIR}/${sanitizeStorageKey(pageId)}.ink`;
+}
+
+/**
+ * TASK-214 — inverse of {@link pdfSourceRelPath}: extract the stored
+ * (sanitized) sourceId from a `sources/pdf/<sourceId>.pdf` relative path.
+ * Returns null for anything else (other dirs, nested paths, wrong ext).
+ */
+export function parsePdfSourceId(relPath: string): string | null {
+  const prefix = `${OPFS_PDF_SOURCES_DIR}/`;
+  if (!relPath.startsWith(prefix) || !relPath.endsWith('.pdf')) return null;
+  const sourceId = relPath.slice(prefix.length, -'.pdf'.length);
+  if (!sourceId || sourceId.includes('/')) return null;
+  return sourceId;
 }
 
 export function manifestFileName(seq: number): string {

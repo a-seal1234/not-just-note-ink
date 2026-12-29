@@ -577,6 +577,7 @@ describe('Room Text Chat & Grab Artist Brush Protocol', () => {
 
     const hub = new WebRtcHostHub({
       roomHash: 'a'.repeat(64),
+      roomAuthKey: 'b'.repeat(64),
       hostPeerId: 'host-1',
       signalingClient: fakeSignaling,
     });
@@ -597,6 +598,7 @@ describe('Room Text Chat & Grab Artist Brush Protocol', () => {
     const mockGuest = {
       signalingPeerId: 'sig-viewer',
       appPeerId: 'viewer-1',
+      authenticated: true,
       joined: true,
       role: 'viewer' as const,
       pc: { close: vi.fn() } as unknown as RTCPeerConnection,

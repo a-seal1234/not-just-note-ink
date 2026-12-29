@@ -1,7 +1,10 @@
 /**
- * Linux (WebKitGTK) only window integration; renders nothing on Windows, macOS and the web.
+ * WebKit desktop window integration; renders nothing on Windows and the web.
+ * On Linux (WebKitGTK):
+ * - The pen position for palm rejection (see `penActivity`).
  * - Eight invisible resize zones along the edges and corners of the frameless window
  *   (`decorations: false`), shown while the window is neither maximized nor fullscreen.
+ * On Linux and macOS (where AppKit resizes the frameless window by itself):
  * - The bridge for presses the native input path took over (see `nativeCanvasPointerDown`).
  *
  * Double-click on the header's drag region already toggles maximize through Tauri's own drag
@@ -13,9 +16,11 @@ import {
   ensureLinuxDisplayScaleSync,
   getActiveNativeWebviewZoom,
   INTERFACE_SCALE_APPLIED_EVENT,
+  isMacWkWebViewRuntime,
   isWebKitGtkRuntime,
 } from '../utils/interfaceScale';
 import { installNativeCanvasPointerDownBridge } from '../utils/nativeCanvasPointerDown';
+import { installNativePenActivityBridge } from '../utils/penActivity';
 
 export type ResizeDirection =
   | 'North'
@@ -144,13 +149,19 @@ export const WindowResizeEdges: React.FC<{ enabled: boolean }> = ({ enabled }) =
 };
 
 export const LinuxWindowIntegration: React.FC = () => {
-  const [enabled] = useState(() => isWebKitGtkRuntime());
+  const [linux] = useState(() => isWebKitGtkRuntime());
+  const [nativeInput] = useState(() => linux || isMacWkWebViewRuntime());
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!nativeInput) return;
     void ensureLinuxDisplayScaleSync();
     return installNativeCanvasPointerDownBridge();
-  }, [enabled]);
+  }, [nativeInput]);
 
-  return <WindowResizeEdges enabled={enabled} />;
+  useEffect(() => {
+    if (!linux) return;
+    return installNativePenActivityBridge();
+  }, [linux]);
+
+  return <WindowResizeEdges enabled={linux} />;
 };

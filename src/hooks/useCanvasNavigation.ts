@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { CanvasDimensions } from '../types/editor';
+import { CanvasDimensions, usesFillBrush } from '../types/editor';
 import { toolStoreActions, useToolStore, useUiStore } from '../stores';
 import { stepBrushSizePreset } from '../utils/brushPresetManager';
 import {
@@ -7,6 +7,7 @@ import {
   resolveHeldKeyModifierAction,
 } from '../utils/shortcutManager';
 import { dispatchActionToast } from '../utils/nativeEngineBridge';
+import { clampPanToWorldClamp, type NotebookWorldClamp } from '../utils/notebookWorldCamera';
 import { t } from '../i18n';
 import { isWorkspaceInteractionActive } from '../utils/workspacePointerGuard';
 import { recoveryService } from '../services/recoveryService';
@@ -15,9 +16,10 @@ import {
   executeTouchGestureAction,
   getActiveTouchScrubBaseSize,
 } from '../utils/touchGestureActions';
+import { isPenBlockingTouchGestures, subscribePenContactStart } from '../utils/penActivity';
 
-export const MIN_ZOOM = 0.01; // 1%
-export const MAX_ZOOM = 32.0; // 3200%
+export const MIN_ZOOM = 0.001; // 0.1% — deep-zoom-out headroom (was 1%)
+export const MAX_ZOOM = 256.0; // 25600% — deep-zoom-in headroom (was 3200%)
 
 /** Debounce window (ms) before committing high-frequency camera updates to React UI state. */
 export const NAV_STATE_COMMIT_DEBOUNCE_MS = 120;
@@ -59,6 +61,8 @@ export interface CanvasNavigationHandle {
   rotateBy?: (deltaDeg: number) => void;
   commitCameraState?: () => void;
   cancelActiveNavDrag?: () => void;
+  /** Current canvas viewport size in CSS px (0x0 before first measurement). */
+  getViewportSize?: () => { width: number; height: number };
 }
 
 export const ZOOM_PRESETS = [
@@ -88,6 +92,10 @@ export const ZOOM_PRESETS = [
   16.0,
   24.0,
   32.0,
+  48.0,
+  64.0,
+  128.0,
+  256.0,
 ];
 
 export const ROTATE_CURSOR_SVG = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none"><path d="M16 5 A11 11 0 0 1 27 16 A11 11 0 0 1 24.5 22.5" stroke="%23ffffff" stroke-width="3.5" stroke-linecap="round"/><path d="M16 5 A11 11 0 0 1 27 16 A11 11 0 0 1 24.5 22.5" stroke="%231a1a1a" stroke-width="2" stroke-linecap="round"/><polygon points="25.5,18 28.5,24 22,24" fill="%231a1a1a" stroke="%23ffffff" stroke-width="1.5"/><path d="M16 27 A11 11 0 0 1 5 16 A11 11 0 0 1 7.5 9.5" stroke="%23ffffff" stroke-width="3.5" stroke-linecap="round"/><path d="M16 27 A11 11 0 0 1 5 16 A11 11 0 0 1 7.5 9.5" stroke="%231a1a1a" stroke-width="2" stroke-linecap="round"/><polygon points="6.5,14 3.5,8 10,8" fill="%231a1a1a" stroke="%23ffffff" stroke-width="1.5"/><circle cx="16" cy="16" r="2" fill="%231a1a1a" stroke="%23ffffff" stroke-width="1.5"/></svg>`;
@@ -937,6 +945,11 @@ export function computeSmoothRotationDelta(
 export function formatZoomPercent(zoom: number): string {
   const safeZoom = Number.isFinite(zoom) ? zoom : 1.0;
   const percent = safeZoom * 100;
+  if (percent >= 10000) {
+    // Extreme-zoom HUD: keep the readout compact (25600% → "25.6k%").
+    const k = Math.round(percent / 100) / 10;
+    return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k%`;
+  }
   if (percent >= 100) {
     return `${Math.round(percent)}%`;
   }
@@ -1106,6 +1119,14 @@ interface UseCanvasNavigationProps {
   appView?: 'home' | 'workspace';
   onUndo?: () => void;
   onRedo?: () => void;
+  /**
+   * Continuous Scroll — shared World-space clamp state. When `.current` is
+   * set (notebook + Continuous Scroll enabled), clampPan validates against
+   * the multi-page World bounds instead of the single artboard. AppShell's
+   * useNotebookContinuousScroll writes it; single-page mode leaves it null
+   * (zero overhead, identical clamping behavior).
+   */
+  worldClampRef?: React.MutableRefObject<NotebookWorldClamp | null>;
 }
 
 export function useCanvasNavigation({
@@ -1114,6 +1135,7 @@ export function useCanvasNavigation({
   appView = 'workspace',
   onUndo,
   onRedo,
+  worldClampRef,
 }: UseCanvasNavigationProps = {}) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const onUndoRef = useRef(onUndo);
@@ -1368,6 +1390,12 @@ export function useCanvasNavigation({
       const vp = viewportRef.current;
       const vw = vp?.clientWidth ?? 0;
       const vh = vp?.clientHeight ?? 0;
+      // Continuous Scroll — World-bounds clamping when a notebook layout is
+      // active; otherwise the original single-artboard clamp (unchanged).
+      const worldClamp = worldClampRef?.current;
+      if (worldClamp) {
+        return clampPanToWorldClamp(nextPan, targetZoom, targetRotation, worldClamp, vw, vh);
+      }
       return clampPanToViewport(
         nextPan,
         targetZoom,
@@ -1377,15 +1405,23 @@ export function useCanvasNavigation({
         vh
       );
     },
-    []
+    [worldClampRef]
   );
+
+  /**
+   * Dynamic zoom floor (Phase 2A): the notebook World clamp's `minZoom` while
+   * a Continuous-Scroll layout is active (the focus window never zooms out to
+   * 1%), else the global MIN_ZOOM. Reads only the stable clamp ref, so it is
+   * safe inside long-lived event handlers without dependency churn.
+   */
+  const zoomFloor = (): number => worldClampRef?.current?.minZoom ?? MIN_ZOOM;
 
   const setZoom = useCallback(
     (newZoomOrFn: number | ((prev: number) => number)) => {
       cancelSmoothWheelZoom();
       const next = typeof newZoomOrFn === 'function' ? newZoomOrFn(zoomRef.current) : newZoomOrFn;
       const safe = Number.isFinite(next) ? next : 1.0;
-      const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, safe));
+      const clamped = Math.min(MAX_ZOOM, Math.max(zoomFloor(), safe));
       zoomRef.current = clamped;
       setZoomState(clamped);
       broadcastCameraImmediate();
@@ -1432,7 +1468,7 @@ export function useCanvasNavigation({
     ) => {
       cancelSmoothWheelZoom();
       if (typeof next.zoom === 'number' && Number.isFinite(next.zoom)) {
-        zoomRef.current = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next.zoom));
+        zoomRef.current = Math.min(MAX_ZOOM, Math.max(zoomFloor(), next.zoom));
       }
       if (typeof next.rotation === 'number' && Number.isFinite(next.rotation)) {
         rotationRef.current = next.rotation;
@@ -1537,7 +1573,7 @@ export function useCanvasNavigation({
       };
 
       const safeZoom = Number.isFinite(targetZoom) ? targetZoom : 1.0;
-      const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, safeZoom));
+      const clampedZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), safeZoom));
       panRef.current = newCenter;
       zoomRef.current = clampedZoom;
       setPanState(newCenter);
@@ -1570,7 +1606,7 @@ export function useCanvasNavigation({
       centerCanvas(targetZoom);
       const isSilent = options?.silent ?? Boolean(isValidCustom);
       if (!isSilent) {
-        dispatchActionToast(`View Fit (${formatZoomPercent(targetZoom)})`, 'nav');
+        dispatchActionToast(t('View Fit ({percent})', { percent: formatZoomPercent(targetZoom) }), 'nav');
       }
     },
     [cancelSmoothWheelZoom, centerCanvas]
@@ -1584,7 +1620,7 @@ export function useCanvasNavigation({
       rotationRef.current = 0.0;
       setRotationState(0.0);
       broadcastCameraImmediate();
-      if (hadRot) dispatchActionToast('Rotation 0°', 'nav');
+      if (hadRot) dispatchActionToast(t('Rotation {deg}°', { deg: 0 }), 'nav');
       return;
     }
 
@@ -1613,7 +1649,7 @@ export function useCanvasNavigation({
     setRotationState(0.0);
     setPanState(clampedPan);
     broadcastCameraImmediate();
-    dispatchActionToast('Rotation 0°', 'nav');
+    dispatchActionToast(t('Rotation {deg}°', { deg: 0 }), 'nav');
   }, [broadcastCameraImmediate, cancelSmoothWheelZoom, clampPan]);
 
   /**
@@ -1702,7 +1738,7 @@ export function useCanvasNavigation({
       if (!viewport) return;
 
       const currentZoom = zoomRef.current;
-      const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, targetZoom));
+      const clampedZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), targetZoom));
       if (Math.abs(clampedZoom - currentZoom) < 0.0001) return;
 
       const vw = viewport.clientWidth;
@@ -1736,7 +1772,7 @@ export function useCanvasNavigation({
       cancelSmoothWheelZoom();
       if (!Number.isFinite(targetZoom)) return;
       const currentZoom = zoomRef.current;
-      const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, targetZoom));
+      const clampedZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), targetZoom));
       const viewport = viewportRef.current;
       if (viewport && viewport.clientWidth > 0 && viewport.clientHeight > 0 && Math.abs(clampedZoom - currentZoom) >= 0.00001) {
         const centerX = viewport.clientWidth / 2;
@@ -1784,7 +1820,7 @@ export function useCanvasNavigation({
 
   const resetZoomTo100 = useCallback(() => {
     setZoomLive(1.0, true);
-    dispatchActionToast('Zoom 100%', 'nav');
+    dispatchActionToast(t('Zoom 100%'), 'nav');
   }, [setZoomLive]);
 
   const startPan = useCallback(
@@ -2083,10 +2119,18 @@ export function useCanvasNavigation({
         const rawTarget =
           rotateStartRef.current.startCanvasRotation + rotateStartRef.current.totalAngleDelta;
 
-        const detent = applyRotationDetent(rawTarget, snappedCardinal, Boolean(ev.altKey || ev.ctrlKey));
+        const modKeys = useUiStore.getState().appSettings.modifierKeys;
+        const altActivatesRotate =
+          (isSpaceDownRef.current && modKeys.altSpace === 'rotate') || modKeys.alt === 'rotate';
+        const ctrlActivatesRotate =
+          (isSpaceDownRef.current && modKeys.ctrlSpace === 'rotate') || modKeys.ctrl === 'rotate';
+        const stepSnapActive = Boolean(
+          (ev.altKey && !altActivatesRotate) || (ev.ctrlKey && !ctrlActivatesRotate)
+        );
+        const detent = applyRotationDetent(rawTarget, snappedCardinal, stepSnapActive);
         snappedCardinal = detent.snappedCardinal;
         if (detent.newlySnapped && detent.displayCardinalDeg !== null) {
-          dispatchActionToast(`Rotation ${detent.displayCardinalDeg}°`, 'nav');
+          dispatchActionToast(t('Rotation {deg}°', { deg: detent.displayCardinalDeg }), 'nav');
         }
 
         rotateStartRef.current.targetRotation = detent.angleDeg;
@@ -2215,7 +2259,7 @@ export function useCanvasNavigation({
         }
         const dx = ev.clientX - zoomDragStartRef.current.clientX;
         const { anchorX, anchorY, startZoom, startPan } = zoomDragStartRef.current;
-        const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, startZoom * Math.exp(dx * 0.007)));
+        const nextZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), startZoom * Math.exp(dx * 0.007)));
         const ratio = nextZoom / startZoom;
         zoomRef.current = nextZoom;
         panRef.current = clampPan(
@@ -2302,13 +2346,13 @@ export function useCanvasNavigation({
         } else {
           const dx = (width - prevWidth) / 2;
           const dy = (height - prevHeight) / 2;
-          const nextPan = clampPanToViewport(
+          // BUG #19: use the shared `clampPan` (World-aware in notebook mode)
+          // instead of `clampPanToViewport`, which would snap the pan back to
+          // single-page bounds and fight the continuous-scroll clamp.
+          const nextPan = clampPan(
             { x: panRef.current.x + dx, y: panRef.current.y + dy },
             zoomRef.current,
-            rotationRef.current,
-            dimensionsRef.current,
-            width,
-            height
+            rotationRef.current
           );
           if (nextPan.x !== panRef.current.x || nextPan.y !== panRef.current.y) {
             panRef.current = nextPan;
@@ -2324,7 +2368,7 @@ export function useCanvasNavigation({
 
     ro.observe(viewport);
     return () => ro.disconnect();
-  }, [centerCanvas, scheduleCameraBroadcast, scheduleNavStateCommit, activeDocumentId, appView]);
+  }, [centerCanvas, clampPan, scheduleCameraBroadcast, scheduleNavStateCommit, activeDocumentId, appView]);
 
   // Mouse wheel smooth exponential zoom + 100% soft detent + trackpad pinch & two-finger pan (#5.7, #5.17)
   useEffect(() => {
@@ -2397,7 +2441,7 @@ export function useCanvasNavigation({
       }
 
       const alpha = 1 - Math.exp(-dt * 24);
-      const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.exp(Math.log(cur) + logDiff * alpha)));
+      const nextZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), Math.exp(Math.log(cur) + logDiff * alpha)));
       const ratio = nextZoom / cur;
       panRef.current = clampPan(
         {
@@ -2466,10 +2510,7 @@ export function useCanvasNavigation({
             Math.min(500, Math.round(stepBrushSizePreset(toolState.liquifySettings.size, dir)))
           );
           toolStoreActions.updateLiquifySettings({ size: nextSize });
-        } else if (
-          toolState.tool === 'fill' &&
-          toolState.fillSettings.method === 'paint-unfilled'
-        ) {
+        } else if (usesFillBrush(toolState.tool, toolState.fillSettings)) {
           const nextSize = Math.max(
             2,
             Math.min(
@@ -2517,7 +2558,7 @@ export function useCanvasNavigation({
         const currentZoom = zoomRef.current;
         const rawNext = Math.min(
           MAX_ZOOM,
-          Math.max(MIN_ZOOM, currentZoom * Math.exp(-deltaY * gesture.gain))
+          Math.max(zoomFloor(), currentZoom * Math.exp(-deltaY * gesture.gain))
         );
         if (Math.abs(rawNext - currentZoom) > 0.00001) {
           const ratio = rawNext / currentZoom;
@@ -2539,13 +2580,17 @@ export function useCanvasNavigation({
       // Discrete mouse wheel zoom: rAF-driven smooth exponential interpolation + 100% soft detent
       const anim = wheelZoomAnimRef.current;
       const baseRaw = anim.active ? anim.rawZoomTarget : zoomRef.current;
-      const nextRaw = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, baseRaw * Math.exp(-deltaY * gesture.gain)));
+      // Bug #16: clamp the wheel target to the DYNAMIC floor (world minZoom in
+      // notebook mode), not the global MIN_ZOOM — otherwise `cur` (clamped to
+      // zoomFloor in stepSmoothWheelZoom) never reaches `target` and the rAF
+      // loop spins forever.
+      const nextRaw = Math.min(MAX_ZOOM, Math.max(zoomFloor(), baseRaw * Math.exp(-deltaY * gesture.gain)));
       const detent = applyZoomSoftDetent(baseRaw, nextRaw);
       const targetZoom = detent.zoom;
 
       if (detent.snappedTo100 && nowMs - lastZoomDetentToastMs > 450) {
         lastZoomDetentToastMs = nowMs;
-        dispatchActionToast('Zoom 100%', 'nav');
+        dispatchActionToast(t('Zoom 100%'), 'nav');
       }
 
       if (Math.abs(targetZoom - zoomRef.current) > 0.00001) {
@@ -2640,14 +2685,28 @@ export function useCanvasNavigation({
       return tg;
     };
 
+    // The stylus touched down. A single lingering contact is an orphaned palm touch whose pointerup
+    // was dropped by the OS; clear it so future 1-finger pans stay unblocked. Two or more are the
+    // drawing hand: drop them too, so they neither move the canvas nor count as an undo/redo tap.
+    const yieldToPen = () => {
+      if (recognizer.getActiveTouchCount() === 0) return;
+      const wasGesture = recognizer.isGestureActive();
+      if (wasGesture && useUiStore.getState().appSettings.touchGestures.palmRejection === 'off') {
+        return;
+      }
+      recognizer.reset();
+      cachedRect = null;
+      threeFingerScrubBaseSize = null;
+      syncGlobalTouchCount();
+      if (wasGesture) {
+        broadcastCameraImmediate();
+        commitNavStateImmediate();
+      }
+    };
+
     const handleTouchDown = (e: PointerEvent) => {
       if (e.pointerType === 'pen') {
-        // A single lingering contact when the stylus touches down is an orphaned palm touch
-        // whose pointerup was dropped by the OS; clear it so future 1-finger pans stay unblocked.
-        if (recognizer.getActiveTouchCount() === 1 && !recognizer.isGestureActive()) {
-          recognizer.reset();
-          syncGlobalTouchCount();
-        }
+        yieldToPen();
         return;
       }
       if (e.pointerType !== 'touch') return;
@@ -2661,6 +2720,9 @@ export function useCanvasNavigation({
 
       const tg = syncRecognizerOptions();
       if (!tg.enableTouchGestures) {
+        return;
+      }
+      if (tg.palmRejection !== 'off' && isPenBlockingTouchGestures()) {
         return;
       }
 
@@ -2749,7 +2811,7 @@ export function useCanvasNavigation({
 
       // 2. Pinch zoom around two-finger midpoint
       const curZoom = zoomRef.current;
-      const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, curZoom * out.scaleFactor));
+      const nextZoom = Math.min(MAX_ZOOM, Math.max(zoomFloor(), curZoom * out.scaleFactor));
       if (Math.abs(nextZoom - curZoom) > 0.00001) {
         const ratio = nextZoom / curZoom;
         panX = anchorX - (anchorX - panX) * ratio;
@@ -2866,8 +2928,10 @@ export function useCanvasNavigation({
     window.addEventListener('pointerup', handleTouchUp, true);
     window.addEventListener('pointercancel', handleTouchCancel, true);
     window.addEventListener('blur', handleResetTouch);
+    const unsubscribePenContact = subscribePenContactStart(yieldToPen);
 
     return () => {
+      unsubscribePenContact();
       handleResetTouch();
       viewport.removeEventListener('pointerdown', handleTouchDown, { capture: true });
       window.removeEventListener('pointermove', handleTouchMove);
@@ -2933,10 +2997,11 @@ export function useCanvasNavigation({
       const nextAlt = e.key === 'Alt' ? true : Boolean(e.altKey);
       syncModifierState(nextShift, nextCtrl, nextAlt);
 
-      // Space key for Pan / Rotate / Scrubby Zoom (skip Alt+Space so Animation playback can use it).
+      // Space key for Pan / Rotate / Scrubby Zoom (skip Alt+Space when unmapped so Animation playback can use it).
       // Blur focused non-text controls (checkbox, range, select, button) so Space NEVER toggles
       // checkboxes or reopens dropdowns when initiating canvas Space-pan (#5.3).
-      if (isSpaceKeyEvent(e) && !e.altKey) {
+      const altSpaceBound = useUiStore.getState().appSettings.modifierKeys.altSpace !== 'none';
+      if (isSpaceKeyEvent(e) && (!e.altKey || altSpaceBound)) {
         e.preventDefault();
         if (targetEl && isNonTextFocusableControl(targetEl)) {
           targetEl.blur?.();
@@ -3027,6 +3092,11 @@ export function useCanvasNavigation({
     return () => window.removeEventListener('auxclick', handleAuxClick);
   }, []);
 
+  const getViewportSize = useCallback((): { width: number; height: number } => {
+    const vp = viewportRef.current;
+    return { width: vp?.clientWidth ?? 0, height: vp?.clientHeight ?? 0 };
+  }, []);
+
   const navigation = useMemo<CanvasNavigationHandle>(
     () => ({
       zoomRef,
@@ -3042,6 +3112,7 @@ export function useCanvasNavigation({
       rotateBy,
       commitCameraState: commitNavStateImmediate,
       cancelActiveNavDrag,
+      getViewportSize,
     }),
     [
       getCameraState,
@@ -3052,6 +3123,7 @@ export function useCanvasNavigation({
       rotateBy,
       commitNavStateImmediate,
       cancelActiveNavDrag,
+      getViewportSize,
     ]
   );
 

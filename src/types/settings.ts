@@ -9,6 +9,11 @@ import {
   sanitizeAppearanceConfig,
 } from './appearance';
 import { safeLocalStorageSetItem } from '../utils/safeStorage';
+import type { NotebookGridSize, NotebookLayoutDirection, NotebookLayoutMode } from '../utils/notebookContracts';
+import {
+  DEFAULT_NOTEBOOK_GRID_SIZE,
+  DEFAULT_NOTEBOOK_LAYOUT_MODE,
+} from '../utils/notebookContracts';
 import {
   DEFAULT_INTERFACE_SCALE,
   clampInterfaceScale,
@@ -126,6 +131,7 @@ export type ModifierKeySlot =
   | 'alt'
   | 'ctrlSpace'
   | 'shiftSpace'
+  | 'altSpace'
   | 'ctrlAlt'
   | 'shiftAlt'
   | 'rightClick'
@@ -155,6 +161,7 @@ export interface ModifierKeySettings {
   alt: ModifierAction;
   ctrlSpace: ModifierAction;
   shiftSpace: ModifierAction;
+  altSpace: ModifierAction;
   ctrlAlt: ModifierAction;
   shiftAlt: ModifierAction;
   rightClick: ModifierAction;
@@ -181,6 +188,7 @@ export const DEFAULT_MODIFIER_KEY_SETTINGS: ModifierKeySettings = {
   alt: 'eyedropper',
   ctrlSpace: 'zoom-drag',
   shiftSpace: 'rotate',
+  altSpace: 'none',
   ctrlAlt: 'brush-size',
   shiftAlt: 'brush-size',
   rightClick: 'eyedropper',
@@ -283,9 +291,11 @@ export interface AppSettings {
   appearance: AppearanceConfig;
   interfaceScale: number;
   showCheckerboard: boolean;
+  showCanvasShadow: boolean;
   showCursorCoordinates: boolean;
   showPressureInStatusBar: boolean;
   confirmBeforeCloseApp: boolean;
+  confirmBrushDeletion: boolean;
   startupMode: StartupMode;
 
   // Canvas Defaults
@@ -302,6 +312,10 @@ export interface AppSettings {
   usePressureByDefault: boolean;
   smoothingEnabled: boolean;
   quickShapeEnabled: boolean;
+  /** Drawing on an empty animation frame adds a cel (a new layer) for it. */
+  autoCreateAnimationCels: boolean;
+  /** New cels go into a folder with the others instead of on top of the layer list. */
+  groupAnimationCels: boolean;
   maxHistorySteps: number;
 
   // Shortcuts, Modifier Keys, Touch Gestures & Pen Pressure Calibration
@@ -334,6 +348,29 @@ export interface AppSettings {
    *  (palm/finger UI taps and two-finger pan/zoom still work). Defaults to
    *  true on Android at first load; ignored on desktop. */
   stylusOnlyDrawing: boolean;
+  /** When true, single-finger touch on the canvas smoothly pans/scrolls the
+   *  viewport instead of drawing (pen and mouse draw normally; two-finger
+   *  pinch/zoom continues working). When undefined, defaults to `true` in
+   *  notebook mode and `false` in canvas mode. */
+  touchPanOnly?: boolean;
+  /** Continuous Scroll view mode (Phase 1): notebook pages are laid out in
+   *  one World Space frame — panning is unclamped across the full multi-page
+   *  bounds and neighbor pages render around the active page. When undefined,
+   *  defaults to `true` for notebook documents and `false` for single-page
+   *  canvases (legacy Single-Page mode). */
+  continuousScroll?: boolean;
+  /** Continuous Scroll layout arrangement (Phase 2A): how notebook pages are
+   *  arranged in World Space (`linear` | `spread` | `grid` | `cross`). When
+   *  undefined, defaults to `'linear'`. Notebook-mode only — single-page
+   *  canvases always resolve to `'linear'` (see resolveEffectiveLayoutMode). */
+  layoutMode?: NotebookLayoutMode;
+  /** Center block / grid size K for `grid`/`cross` arrangements (1 | 3 | 5).
+   *  When undefined, defaults to 3 — preserves the Phase 1 `[n-1, n, n+1]`
+   *  navigator strip (r = 1). Notebook-mode only. */
+  centerSize?: NotebookGridSize;
+  /** Stacking axis for the `linear` arrangement (`vertical` | `horizontal`).
+   *  When undefined, defaults to `'vertical'`. Notebook-mode only. */
+  layoutDirection?: NotebookLayoutDirection;
   useNativeRustAcceleration: boolean;
   preview3DMaxResolution: Preview3DMaxResolution;
   preview3DAntialias: boolean;
@@ -360,9 +397,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   appearance: { ...DEFAULT_APPEARANCE_CONFIG },
   interfaceScale: DEFAULT_INTERFACE_SCALE,
   showCheckerboard: true,
+  showCanvasShadow: false,
   showCursorCoordinates: true,
   showPressureInStatusBar: true,
   confirmBeforeCloseApp: true,
+  confirmBrushDeletion: true,
   startupMode: 'home',
 
   defaultWidth: 1920,
@@ -377,6 +416,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   usePressureByDefault: true,
   smoothingEnabled: true,
   quickShapeEnabled: false,
+  autoCreateAnimationCels: true,
+  groupAnimationCels: false,
   maxHistorySteps: 50,
 
   shortcuts: {},
@@ -509,7 +550,7 @@ export function sanitizeQuickPaletteConfig(raw: unknown): QuickPaletteConfig {
   };
 }
 
-function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
+export function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
   const result: ModifierKeySettings = { ...DEFAULT_MODIFIER_KEY_SETTINGS };
   if (!raw || typeof raw !== 'object') return result;
   const obj = raw as Record<string, unknown>;
@@ -520,6 +561,7 @@ function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
     'alt',
     'ctrlSpace',
     'shiftSpace',
+    'altSpace',
     'ctrlAlt',
     'shiftAlt',
     'rightClick',
@@ -711,6 +753,25 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.stylusOnlyDrawing === 'boolean'
           ? parsed.stylusOnlyDrawing
           : DEFAULT_APP_SETTINGS.stylusOnlyDrawing;
+      const validTouchPanOnly: boolean | undefined =
+        typeof parsed.touchPanOnly === 'boolean' ? parsed.touchPanOnly : undefined;
+      const validContinuousScroll: boolean | undefined =
+        typeof parsed.continuousScroll === 'boolean' ? parsed.continuousScroll : undefined;
+      const validLayoutMode: NotebookLayoutMode | undefined =
+        parsed.layoutMode === 'linear' ||
+        parsed.layoutMode === 'spread' ||
+        parsed.layoutMode === 'grid' ||
+        parsed.layoutMode === 'cross'
+          ? parsed.layoutMode
+          : undefined;
+      const validCenterSize: NotebookGridSize | undefined =
+        parsed.centerSize === 1 || parsed.centerSize === 3 || parsed.centerSize === 5
+          ? parsed.centerSize
+          : undefined;
+      const validLayoutDirection: NotebookLayoutDirection | undefined =
+        parsed.layoutDirection === 'vertical' || parsed.layoutDirection === 'horizontal'
+          ? parsed.layoutDirection
+          : undefined;
       // 'webgl2' is a legacy WebGL-renderer value; the DX12 engine treats it exactly like 'auto'.
       const validRenderBackend: RenderBackend = ['auto', 'canvas2d'].includes(
         parsed.renderBackend
@@ -804,6 +865,10 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.confirmBeforeCloseApp === 'boolean'
           ? parsed.confirmBeforeCloseApp
           : DEFAULT_APP_SETTINGS.confirmBeforeCloseApp;
+      const validConfirmBrushDeletion: boolean =
+        typeof parsed.confirmBrushDeletion === 'boolean'
+          ? parsed.confirmBrushDeletion
+          : DEFAULT_APP_SETTINGS.confirmBrushDeletion;
       const validStartupMode: StartupMode = sanitizeStartupMode(parsed.startupMode);
       const validSkippedUpdateVersion: string =
         typeof parsed.skippedUpdateVersion === 'string'
@@ -865,6 +930,8 @@ export function loadAppSettings(): AppSettings {
         defaultColorMode: validDefaultColorMode,
         defaultBgColor: validDefaultBgColor,
         quickShapeEnabled: validQuickShapeEnabled,
+        autoCreateAnimationCels: parsed.autoCreateAnimationCels !== false,
+        groupAnimationCels: parsed.groupAnimationCels === true,
         maxHistorySteps: validMaxHistorySteps,
         collabSignalingUrl: validCollabSignalingUrl,
         collabTurnUrl: validCollabTurnUrl,
@@ -888,11 +955,17 @@ export function loadAppSettings(): AppSettings {
         scratchDiskCompression: validScratchDiskCompression,
         cpuWorkerThreads: validCpuWorkerThreads,
         stylusOnlyDrawing: validStylusOnlyDrawing,
+        ...(validTouchPanOnly !== undefined ? { touchPanOnly: validTouchPanOnly } : {}),
+        ...(validContinuousScroll !== undefined ? { continuousScroll: validContinuousScroll } : {}),
+        ...(validLayoutMode !== undefined ? { layoutMode: validLayoutMode } : {}),
+        ...(validCenterSize !== undefined ? { centerSize: validCenterSize } : {}),
+        ...(validLayoutDirection !== undefined ? { layoutDirection: validLayoutDirection } : {}),
         useNativeRustAcceleration: validUseNativeRustAcceleration,
         preview3DMaxResolution: validPreview3DMaxResolution,
         preview3DAntialias: validPreview3DAntialias,
         autoCheckUpdates: validAutoCheckUpdates,
         confirmBeforeCloseApp: validConfirmBeforeCloseApp,
+        confirmBrushDeletion: validConfirmBrushDeletion,
         startupMode: validStartupMode,
         skippedUpdateVersion: validSkippedUpdateVersion,
         shortcuts: sanitizeShortcuts(parsed.shortcuts),
@@ -1013,6 +1086,76 @@ export function reconcileAppearanceSettings(
     ...next,
     appearance: sanitizedAppearance,
   };
+}
+
+export function resolveEffectiveTouchPanOnly(
+  touchPanOnly: boolean | undefined,
+  isNotebookMode: boolean
+): boolean {
+  return typeof touchPanOnly === 'boolean' ? touchPanOnly : isNotebookMode;
+}
+
+/** Continuous Scroll defaults to ON for notebook documents (Phase 1). */
+export function resolveEffectiveContinuousScroll(
+  continuousScroll: boolean | undefined,
+  isNotebookMode: boolean
+): boolean {
+  return typeof continuousScroll === 'boolean' ? continuousScroll : isNotebookMode;
+}
+
+/**
+ * Continuous Scroll layout arrangement (Phase 2A). Defaults to `'linear'`.
+ * Single-page canvases always resolve to `'linear'` — the layout controls are
+ * no-ops outside notebook mode. Runtime-guarded against invalid stored
+ * values (the `...parsed` spread can leak them).
+ */
+export function resolveEffectiveLayoutMode(
+  layoutMode: NotebookLayoutMode | undefined,
+  isNotebookMode: boolean
+): NotebookLayoutMode {
+  if (!isNotebookMode) return DEFAULT_NOTEBOOK_LAYOUT_MODE;
+  return layoutMode === 'linear' || layoutMode === 'spread' || layoutMode === 'grid' || layoutMode === 'cross'
+    ? layoutMode
+    : DEFAULT_NOTEBOOK_LAYOUT_MODE;
+}
+
+/**
+ * Center block / grid size K (Phase 2A). Defaults to 3 — preserves the Phase 1
+ * `[n-1, n, n+1]` navigator strip (r = 1). Runtime-guarded against invalid
+ * stored values.
+ */
+export function resolveEffectiveCenterSize(
+  centerSize: NotebookGridSize | undefined
+): NotebookGridSize {
+  return centerSize === 1 || centerSize === 3 || centerSize === 5
+    ? centerSize
+    : DEFAULT_NOTEBOOK_GRID_SIZE;
+}
+
+/**
+ * Mode-aware center size (Focus Cross refinement). The `cross` arrangement
+ * defaults to a 1×1 focus center (K = 1) when no explicit size is stored;
+ * every other arrangement keeps the Phase 1 default (3). An explicitly stored
+ * size always wins (the layout switcher writes it on pick).
+ */
+export function resolveEffectiveCenterSizeForMode(
+  layoutMode: NotebookLayoutMode,
+  centerSize: NotebookGridSize | undefined
+): NotebookGridSize {
+  if (layoutMode === 'cross') {
+    return centerSize === 1 || centerSize === 3 || centerSize === 5 ? centerSize : 1;
+  }
+  return resolveEffectiveCenterSize(centerSize);
+}
+
+/**
+ * Stacking axis for the `linear` arrangement. Defaults to `'vertical'`.
+ * Runtime-guarded against invalid stored values.
+ */
+export function resolveEffectiveLayoutDirection(
+  layoutDirection: NotebookLayoutDirection | undefined
+): NotebookLayoutDirection {
+  return layoutDirection === 'horizontal' ? 'horizontal' : 'vertical';
 }
 
 export function saveAppSettings(settings: AppSettings): void {
