@@ -7,3 +7,6 @@
 
 pub mod command;
 pub(crate) mod handler;
+// [NJN] Seam #5: WASM single-thread spawn/drain runtime.
+#[cfg(target_arch = "wasm32")]
+pub mod wasm_runtime;

@@ -7,6 +7,42 @@
 
 use super::*;
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// [NJN] Seam #5: quad buffer types extracted from `doc.rs`.
+static NEXT_QUAD_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Identifies one of the two transient RGBA8 texture slots for a decoupled `PdfLinked` quad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LayerQuadSlot {
+    /// Full-page low-resolution base render (~108 DPI), uploaded immediately on page open/switch.
+    Base,
+    /// High-resolution viewport sub-rect render uploaded after zoom/pan settles.
+    Lod,
+}
+
+/// Transient RGBA8 quad buffer attached to a `LayerType::PdfLinked` layer.
+/// Never serialized into `.ink`/`.noteink`, WAL, or collab packets.
+#[derive(Debug, Clone)]
+pub struct LayerQuadBuffer {
+    /// Document-space destination rect `[x, y, width, height]`.
+    pub doc_rect: [f32; 4],
+    /// Pixel width of `rgba`.
+    pub width: u32,
+    /// Pixel height of `rgba`.
+    pub height: u32,
+    /// Tightly packed straight RGBA8 bytes (`width * height * 4`).
+    pub rgba: Arc<[u8]>,
+    /// Monotonic version counter bumped on every upload (for GPU sync & stack-cache hashing).
+    pub version: u64,
+}
+
+/// Two-slot transient quad storage (`base` + optional `lod`) for a single `PdfLinked` layer.
+#[derive(Debug, Clone, Default)]
+pub struct LayerQuads {
+    pub base: Option<LayerQuadBuffer>,
+    pub lod: Option<LayerQuadBuffer>,
+}
 
 // ---- LayerQuadSlot parsing ----
 impl LayerQuadSlot {

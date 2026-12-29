@@ -34,6 +34,9 @@ for f in \
   "crates/ink-engine/src/njn/handler.rs" \
   "crates/ink-engine/src/compositor/renderer_njn.rs" \
   "crates/ink-engine/src/document/doc_njn.rs" \
+  "crates/ink-engine/src/njn/wasm_runtime.rs" \
+  "crates/ink-engine/src/natural_paint/impasto_wasm_njn.rs" \
+  "crates/ink-engine/src/brush/sparse_stroke_wasm_njn.rs" \
   "vite.config.njn.ts" \
   "src/njn/bridgeHelpers.ts"
 do
