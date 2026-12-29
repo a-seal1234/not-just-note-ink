@@ -54,7 +54,7 @@ const layer = (id: string, type: LayerItem['type'], content: Partial<LayerItem>)
   ...content,
 });
 const stroke = (_id: string, x: number) =>
-  ({ vecNum: 0, baseWidth: 4, knots: [{ x, y: 20, width: 4 }], bounds: { minX: x, minY: 20, maxX: x, maxY: 20 } }) as VectorStroke;
+  ({ vecNum: 0, name: _id, baseWidth: 4, knots: [{ x, y: 20, width: 4 }], bounds: { minX: x, minY: 20, maxX: x, maxY: 20 } }) as VectorStroke;
 const layers = () => [
   layer('text', 'text', { textData: { text: 'words', x: 10, y: 20, fontSize: 20 } as TextLayerData }),
   layer('lines', 'vector', { vectorStrokes: [stroke('a', 10)] }),
@@ -280,7 +280,7 @@ it('resizes what a running undo leaves, and a second time after that', async () 
   const resizes = () => native.calls.filter((c) => c.cmd === 'resize_canvas').map((c) => c.args);
   await vi.waitFor(() => expect(resizes()).toHaveLength(2));
   const strokes = resizes().map((r) => (r.contents as Partial<LayerItem>[])[1].vectorStrokes!);
-  expect(strokes.map((list) => list.map((s) => [s.vecNum, s.knots[0].x]))).toEqual([
+  expect(strokes.map((list) => list.map((s) => [s.name ?? s.vecNum, s.knots[0].x]))).toEqual([
     [['a', 210]],
     [['a', 310]],
   ]);

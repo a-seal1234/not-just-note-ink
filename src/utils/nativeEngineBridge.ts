@@ -25,6 +25,12 @@ import type {
 } from '../types/settings';
 import { resolveDualBrushConfig } from './dualBrushConfig';
 import { isBuiltinSurfaceTextureUrl } from './proceduralBrushTips';
+import {
+  isWebEngineEnabled,
+  isWebEngineMode,
+  webEngineReadyState,
+  webInvoke,
+} from './engineTransport';
 
 export type ToneAreaDisplay = 'off' | 'selected' | 'all';
 type ToneDotShape = NonNullable<LayerItem['toneDotShape']>;
@@ -937,6 +943,13 @@ let tauriListenPromise: Promise<TauriListenFn> | null = null;
 
 async function getTauriInvoke(): Promise<TauriInvokeFn> {
   if (cachedTauriInvoke) return cachedTauriInvoke;
+  // TASK-208 web mode: route commands through the engine transport (ink-wasm)
+  // instead of the Tauri IPC channel. Not gated on the opt-in flag: pre-init
+  // calls reject into the callers' existing catch paths, same as Tauri would.
+  if (isWebEngineMode()) {
+    cachedTauriInvoke = webInvoke as unknown as TauriInvokeFn;
+    return cachedTauriInvoke;
+  }
   if (!tauriInvokePromise) {
     tauriInvokePromise = import('@tauri-apps/api/core')
       .then((m) => {
@@ -1135,6 +1148,10 @@ export async function initNativeEngineBridge(): Promise<boolean> {
  * Resolves immediately to `false` outside Tauri desktop runtimes (web / Vitest).
  */
 async function ensureNativeBridgeActive(): Promise<boolean> {
+  // TASK-208 web mode: delegate readiness to the transport (mount-owned init).
+  if (isWebEngineMode() && isWebEngineEnabled()) {
+    return webEngineReadyState();
+  }
   if (!isTauriDesktopRuntime()) return false;
   if (cachedNativeActive) return true;
   return initNativeEngineBridge();
