@@ -329,6 +329,8 @@ class RecoveryService {
   private resizedSessions = new Map<string, { seq: number }>();
   /** Sessions saved or closed while a checkpoint was running. */
   private closedDuringCheckpoint = new Set<string>();
+  /** Open count per session ID — initial checkpoint fires only on first open. */
+  private sessionOpenCounts = new Map<string, number>();
   private walQueue: Promise<void> = Promise.resolve();
   private invokePromise: Promise<typeof import('@tauri-apps/api/core').invoke> | null = null;
   /** True while a canvas resize is in progress — suppresses stale web checkpoints. */
@@ -660,15 +662,18 @@ class RecoveryService {
       // so the stroke-threshold/idle checkpoint gates would never fire and the
       // journal would stay manifest-only — restoring it would lose the
       // Background fill (and any raster drawn before the first gated checkpoint).
-      // Skip when any resize is pending: a stale pre-resize checkpoint would put
-      // the moved content over the tiles from before.
-      if (this.resizedSessions.size === 0) {
+      // Fire only on the first open of each session ID, and skip when a resize
+      // is pending (stale pre-resize checkpoint would overwrite moved content).
+      const openCount = (this.sessionOpenCounts.get(sessionId) ?? 0);
+      this.sessionOpenCounts.set(sessionId, openCount + 1);
+      if (openCount === 0 && this.resizedSessions.size === 0) {
         try {
           await nativeRecoveryCheckpoint(sessionId, sessionId, manifestJson);
         } catch (err) {
           console.warn('[RecoveryService] Initial checkpoint failed (non-blocking):', err);
         }
       }
+
       if (this.currentSessionId === sessionId) {
         this.sessionInitializedOnDisk = true;
         if (this.resizedSessions.has(sessionId)) {
