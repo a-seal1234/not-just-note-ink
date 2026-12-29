@@ -5,6 +5,10 @@
 Fork-specific work on top of upstream 2.1.0, recorded from the task board
 (`docs/njn/tasks/` + the umbrella-root master board). Not part of upstream Ink Studio.
 
+**Versioning:** `<upstream-base>.<our-rev>` — e.g. `2.4.1.1` = upstream v2.4.1 + fork
+revision 1. The rev increments per fork release on that base and resets to `.1` when a
+new upstream tag is merged (e.g. `2.5.0.1`).
+
 ### Added
 - Web/WASM build (Vite + WebAssembly + WebGPU) published on GitHub Pages, dual-path:
   stable at `/not-just-note-ink/` (branch `main`) and beta at `/beta/`
