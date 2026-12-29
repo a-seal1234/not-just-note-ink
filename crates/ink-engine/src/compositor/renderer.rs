@@ -2905,6 +2905,9 @@ impl<'a> InStackOverlays<'a> {
 struct InStackOverlayState<'a> {
     overlays: InStackOverlays<'a>,
     transform_hidden_ids: HashSet<String>,
+    /// Filled when a transformed layer has a tone, layer colour or expression colour: every
+    /// transformed layer is then previewed on its own, through the layer's effects.
+    transform_effect_ids: HashSet<String>,
     transform_drawn: bool,
     tool_preview_drawn: bool,
 }
@@ -2920,8 +2923,25 @@ impl<'a> InStackOverlayState<'a> {
         Self {
             overlays,
             transform_hidden_ids,
+            transform_effect_ids: HashSet::new(),
             transform_drawn: false,
             tool_preview_drawn: false,
+        }
+    }
+
+    fn find_transform_effects(&mut self, doc: &Document, color_mode: CanvasColorMode) {
+        let Some(tf) = self.overlays.transform_engine.as_ref() else {
+            return;
+        };
+        let has_effects = |id: &str| {
+            doc.layer(id).is_some_and(|l| {
+                l.meta.tone_enabled.unwrap_or(false)
+                    || l.meta.layer_color_enabled.unwrap_or(false)
+                    || resolve_expression_params(l, color_mode).0 != 0
+            })
+        };
+        if tf.session_layer_ids().any(has_effects) {
+            self.transform_effect_ids = tf.session_layer_ids().map(str::to_string).collect();
         }
     }
 }
@@ -4481,7 +4501,7 @@ impl WgpuCompositor {
             || in_stack_overlays.tool_preview.is_some_and(|p| p.is_active());
         let mut in_stack_overlays = in_stack_overlays;
         let draft_mgr = in_stack_overlays.remote_drafts.take();
-        let in_stack_state = InStackOverlayState::new(in_stack_overlays);
+        let mut in_stack_state = InStackOverlayState::new(in_stack_overlays);
         let view = FrameRenderView::new_scaled(
             doc,
             *camera,
@@ -4494,6 +4514,7 @@ impl WgpuCompositor {
             liquify_active,
             false,
         );
+        in_stack_state.find_transform_effects(doc, view.color_mode);
         let full_scissor = ScissorRect::full(vp_w, vp_h);
 
         // Collaborators' live strokes: upload this frame's projection, then hand the manager to
@@ -9726,6 +9747,17 @@ fn render_raster_layer_tiles(
             None
         };
 
+        if ctx
+            .in_stack_overlays
+            .as_ref()
+            .is_some_and(|ov| ov.transform_effect_ids.contains(&layer.meta.id))
+        {
+            render_transform_preview_with_effects(
+                ctx, encoder, layer, dst, blend, eff_opacity, outer_clip, source_atop, scissor,
+            );
+            return;
+        }
+
         let is_transform_hidden = ctx.in_stack_overlays.as_ref().is_some_and(|ov| {
             ov.transform_hidden_ids
                 .iter()
@@ -10008,6 +10040,107 @@ fn render_raster_layer_with_drafts(
         } else {
             None
         },
+        outer_clip,
+        source_atop,
+        scissor,
+    );
+}
+
+/// Renders a transformed layer that has tone, layer colour or expression colour: the layer
+/// is first drawn raw into `ActiveBase`, then the transform preview (with effects) is encoded
+/// on top via `encode_preview_layers`, remote drafts are composited, and the result is merged
+/// with the live stroke pipeline before blitting to the destination.
+#[allow(clippy::too_many_arguments)]
+fn render_transform_preview_with_effects(
+    ctx: &mut PassCtx<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    layer: &LayerNode,
+    dst: SurfaceId,
+    blend: BlendMode,
+    eff_opacity: f32,
+    outer_clip: Option<SurfaceId>,
+    source_atop: bool,
+    scissor: ScissorRect,
+) {
+    ctx.targets.ensure_active_base(ctx.device);
+    ctx.targets.ensure_live_stroke(ctx.device);
+    ctx.targets.ensure_active_unit(ctx.device);
+    for surface in [SurfaceId::ActiveBase, SurfaceId::LiveStroke, SurfaceId::ActiveUnit] {
+        clear_surface(ctx.pipelines, ctx.targets, encoder, surface, scissor);
+    }
+
+    let kept_in_place = ctx
+        .in_stack_overlays
+        .as_ref()
+        .is_some_and(|ov| !ov.transform_hidden_ids.contains(&layer.meta.id));
+    if kept_in_place {
+        render_layer_raw_tiles(ctx, encoder, layer, SurfaceId::ActiveBase, scissor);
+    }
+    if let Some(ov) = ctx.in_stack_overlays.as_mut() {
+        if let Some(tf) = ov.overlays.transform_engine.as_mut() {
+            tf.encode_preview_layers(
+                ctx.device,
+                ctx.queue,
+                encoder,
+                &ctx.view.camera,
+                ctx.view.viewport_w,
+                ctx.view.viewport_h,
+                ctx.view.dpr,
+                &get_surface(ctx.targets, SurfaceId::ActiveBase).view,
+                Some(&layer.meta.id),
+            );
+            ov.transform_drawn = true;
+        }
+    }
+    if let Some(rd) = ctx.remote_drafts {
+        rd.encode_layer_drafts(
+            encoder,
+            &layer.meta.id,
+            &get_surface(ctx.targets, SurfaceId::ActiveBase).view,
+            ctx.view.viewport_w,
+            ctx.view.viewport_h,
+            (scissor.x, scissor.y, scissor.width, scissor.height),
+            layer.meta.alpha_locked.unwrap_or(false),
+        );
+    }
+
+    merge_live_stroke_layer(
+        ctx.device,
+        ctx.queue,
+        ctx.pipelines,
+        ctx.arenas,
+        ctx.targets,
+        ctx.bg_cache.as_deref_mut(),
+        ctx.doc_mask_cache,
+        ctx.tone_maps,
+        &ctx.doc.id,
+        encoder,
+        layer,
+        LiveMergeParams {
+            combine_mode: 0,
+            is_eraser: false,
+            is_bg_eraser: false,
+            brush_opacity: 0.0,
+            bg_color: [0.0; 3],
+            pigment_strength: 0.0,
+            unattenuated_layer_opacity: false,
+        },
+        None,
+        0,
+        ctx.view,
+        scissor,
+        None,
+    );
+    // The merge already applied the layer's own opacity, so only folder opacity is left.
+    let folder_op = (eff_opacity / layer.meta.opacity.max(0.001)).clamp(0.0, 1.0);
+    blit_surface_onto(
+        ctx,
+        encoder,
+        SurfaceId::ActiveUnit,
+        dst,
+        blend,
+        folder_op,
+        None,
         outer_clip,
         source_atop,
         scissor,
