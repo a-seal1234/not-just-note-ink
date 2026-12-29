@@ -1139,7 +1139,7 @@ impl GpuRenderer {
                 // Fast path: probe the single OS/user-preferred DX12 adapter first via `request_adapter`
                 // (avoids waking sleeping secondary GPUs or probing all DXGI adapters on cold launch).
                 // Fall back to full `enumerate_adapters` multi-adapter iteration only if this fails!
-                let t_enum = std::time::Instant::now();
+                let t_enum = Instant::now();
                 let req_power = Self::wgpu_power_preference(preferences);
                 let fast_adapter = pollster::block_on(instance.request_adapter(
                     &wgpu::RequestAdapterOptions {
@@ -1602,7 +1602,7 @@ impl GpuRenderer {
             ));
         }
         let profile_init = std::env::var_os("INK_ENGINE_PROFILE_INIT").is_some();
-        let t_dev = std::time::Instant::now();
+        let t_dev = Instant::now();
         #[cfg(target_arch = "wasm32")]
         let (device, queue) = pre_created_device
             .ok_or_else(|| "WASM: device must be pre-created asynchronously".to_string())?;
@@ -1850,7 +1850,7 @@ impl GpuRenderer {
         if profile_init {
             eprintln!("[gpu-init] compositor targets: {viewport_target_reason}");
         }
-        let t_sub = std::time::Instant::now();
+        let t_sub = Instant::now();
         // Shaders compiled for other formats than this window's are useless.
         let prepared_pipelines = prepared_pipelines.filter(|p| {
             p.surface_format == surface_format && p.target_format == viewport_target_format
@@ -1858,7 +1858,7 @@ impl GpuRenderer {
         let build_startup_subsystems = move |device: wgpu::Device,
                                              queue: wgpu::Queue,
                                              prepared: Option<early::FirstFramePipelines>| {
-            let tc = std::time::Instant::now();
+            let tc = Instant::now();
             let (compositor, prepared_cursor) = match prepared {
                 Some(p) => (
                     WgpuCompositor::new_with_pipelines(&device, &queue, p.compositor, init_w, init_h),
@@ -2111,7 +2111,7 @@ impl GpuRenderer {
                 if !should_continue() {
                     return;
                 }
-                let prewarm_started = std::time::Instant::now();
+                let prewarm_started = Instant::now();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = mipmap_cell.get_or_init(|| {
                         GpuTilePool::compile_mipmap_pipeline(&device, &mipmap_bgl)

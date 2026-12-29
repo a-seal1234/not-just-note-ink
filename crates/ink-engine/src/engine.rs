@@ -53,7 +53,7 @@ use web_time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-// mod brush_prep; // v2.4.1 brush_prep requires EngineThreadState (not yet in NJN fork)
+mod brush_prep;
 mod collab_live;
 mod cpu_mode;
 
@@ -1633,7 +1633,8 @@ pub struct EngineCore {
     cursor_pro_options: CursorProOptions,
     brush_params: BrushParams,
     full_brush: NativeBrushConfig,
-    // brush_prep: brush_prep::BrushPrep, // v2.4.1 brush_prep disabled (requires EngineThreadState)
+    /// Textures and stroke memory of `full_brush` (see `engine/brush_prep.rs`).
+    brush_prep: brush_prep::BrushPrep,
     mask_mode: bool,
     brush_pressure_lut: Option<CompiledCurveLut>,
     global_pressure_curve: GlobalPressureCurve,
@@ -1840,7 +1841,7 @@ impl EngineCore {
             cursor_pro_options: CursorProOptions::default(),
             brush_params: default_params,
             full_brush,
-            // brush_prep: brush_prep::BrushPrep::default(), // v2.4.1 disabled
+            brush_prep: brush_prep::BrushPrep::default(),
             mask_mode: false,
             brush_pressure_lut: None,
             global_pressure_curve: GlobalPressureCurve::default(),
@@ -1934,18 +1935,6 @@ impl EngineCore {
             let _ = tx.try_send(());
         }
     }
-
-    // v2.4.1 brush_prep stubs (disabled until EngineThreadState is available in NJN fork)
-    #[inline]
-    fn finish_brush_prep_if_idle(&mut self) {}
-    #[inline]
-    fn request_brush_prep(&mut self) {}
-    #[inline]
-    fn invalidate_brush_prep(&mut self) {}
-    #[inline]
-    fn wake_brush_prep(&mut self) {}
-    #[inline]
-    fn note_brush_memory_trimmed(&mut self) {}
 
     /// Builds a `StrokePipelineConfig` for vector freehand input from the per-stroke
     /// `ActiveVectorToolStyle`, falling back to the engine's full brush config.
@@ -4414,6 +4403,7 @@ impl EngineCore {
                     let active_lod = crate::compositor::select_lod_for_zoom(
                         self.camera.zoom * self.viewport.dpr.max(0.5),
                     );
+                    let t_mipmaps = Instant::now();
                     self.renderer.update_layer_mipmaps_for_active_lod(
                         &work.doc_id,
                         &work.layer_id,
@@ -4424,6 +4414,7 @@ impl EngineCore {
                         mono_thresh,
                         Some(work.scratch.as_ref()),
                     );
+                    add_elapsed_ns(&self.perf_counters.ns_commit_mipmaps, t_mipmaps);
                 }
             }
         }

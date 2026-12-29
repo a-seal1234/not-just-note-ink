@@ -5,6 +5,9 @@
 //! until the compiler is done, usually under the pen. The host writes these reports to `engine.log`.
 
 use std::cell::Cell;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 thread_local! {

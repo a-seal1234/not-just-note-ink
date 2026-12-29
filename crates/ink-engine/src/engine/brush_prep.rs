@@ -6,9 +6,12 @@
 //! loop uploads them while nobody is drawing. A stroke that starts earlier still works: it
 //! generates what is missing itself.
 
-use super::EngineThreadState;
+use super::EngineCore;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::brush::procedural_tips::{cached_builtin_paper_mip_pyramid_r8, cached_builtin_tip_r8};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::brush::NativeBrushConfig;
+#[cfg(not(target_arch = "wasm32"))]
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,6 +29,7 @@ pub(super) struct BrushPrep {
 }
 
 /// Every tip and paper key the brush draws with, the dual brush included.
+#[cfg(not(target_arch = "wasm32"))]
 fn texture_keys(brush: &NativeBrushConfig) -> (Vec<String>, Vec<String>) {
     let mut tips = Vec::new();
     let mut papers = Vec::new();
@@ -48,8 +52,13 @@ fn texture_keys(brush: &NativeBrushConfig) -> (Vec<String>, Vec<String>) {
     (tips, papers)
 }
 
-impl EngineThreadState {
+impl EngineCore {
     /// Call when the brush changed. Does nothing while only its settings change (slider drags).
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn request_brush_prep(&mut self) {}
+
+    /// Call when the brush changed. Does nothing while only its settings change (slider drags).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn request_brush_prep(&mut self) {
         if !self.renderer.is_present() {
             return;
