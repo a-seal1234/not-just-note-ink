@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LayerItem, PenPathSession, VectorStroke } from '../../../types/editor';
 
 // The hooks are called as plain functions: state keeps its first value
@@ -75,6 +75,11 @@ describe('stroke list of vector layers', () => {
     vi.clearAllMocks();
     state.penSession = null;
     peers.connected = false;
+    // Desktop runtime: stroke-list changes go to Rust (the test verifies this).
+    (globalThis as unknown as Record<string, unknown>).window = { __TAURI_INTERNALS__: {} };
+  });
+  afterEach(() => {
+    delete (globalThis as unknown as Record<string, unknown>).window;
   });
 
   function history(layers: LayerItem[], layersRef = { current: layers }) {

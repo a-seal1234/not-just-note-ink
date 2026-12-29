@@ -225,7 +225,8 @@ export function usePenTool({
           activeLayerId,
           toNativeVectorStrokes(updatedStrokes),
           true,
-          docId
+          docId,
+          { before: prevStrokes, after: updatedStrokes }
         )
           .then(() => updateLayerThumbnail(activeLayerId, true))
           .catch(() => {});
@@ -253,15 +254,6 @@ export function usePenTool({
           .then(() => updateLayerThumbnail(activeLayerId, true))
           .catch(() => {});
       }
-      void nativeRasterizeVectorLayer(
-        activeLayerId,
-        toNativeVectorStrokes(updatedStrokes),
-        true,
-        docId,
-        { before: prevStrokes, after: updatedStrokes }
-      )
-        .then(() => updateLayerThumbnail(activeLayerId, true))
-        .catch(() => {});
 
       pushHistoryStep(
         'pen',

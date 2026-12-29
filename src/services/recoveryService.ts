@@ -660,10 +660,9 @@ class RecoveryService {
       // so the stroke-threshold/idle checkpoint gates would never fire and the
       // journal would stay manifest-only — restoring it would lose the
       // Background fill (and any raster drawn before the first gated checkpoint).
-      // Skip the initial snapshot while THIS session is pending a resize or a
-      // checkpoint is already running: a stale pre-resize checkpoint would put
-      // the moved content over the tiles from before. Other tabs are unaffected.
-      if (!this.resizedSessions.has(sessionId) && !this.isCheckpointing) {
+      // Skip when any resize is pending: a stale pre-resize checkpoint would put
+      // the moved content over the tiles from before.
+      if (this.resizedSessions.size === 0) {
         try {
           await nativeRecoveryCheckpoint(sessionId, sessionId, manifestJson);
         } catch (err) {
