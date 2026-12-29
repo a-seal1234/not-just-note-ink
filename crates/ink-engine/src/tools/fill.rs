@@ -574,64 +574,145 @@ pub(super) fn morph_close_isotropic(barrier: &[u8], w: usize, h: usize, gap: usi
     if gap < 3 {
         return closed_box;
     }
-    // Additional 45° diagonal dilation/erosion merged via max to close slanted gaps cleanly
+    // Slanted gaps: closing along each diagonal on its own. Dilating along both and eroding along
+    // one would thicken every slanted line, and the fill would paint the difference outside of it.
     let r_diag = (gap * 7 / 20).max(1);
-    let mut diag_dil = vec![0u8; w * h];
-    diag_dil
-        .par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for x in 0..w {
-                let mut hit = barrier[y * w + x];
-                if hit == 0 {
-                    for d in 1..=r_diag {
-                        if x >= d && y >= d && barrier[(y - d) * w + (x - d)] != 0 {
-                            hit = 1;
-                            break;
-                        }
-                        if x + d < w && y + d < h && barrier[(y + d) * w + (x + d)] != 0 {
-                            hit = 1;
-                            break;
-                        }
-                        if x + d < w && y >= d && barrier[(y - d) * w + (x + d)] != 0 {
-                            hit = 1;
-                            break;
-                        }
-                        if x >= d && y + d < h && barrier[(y + d) * w + (x - d)] != 0 {
-                            hit = 1;
-                            break;
-                        }
-                    }
-                }
-                row[x] = hit;
-            }
-        });
     let mut out = closed_box;
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            if row[x] != 0 {
-                continue;
-            }
-            // Erode along diagonals
-            let mut keep = diag_dil[y * w + x] != 0;
-            if keep {
-                for d in 1..=r_diag {
-                    let a = x >= d && y >= d && diag_dil[(y - d) * w + (x - d)] != 0;
-                    let b = x + d < w && y + d < h && diag_dil[(y + d) * w + (x + d)] != 0;
-                    let c = x + d < w && y >= d && diag_dil[(y - d) * w + (x + d)] != 0;
-                    let e = x >= d && y + d < h && diag_dil[(y + d) * w + (x - d)] != 0;
-                    if !((a && b) || (c && e)) {
-                        keep = false;
-                        break;
-                    }
-                }
-            }
-            if keep {
-                row[x] = 1;
-            }
+    for down_right in [true, false] {
+        let dilated = map_diagonal(barrier, w, h, r_diag, down_right, true);
+        let closed = map_diagonal(&dilated, w, h, r_diag, down_right, false);
+        out.par_iter_mut().zip(closed).for_each(|(o, c)| *o |= c);
+    }
+    out
+}
+
+/// Dilates or erodes a 0/1 mask by `r` px along one diagonal. Beyond the border counts as 0.
+fn map_diagonal(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    r: usize,
+    down_right: bool,
+    dilate: bool,
+) -> Vec<u8> {
+    let r = r as isize;
+    let mut dst = vec![0u8; w * h];
+    dst.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, cell) in row.iter_mut().enumerate() {
+            let mut line = (-r..=r).map(|d| {
+                let nx = x.checked_add_signed(if down_right { d } else { -d })?;
+                let ny = y.checked_add_signed(d)?;
+                (nx < w && ny < h).then(|| src[ny * w + nx])
+            });
+            *cell = u8::from(if dilate {
+                line.any(|v| v == Some(1))
+            } else {
+                line.all(|v| v == Some(1))
+            });
         }
     });
-    out
+    dst
+}
+
+/// Neighbors of pixel `i`: left, right, up, down.
+#[inline]
+pub(super) fn neighbors4(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = (i % w, i / w);
+    [
+        (x > 0).then(|| i - 1),
+        (x + 1 < w).then_some(i + 1),
+        (y > 0).then(|| i - w),
+        (y + 1 < h).then_some(i + w),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Pixels that are outside of the closed shapes when gaps of up to `gap` px in the lines count as
+/// closed: everything that `is_outside` pixels can reach.
+///
+/// Closing the gaps also covers corners and notches on both sides of a line. They are given back
+/// by closing smaller and smaller gaps: a corner belongs to the side it opens to.
+fn find_exterior(
+    barrier: &[u8],
+    w: usize,
+    h: usize,
+    gap: usize,
+    is_outside: impl Fn(usize) -> bool,
+) -> Vec<u8> {
+    const OUTSIDE: u8 = 1;
+    const INSIDE: u8 = 2;
+    let mut side = vec![0u8; w * h];
+    let mut seen = vec![false; w * h];
+    let mut queue: Vec<usize> = Vec::new();
+    // Pixels between the lines whose side is not known yet
+    let mut rest: Vec<usize> = (0..w * h).filter(|&i| barrier[i] == 0).collect();
+    let mut gap = gap;
+    while !rest.is_empty() {
+        let closed = morph_close_isotropic(barrier, w, h, gap);
+        let is_open = |side: &[u8], i: usize| side[i] == 0 && closed[i] == 0;
+        queue.clear();
+        for &i in &rest {
+            if closed[i] != 0 {
+                continue;
+            }
+            if is_outside(i) {
+                side[i] = OUTSIDE;
+                queue.push(i);
+            } else {
+                queue.extend(neighbors4(i, w, h).filter(|&n| side[n] != 0));
+            }
+        }
+        // Both sides grow at the same speed and meet in the middle of a gap
+        let mut head = 0;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            for n in neighbors4(cur, w, h) {
+                if is_open(&side, n) {
+                    side[n] = side[cur];
+                    queue.push(n);
+                }
+            }
+        }
+        // What nothing outside reaches is inside. A few px that happened to stay open are not a
+        // shape of their own yet.
+        let min_size = gap * gap / 4;
+        for &i in &rest {
+            if seen[i] || !is_open(&side, i) {
+                continue;
+            }
+            queue.clear();
+            queue.push(i);
+            seen[i] = true;
+            let mut head = 0;
+            while head < queue.len() {
+                let cur = queue[head];
+                head += 1;
+                for n in neighbors4(cur, w, h) {
+                    if !seen[n] && is_open(&side, n) {
+                        seen[n] = true;
+                        queue.push(n);
+                    }
+                }
+            }
+            if queue.len() >= min_size {
+                for &p in &queue {
+                    side[p] = INSIDE;
+                }
+            }
+        }
+        if gap == 0 {
+            break;
+        }
+        gap /= 2;
+        rest.retain(|&i| side[i] == 0);
+        for &i in &rest {
+            seen[i] = false;
+        }
+    }
+    side.par_iter_mut().for_each(|s| *s = u8::from(*s == OUTSIDE));
+    side
 }
 
 pub(super) fn dilate_1d_horiz(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
@@ -710,12 +791,27 @@ pub(super) fn erode_1d_vert(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8>
 /// - `scale > 0`: expands `mask` into barrier pixels (stopping strictly at the medial skeleton /
 ///   outer edge of thin lineart so ink never bleeds through onto the far side!).
 /// - `scale < 0`: shrinks `mask` by `|scale|` pixels via morphological erosion.
-fn apply_area_scale(mask: &mut [u8], barrier: &[u8], w: usize, h: usize, scale: i32) {
+///
+/// `ink` is how strong the lines are at each pixel. With it, the mask first goes under the soft rim
+/// of the lines, up to where they are strongest, so that no light seam is left next to them.
+fn apply_area_scale(
+    mask: &mut [u8],
+    barrier: &[u8],
+    ink: Option<&[u8]>,
+    w: usize,
+    h: usize,
+    scale: i32,
+) {
+    /// Widest rim that is filled; airbrushed lines are not filled up to their middle.
+    const MAX_RIM: usize = 6;
     let s = scale.clamp(-20, 20);
-    if s == 0 {
+    if s == 0 && ink.is_none() {
         return;
     }
     if s < 0 {
+        if ink.is_some() {
+            apply_area_scale(mask, barrier, ink, w, h, 0);
+        }
         let r = (-s) as usize;
         let eh = erode_1d_horiz(mask, w, h, r);
         let ev = erode_1d_vert(&eh, w, h, r);
@@ -736,7 +832,8 @@ fn apply_area_scale(mask: &mut [u8], barrier: &[u8], w: usize, h: usize, scale: 
             q_ext.push(i);
         }
     }
-    let max_d = (steps + 2) as u16;
+    let reach = if ink.is_some() { steps.max(MAX_RIM) } else { steps };
+    let max_d = (reach + 2) as u16;
     let mut head = 0usize;
     while head < q_ext.len() {
         let cur = q_ext[head];
@@ -780,7 +877,7 @@ fn apply_area_scale(mask: &mut [u8], barrier: &[u8], w: usize, h: usize, scale: 
         let cur = frontier[fhead];
         fhead += 1;
         let d = dist_in[cur];
-        if d >= steps as u16 {
+        if d >= reach as u16 {
             continue;
         }
         let cx = cur % w;
@@ -800,7 +897,8 @@ fn apply_area_scale(mask: &mut [u8], barrier: &[u8], w: usize, h: usize, scale: 
                 continue;
             }
             // Centerline guard: allow stepping into barrier pixels up to the medial line
-            if barrier[ni] != 0 && nd <= dist_ext[ni] {
+            let in_reach = nd <= steps as u16 || ink.is_some_and(|ink| ink[ni] > ink[cur]);
+            if in_reach && barrier[ni] != 0 && nd <= dist_ext[ni] {
                 dist_in[ni] = nd;
                 mask[ni] = 1;
                 frontier.push(ni);
@@ -1337,7 +1435,7 @@ pub fn flood_fill_document(
 
     // Centerline-guarded Area Scaling (-20..+20px)
     if params.area_scale != 0 {
-        apply_area_scale(&mut filled, &barrier, w, h, params.area_scale);
+        apply_area_scale(&mut filled, &barrier, None, w, h, params.area_scale);
     }
 
     let coverage = binary_mask_to_coverage(
@@ -1543,7 +1641,8 @@ fn infer_doc_background_rgb(
 }
 
 /// Detects lineart barrier pixels inside `ref_rgba` using document background / `work_rect` border
-/// majority inference (never relying solely on corner pixel `(0, 0)`!), returning `(barrier, edge_softness)`.
+/// majority inference (never relying solely on corner pixel `(0, 0)`!), returning
+/// `(barrier, edge_softness, ink)`, where `ink` is how much each pixel differs from the background.
 #[allow(clippy::too_many_arguments)]
 fn extract_lineart_barrier_with_softness(
     doc: &Document,
@@ -1554,7 +1653,7 @@ fn extract_lineart_barrier_with_softness(
     tolerance: u8,
     anti_alias: bool,
     scratch: Option<&dyn ScratchBackend>,
-) -> (Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let doc_bg_rgb = infer_doc_background_rgb(doc, refer_mode, scratch);
     let mut transparent_cnt = 0usize;
     let mut opaque_cnt = 0usize;
@@ -1715,7 +1814,57 @@ fn extract_lineart_barrier_with_softness(
                 }
             });
     }
-    (barrier, softness)
+    let ink = ref_rgba
+        .par_chunks_exact(4)
+        .map(|p| {
+            if has_opaque_bg {
+                premul_diff_linf(premul_rgba8(p[0], p[1], p[2], p[3]), bg_pm).min(255) as u8
+            } else {
+                p[3]
+            }
+        })
+        .collect();
+    (barrier, softness, ink)
+}
+
+/// What is drawn on the target layer and below it, which a fill on that layer would cover.
+pub(super) fn colors_under_fill(
+    doc: &Document,
+    layer_id: &str,
+    rect: RectI32,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<Vec<u8>, String> {
+    let top = doc
+        .layer_index(layer_id)
+        .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+    // Lines below a Multiply layer show through it, only its own ones can be painted over
+    let see_through = matches!(
+        doc.layers[top].meta.blend_mode,
+        BlendMode::Multiply | BlendMode::Darken | BlendMode::LinearBurn | BlendMode::ColorBurn
+    );
+    if see_through {
+        build_reference_rgba(doc, layer_id, FillReferMode::ReferActive, rect, scratch)
+    } else {
+        composite_document_rect_rgba(doc, rect, CompositeLayerFilter::UpToLayer(top), scratch)
+    }
+}
+
+/// Clears `ink` where the line itself is under the fill: painting its soft rim would eat into it.
+fn keep_covered_rims(ink: &mut [u8], ref_rgba: &[u8], under: &[u8]) {
+    let over_white = |p: &[u8]| {
+        let a = i32::from(p[3]);
+        [0, 1, 2].map(|c| (i32::from(p[c]) * a + 255 * (255 - a)) / 255)
+    };
+    ink.par_iter_mut()
+        .zip(ref_rgba.par_chunks_exact(4))
+        .zip(under.par_chunks_exact(4))
+        .for_each(|((ink, line), under)| {
+            let (line, under) = (over_white(line), over_white(under));
+            let diff = (0..3).map(|c| (line[c] - under[c]).abs()).max().unwrap_or(0);
+            if diff <= (i32::from(*ink) / 2).min(48) {
+                *ink = 0;
+            }
+        });
 }
 
 /// Smart Line Fill — **Enclose & Fill**:
@@ -1775,7 +1924,7 @@ pub fn enclose_and_fill_document(
     let h = work_rect.height as usize;
     let poly_cov = rasterize_polygon_coverage(&params.points, work_rect, false);
     let ref_rgba = build_reference_rgba(doc, &layer_id, params.refer_mode, work_rect, scratch)?;
-    let (barrier, edge_softness) = extract_lineart_barrier_with_softness(
+    let (barrier, edge_softness, mut ink) = extract_lineart_barrier_with_softness(
         doc,
         params.refer_mode,
         &ref_rgba,
@@ -1785,43 +1934,16 @@ pub fn enclose_and_fill_document(
         params.anti_alias,
         scratch,
     );
-    let gap = params.close_gap.min(40) as usize;
-    let closed_barrier = morph_close_isotropic(&barrier, w, h, gap);
+    keep_covered_rims(
+        &mut ink,
+        &ref_rgba,
+        &colors_under_fill(doc, &layer_id, work_rect, scratch)?,
+    );
 
-    // Flood-fill "exterior" starting from every non-barrier pixel outside the user's lasso enclosure
-    let mut exterior = vec![0u8; w * h];
-    let mut queue: Vec<usize> = Vec::with_capacity(w * 4);
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let on_border = x == 0 || y == 0 || x + 1 == w || y + 1 == h;
-            if (poly_cov[idx] == 0 || on_border) && closed_barrier[idx] == 0 {
-                exterior[idx] = 1;
-                queue.push(idx);
-            }
-        }
-    }
-    let mut qh = 0usize;
-    while qh < queue.len() {
-        let cur = queue[qh];
-        qh += 1;
-        let cx = cur % w;
-        let cy = cur / w;
-        for ni in [
-            (cx > 0).then_some(cur.wrapping_sub(1)),
-            (cx + 1 < w).then_some(cur + 1),
-            (cy > 0).then_some(cur.wrapping_sub(w)),
-            (cy + 1 < h).then_some(cur + w),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if exterior[ni] == 0 && closed_barrier[ni] == 0 {
-                exterior[ni] = 1;
-                queue.push(ni);
-            }
-        }
-    }
+    // Everything outside the user's lasso is outside, and what it reaches between the lines
+    let on_border = |i: usize| i < w || i >= w * (h - 1) || i % w == 0 || i % w == w - 1;
+    let gap = params.close_gap.min(40) as usize;
+    let exterior = find_exterior(&barrier, w, h, gap, |i| poly_cov[i] == 0 || on_border(i));
 
     // Any pixel strictly inside the lasso that is NOT exterior and NOT barrier is an enclosed pocket!
     let mut filled = vec![0u8; w * h];
@@ -1845,9 +1967,7 @@ pub fn enclose_and_fill_document(
         }
     }
 
-    if params.area_scale != 0 {
-        apply_area_scale(&mut filled, &barrier, w, h, params.area_scale);
-    }
+    apply_area_scale(&mut filled, &barrier, Some(&ink), w, h, params.area_scale);
 
     let coverage = binary_mask_to_coverage(
         &filled,
@@ -1983,7 +2103,7 @@ pub fn paint_unfilled_document(
         .read_rgba8_rect(work_rect, false, scratch)?;
 
     // Barrier = reference lineart OR already-painted target layer pixels
-    let (mut barrier, edge_softness) = extract_lineart_barrier_with_softness(
+    let (mut barrier, edge_softness, mut ink) = extract_lineart_barrier_with_softness(
         doc,
         params.refer_mode,
         &ref_rgba,
@@ -1993,55 +2113,22 @@ pub fn paint_unfilled_document(
         params.anti_alias,
         scratch,
     );
+    keep_covered_rims(
+        &mut ink,
+        &ref_rgba,
+        &colors_under_fill(doc, &layer_id, work_rect, scratch)?,
+    );
     for i in 0..(w * h) {
         if active_rgba[i * 4 + 3] > 24 {
             barrier[i] = 1;
+            ink[i] = 0;
         }
     }
-    let closed_barrier = morph_close_isotropic(&barrier, w, h, params.close_gap.min(40) as usize);
 
-    // Flood from `work_rect` outer border to tag open/unenclosed exterior background
-    let mut exterior = vec![0u8; w * h];
-    let mut q: Vec<usize> = Vec::with_capacity(w * 4);
-    for x in 0..w {
-        for y in [0, h - 1] {
-            let idx = y * w + x;
-            if closed_barrier[idx] == 0 && exterior[idx] == 0 {
-                exterior[idx] = 1;
-                q.push(idx);
-            }
-        }
-    }
-    for y in 0..h {
-        for x in [0, w - 1] {
-            let idx = y * w + x;
-            if closed_barrier[idx] == 0 && exterior[idx] == 0 {
-                exterior[idx] = 1;
-                q.push(idx);
-            }
-        }
-    }
-    let mut qh = 0usize;
-    while qh < q.len() {
-        let cur = q[qh];
-        qh += 1;
-        let cx = cur % w;
-        let cy = cur / w;
-        for ni in [
-            (cx > 0).then_some(cur.wrapping_sub(1)),
-            (cx + 1 < w).then_some(cur + 1),
-            (cy > 0).then_some(cur.wrapping_sub(w)),
-            (cy + 1 < h).then_some(cur + w),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if exterior[ni] == 0 && closed_barrier[ni] == 0 {
-                exterior[ni] = 1;
-                q.push(ni);
-            }
-        }
-    }
+    // Everything that is open to the border of `work_rect` is outside
+    let on_border = |i: usize| i < w || i >= w * (h - 1) || i % w == 0 || i % w == w - 1;
+    let gap = params.close_gap.min(40) as usize;
+    let exterior = find_exterior(&barrier, w, h, gap, on_border);
 
     // Flood every enclosed non-exterior pocket touched by `brush_mask`!
     let mut filled = vec![0u8; w * h];
@@ -2074,9 +2161,7 @@ pub fn paint_unfilled_document(
         }
     }
 
-    if params.area_scale != 0 {
-        apply_area_scale(&mut filled, &barrier, w, h, params.area_scale);
-    }
+    apply_area_scale(&mut filled, &barrier, Some(&ink), w, h, params.area_scale);
 
     let coverage = binary_mask_to_coverage(
         &filled,

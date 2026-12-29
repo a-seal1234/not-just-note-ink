@@ -212,7 +212,7 @@ fn report(label: &str, s: &EnginePerfStages, i2p_ms: f32) {
     let ms = |ns: u64| ns as f64 / 1e6;
     println!(
         "[frame-profile] {label:<34} frames={:>4}  per-frame ms: input={:.3} stamp={:.3} acquire={:.3} \
-         composite+present={:.3} (cpu-encode={:.3}) gpu={:.3}  | max frame={:.2} ms (#{}) >16.7ms={}  commit={:.2} ms          (readback={:.2} apply={:.2})  i2p={:.1} ms",
+         composite+present={:.3} (cpu-encode={:.3}) gpu={:.3}  | max frame={:.2} ms (#{}) >16.7ms={}  commit={:.2} ms          (readback={:.2} apply={:.2} mipmaps={:.2})  i2p={:.1} ms",
         s.frames,
         ms(s.ns_input) / f,
         ms(s.ns_stroke_flush) / f,
@@ -226,8 +226,189 @@ fn report(label: &str, s: &EnginePerfStages, i2p_ms: f32) {
         ms(s.ns_commit) / s.commits.max(1) as f64,
         ms(s.ns_commit_readback) / s.commits.max(1) as f64,
         ms(s.ns_commit_apply) / s.commits.max(1) as f64,
+        ms(s.ns_commit_mipmaps) / s.commits.max(1) as f64,
         i2p_ms,
     );
+}
+
+/// Plays one short, fast stroke (`len` px in about 60 ms) and waits for its commit. Returns the
+/// time from the pen lift to the commit.
+fn play_hatch(handle: &EngineHandle, producers: &mut InputProducers, x: f32, y: f32, len: f32) -> Option<f64> {
+    const SAMPLES: usize = 15;
+    let start = Instant::now();
+    let t0 = clock::now_ms();
+    for i in 0..SAMPLES {
+        while start.elapsed() < Duration::from_micros(i as u64 * 4167) {
+            std::hint::spin_loop();
+        }
+        let t = i as f32 / (SAMPLES - 1) as f32;
+        let phase = if i == 0 { 1 } else if i == SAMPLES - 1 { 3 } else { 2 };
+        let p = if phase == 3 { 0.0 } else { 0.3 + 0.5 * (t * 3.1).sin() };
+        producers.wintab.push_batch(&[sample(t0 + i as f64 * 4.167, x + len * t, y - len * t, p, phase)]);
+    }
+    let lifted = Instant::now();
+    while lifted.elapsed() < Duration::from_secs(10) {
+        if handle.events().try_iter().any(|ev| matches!(ev, EngineEvent::StrokeCommitted { .. })) {
+            return Some(lifted.elapsed().as_secs_f64() * 1000.0);
+        }
+        std::hint::spin_loop();
+    }
+    None
+}
+
+/// Quick hatching, where a slow pen-up delays the start of the next line.
+#[test]
+#[ignore]
+fn engine_frame_profile_hatching() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some((handle, mut producers)) = spawn_engine() else {
+        return;
+    };
+    let base = NativeBrushConfig {
+        fg_color: [0.08, 0.1, 0.2],
+        size: 10.0,
+        hardness: 0.95,
+        spacing: 0.1,
+        ..Default::default()
+    };
+    let pressure = NativeBrushConfig {
+        size_sensor: Some(CspSensorConfig {
+            use_pressure: true,
+            ..Default::default()
+        }),
+        post_correction: 5,
+        ..base.clone()
+    };
+    let pencil = NativeBrushConfig {
+        tip_key: Some("tip:pencil-6b-8b".to_string()),
+        paper_texture_key: Some("rough-pastel".to_string()),
+        paper_texture_apply_each_plot: true,
+        ..base.clone()
+    };
+    let charcoal = NativeBrushConfig {
+        size: 40.0,
+        tip_key: Some("tip:academic-charcoal-stick-256".to_string()),
+        paper_texture_key: Some("canvas-weave".to_string()),
+        paper_texture_apply_each_plot: true,
+        ..base.clone()
+    };
+    let brushes = [
+        ("plain pen", base),
+        ("pressure pen + post correction", pressure),
+        ("pencil on paper", pencil),
+        ("charcoal on canvas", charcoal),
+    ];
+    for (name, brush) in brushes {
+        handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(brush)));
+        // About the time it takes to go from the brush list to the canvas.
+        std::thread::sleep(Duration::from_millis(400));
+        let mut lifts = Vec::new();
+        handle.reset_perf_stages();
+        for i in 0..40 {
+            if i == 1 {
+                report(&format!("{name}: first line"), &handle.perf_stages(), 0.0);
+                handle.reset_perf_stages();
+            }
+            let (x, y) = (600.0 + (i % 20) as f32 * 40.0, 700.0 + (i / 20) as f32 * 300.0);
+            lifts.push(play_hatch(&handle, &mut producers, x, y, 220.0).expect("hatch commits"));
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        report(&format!("{name}: 39 lines"), &handle.perf_stages(), 0.0);
+        let first = lifts.remove(0);
+        lifts.sort_by(f64::total_cmp);
+        println!(
+            "[frame-profile] {name}: pen-up to commit first={first:.1} ms, median={:.1} ms, worst={:.1} ms",
+            lifts[lifts.len() / 2],
+            lifts[lifts.len() - 1]
+        );
+    }
+}
+
+/// Once the background prewarm is done, opening a document and drawing must not compile anything
+/// on the render thread. A pipeline missing from the prewarm list froze the first stroke.
+#[test]
+fn test_first_strokes_compile_no_shaders_after_prewarm() {
+    use std::sync::atomic::Ordering;
+    let _dx12_guard = crate::lock_dx12_test();
+    let done_before = crate::shader_stall::PREWARMS_DONE.load(Ordering::Acquire);
+    let (handle, mut producers) = match EngineHandle::spawn(
+        SurfaceTarget::Headless { width: 640, height: 480 },
+        EngineConfig {
+            doc_width: 1024,
+            doc_height: 1024,
+            prewarm_headless: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("Skipping prewarm test (no GPU adapter): {err}");
+            return;
+        }
+    };
+    // WARP on Windows, Mesa llvmpipe on Linux (CI)
+    let adapter = handle.diagnostics().adapter_name.clone();
+    if ["Basic Render", "llvmpipe"].iter().any(|name| adapter.contains(name)) {
+        eprintln!("Skipping prewarm test (software adapters skip the prewarm)");
+        return;
+    }
+    let deadline = Instant::now() + crate::COLD_SHADER_TIMEOUT * 2;
+    while crate::shader_stall::PREWARMS_DONE.load(Ordering::Acquire) == done_before {
+        assert!(Instant::now() < deadline, "shader prewarm did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = crate::shader_stall::take_stalls();
+
+    let mut doc = Document::new_blank(
+        "prewarm-doc",
+        "prewarm-doc",
+        CanvasDimensions { width: 1024, height: 1024, dpi: 72 },
+        CanvasColorMode::Color,
+        "white",
+        60.0,
+        20,
+    );
+    let mut lower = LayerNodeMeta::new_raster("lower".to_string(), "Lower".to_string());
+    lower.blend_mode = BlendMode::Multiply;
+    let lower = doc.add_layer(lower, None, true, false);
+    let _ = doc.layer_mut(&lower.id).expect("lower layer").grid.write_rgba8_rect(
+        &[90u8; 300 * 300 * 4],
+        RectI32 { x: 100, y: 100, width: 300, height: 300 },
+        0,
+        None,
+    );
+    doc.add_layer(LayerNodeMeta::new_raster("top".to_string(), "Top".to_string()), None, true, false);
+    handle.documents().write().insert_and_activate(doc);
+    handle.send_command(EngineCommand::SetVisible(true));
+    handle.send_command(EngineCommand::SetViewport(ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 640,
+        height_px: 480,
+        dpr: 1.0,
+    }));
+    handle.send_command(EngineCommand::SetCamera(CameraState {
+        pan_x: 320.0,
+        pan_y: 240.0,
+        zoom: 0.5,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    }));
+    handle.send_command(EngineCommand::SyncActiveDocument);
+
+    let brushes = [
+        NativeBrushConfig { size: 12.0, ..Default::default() },
+        NativeBrushConfig { size: 60.0, wet_edge: 0.6, ..Default::default() },
+        NativeBrushConfig { size: 30.0, is_eraser: true, ..Default::default() },
+    ];
+    for brush in brushes {
+        handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(brush)));
+        assert!(play_hatch(&handle, &mut producers, 220.0, 300.0, 120.0).is_some());
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let stalls = crate::shader_stall::take_stalls();
+    assert!(stalls.is_empty(), "compiled while drawing: {stalls:?}");
 }
 
 #[test]

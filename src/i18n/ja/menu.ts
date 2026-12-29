@@ -392,6 +392,7 @@ export const JA_MENU: TranslationDictionary = {
   'Lasso (L)': '投げなわ選択 (L)',
   'Magic Wand (W)': '自動選択 (W)',
   'Selection Pen': '選択ペン',
+  'Selection: Marquee (M) / Lasso (L) / Magic Wand (W) / Pen': '選択範囲: 長方形 (M)・投げなわ (L)・自動選択 (W)・ペン',
   'Fill (G)': '塗りつぶし (G)',
   'Gradient: Linear / Radial / Mesh (Shift+G)': 'グラデーション: 線形・円形・メッシュ (Shift+G)',
   'Shapes (U)': '図形 (U)',

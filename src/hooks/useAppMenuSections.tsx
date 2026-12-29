@@ -76,6 +76,10 @@ import {
   resolveCommandShortcut,
   getDockPanelCommandId,
 } from '../utils/shortcutManager';
+import {
+  areDeleteTargetsBlockedByLock,
+  isLayerEffectivelyLocked,
+} from './layerManager/layerTreeOps';
 
 export interface UseAppMenuSectionsParams {
   /** Opens the collaboration dialog; its top-bar button is optional, so the menu offers it too. */
@@ -154,6 +158,7 @@ export interface UseAppMenuSectionsParams {
   toggleLayerColor: (layerId: string) => void;
   handleConvertLayer: (layerId: string, mode: ExpressionColor) => void;
   deleteLayer: (layerId: string) => void;
+  handleDeleteSelectedLayers?: () => void;
   handleOpenFilter: (type: FilterType) => void;
   zoomIn: () => void;
   zoomOut: () => void;
@@ -244,6 +249,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     toggleLayerColor,
     handleConvertLayer,
     deleteLayer,
+    handleDeleteSelectedLayers,
     handleOpenFilter,
     zoomIn,
     zoomOut,
@@ -559,9 +565,10 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             // Mirrors Delete / Backspace: clears selected pixels when there is a selection, otherwise clears the active layer content
             label: selection ? t('Delete Selected Pixels') : t('Clear Active Layer'),
             shortcut: sc('edit.delete'),
-            disabled: selection
-              ? !hasOpenDocument
-              : !hasOpenDocument || !activeLayer || Boolean(activeLayer.locked),
+            disabled:
+              !hasOpenDocument ||
+              !activeLayer ||
+              isLayerEffectivelyLocked(layers, activeLayer.id),
             onClick: selection ? handleClearSelection : handleClearActiveLayer,
           },
           ...(selection
@@ -569,7 +576,10 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 {
                   id: 'edit-clear-layer',
                   label: t('Clear Active Layer'),
-                  disabled: !hasOpenDocument || !activeLayer || Boolean(activeLayer.locked),
+                  disabled:
+                    !hasOpenDocument ||
+                    !activeLayer ||
+                    isLayerEffectivelyLocked(layers, activeLayer.id),
                   onClick: handleClearActiveLayer,
                 },
               ]
@@ -950,7 +960,9 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 id: 'layer-mask-delete',
                 label: t('Delete Layer Mask'),
                 danger: true,
-                disabled: !Boolean(activeLayer?.hasMask || activeLayer?.maskCanvas),
+                disabled:
+                  !Boolean(activeLayer?.hasMask || activeLayer?.maskCanvas) ||
+                  isLayerEffectivelyLocked(layers, activeLayer?.id),
                 onClick: () => removeLayerMask(activeLayerId),
               },
               {
@@ -1206,9 +1218,17 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'layer-delete',
             label: t('Delete Layer'),
+            shortcut: sc('layer.delete'),
             danger: true,
-            disabled: !hasOpenDocument || layers.length <= 1,
-            onClick: () => deleteLayer(activeLayerId),
+            disabled:
+              !hasOpenDocument ||
+              !activeLayer ||
+              layers.length <= 1 ||
+              areDeleteTargetsBlockedByLock(layers, selectedLayerIds, activeLayerId),
+            onClick: () =>
+              handleDeleteSelectedLayers
+                ? handleDeleteSelectedLayers()
+                : deleteLayer(activeLayerId),
           },
         ],
       },
@@ -2290,6 +2310,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       handleCutSelection,
       handleDeleteOutsideSelection,
       handleDeleteSelectedLayer,
+      handleDeleteSelectedLayers,
       handleDeselect,
       handleExpandSelection,
       handleExportImage,

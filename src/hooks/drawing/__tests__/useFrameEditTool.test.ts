@@ -256,8 +256,8 @@ describe('useFrameEditTool', () => {
 
   it('extends a panel to the page edge with the yellow triangle', () => {
     click(700, 300);
-    // Triangle 16 px outside B's right edge midpoint
-    click(916, 300);
+    // Triangle 26 px outside B's right edge midpoint
+    click(926, 300);
     expect(updateFrameFolders).toHaveBeenCalledTimes(1);
     const [updates, options] = updateFrameFolders.mock.calls[0];
     expect(options).toEqual({ historyLabel: 'Extend Panel' });

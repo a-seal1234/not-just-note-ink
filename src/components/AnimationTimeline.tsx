@@ -95,6 +95,8 @@ import {
   scrubAudio,
   useAudioSources,
 } from '../services/animationAudio';
+import { MAX_CEL_TRACKS, getCelTrackRows, selectCelTrack } from '../utils/animationTracks';
+import { CelTrackHeader, CelTrackRow } from './AnimationCelTracks';
 import { useTimelineZoom } from '../hooks/useTimelineZoom';
 import { useTimelinePlayback } from '../hooks/useTimelinePlayback';
 import type { CanvasNavigationHandle } from '../hooks/useCanvasNavigation';
@@ -200,6 +202,8 @@ export interface AnimationTimelineProps {
   onSymbolAction?: (action: SymbolAction) => string | null;
   /** Puts the cels that are there already into a folder */
   onCollectCels?: () => void;
+  /** Adds a row of cels above the others */
+  onAddCelTrack?: () => void;
   onDeleteCel: (frameIndex: number) => void;
   onSelectCelLayer?: (layerId: string) => void;
   onRenameCel?: (layerId: string, name: string) => void;
@@ -218,6 +222,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   onCelAction,
   onSymbolAction,
   onCollectCels,
+  onAddCelTrack,
   onDeleteCel,
   onSelectCelLayer,
   onRenameCel,
@@ -358,6 +363,19 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   const isTrackSelected = ({ kind, layerId }: LayerTrack) =>
     layerId === (kind === 'motion' ? selectedMotionLayerId : selectedSymbolId);
   const selectedTrackIndex = layerTracks.findIndex(isTrackSelected);
+
+  const celRows = useMemo(
+    () => getCelTrackRows(timeline, layers),
+    [timeline.cels, timeline.trackId, timeline.otherTracks, layers]
+  );
+  const selectedRowId = timeline.trackId ?? '';
+  const hasCelRows = celRows.length > 1;
+  const selectedRowIndex = celRows.findIndex((row) => row.id === selectedRowId);
+  const rowsAbove = hasCelRows ? celRows.slice(0, Math.max(0, selectedRowIndex)) : [];
+  const rowsBelow = hasCelRows ? celRows.slice(selectedRowIndex + 1) : [];
+  /** Height that the rows of cels add to the one of the selected row */
+  const celRowsHeight = (rowsAbove.length + rowsBelow.length) * AUDIO_ROW_HEIGHT;
+  const celAreaHeight = CEL_AREA_HEIGHT + celRowsHeight;
 
   const rowCount = (hasCamera ? 1 : 0) + layerTracks.length + audioClips.length;
   const visibleRows = Math.min(rowCount, MAX_VISIBLE_ROWS);
@@ -698,6 +716,49 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     },
     [isPlaying]
   );
+
+  /** Selects a row of cels and goes on drawing in it */
+  const selectCelRow = (trackId: string, frame?: number) => {
+    const curr = timelineRef.current;
+    const next = selectCelTrack(curr, trackId);
+    if (next === curr) return;
+    const currentFrame = frame ?? next.currentFrame;
+    deselectTracks();
+    setSelectedCelStarts([]);
+    setCelActionsMenu(null);
+    onChangeTimelineRef.current({ ...next, currentFrame });
+    const celId = next.cels[currentFrame];
+    // An empty frame: the folder of the row, so that drawing makes a cel in it
+    onSelectCelLayer?.(validLayerIds.has(celId) ? celId : trackId);
+  };
+
+  // The folder of the selected row was deleted
+  const isSelectedRowGone = selectedRowIndex < 0 && celRows.length > 0;
+  useEffect(() => {
+    if (isSelectedRowGone) selectCelRow(celRows[0].id);
+  }, [isSelectedRowGone]);
+
+  const renderCelRows = (rows: typeof celRows) =>
+    rows.map((row) => (
+      <CelTrackRow
+        key={row.id}
+        track={row}
+        timeline={displayTimeline}
+        layerNames={layerNameById}
+        validLayerIds={validLayerIds}
+        frameWidth={frameWidth}
+        onSelect={(id, clientX) => selectCelRow(id, clientXToFrame(clientX))}
+      />
+    ));
+  const renderCelRowHeaders = (rows: typeof celRows) =>
+    rows.map((row) => (
+      <CelTrackHeader
+        key={row.id}
+        trackId={row.id}
+        name={layerNameById.get(row.id) ?? t('Cels')}
+        onSelect={(id) => selectCelRow(id)}
+      />
+    ));
 
   // Go on drawing on the cel of the new frame, unless one is drawing on a symbol
   const frameCelId = timeline.cels[timeline.currentFrame];
@@ -1599,7 +1660,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
       ) ?? null
     : null;
 
-  const popupBottom = 78 + visibleRows * AUDIO_ROW_HEIGHT;
+  const popupBottom = 78 + celRowsHeight + visibleRows * AUDIO_ROW_HEIGHT;
   const frameWidth = zoom.frameWidth;
   const trackView = {
     currentFrame: displayTimeline.currentFrame,
@@ -2237,16 +2298,32 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
       {/* 2. Interactive Scrubber & Rearrangeable Cel Timeline Track */}
       <div className="px-3 py-2 flex flex-col space-y-1.5 bg-ui-void">
         <div className="flex rounded-ui-sm border border-ui-default bg-ui-input overflow-hidden">
-          {visibleRows > 0 && (
+          {(visibleRows > 0 || hasCelRows) && (
             <div
               ref={audioHeadersRef}
-              style={{ maxHeight: CEL_AREA_HEIGHT + visibleRows * AUDIO_ROW_HEIGHT }}
+              style={{ maxHeight: celAreaHeight + visibleRows * AUDIO_ROW_HEIGHT }}
               className="w-28 shrink-0 border-r border-ui-default overflow-hidden flex flex-col"
             >
               <div
-                style={{ height: CEL_AREA_HEIGHT }}
-                className="sticky top-0 z-10 bg-ui-input shrink-0"
-              />
+                style={{ height: celAreaHeight }}
+                className="sticky top-0 z-10 bg-ui-input shrink-0 flex flex-col"
+              >
+                {hasCelRows && (
+                  <>
+                    <div className="h-5 shrink-0 border-b border-ui-subtle bg-ui-header" />
+                    {renderCelRowHeaders(rowsAbove)}
+                    <div
+                      data-testid="animation-cel-row-selected"
+                      className="h-[42px] shrink-0 px-2 flex items-center text-[10px] bg-ui-accent-subtle text-ui-accent"
+                    >
+                      <span className="truncate">
+                        {layerNameById.get(selectedRowId) ?? t('Cels')}
+                      </span>
+                    </div>
+                    {renderCelRowHeaders(rowsBelow)}
+                  </>
+                )}
+              </div>
               {hasCamera && (
                 <CameraTrackHeader isSelected={isCameraSelected} onSelect={selectCamera} />
               )}
@@ -2278,7 +2355,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
               rowCount > visibleRows
                 ? {
                     maxHeight:
-                      CEL_AREA_HEIGHT + visibleRows * AUDIO_ROW_HEIGHT + SCROLLBAR_HEIGHT,
+                      celAreaHeight + visibleRows * AUDIO_ROW_HEIGHT + SCROLLBAR_HEIGHT,
                   }
                 : undefined
             }
@@ -2289,13 +2366,13 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
               style={{
                 minWidth: `${zoom.trackMinWidth}px`,
                 width: '100%',
-                height: CEL_AREA_HEIGHT + rowCount * AUDIO_ROW_HEIGHT,
+                height: celAreaHeight + rowCount * AUDIO_ROW_HEIGHT,
               }}
               className="relative overflow-clip"
             >
               {/* The ruler and the cels stay in place while many rows are scrolled */}
               <div
-                style={{ height: CEL_AREA_HEIGHT }}
+                style={{ height: celAreaHeight }}
                 className="sticky top-0 z-20 bg-ui-input flex flex-col justify-between"
               >
                 {/* Top Frame Tick Ruler (always scrubs playhead) */}
@@ -2323,6 +2400,8 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                     </div>
                   ))}
                 </div>
+
+                {renderCelRows(rowsAbove)}
 
                 {/* Cel Slots Background Grid + Contiguous Rearrangeable Cel Spans */}
                 <div
@@ -2520,6 +2599,8 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                     );
                   })()}
                 </div>
+
+                {renderCelRows(rowsBelow)}
               </div>
 
               {activeCamera && (
@@ -2876,6 +2957,21 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
           </div>
 
           <div className="flex items-center space-x-2 text-ui-muted">
+            <button
+              type="button"
+              data-testid="animation-add-track-btn"
+              disabled={celRows.length >= MAX_CEL_TRACKS}
+              onClick={() => {
+                setSelectedCelStarts([]);
+                setCelActionsMenu(null);
+                deselectTracks();
+                onAddCelTrack?.();
+              }}
+              className="px-1.5 py-0.5 whitespace-nowrap bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary rounded-ui-sm text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-default"
+              title={t('Add a track with its own cels above the others. Each track is a folder in the Layers panel')}
+            >
+              {t('+ Track')}
+            </button>
             {dragPreview?.mode === 'batch-resize' ? (
               <span className="text-ui-accent font-ui-mono tabular-nums font-medium">
                 {t('Adjusting {count} cels ({delta}f) · Esc to cancel', {

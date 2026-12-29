@@ -34,7 +34,13 @@ import {
   dispatchNativeOsHotkeyForTest,
   extractNativeOsHotkeyBindings,
 } from '../nativeOsHotkeys';
-import { getCachedCustomBrushes, resetBrushStorageCache, saveCustomBrush } from '../brushStorage';
+import {
+  getCachedCustomBrushes,
+  getDeletedBuiltinBrushIds,
+  resetBrushStorageCache,
+  restoreAllBuiltinBrushes,
+  saveCustomBrush,
+} from '../brushStorage';
 import * as inkbBrushFormat from '../inkbBrushFormat';
 import {
   subToolGroupStoreActions,
@@ -991,6 +997,43 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
       expect(useToolStore.getState().activePresetId).not.toBe(packBrush.id);
     });
 
+    it('deletes the picked brushes together and can stop asking', async () => {
+      subToolGroupStoreActions.setActiveTab('all');
+      render();
+      const pick = (id: string, keys: Record<string, boolean>) =>
+        act(() => {
+          invokeReactProp(dom.body.findByAttr('data-testid', `subtool-row-${id}`), 'onClick', keys);
+        });
+      const isPicked = (id: string) =>
+        dom.body.findByAttr('data-testid', `subtool-picked-${id}`) !== null;
+
+      pick(packBrush.id, { ctrlKey: true });
+      pick('g-pen', { shiftKey: true });
+      pick(customBrush.id, {});
+      expect([packBrush.id, 'g-pen', customBrush.id].map(isPicked)).toEqual([true, true, true]);
+      pick(customBrush.id, {});
+      expect(isPicked(customBrush.id)).toBe(false);
+
+      await click('subtool-picked-delete');
+      expect(useUiStore.getState().appDialog).toMatchObject({ isOpen: true, offerSkip: true });
+      expect(cachedIds()).toHaveLength(2);
+      await act(async () => {
+        uiStoreActions.setAppDialogSkipChoice('always');
+        uiStoreActions.resolveAppDialog(true);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(cachedIds()).toEqual([customBrush.id]);
+      expect(getDeletedBuiltinBrushIds()).toEqual(['g-pen']);
+      expect(dom.body.findByAttr('data-testid', 'subtool-picked-bar') === null).toBe(true);
+      expect(useUiStore.getState().appSettings.confirmBrushDeletion).toBe(false);
+
+      pick('real-g-pen', { ctrlKey: true });
+      await click('subtool-picked-delete');
+      expect(useUiStore.getState().appDialog.isOpen).toBe(false);
+      expect(getDeletedBuiltinBrushIds()).toEqual(['g-pen', 'real-g-pen']);
+      restoreAllBuiltinBrushes();
+    });
+
     it('keeps the brushes when only the group is deleted, and says where they go', async () => {
       render();
       const confirm = vi.spyOn(uiStoreActions, 'confirmDialog').mockResolvedValue(true);
@@ -1091,7 +1134,7 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
 
     // 1. Pointer-drag 'g-pen' onto the 'Sketch' tab -> moves 'g-pen' into 'sketch'!
     act(() => {
-      invokeReactProp(gPenRow, 'onPointerDown', { button: 0, clientX: 40, clientY: 120 });
+      invokeReactProp(gPenRow, 'onPointerDown', { button: 0, ctrlKey: true, clientX: 40, clientY: 120 });
     });
     act(() => {
       dom.window.dispatchEvent({ type: 'pointermove', clientX: 80, clientY: 14 } as unknown as {
@@ -1112,7 +1155,7 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
 
     // 2. Pointer-drag 'real-g-pen' onto "+ Group" button -> creates a new Custom SubTool Group!
     act(() => {
-      invokeReactProp(realGPenRow, 'onPointerDown', { button: 0, clientX: 40, clientY: 150 });
+      invokeReactProp(realGPenRow, 'onPointerDown', { button: 0, altKey: true, clientX: 40, clientY: 150 });
     });
     act(() => {
       dom.window.dispatchEvent({ type: 'pointermove', clientX: 140, clientY: 32 } as unknown as {
@@ -1132,6 +1175,53 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
     expect(createdGroups).toHaveLength(1);
     expect(createdGroups[0].brushIds).toEqual(['real-g-pen']);
     expect(useSubToolGroupStore.getState().activeTab).toBe(createdGroups[0].id);
+  });
+
+  it('scrolls the list by a plain drag and moves a brush that was held', () => {
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<SubToolList customBrushes={[customBrush]} setCustomBrushes={() => {}} />);
+    });
+    const list = dom.container.findByAttr('data-testid', 'subtool-scroll-list')!;
+    const row = dom.container.findByAttr('data-testid', 'subtool-row-g-pen')!;
+    const view = list as unknown as { scrollTop: number };
+    const send = (type: string, clientY: number) =>
+      act(() => {
+        dom.window.dispatchEvent({ type, clientX: 40, clientY, pointerId: 1 } as never);
+      });
+    vi.useFakeTimers();
+    try {
+      for (const [pointerType, held, scrolled, moves] of [
+        ['mouse', 0, 50, false],
+        ['mouse', 400, 50, false],
+        ['pen', 0, 50, false],
+        ['pen', 400, 0, true],
+        ['touch', 0, 0, false],
+        ['touch', 400, 0, true],
+      ] as const) {
+        view.scrollTop = 0;
+        const press = {
+          button: 0,
+          clientX: 40,
+          clientY: 200,
+          pointerId: 1,
+          pointerType,
+          target: row,
+          nativeEvent: { offsetX: 0 },
+        };
+        act(() => {
+          invokeReactProp(row, 'onPointerDown', press);
+          invokeReactProp(list, 'onPointerDown', press);
+        });
+        vi.advanceTimersByTime(held);
+        send('pointermove', 150);
+        expect(view.scrollTop).toBe(scrolled);
+        expect(dom.body.findByAttr('data-testid', 'subtool-drag-ghost') !== null).toBe(moves);
+        send('pointercancel', 150);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the tabs on one scrolling row that follows wheel, active tab and drags', () => {
@@ -1172,6 +1262,7 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
     act(() => {
       invokeReactProp(byId('subtool-row-hard-round'), 'onPointerDown', {
         button: 0,
+        ctrlKey: true,
         clientX: 150,
         clientY: 200,
       });
@@ -1255,7 +1346,12 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
       });
     const press = (id: string) =>
       act(() => {
-        invokeReactProp(byId(id), 'onPointerDown', { button: 0, clientX: 150, clientY: 200 });
+        invokeReactProp(byId(id), 'onPointerDown', {
+          button: 0,
+          ctrlKey: true,
+          clientX: 150,
+          clientY: 200,
+        });
       });
     const ghost = () => dom.body.findByAttr('data-testid', 'subtool-drag-ghost')?.textContent;
 
@@ -1551,6 +1647,7 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
       act(() => {
         invokeReactProp(byId('subtool-row-hard-round'), 'onPointerDown', {
           button: 0,
+          ctrlKey: true,
           clientX: 150,
           clientY: 200,
         });
@@ -1587,6 +1684,7 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
     act(() => {
       invokeReactProp(dom.container.findByAttr('data-testid', 'subtool-row-g-pen'), 'onPointerDown', {
         button: 0,
+        ctrlKey: true,
         clientX: 40,
         clientY: 120,
       });

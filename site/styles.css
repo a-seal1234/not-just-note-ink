@@ -507,9 +507,14 @@ main {
   align-items: end;
 }
 
+.comics-words {
+  max-width: 34em;
+  margin-bottom: clamp(28px, 4vw, 52px);
+}
+
 .comics-side .lead {
   max-width: 34em;
-  margin: 20px 0 clamp(28px, 4vw, 52px);
+  margin: 20px 0 28px;
 }
 
 /* Tabs */
@@ -545,26 +550,25 @@ main {
   color: #fff;
 }
 
-/* 3D and animation */
+/* 3D figures */
 
-.extras {
+.pair {
   display: grid;
-  grid-template-columns: minmax(0, 389fr) minmax(0, 486fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--gap);
 }
 
-.extras h3 {
+.pair h3 {
   margin-top: 20px;
 }
 
-.extras p {
+.pair p {
   max-width: 32em;
   margin-top: 6px;
 }
 
 .also {
   max-width: 46em;
-  margin-top: clamp(40px, 5vw, 64px);
 }
 
 /* Questions */
@@ -787,6 +791,12 @@ main {
 
 /* Smaller screens */
 
+@media (max-width: 1080px) {
+  .nav {
+    display: none;
+  }
+}
+
 @media (max-width: 960px) {
   .nav {
     display: none;
@@ -794,7 +804,7 @@ main {
 
   .two,
   .comics,
-  .extras {
+  .pair {
     grid-template-columns: minmax(0, 1fr);
   }
 

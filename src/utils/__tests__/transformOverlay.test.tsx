@@ -3,6 +3,7 @@ import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   TransformOverlay,
+  affineToPerspectiveQuad,
   computeFillCanvasAffine,
   computeFitToCanvasAffine,
   computeOutwardStem,
@@ -198,6 +199,7 @@ function makePointerEvent(
     clientY: number;
     button?: number;
     shiftKey?: boolean;
+    ctrlKey?: boolean;
     pointerType?: string;
   }
 ): Event {
@@ -207,7 +209,7 @@ function makePointerEvent(
     clientY: { value: opts.clientY, configurable: true },
     button: { value: opts.button ?? 0, configurable: true },
     shiftKey: { value: Boolean(opts.shiftKey), configurable: true },
-    ctrlKey: { value: false, configurable: true },
+    ctrlKey: { value: Boolean(opts.ctrlKey), configurable: true },
     metaKey: { value: false, configurable: true },
     altKey: { value: false, configurable: true },
     pointerType: { value: opts.pointerType ?? 'mouse', configurable: true },
@@ -460,6 +462,45 @@ describe('TransformOverlay unobtrusive toolbar and universal rotation', () => {
     expect(findByTestId(doc.body, 'transform-floating-toolbar')!.className).toContain(
       'pointer-events-auto'
     );
+  });
+
+  it('distorts a corner with Ctrl+drag in Free Transform and keeps the other corners', () => {
+    for (const flipH of [false, true]) {
+      let cur = makeBaseSession({ flipH });
+      act(() => {
+        root!.render(
+          <TransformOverlay
+            session={cur}
+            zoom={1}
+            rotation={0}
+            onUpdateSession={(updater) => {
+              cur = updater(cur);
+            }}
+            onApply={() => {}}
+            onCancel={() => {}}
+          />
+        );
+      });
+      const before = affineToPerspectiveQuad(cur);
+      const handle = findByTestId(container, 'transform-handle-ne')!;
+      act(() => {
+        handle.dispatchEvent(
+          makePointerEvent('pointerdown', { clientX: 300, clientY: 100, ctrlKey: true })
+        );
+      });
+      expect(cur.mode).toBe('affine');
+      act(() => {
+        win.dispatchEvent(makePointerEvent('pointermove', { clientX: 340, clientY: 70 }));
+        win.dispatchEvent(makePointerEvent('pointerup', { clientX: 340, clientY: 70 }));
+      });
+      expect(cur.mode).toBe('perspective');
+      // The picture's own left side is on the right when flipped
+      const moved = flipH ? 0 : 1;
+      expect(before[moved]).toEqual({ x: 300, y: 100 });
+      expect(cur.perspectiveQuad).toEqual(
+        before.map((p, i) => (i === moved ? { x: 340, y: 70 } : p))
+      );
+    }
   });
 
   it('rotates Perspective, Mesh, and closed Cage transforms by dragging outside the box', () => {

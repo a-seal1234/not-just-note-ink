@@ -1520,6 +1520,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
         {/* CSP Pop-out Floating Palette Popover */}
         {activePopoverPanelId && DOCK_PANEL_META[activePopoverPanelId] && (
           <div
+            data-dock-popover
             data-testid={`dock-popover-${activePopoverPanelId}`}
             style={{ width: popoverWidth }}
             className={`absolute top-1 bottom-1 z-40 flex flex-col rounded-ui-md shadow-ui-popover overflow-hidden bg-ui-panel border border-ui-default ${
@@ -3374,7 +3375,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
           aria-disabled={isTransformActive || undefined}
           onPointerDownCapture={isTransformActive ? handleTransformBlockedInteraction : undefined}
           onClickCapture={isTransformActive ? handleTransformBlockedInteraction : undefined}
-          className={`flex h-full shrink-0 gap-px relative z-20 transition-opacity ${
+          className={`flex h-full shrink-0 gap-px relative z-20 has-[[data-dock-popover]]:z-[36] transition-opacity ${
             isTransformActive ? 'opacity-45 cursor-not-allowed' : ''
           }`}
         >
@@ -3534,7 +3535,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
           aria-disabled={isTransformActive || undefined}
           onPointerDownCapture={isTransformActive ? handleTransformBlockedInteraction : undefined}
           onClickCapture={isTransformActive ? handleTransformBlockedInteraction : undefined}
-          className={`flex h-full shrink-0 gap-px relative z-20 transition-opacity ${
+          className={`flex h-full shrink-0 gap-px relative z-20 has-[[data-dock-popover]]:z-[36] transition-opacity ${
             isTransformActive ? 'opacity-45 cursor-not-allowed' : ''
           }`}
         >

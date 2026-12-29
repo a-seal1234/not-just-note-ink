@@ -36,6 +36,8 @@ export const MAX_SYNC_LAYERS = 512;
 export const MAX_SYNC_VECTOR_STROKES = 20000;
 export const MAX_SYNC_COMIC_FRAMES = 256;
 export const MAX_SYNC_CANVAS_DIM = 20000; // = MAX_CANVAS_DIM; keep in sync with src-tauri server.rs
+import { sanitizeCelTracks } from './animationTracks';
+
 export const MAX_SYNC_ANIM_FRAMES = 10000;
 
 const ALLOWED_LAYER_TYPES = new Set<LayerType>([
@@ -582,6 +584,7 @@ export function sanitizeAnimationTimeline(raw: unknown): AnimationTimeline | nul
     totalFrames,
     currentFrame: Math.round(clampFinite(t.currentFrame, 0, totalFrames - 1, 0)),
     cels,
+    ...sanitizeCelTracks(t, MAX_SYNC_ANIM_FRAMES),
     ...(audioClips ? { audioClips } : {}),
     ...(camera ? { camera } : {}),
     ...(motions ? { motions } : {}),

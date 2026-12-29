@@ -140,6 +140,7 @@ export interface ModalHostProps {
     data: AdjustmentLayerData
   ) => void;
   handleApplyLayerStyles: (styles: LayerStyles) => void;
+  handlePreviewLayerStyles: (styles: LayerStyles | null) => void;
   handleConfirmTone: (settings: SimpleToneSettings) => void;
   // Multiplayer modal props
   isHostModalOpen: boolean;
@@ -226,6 +227,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     handleFilterClose,
     handleApplyAdjustment,
     handleApplyLayerStyles,
+    handlePreviewLayerStyles,
     handleConfirmTone,
     isHostModalOpen,
     setIsHostModalOpen,
@@ -506,6 +508,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
               initialStyles={layers.find((l) => l.id === layerStylesModalState.layerId)?.styles}
               onClose={() => uiStoreActions.setLayerStylesModalState({ isOpen: false })}
               onApply={handleApplyLayerStyles}
+              onPreview={handlePreviewLayerStyles}
             />
           </React.Suspense>
         )}

@@ -13,7 +13,9 @@ import {
   computeBatchReorderLayers,
   computeGroupLayers,
   computeMoveLayerStep,
+  computeMoveLayerToFolder,
   createLayerTreeSnapshotDelta,
+  normalizeLayerTreeOrder,
 } from './layerTreeOps';
 import { LayerManagerContext } from './types';
 import { t } from '../../i18n';
@@ -401,27 +403,17 @@ export function useLayerCrud(ctx: LayerManagerContext) {
   const moveLayerToFolder = useCallback(
     (id: string, targetFolderId: string | null) => {
       const prev = layersRef.current;
-      const item = prev.find((l) => l.id === id);
-      if (!item || item.id === targetFolderId || item.parentId === targetFolderId) return;
-
-      if (isFolderLikeLayer(item) && targetFolderId) {
-        let curr: LayerItem | undefined = prev.find((l) => l.id === targetFolderId);
-        while (curr) {
-          if (curr.id === id) return;
-          curr = prev.find((l) => l.id === curr?.parentId);
-        }
-      }
-
-      const next = prev.map((l) => (l.id === id ? { ...l, parentId: targetFolderId } : l));
+      const next = computeMoveLayerToFolder(prev, id, targetFolderId);
+      if (next === prev) return;
       layersRef.current = next;
       setLayers(next);
       const docId = activeSessionIdRef.current;
       if (docId) {
-        void updateNativeLayer(docId, id, {
-          parentId: targetFolderId,
-          recordHistory: true,
-          historyLabel: t('Move Layer to Folder'),
-        });
+        const parentOverrides: Record<string, string | null> = {};
+        for (const l of next) {
+          parentOverrides[l.id] = l.parentId ?? null;
+        }
+        void reorderNativeLayers(docId, next.map((l) => l.id), parentOverrides, true);
       }
     },
     [activeSessionIdRef, layersRef, setLayers]
@@ -504,15 +496,16 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       }
 
       remaining.splice(insertIdx, 0, ...movingItems);
-      layersRef.current = remaining;
-      setLayers(remaining);
+      const normalized = normalizeLayerTreeOrder(remaining);
+      layersRef.current = normalized;
+      setLayers(normalized);
       const docId = activeSessionIdRef.current;
       if (docId) {
         const parentOverrides: Record<string, string | null> = {};
-        for (const l of remaining) {
+        for (const l of normalized) {
           parentOverrides[l.id] = l.parentId ?? null;
         }
-        void reorderNativeLayers(docId, remaining.map((l) => l.id), parentOverrides, true);
+        void reorderNativeLayers(docId, normalized.map((l) => l.id), parentOverrides, true);
       }
     },
     [activeLayerIdRef, activeSessionIdRef, layersRef, selectedLayerIdsRef, setLayers]

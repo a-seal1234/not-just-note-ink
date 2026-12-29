@@ -5,7 +5,7 @@ use crate::doc_wire::{
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use ink_engine::document::{ComicFrame, Point2D, ToneDotShape};
+use ink_engine::document::{ComicFrame, LayerColorLabel, Point2D, ToneDotShape};
 use rayon::prelude::*;
 use rusqlite::{config::DbConfig, types::Value, Connection, DatabaseName};
 use serde::Serialize;
@@ -1057,6 +1057,36 @@ const CSP_TONE_SHAPES: [ToneDotShape; 24] = [
     ToneDotShape::Spades,
 ];
 
+/// The palette color of a layer as the label of the app that is nearest to it. CSP allows any color.
+fn csp_color_label(row: &SqlRow) -> Option<LayerColorLabel> {
+    if get_i64(row, &["LayerUsePaletteColor"], 0) == 0 {
+        return None;
+    }
+    let keys = ["LayerPaletteRed", "LayerPaletteGreen", "LayerPaletteBlue"];
+    let [r, g, b] = keys.map(|key| f64::from(normalize_color_channel_u64(get_i64(row, &[key], 0).max(0) as u64)));
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max - min < 32.0 {
+        return Some(LayerColorLabel::Gray);
+    }
+    let hue = 60.0
+        * if max == r {
+            ((g - b) / (max - min)).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / (max - min) + 2.0
+        } else {
+            (r - g) / (max - min) + 4.0
+        };
+    Some(match hue as u32 {
+        0..15 | 330.. => LayerColorLabel::Red,
+        15..40 => LayerColorLabel::Orange,
+        40..75 => LayerColorLabel::Yellow,
+        75..155 => LayerColorLabel::Green,
+        155..200 => LayerColorLabel::Cyan,
+        200..255 => LayerColorLabel::Blue,
+        255..330 => LayerColorLabel::Purple,
+    })
+}
+
 /// Tone effect of a layer: section `EffectTone` of `LayerEffectInfo`, big endian. After the name:
 /// u32 on, f64 resolution of the frequency, u32 dot shape, u32 density source (2 = fixed),
 /// u32 fixed density in percent, f64 lines per inch, 8 unknown bytes, u32 angle in degrees.
@@ -2057,8 +2087,18 @@ struct CspText {
     top: i32,
     /// Offscreen holding CSP's own rendering of the text box.
     image_offscreen: Option<i64>,
+    /// Top-left of that rendering, from the top-left of the box.
+    image_offset: (i32, i32),
     /// Number of the balloon the box is relative to, see [`Balloon::text_origin`].
     balloon: Option<u32>,
+}
+
+impl CspText {
+    /// Top-left of CSP's rendering in canvas pixels.
+    fn image_origin(&self) -> (i32, i32) {
+        let (x, y) = self.image_offset;
+        (self.left.saturating_add(x), self.top.saturating_add(y))
+    }
 }
 
 /// Reads the texts of a CSP text layer. The first is in `TextLayerString` and
@@ -2085,7 +2125,8 @@ fn parse_csp_text_layer(row: &SqlRow) -> Vec<CspText> {
 
 /// `attrs` is a little-endian list of `[u32 id][u32 size][payload]` records. Ids used: 0x1f font
 /// name, 0x20 size (pt x 100), 0x2a text box (i32 left, top, right, bottom), 0x2d balloon number,
-/// 0x32 rendered image offscreen.
+/// 0x32 rendered image offscreen, 0x3a angle (degrees x 10, 1800 is upright), 0x3f size of the
+/// rendering before it is turned (i32 width, height).
 fn parse_csp_text(text: &str, attrs: &[u8]) -> Option<CspText> {
     let text = text
         .trim_end_matches('\0')
@@ -2102,8 +2143,11 @@ fn parse_csp_text(text: &str, attrs: &[u8]) -> Option<CspText> {
     let mut font_name = None;
     let mut size_pt = None;
     let mut bounds = None;
+    let mut box_size = None;
     let mut image_offscreen = None;
     let mut balloon = None;
+    let mut angle = 0.0;
+    let mut image_size = None;
     let mut off = 0usize;
     while let (Some(id), Some(size)) = (le_u32(attrs, off), le_u32(attrs, off + 4)) {
         let Some(data) = attrs.get(off + 8..off + 8 + size as usize) else {
@@ -2122,10 +2166,15 @@ fn parse_csp_text(text: &str, attrs: &[u8]) -> Option<CspText> {
             0x2a => {
                 if let (Some(l), Some(t)) = (i32_at(0), i32_at(4)) {
                     bounds = Some((l, t));
+                    box_size = i32_at(8).zip(i32_at(12)).map(|(r, b)| {
+                        (f64::from(r) - f64::from(l), f64::from(b) - f64::from(t))
+                    });
                 }
             }
             0x2d => balloon = le_u32(data, 0),
             0x32 => image_offscreen = i32_at(0).filter(|&v| v > 0).map(i64::from),
+            0x3a => angle = i32_at(0).map_or(0.0, |v| f64::from(v) / 10.0 - 180.0),
+            0x3f => image_size = i32_at(0).zip(i32_at(4)).map(|(w, h)| (f64::from(w), f64::from(h))),
             _ => {}
         }
         off += 8 + size as usize;
@@ -2139,8 +2188,24 @@ fn parse_csp_text(text: &str, attrs: &[u8]) -> Option<CspText> {
         left,
         top,
         image_offscreen,
+        image_offset: box_size
+            .zip(image_size)
+            .map_or((0, 0), |(box_size, size)| turned_image_offset(angle, box_size, size)),
         balloon,
     })
+}
+
+/// CSP turns a text around the center of its box and stores the rendering cut to the turned text.
+/// Returns the top-left of that rendering, from the top-left of the box.
+fn turned_image_offset(angle: f64, (box_w, box_h): (f64, f64), (w, h): (f64, f64)) -> (i32, i32) {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let (cx, cy) = (box_w / 2.0, box_h / 2.0);
+    let left = (w * cos).min(0.0) + (-h * sin).min(0.0);
+    let top = (w * sin).min(0.0) + (h * cos).min(0.0);
+    (
+        (cx - (cx * cos - cy * sin) + left).round() as i32,
+        (cy - (cx * sin + cy * cos) + top).round() as i32,
+    )
 }
 
 /// Builds the app's `TextLayerData` (src/types/editor.ts) for an imported CSP text. The CSP font
@@ -2642,6 +2707,8 @@ pub fn parse_clip_with_skipped(
         mask_offscreen: Option<OffscreenRecord>,
         render_offscreen: Option<OffscreenRecord>,
         row: &'a SqlRow,
+        /// Set on one layer only when the CSP layer becomes several.
+        is_reference: bool,
         is_bottom_most_root: bool,
         is_frame_border_overlay: bool,
         frame_panels: Option<&'a [FramePanel]>,
@@ -2807,7 +2874,10 @@ pub fn parse_clip_with_skipped(
         // The Story Information layer is not drawn: its page number and author are not needed
         let more_texts: Vec<_> = texts.filter(|_| layer_type != 800).collect();
         let (render_offscreen, offset_x, offset_y) = match (&text, text_image.flatten()) {
-            (Some(t), Some(img)) => (Some(img), t.left, t.top),
+            (Some(t), Some(img)) => {
+                let (x, y) = t.image_origin();
+                (Some(img), x, y)
+            }
             // The rendering found for the layer can be the one of another text
             (Some(t), None) if !more_texts.is_empty() => (None, t.left, t.top),
             _ => (resolve_render(row, main_id), offset_x, offset_y),
@@ -2912,6 +2982,7 @@ pub fn parse_clip_with_skipped(
                     frame_panels: if comic_frame_offscreen.is_some() { None } else { frame_panels },
                     render_offscreen: comic_frame_offscreen,
                     row,
+                    is_reference: false,
                     is_bottom_most_root: false,
                     is_frame_border_overlay: true,
                     frame_origin,
@@ -2954,6 +3025,7 @@ pub fn parse_clip_with_skipped(
             mask_offscreen: mask_offscreen.filter(|_| !native_frames && !vector_mask),
             render_offscreen,
             row,
+            is_reference: get_i64(row, &["ReferLayer"], 0) != 0,
             is_bottom_most_root,
             is_frame_border_overlay: false,
             frame_panels,
@@ -3125,14 +3197,15 @@ pub fn parse_clip_with_skipped(
                     blend_mode: "normal".to_string(),
                     clipped: false,
                     mask_offscreen: None,
+                    is_reference: false,
                     is_bottom_most_root: false,
                     ..plan.clone()
                 };
                 let text = LayerPlan { balloon: None, id: format!("{}-text", plan.id), ..part("Text") };
                 let others = more_texts.into_iter().enumerate().map(|(i, (t, image))| LayerPlan {
                     id: format!("{}-text-{}", plan.id, i + 2),
-                    offset_x: t.left,
-                    offset_y: t.top,
+                    offset_x: t.image_origin().0,
+                    offset_y: t.image_origin().1,
                     text: Some(t),
                     balloon: None,
                     render_offscreen: image,
@@ -3285,6 +3358,8 @@ pub fn parse_clip_with_skipped(
                     mask,
                     text_data: None,
                     tone: None,
+                    color_label: csp_color_label(plan.row),
+                    is_reference: plan.is_reference,
                 };
             }
 
@@ -3473,6 +3548,8 @@ pub fn parse_clip_with_skipped(
                 }
                 .to_string(),
                 tone: parse_csp_layer_tone(plan.row, dpi).filter(|_| !plan.is_frame_border_overlay),
+                color_label: csp_color_label(plan.row),
+                is_reference: plan.is_reference,
                 text_data: plan.text.as_ref().map(|t| csp_text_to_text_data(t, dpi)),
                 id: plan.id,
                 name: plan.name,
@@ -8023,6 +8100,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_palette_colors_become_the_nearest_label() {
+        let label_of = |on: i64, rgb: [i64; 3]| {
+            let mut row = SqlRow::from([("LayerUsePaletteColor".to_string(), Value::Integer(on))]);
+            for (key, v) in ["LayerPaletteRed", "LayerPaletteGreen", "LayerPaletteBlue"].iter().zip(rgb) {
+                row.insert(key.to_string(), Value::Integer(v * 0x0101_0101));
+            }
+            csp_color_label(&row)
+        };
+        // The colors that CSP offers first
+        assert_eq!(label_of(1, [255, 90, 90]), Some(LayerColorLabel::Red));
+        assert_eq!(label_of(1, [120, 120, 255]), Some(LayerColorLabel::Blue));
+        // The app's own swatches
+        for (rgb, label) in [
+            ([0xe0, 0x55, 0x55], LayerColorLabel::Red),
+            ([0xe5, 0x8a, 0x3c], LayerColorLabel::Orange),
+            ([0xdf, 0xbe, 0x3a], LayerColorLabel::Yellow),
+            ([0x4c, 0xae, 0x6b], LayerColorLabel::Green),
+            ([0x38, 0xb2, 0xac], LayerColorLabel::Cyan),
+            ([255, 90, 120], LayerColorLabel::Red),
+            ([0, 0, 0], LayerColorLabel::Gray),
+            ([255, 255, 255], LayerColorLabel::Gray),
+        ] {
+            assert_eq!(label_of(1, rgb), Some(label), "{rgb:?}");
+        }
+        assert_eq!(label_of(0, [255, 90, 90]), None);
+        // Damaged values
+        assert_eq!(label_of(1, [-1, i64::MAX / 0x0101_0101, 0]), Some(LayerColorLabel::Green));
+        assert_eq!(csp_color_label(&SqlRow::new()), None);
+    }
+
+    #[test]
+    fn test_labels_and_reference_layers_reach_the_ink_file() {
+        let parsed = parse_balloon_document(
+            "INSERT INTO Layer VALUES (4, 'Group', 1, 5, 6, 0, 1, 0, 0, NULL, 256, 0, NULL, NULL);
+             INSERT INTO Layer VALUES (5, 'Lines', 0, 0, 0, 1, 1, 0, 0, NULL, 256, 0, NULL, NULL);
+             INSERT INTO Layer VALUES (6, 'Plain', 0, 0, 0, 1, 1, 0, 0, NULL, 256, 0, NULL, NULL);
+             ALTER TABLE Layer ADD COLUMN ReferLayer INTEGER;
+             ALTER TABLE Layer ADD COLUMN LayerUsePaletteColor INTEGER;
+             ALTER TABLE Layer ADD COLUMN LayerPaletteRed INTEGER;
+             ALTER TABLE Layer ADD COLUMN LayerPaletteGreen INTEGER;
+             ALTER TABLE Layer ADD COLUMN LayerPaletteBlue INTEGER;
+             UPDATE Layer SET ReferLayer = 1 WHERE MainId IN (3, 5);
+             UPDATE Layer SET LayerUsePaletteColor = 1, LayerPaletteRed = 4294967295,
+                 LayerPaletteGreen = 0, LayerPaletteBlue = 0 WHERE MainId IN (4, 5);",
+            &build_test_balloon(100),
+        );
+        let (doc, _) = crate::native_docs::hydrate_assembled_document(parsed, "d", "d", 1);
+        let bytes = ink_engine::io::serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        let saved = ink_engine::io::parse_ink_document(&bytes, "d", "d", 1).unwrap();
+        for doc in [&doc, &saved] {
+            let marks = |name: &str| {
+                let meta = &doc.layers.iter().find(|l| l.meta.name == name).unwrap().meta;
+                (meta.color_label, meta.is_reference)
+            };
+            assert_eq!(marks("Group"), (Some(LayerColorLabel::Red), None));
+            assert_eq!(marks("Lines"), (Some(LayerColorLabel::Red), Some(true)));
+            assert_eq!(marks("Plain"), (None, None));
+            // Turning the mark off again takes one layer, not three
+            assert_eq!(marks("Speech"), (None, Some(true)));
+            assert_eq!(marks("Speech (Text)"), (None, None));
+            assert_eq!(marks("Speech (Balloon)"), (None, None));
+        }
+    }
+
+    #[test]
     fn test_tones_reach_the_document_and_the_ink_file() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -8262,9 +8404,11 @@ pub(crate) mod tests {
             assert_eq!(frame.stroke_color.as_deref(), Some(expected));
         }
 
-        // Folders with too many panels get a painted border
+        // Folders with too many panels get a painted border. The reference mark stays on the folder.
         let many = vectors.repeat(MAX_NATIVE_FRAMES + 1);
-        let doc = parse_clip_assembled(&build_clip(FrameClip::new(&many))).unwrap();
+        let sql = "ALTER TABLE Layer ADD COLUMN ReferLayer INTEGER; UPDATE Layer SET ReferLayer = 1;";
+        let doc = parse_clip_assembled(&build_clip(FrameClip { sql, ..FrameClip::new(&many) })).unwrap();
+        assert!(doc.layers.iter().all(|l| l.is_reference != l.name.ends_with("(Border)")));
         let border = doc.layers.iter().find(|l| l.name.ends_with("(Border)")).expect("border");
         let tile = border.tiles.iter().find(|t| (t.tx, t.ty) == (0, 0)).expect("border tile");
         let at = (50 * TILE_SIZE + 200) * 4;
@@ -8571,7 +8715,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let speech = build_text_attributes("Test Comic Regular", 1200, [100, 40, 164, 72], 2000);
-        let story = build_text_attributes("Tahoma Regular", 600, [10, 200, 74, 232], 3000);
+        let mut story = build_text_attributes("Tahoma Regular", 600, [10, 200, 74, 232], 3000);
+        // Turned by a quarter: the rendering starts 16 px further right and higher
+        story.extend([0x3au32, 4, 2700, 0x3f, 8, 64, 32].iter().flat_map(|v| v.to_le_bytes()));
         conn.execute(
             "INSERT INTO Layer VALUES (3, 'Speech', 0, 0, 4, 0, 1, 2, 1, 1, CAST('Hi\r\nthere' AS BLOB), ?1)",
             rusqlite::params![speech.as_slice()],
@@ -8627,6 +8773,10 @@ pub(crate) mod tests {
         let story = doc.layers.iter().find(|l| l.name == "Story").unwrap();
         assert_eq!(story.layer_type, "text");
         assert!(!story.visible);
+        assert_eq!(story.text_data.as_ref().unwrap()["x"], 10);
+        let tile = story.tiles.iter().find(|t| (t.tx, t.ty) == (0, 0)).unwrap();
+        let i = (184 * TILE_SIZE + 26) * 4;
+        assert_eq!(&tile.rgba[i..i + 4], &[0, 0, 0, 255]);
     }
 
     fn text_row(text: &str, attributes: Vec<u8>) -> SqlRow {
@@ -8638,6 +8788,37 @@ pub(crate) mod tests {
 
     fn first_text(row: &SqlRow) -> Option<CspText> {
         parse_csp_text_layer(row).into_iter().next()
+    }
+
+    #[test]
+    fn test_turned_texts_are_placed_around_the_center_of_their_box() {
+        // (angle x 10, box size, size before turning) of real files. CSP's previews show the same places
+        let offset = |angle: i32, (w, h): (i32, i32), size: [i32; 2]| {
+            let mut attrs = build_text_attributes("Test Regular", 1200, [100, 40, 100 + w, 40 + h], 2000);
+            for (id, data) in [(0x3au32, &[angle][..]), (0x3f, &size)] {
+                attrs.extend(id.to_le_bytes());
+                attrs.extend((data.len() as u32 * 4).to_le_bytes());
+                attrs.extend(data.iter().flat_map(|v| v.to_le_bytes()));
+            }
+            let text = first_text(&text_row("Hi", attrs)).unwrap();
+            assert_eq!((text.left, text.top), (100, 40));
+            let (x, y) = text.image_origin();
+            (x - 100, y - 40)
+        };
+        assert_eq!(offset(1800, (2133, 522), [2133, 546]), (0, 0));
+        assert_eq!(offset(1591, (773, 500), [773, 625]), (-64, -121));
+        assert_eq!(offset(1543, (933, 510), [933, 523]), (-64, -177));
+        // Quarter and half turns, both ways
+        assert_eq!(offset(2700, (60, 20), [60, 20]), (20, -20));
+        assert_eq!(offset(900, (60, 20), [60, 20]), (20, -20));
+        assert_eq!(offset(0, (60, 20), [60, 30]), (0, -10));
+        assert_eq!(offset(3600, (60, 20), [60, 30]), (0, -10));
+        // Damaged values
+        for v in [i32::MIN, i32::MAX] {
+            offset(v, (60, 20), [v, v]);
+        }
+        let attrs = build_text_attributes("Test Regular", 1200, [100, 40, 160, 60], 2000);
+        assert_eq!(first_text(&text_row("Hi", attrs)).unwrap().image_origin(), (100, 40));
     }
 
     #[test]

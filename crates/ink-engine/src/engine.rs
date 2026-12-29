@@ -53,6 +53,7 @@ use web_time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
+// mod brush_prep; // v2.4.1 brush_prep requires EngineThreadState (not yet in NJN fork)
 mod collab_live;
 mod cpu_mode;
 
@@ -128,6 +129,7 @@ pub struct EnginePerfCounters {
     pub ns_commit_readback: AtomicU64,
     /// Commit sub-phase: applying committed tiles to the CPU grid + CoW history (doc write lock).
     pub ns_commit_apply: AtomicU64,
+    pub ns_commit_mipmaps: AtomicU64,
     /// Slowest single frame (acquire → present [→ GPU idle]).
     pub ns_frame_max: AtomicU64,
     pub profiled_frames: AtomicU64,
@@ -157,6 +159,7 @@ pub struct EnginePerfStages {
     pub ns_commit: u64,
     pub ns_commit_readback: u64,
     pub ns_commit_apply: u64,
+    pub ns_commit_mipmaps: u64,
     pub ns_frame_max: u64,
 }
 
@@ -894,6 +897,7 @@ impl EngineHandle {
             ns_commit: c.ns_commit.load(Ordering::Relaxed),
             ns_commit_readback: c.ns_commit_readback.load(Ordering::Relaxed),
             ns_commit_apply: c.ns_commit_apply.load(Ordering::Relaxed),
+            ns_commit_mipmaps: c.ns_commit_mipmaps.load(Ordering::Relaxed),
             ns_frame_max: c.ns_frame_max.load(Ordering::Relaxed),
         }
     }
@@ -914,6 +918,7 @@ impl EngineHandle {
             &c.ns_commit,
             &c.ns_commit_readback,
             &c.ns_commit_apply,
+            &c.ns_commit_mipmaps,
             &c.ns_frame_max,
         ] {
             a.store(0, Ordering::Relaxed);
@@ -1628,6 +1633,7 @@ pub struct EngineCore {
     cursor_pro_options: CursorProOptions,
     brush_params: BrushParams,
     full_brush: NativeBrushConfig,
+    // brush_prep: brush_prep::BrushPrep, // v2.4.1 brush_prep disabled (requires EngineThreadState)
     mask_mode: bool,
     brush_pressure_lut: Option<CompiledCurveLut>,
     global_pressure_curve: GlobalPressureCurve,
@@ -1834,6 +1840,7 @@ impl EngineCore {
             cursor_pro_options: CursorProOptions::default(),
             brush_params: default_params,
             full_brush,
+            // brush_prep: brush_prep::BrushPrep::default(), // v2.4.1 disabled
             mask_mode: false,
             brush_pressure_lut: None,
             global_pressure_curve: GlobalPressureCurve::default(),
@@ -1927,6 +1934,18 @@ impl EngineCore {
             let _ = tx.try_send(());
         }
     }
+
+    // v2.4.1 brush_prep stubs (disabled until EngineThreadState is available in NJN fork)
+    #[inline]
+    fn finish_brush_prep_if_idle(&mut self) {}
+    #[inline]
+    fn request_brush_prep(&mut self) {}
+    #[inline]
+    fn invalidate_brush_prep(&mut self) {}
+    #[inline]
+    fn wake_brush_prep(&mut self) {}
+    #[inline]
+    fn note_brush_memory_trimmed(&mut self) {}
 
     /// Builds a `StrokePipelineConfig` for vector freehand input from the per-stroke
     /// `ActiveVectorToolStyle`, falling back to the engine's full brush config.
@@ -4861,6 +4880,7 @@ impl EngineCore {
     }
 
     fn run_loop(&mut self) {
+        crate::shader_stall::mark_render_thread();
         while self.running.load(Ordering::Relaxed) {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.run_loop_iteration()
@@ -5068,6 +5088,7 @@ impl EngineCore {
             }
 
             self.flush_throttled_events(clock::now_ms());
+            self.finish_brush_prep_if_idle();
 
             // Drain at most ONE deferred offscreen readback (Brush Preview / Navigator / Timelapse)
             // only when no live stroke is in progress so live drawing is never stalled.
@@ -5735,6 +5756,7 @@ impl EngineCore {
                         cfg.custom_tip_angle_dynamics, cfg.custom_tip_angle
                     );
                     self.full_brush = *cfg;
+                    self.request_brush_prep();
                 }
                 EngineCommand::CleanDirtyBrush(preset_key) => {
                     self.renderer.clean_dirty_brush(preset_key.as_deref());
@@ -5812,6 +5834,7 @@ impl EngineCore {
                     {
                         eprintln!("[ink-engine] upload_brush_texture failed: {err}");
                     } else {
+                        self.invalidate_brush_prep();
                         let evicted = self.renderer.drain_evicted_brush_texture_hashes();
                         if !evicted.is_empty() {
                             self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
@@ -6565,6 +6588,7 @@ impl EngineCore {
     /// stroke commit before processing a new `phase == 1` sample, signaling the caller to keep
     /// this sample unconsumed so it replays immediately after post-present commit completes.
     fn process_tablet_sample(&mut self, sample: NativeInputSample) -> bool {
+        self.wake_brush_prep();
         if sample.backend == 1 || sample.backend == 2 {
             self.last_tablet_sample_ms = sample.timestamp_ms;
             if sample.backend == 1 {
@@ -7613,6 +7637,7 @@ impl EngineCore {
                     }
                     // Background shader prewarm compiles every deferred pipeline (15+ s of CPU
                     // on WARP) while the same cores are rasterizing: compile on demand there.
+                    self.invalidate_brush_prep();
                     if self.is_visual_target && !self.renderer.is_software_adapter() {
                         self.renderer.spawn_background_prewarm(Arc::clone(&self.running));
                     }
@@ -7766,6 +7791,7 @@ impl EngineCore {
                 && idle_elapsed_ms >= IDLE_VRAM_TRIM_HYSTERESIS_MS
             {
                 self.renderer.trim_deep_idle();
+                self.note_brush_memory_trimmed();
                 let evicted = self.renderer.drain_evicted_brush_texture_hashes();
                 if !evicted.is_empty() {
                     self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
@@ -7781,6 +7807,7 @@ impl EngineCore {
                         >= pool_stats.capacity_bytes.saturating_mul(9);
                 if vram_high {
                     self.renderer.trim_compositor_on_idle();
+                    self.note_brush_memory_trimmed();
                     let evicted = self.renderer.drain_evicted_brush_texture_hashes();
                     if !evicted.is_empty() {
                         self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));

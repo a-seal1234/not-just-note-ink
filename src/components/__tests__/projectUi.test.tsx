@@ -791,6 +791,38 @@ describe('PrintGuidesOverlay', () => {
     expect(await show('p2')).toEqual([['data:1', 400, 980]]);
   });
 
+  it('draws the numbers again once their font is loaded, also in the preview of the dialog', async () => {
+    let finish = () => {};
+    const isLoading = new Promise<void>((resolve) => (finish = resolve));
+    class FakeFontFace {
+      load = () => isLoading.then(() => this);
+    }
+    const fonts = new Set<unknown>();
+    Object.assign(doc, { fonts });
+    vi.stubGlobal('FontFace', FakeFontFace);
+    vi.spyOn(El.prototype, 'toDataURL').mockImplementation(() => (fonts.size > 0 ? 'data:font' : 'data:substitute'));
+    try {
+      const pageNumbers = { ...DEFAULT_PAGE_NUMBERS, fontFamily: "'Walrus Manga', sans-serif" };
+      useProjectStore.setState({ project: project(1, { pageNumbers }) });
+      documentStoreActions.commitDocumentState({ documents: [tab('p1')], activeDocumentId: 'tab-p1' });
+      await render(
+        <>
+          {overlay}
+          <PageNumbersModal onClose={() => {}} />
+        </>
+      );
+      const images = () => numberImages().map(([url]) => url);
+      expect(images()).toEqual(['data:substitute', 'data:substitute']);
+      finish();
+      await vi.waitFor(async () => {
+        await act(async () => {});
+        expect(images()).toEqual(['data:font', 'data:font']);
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('stays away from documents outside the project', async () => {
     useProjectStore.setState({ project: project(1) });
     documentStoreActions.commitDocumentState({ documents: [tab('other')], activeDocumentId: 'tab-other' });

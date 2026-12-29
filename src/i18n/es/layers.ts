@@ -196,6 +196,7 @@ export const ES_LAYERS: TranslationDictionary = {
   'Layer Styles (fx)': 'Estilos de capa (fx)',
   'Duplicate Layer (Ctrl+J)': 'Duplicar capa (Ctrl+J)',
   'Delete Layer': 'Eliminar la capa',
+  'Unlock layer to delete': 'Desbloquea la capa para eliminarla',
   'Drop image to import layer': 'Suelta una imagen para importarla como capa',
   'Exit Solo Mode': 'Salir del modo solo',
   'Solo / Isolate Layer': 'Modo solo / aislar capa',
@@ -392,6 +393,7 @@ export const ES_LAYERS: TranslationDictionary = {
   'Flip Vertical': 'Voltear verticalmente',
   'Reset Transform': 'Restablecer transformación',
   'Fit to Canvas': 'Ajustar al lienzo',
+  'Drag a corner to scale, Shift keeps proportions, Ctrl+drag a corner to distort': 'Arrastra una esquina para escalar, Mayús mantiene las proporciones, Ctrl+arrastrar una esquina para distorsionar',
   'Fill Canvas': 'Rellenar lienzo',
   'Transformed Dimensions (px)': 'Dimensiones transformadas (px)',
   'Grid': 'Cuadrícula',
@@ -629,6 +631,7 @@ export const ES_LAYERS: TranslationDictionary = {
 
   // Shape, Liquify, Fill, Frame, Pen, Gradient, Retouch, Vector
   'Layer is locked': 'La capa está bloqueada',
+  'Group is locked': 'El grupo está bloqueado',
   'Select an unlocked, visible raster layer to draw shapes':
     'Selecciona una capa de mapa de bits visible y desbloqueada para dibujar formas',
   'Select a raster layer to use the Fill tool': 'Selecciona una capa de mapa de bits para usar la herramienta Rellenar',

@@ -222,10 +222,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-struct SlotToF16 {
+pub(crate) struct SlotToF16 {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    bind_group: Option<(u64, wgpu::BindGroup)>,
 }
 
 #[repr(C)]
@@ -428,7 +427,9 @@ pub struct GpuTilePool {
     mipmap_uniform_staging: Vec<u8>,
     mipmap_bind_group: Option<wgpu::BindGroup>,
     mipmap_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
-    slot_to_f16: Option<SlotToF16>,
+    slot_to_f16: Arc<OnceLock<SlotToF16>>,
+    /// Bind group for the atlas with this id.
+    slot_to_f16_bind_group: Option<(u64, wgpu::BindGroup)>,
 
     // Lazily-allocated R8Unorm 2D array pool for non-destructive 8-bit layer mask tiles (64 KB/slot)
     mask_atlas: Option<MaskGpuAtlas>,
@@ -581,7 +582,8 @@ impl GpuTilePool {
             mipmap_uniform_staging: Vec::with_capacity(64 * MIPMAP_UNIFORM_STRIDE as usize),
             mipmap_bind_group: Some(mipmap_bind_group),
             mipmap_pipeline,
-            slot_to_f16: None,
+            slot_to_f16: Arc::new(OnceLock::new()),
+            slot_to_f16_bind_group: None,
             mask_atlas: None,
             mask_desired_capacity,
             mask_max_capacity,
@@ -667,6 +669,7 @@ impl GpuTilePool {
         device: &wgpu::Device,
         mipmap_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("mipmap_pipeline");
         let mipmap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-mipmap-compute-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIPMAP_COMPUTE_WGSL)),
@@ -769,6 +772,68 @@ impl GpuTilePool {
         ));
     }
 
+    pub(crate) fn slot_to_f16_handle(&self) -> Arc<OnceLock<SlotToF16>> {
+        Arc::clone(&self.slot_to_f16)
+    }
+
+    pub(crate) fn with_slot_to_f16(mut self, cell: Arc<OnceLock<SlotToF16>>) -> Self {
+        self.slot_to_f16 = cell;
+        self.slot_to_f16_bind_group = None;
+        self
+    }
+
+    pub(crate) fn compile_slot_to_f16(device: &wgpu::Device) -> SlotToF16 {
+        let _stall = crate::shader_stall::compiling("slot_to_f16");
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-atlas-slot-to-f16-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-atlas-slot-to-f16"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SLOT_TO_F16_WGSL)),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-atlas-slot-to-f16-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ink-atlas-slot-to-f16-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        SlotToF16 { bgl, pipeline }
+    }
+
     /// Encodes a render pass that expands RGBA8 atlas slot `src_slot` into the `Rgba16Float`
     /// 256×256 render target `dst` (a stroke working-tile slice).
     pub fn encode_copy_slot_to_rgba16f(
@@ -779,61 +844,10 @@ impl GpuTilePool {
         dst: &wgpu::TextureView,
     ) {
         let atlas_id = self.atlas_id;
-        let stf = self.slot_to_f16.get_or_insert_with(|| {
-            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("ink-atlas-slot-to-f16-bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                }],
-            });
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("ink-atlas-slot-to-f16"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SLOT_TO_F16_WGSL)),
-            });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("ink-atlas-slot-to-f16-pl"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("ink-atlas-slot-to-f16-pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-            SlotToF16 {
-                bgl,
-                pipeline,
-                bind_group: None,
-            }
-        });
-        if stf.bind_group.as_ref().map(|(id, _)| *id) != Some(atlas_id) {
+        let stf = self
+            .slot_to_f16
+            .get_or_init(|| Self::compile_slot_to_f16(device));
+        if self.slot_to_f16_bind_group.as_ref().map(|(id, _)| *id) != Some(atlas_id) {
             let view = &self
                 .color_atlas
                 .as_ref()
@@ -847,9 +861,9 @@ impl GpuTilePool {
                     resource: wgpu::BindingResource::TextureView(view),
                 }],
             });
-            stf.bind_group = Some((atlas_id, bg));
+            self.slot_to_f16_bind_group = Some((atlas_id, bg));
         }
-        let bg = &stf.bind_group.as_ref().expect("slot-to-f16 bind group").1;
+        let bg = &self.slot_to_f16_bind_group.as_ref().expect("slot-to-f16 bind group").1;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ink-atlas-slot-to-f16-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

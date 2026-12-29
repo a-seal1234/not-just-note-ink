@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   Baby,
   BicepsFlexed,
+  Bone,
   Feather,
   FlipHorizontal2,
   Hand,
@@ -10,12 +11,14 @@ import {
   PersonStanding,
   Scale,
   Smile,
+  User,
   Venus,
   Weight,
 } from 'lucide-react';
 import {
   BodyShape,
   createDefaultMannequinState,
+  FigureView,
   HandCurls,
   HandSide,
   MannequinState,
@@ -242,6 +245,38 @@ const HandControls: React.FC<{ mannequin: MannequinState; handSides: HandSide[] 
   );
 };
 
+/** The same figure and pose as a body or its skeleton. */
+const ViewControls: React.FC<{ mannequin: MannequinState }> = ({ mannequin }) => {
+  const { t, tc } = useI18n();
+  const views: Array<[FigureView, LucideIcon, string]> = [
+    ['skin', User, t('Body')],
+    ['bones', Bone, tc('3dView', 'Bones')],
+  ];
+  return (
+    <div role="group" aria-label={t('Figure View')} className="flex p-0.5 gap-0.5 rounded-ui-sm bg-ui-input border border-ui-subtle">
+      {views.map(([view, Icon, label]) => (
+        <button
+          key={view}
+          type="button"
+          data-testid={`figure-view-${view}`}
+          aria-pressed={mannequin.view === view}
+          onClick={() => {
+            if (mannequin.view === view) return;
+            scene3DBridge.updateMannequin?.({ ...mannequin, view });
+            commit();
+          }}
+          className={`flex flex-1 min-w-0 items-center justify-center gap-1 py-1 rounded-ui-xs text-[10px] transition-colors cursor-pointer ${
+            mannequin.view === view ? 'bg-ui-control-active text-ui-accent font-medium' : 'text-ui-muted hover:text-ui-primary'
+          }`}
+        >
+          <Icon className="w-3 h-3 shrink-0" />
+          <span className="truncate">{label}</span>
+        </button>
+      ))}
+    </div>
+  );
+};
+
 /** Settings of a posable model in tabs: pose, body, face, and hands, whichever it has. */
 export const FigureControls: React.FC<{ poseExtras?: React.ReactNode }> = ({ poseExtras }) => {
   const { t } = useI18n();
@@ -268,6 +303,7 @@ export const FigureControls: React.FC<{ poseExtras?: React.ReactNode }> = ({ pos
 
   return (
     <div className="space-y-2">
+      {mannequin && <ViewControls mannequin={mannequin} />}
       {order.length > 1 && (
         <div role="tablist" className="flex border-b border-ui-subtle">
           {order.map((id) => {

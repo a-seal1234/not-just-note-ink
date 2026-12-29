@@ -2,6 +2,7 @@ import React from 'react';
 import type { Point2D } from '../types/editor';
 import {
   FRAME_EXTEND_SIZE_PX,
+  FRAME_HANDLE_SIZE_PX,
   edgeOutwardNormal,
   extendHandleCenter,
   type FrameEditOverlay as FrameEditOverlayData,
@@ -41,7 +42,7 @@ export const FrameEditOverlay: React.FC<FrameEditOverlayProps> = React.memo(
   ({ overlay, width, height, zoom }) => {
     const z = zoom || 1;
     const poly = overlay.selectedPolygon;
-    const handle = 7 / z;
+    const handle = FRAME_HANDLE_SIZE_PX / z;
     return (
       <svg
         data-testid="frame-edit-overlay-svg"

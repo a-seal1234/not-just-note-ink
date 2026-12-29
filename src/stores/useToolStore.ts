@@ -1,5 +1,7 @@
 import {
+  SelectionToolType,
   ToolType,
+  isSelectionTool,
   BrushSettings,
   BrushPresetId,
   CanvasColorMode,
@@ -85,6 +87,8 @@ export interface ToolStoreState {
   /** Eraser used by the Eraser tool; `activePresetId` keeps naming the last paint brush. */
   activeEraserPresetId: BrushPresetId;
   lastPaintTool: 'brush' | 'decoration';
+  /** Selection tool that the Selection button brings back. */
+  lastSelectionTool: SelectionToolType;
   brushSettings: BrushSettings;
   lastBrushSettings: BrushSettings | null;
   lastDecorationSettings: BrushSettings | null;
@@ -359,6 +363,7 @@ const createInitialToolState = (): ToolStoreState => {
     activeDecorationPresetId: decorationPresetId,
     activeEraserPresetId: getActiveEraserPresetId(),
     lastPaintTool: 'brush',
+    lastSelectionTool: 'select-rect',
     brushSettings,
     lastBrushSettings: brushSettings,
     lastDecorationSettings: null,
@@ -880,6 +885,7 @@ export const toolStoreActions = {
       }
     }
     if (prevTool === newTool) return;
+    if (isSelectionTool(newTool)) useToolStore.setState({ lastSelectionTool: newTool });
     if (prevTool === 'eraser') {
       useToolStore.setState({ lastEraserSettings: state.brushSettings });
     }

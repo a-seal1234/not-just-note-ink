@@ -43,6 +43,19 @@ interface PrivateFontsState {
   version: number;
 }
 
+/** The fonts that come with the app in `public/fonts`, by the name of their file. */
+const BUNDLED_FONTS: ReadonlyArray<PrivateFont> = [
+  { id: 'WalrusManga-Regular', style: 'Regular', weight: '400', italic: false },
+  { id: 'WalrusManga-Italic', style: 'Italic', weight: '400', italic: true },
+  { id: 'WalrusManga-Bold', style: 'Bold', weight: '700', italic: false },
+  { id: 'WalrusManga-BoldItalic', style: 'Bold Italic', weight: '700', italic: true },
+].map(({ id, style, weight, italic }) => {
+  const family = 'Walrus Manga';
+  const names = [family, `${family} ${style}`];
+  const face = { index: 0, family, names, weight, italic, stretch: '100%', installed: false };
+  return { id, size: 0, faces: [face] };
+});
+
 let state: PrivateFontsState = { fonts: [], version: 0 };
 let listRequest: Promise<void> | null = null;
 let isListed = false;
@@ -68,6 +81,11 @@ export function subscribePrivateFonts(listener: () => void): () => void {
 
 export function getPrivateFonts(): PrivateFontsState {
   return state;
+}
+
+/** Added fonts come last: they win over a bundled font of the same name and style. */
+function loadableFonts(): PrivateFont[] {
+  return [...BUNDLED_FONTS, ...state.fonts];
 }
 
 /** Private fonts need the desktop app, which keeps the files. */
@@ -164,12 +182,12 @@ export function privateFontFamilies(fonts: ReadonlyArray<PrivateFont>): string[]
   return [...names.values()].sort((a, b) => a.localeCompare(b));
 }
 
-/** Whether an added font answers to a name, loaded or not. */
+/** Whether an added or bundled font answers to a name, loaded or not. */
 export function isPrivateFontName(name: string): boolean {
-  return facesByName(state.fonts).has(name.toLowerCase());
+  return facesByName(loadableFonts()).has(name.toLowerCase());
 }
 
-/** Whether a text in these fonts would be drawn without a substitute for an added font. */
+/** Whether a text in these fonts would be drawn without a substitute for such a font. */
 export function isTextFontReady(fontFamily: string): boolean {
   return parseFontFamilies(fontFamily).every(
     (name) => !isPrivateFontName(name) || Boolean(loadedFaces.get(name.toLowerCase())?.size)
@@ -187,14 +205,16 @@ export function parseFontFamilies(fontFamily: string): string[] {
 /** Fonts that texts of a name need and that are neither loaded nor failed a moment ago. */
 function missingFaces(key: string): FaceEntry[] {
   const loaded = loadedFaces.get(key);
-  return reachedFaces(facesByName(state.fonts).get(key) ?? []).filter(
+  return reachedFaces(facesByName(loadableFonts()).get(key) ?? []).filter(
     ({ ref }) => !loaded?.has(ref) && (retryAt.get(ref) ?? 0) <= Date.now()
   );
 }
 
 async function createFace(id: string, face: PrivateFontFace, name: string): Promise<FontFace> {
-  const bytes = await invokeFonts<ArrayBuffer>('read', { id, index: face.index });
-  const fontFace = new FontFace(name, bytes, {
+  const source = BUNDLED_FONTS.some((f) => f.id === id)
+    ? `url("${import.meta.env.BASE_URL}fonts/${id}.woff2")`
+    : await invokeFonts<ArrayBuffer>('read', { id, index: face.index });
+  const fontFace = new FontFace(name, source, {
     weight: face.weight,
     style: face.italic ? 'italic' : 'normal',
     stretch: face.stretch,
@@ -215,7 +235,7 @@ async function loadFamily(key: string, name: string): Promise<void> {
     tried.add(ref);
     try {
       const fontFace = await createFace(id, face, name);
-      if (!state.fonts.some((f) => f.id === id)) continue;
+      if (!loadableFonts().some((f) => f.id === id)) continue;
       loaded.set(ref, fontFace);
       document.fonts.add(fontFace);
       isChanged = true;
@@ -229,15 +249,14 @@ async function loadFamily(key: string, name: string): Promise<void> {
 }
 
 /**
- * Loads the added fonts of a CSS `font-family` list. They are loaded on first use, because all
- * of them together can take gigabytes. `null` when there is nothing to wait for.
+ * Loads the added and bundled fonts of a CSS `font-family` list. They are loaded on first use,
+ * because all of them together can take gigabytes. `null` when there is nothing to wait for.
  */
 export function ensureTextFont(fontFamily: string | undefined): Promise<void> | null {
-  if (!fontFamily || !canUsePrivateFonts()) return null;
-  if (!isListed) {
+  if (!fontFamily || typeof FontFace !== 'function') return null;
+  if (canUsePrivateFonts() && !isListed) {
     return loadPrivateFontList().then(() => ensureTextFont(fontFamily) ?? undefined);
   }
-  if (state.fonts.length === 0) return null;
   const waits: Promise<void>[] = [];
   for (const name of parseFontFamilies(fontFamily)) {
     const key = name.toLowerCase();

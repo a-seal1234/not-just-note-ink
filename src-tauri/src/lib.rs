@@ -3592,6 +3592,7 @@ fn install_crash_panic_hook() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    native_engine::mark_launch();
     install_crash_panic_hook();
 
     // Load persisted desktop performance settings BEFORE WebView2 initializes
@@ -3671,6 +3672,18 @@ pub fn run() {
         let deep_links = deep_link::extract_deep_links(argv.iter().skip(1));
         deliver_deep_links(app, deep_links);
     }));
+
+    // Plugins start in this order, before any window exists: past the single-instance check above,
+    // this process is the one that stays.
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<tauri::Wry>::new("gpu-early-start")
+            .setup(move |_, _| {
+                native_engine::start_gpu_early(startup_gpu_prefs);
+                Ok(())
+            })
+            .build(),
+    );
 
     let app = builder
         .plugin(tauri_plugin_opener::init())

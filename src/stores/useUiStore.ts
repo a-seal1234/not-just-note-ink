@@ -66,6 +66,9 @@ export interface AppDialogNumberInput {
   unit?: string;
 }
 
+/** How long a confirmation stays off after "don't ask again". */
+export type AppDialogSkipChoice = 'session' | 'always';
+
 export interface AppDialogOptions {
   variant?: AppDialogVariant;
   title: string;
@@ -76,6 +79,8 @@ export interface AppDialogOptions {
   preview?: AppDialogPreview | null;
   /** Optional numeric field shown under the message (see `promptNumber`). */
   numberInput?: AppDialogNumberInput | null;
+  /** Offers not to ask again, until restart or for good. */
+  offerSkip?: boolean;
 }
 
 export interface AppDialogState {
@@ -88,6 +93,8 @@ export interface AppDialogState {
   cancelLabel: string;
   preview?: AppDialogPreview | null;
   numberInput?: AppDialogNumberInput | null;
+  offerSkip?: boolean;
+  skipChoice?: AppDialogSkipChoice | null;
 }
 
 export const INITIAL_APP_DIALOG_STATE: AppDialogState = {
@@ -100,6 +107,8 @@ export const INITIAL_APP_DIALOG_STATE: AppDialogState = {
   cancelLabel: 'Cancel',
   preview: null,
   numberInput: null,
+  offerSkip: false,
+  skipChoice: null,
 };
 
 export interface FilterModalState {
@@ -289,6 +298,8 @@ export const useUiStore = createStore<UiStoreState>(createInitialUiState);
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let lastResolvedDialogNumber: number | null = null;
+let lastResolvedSkipChoice: AppDialogSkipChoice | null = null;
+let skipsBrushDeletionConfirm = false;
 let pendingDialogResolve: ((confirmed: boolean) => void) | null = null;
 
 export const uiStoreActions = {
@@ -732,9 +743,39 @@ export const uiStoreActions = {
           cancelLabel: options.cancelLabel ?? t('Cancel'),
           preview: options.preview ?? null,
           numberInput: options.numberInput ?? null,
+          offerSkip: options.offerSkip ?? false,
+          skipChoice: null,
         },
       });
     });
+  },
+
+  /** Asks before brushes are deleted, unless the user has turned the question off. */
+  async confirmBrushDeletion(
+    options: Omit<AppDialogOptions, 'variant' | 'offerSkip'>
+  ): Promise<boolean> {
+    if (skipsBrushDeletionConfirm || !useUiStore.getState().appSettings.confirmBrushDeletion) {
+      return true;
+    }
+    lastResolvedSkipChoice = null;
+    const confirmed = await uiStoreActions.confirmDialog({
+      ...options,
+      variant: 'danger',
+      offerSkip: true,
+    });
+    const choice = lastResolvedSkipChoice;
+    lastResolvedSkipChoice = null;
+    if (!confirmed) return false;
+    if (choice === 'session') skipsBrushDeletionConfirm = true;
+    if (choice === 'always') {
+      const nextSettings: AppSettings = {
+        ...useUiStore.getState().appSettings,
+        confirmBrushDeletion: false,
+      };
+      useUiStore.setState({ appSettings: nextSettings });
+      saveAppSettings(nextSettings);
+    }
+    return true;
   },
 
   /**
@@ -756,6 +797,10 @@ export const uiStoreActions = {
         const raw = typeof entered === 'number' && Number.isFinite(entered) ? entered : input.value;
         return Math.min(input.max, Math.max(input.min, raw));
       });
+  },
+
+  setAppDialogSkipChoice(skipChoice: AppDialogSkipChoice | null): void {
+    useUiStore.setState((prev) => ({ appDialog: { ...prev.appDialog, skipChoice } }));
   },
 
   setAppDialogNumberValue(value: number): void {
@@ -797,6 +842,7 @@ export const uiStoreActions = {
     const resolver = pendingDialogResolve;
     pendingDialogResolve = null;
     lastResolvedDialogNumber = useUiStore.getState().appDialog.numberInput?.value ?? null;
+    lastResolvedSkipChoice = useUiStore.getState().appDialog.skipChoice ?? null;
     useUiStore.setState({ appDialog: { ...INITIAL_APP_DIALOG_STATE } });
     resolver?.(confirmed);
   },

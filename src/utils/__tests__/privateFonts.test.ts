@@ -1,3 +1,5 @@
+// @ts-expect-error node built-in available in vitest runtime without @types/node
+import fs from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { PrivateFont } from '../privateFonts';
 
@@ -321,4 +323,44 @@ it('lists added fonts before the installed ones and marks missing fonts', async 
   for (const family of ["'Known', sans-serif", 'system-ui, sans-serif', '', TEXT_FONT_PRESETS[0].value]) {
     expect(isFontFamilyMissing(family)).toBe(false);
   }
+});
+
+it('loads the bundled font from the app, also without the desktop app', async () => {
+  vi.stubGlobal('window', {});
+  const { ensureTextFont, getPrivateFonts, isTextFontReady, privateFontFamilies } = await load();
+  const { TEXT_FONT_PRESETS } = await import('../textSettings');
+  const preset = TEXT_FONT_PRESETS.find((p) => p.label === 'Walrus Manga')!.value;
+  expect(isTextFontReady(preset)).toBe(false);
+  await ensureTextFont(preset);
+  expect(isTextFontReady(preset)).toBe(true);
+  expect([...added].map(({ data, descriptors }) => [data, descriptors.weight, descriptors.style])).toEqual([
+    ['url("/fonts/WalrusManga-Regular.woff2")', '400', 'normal'],
+    ['url("/fonts/WalrusManga-Italic.woff2")', '400', 'italic'],
+    ['url("/fonts/WalrusManga-Bold.woff2")', '700', 'normal'],
+    ['url("/fonts/WalrusManga-BoldItalic.woff2")', '700', 'italic'],
+  ]);
+  for (const { data } of added) {
+    const path = `public${String(data).slice('url("'.length, -2)}`;
+    expect(fs.existsSync(path), path).toBe(true);
+  }
+  // It is a preset and no font that the user can remove
+  expect(rust.calls).toEqual([]);
+  expect(privateFontFamilies(getPrivateFonts().fonts)).toEqual([]);
+});
+
+it('finds a bundled style by its full name, as Clip Studio files store it', async () => {
+  const { ensureTextFont, isPrivateFontName } = await load();
+  expect(isPrivateFontName('Walrus Manga Bold')).toBe(true);
+  await ensureTextFont("'Walrus Manga Bold', system-ui, sans-serif");
+  expect([...added].map((f) => [f.family, f.data])).toEqual([
+    ['Walrus Manga Bold', 'url("/fonts/WalrusManga-Bold.woff2")'],
+  ]);
+});
+
+it('prefers an added font to the bundled one of the same name', async () => {
+  rust.fonts = [font('own', face(0, 'Walrus Manga'))];
+  const { ensureTextFont } = await load();
+  await ensureTextFont("'Walrus Manga', sans-serif");
+  expect(rust.calls).toEqual(['list', 'read own 0']);
+  expect([...added].map((f) => typeof f.data === 'string')).toEqual([true, true, true, false]);
 });

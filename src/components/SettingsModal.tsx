@@ -1227,6 +1227,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           onChange={(e) => handleChange('confirmBeforeCloseApp', e.target.checked)}
                         />
                       </label>
+                      <label className="flex items-center justify-between py-1 gap-3 cursor-pointer">
+                        <div className="min-w-0">
+                          <div className="text-xs text-ui-primary">
+                            {t('Confirm before deleting brushes')}
+                          </div>
+                          <div className="text-[10.5px] text-ui-muted">
+                            {t('Deleting a whole group of brushes always asks')}
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          data-testid="settings-confirm-brush-deletion"
+                          checked={localSettings.confirmBrushDeletion !== false}
+                          onChange={(e) => handleChange('confirmBrushDeletion', e.target.checked)}
+                        />
+                      </label>
                     </div>
                   </div>
                 </section>

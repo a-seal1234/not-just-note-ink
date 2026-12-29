@@ -966,8 +966,8 @@ export const JA_BRUSHES: TranslationDictionary = {
   'New Group with Brush...': 'ブラシ付きで新規グループ作成...',
   'Custom Group {n}': 'カスタムグループ {n}',
   'Create Custom Sub Tool Group': 'カスタムサブツールグループを作成',
-  'Create Custom Sub Tool Group (click or drag any brush here)':
-    'カスタムサブツールグループを作成（クリック、またはブラシをドラッグ）',
+  'Create Custom Sub Tool Group (click or Ctrl+drag any brush here)':
+    'カスタムサブツールグループを作成（クリック、またはブラシをCtrl+ドラッグ）',
   'Created Sub Tool group "{name}"': 'サブツールグループ「{name}」を作成しました',
   'Created "{group}" with "{brush}"': '「{brush}」を含むグループ「{group}」を作成しました',
   'Rename Group': 'グループ名を変更',
@@ -1013,26 +1013,26 @@ export const JA_BRUSHES: TranslationDictionary = {
   'Returned "{name}" to default section': '「{name}」を元のセクションに戻しました',
   'Add or manage brushes in "{name}"': '「{name}」のブラシを追加・管理',
   'Assign brushes to “{name}”': '「{name}」にブラシを割り当て',
-  'Drag any brush here or add sub tools':
-    'ここにブラシをドラッグするか、サブツールを追加してください',
-  'Drag any brush here to add to {label}':
-    'ここにブラシをドラッグして「{label}」に追加',
+  'Ctrl+drag any brush here or add sub tools':
+    'ここにブラシをCtrl+ドラッグするか、サブツールを追加してください',
+  'Ctrl+drag any brush here to add to {label}':
+    'ここにブラシをCtrl+ドラッグして「{label}」に追加',
   'Show all Sub Tool groups': 'すべてのサブツールグループを表示',
   'Show all Decoration sub tools': 'すべてのデコレーションサブツールを表示',
-  '{label} sub tools — Drag any brush here to move it into {label}':
-    '{label}のサブツール — ブラシをドラッグして「{label}」に移動',
-  '{label} decoration brushes — Drag any brush here to move it into {label}':
-    '{label}のデコレーションブラシ — ブラシをドラッグして「{label}」に移動',
-  'Imported & custom brushes — Drag any brush here to move it into Imported':
-    '読み込み・カスタムブラシ — ブラシをドラッグして「読み込み」に移動',
+  '{label} sub tools — Ctrl+drag any brush here to move it into {label}':
+    '{label}のサブツール — ブラシをCtrl+ドラッグして「{label}」に移動',
+  '{label} decoration brushes — Ctrl+drag any brush here to move it into {label}':
+    '{label}のデコレーションブラシ — ブラシをCtrl+ドラッグして「{label}」に移動',
+  'Imported & custom brushes — Ctrl+drag any brush here to move it into Imported':
+    '読み込み・カスタムブラシ — ブラシをCtrl+ドラッグして「読み込み」に移動',
   '{name} (double-click to rename, right-click for options)':
     '{name}（ダブルクリックで名前変更・右クリックでオプション）',
-  '{name}{shortcut} — Drag brushes here or right-click for options':
-    '{name}{shortcut} — ブラシをドラッグ、または右クリックでオプション',
-  '{name} — {desc}{shortcut} · Drag to move or reorder':
-    '{name} — {desc}{shortcut} · ドラッグで移動・並び替え',
-  '{name}{shortcut} · Drag to move or reorder':
-    '{name}{shortcut} · ドラッグで移動・並び替え',
+  '{name}{shortcut} — Ctrl+drag brushes here or right-click for options':
+    '{name}{shortcut} — ブラシをCtrl+ドラッグ、または右クリックでオプション',
+  '{name} — {desc}{shortcut} · Ctrl+drag to move or reorder':
+    '{name} — {desc}{shortcut} · Ctrl+ドラッグで移動・並び替え',
+  '{name}{shortcut} · Ctrl+drag to move or reorder':
+    '{name}{shortcut} · Ctrl+ドラッグで移動・並び替え',
   'Reorder (before)': '並び替え（前へ）',
   'Reorder (after)': '並び替え（後ろへ）',
   '{badge} brush': '{badge}ブラシ',
@@ -1056,6 +1056,17 @@ export const JA_BRUSHES: TranslationDictionary = {
   'Are you sure you want to delete this brush?': 'このブラシを削除してもよろしいですか？',
   'This permanently removes the brush from your library and cannot be undone.':
     'ライブラリから完全に削除されます。この操作は元に戻せません。',
+  'Delete Selected Brushes': '選択したブラシを削除',
+  'Delete the selected brushes ({count})?': '選択したブラシ（{count} 個）を削除しますか？',
+  'Your own and imported brushes ({count}) are removed permanently. This cannot be undone.':
+    '自作・読み込んだブラシ（{count} 個）は完全に削除されます。この操作は元に戻せません。',
+  'Selected: {count}': '選択中: {count}',
+  'Cancel Brush Selection (Esc)': 'ブラシの選択を解除 (Esc)',
+  'Select Several Brushes': '複数のブラシを選択',
+  'Ctrl+click or Shift+click brushes to select several':
+    'Ctrl+クリックまたは Shift+クリックで複数のブラシを選択',
+  "Don't ask again until Ink Studio is restarted": 'Ink Studio を再起動するまで確認しない',
+  'Never ask again (can be turned back on in Settings)': '今後確認しない（設定で元に戻せます）',
   'Import Brush': 'ブラシを読み込み',
   'Import Brush...': 'ブラシを読み込み...',
   'Import Brush (.inkb, .sut, .sutg)': 'ブラシを読み込み (.inkb, .sut, .sutg)',

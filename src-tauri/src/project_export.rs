@@ -157,7 +157,12 @@ pub fn run(
 /// of them would be drawn on top of each other. A new timeline has a single cel.
 fn has_alternating_layers(doc: &Document) -> bool {
     let entry = |key: &str| doc.animation_timeline.as_ref().and_then(|t| t.get(key));
-    let cels = entry("cels").and_then(|c| c.as_object()).into_iter().flat_map(|c| c.values());
+    let other = entry("otherTracks").and_then(|t| t.as_array()).into_iter().flatten();
+    let cels = entry("cels")
+        .into_iter()
+        .chain(other.filter_map(|track| track.get("cels")))
+        .filter_map(|c| c.as_object())
+        .flat_map(|c| c.values());
     let has_symbols = entry("symbols").and_then(|s| s.as_array()).is_some_and(|s| !s.is_empty());
     has_symbols || cels.filter_map(|id| id.as_str()).collect::<HashSet<_>>().len() > 1
 }

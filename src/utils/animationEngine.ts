@@ -32,6 +32,8 @@ import { getDrawingVisibility, sanitizeLayerSymbols } from './layerSymbols';
 import { getMotionBlurMoments } from './motionBlur';
 
 /** Every drawing is a layer, so memory runs out long before a higher limit would be useful. */
+import { getAllCelIds, getAllCelTracks, sanitizeCelTracks } from './animationTracks';
+
 export const MAX_ANIMATION_FRAMES = 3600;
 
 export interface OnionSkinFrameInfo {
@@ -284,6 +286,7 @@ export function sanitizeLoadedAnimationTimeline(
     totalFrames,
     currentFrame,
     cels,
+    ...sanitizeCelTracks(raw, MAX_ANIMATION_FRAMES),
     ...(audioClips ? { audioClips } : {}),
     ...(camera ? { camera } : {}),
     ...(motions ? { motions } : {}),
@@ -1289,7 +1292,9 @@ export function isActiveLayerHiddenOnEmptyFrame(
 ): boolean {
   const celId = timeline.cels[timeline.currentFrame];
   if (!activeLayerId || (celId && layers.some((l) => l.id === celId))) return false;
-  return Object.values(timeline.cels).includes(activeLayerId);
+  const tracks = getAllCelTracks(timeline);
+  if (tracks.some((track) => track.cels[timeline.currentFrame] === activeLayerId)) return false;
+  return getAllCelIds(timeline).has(activeLayerId);
 }
 
 /**
@@ -1301,11 +1306,13 @@ export function buildCelVisibilityOverrides(
   validLayerIds?: ReadonlySet<string>
 ): Record<string, boolean> {
   const overrides: Record<string, boolean> = {};
-  const activeCelId = timeline.cels[frameIndex];
-  for (const celLayerId of Object.values(timeline.cels)) {
-    if (!celLayerId) continue;
-    if (validLayerIds && !validLayerIds.has(celLayerId)) continue;
-    overrides[celLayerId] = celLayerId === activeCelId;
+  for (const { cels } of getAllCelTracks(timeline)) {
+    const activeCelId = cels[frameIndex];
+    for (const celLayerId of Object.values(cels)) {
+      if (!celLayerId) continue;
+      if (validLayerIds && !validLayerIds.has(celLayerId)) continue;
+      overrides[celLayerId] = overrides[celLayerId] || celLayerId === activeCelId;
+    }
   }
   return overrides;
 }

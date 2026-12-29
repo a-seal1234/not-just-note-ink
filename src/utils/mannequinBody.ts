@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { faceShapeWeights, type FaceValues } from './faceShape';
+import { createSkeleton, shapeSkeleton, showSkinOrBones, type FigureShift, type FigureSkeleton } from './figureSkeleton';
+import { boneFace, faceShapeWeights, type FaceValues } from './faceShape';
 import { resetJoint } from './jointHandles3D';
 
 /** Body sliders, each 0..1. 0.5 everywhere is the model's rest shape. */
@@ -14,7 +15,11 @@ export interface BodyShape {
 export type HandCurls = [number, number, number, number, number];
 export type HandSide = 'left' | 'right';
 
+/** What a figure, hand, or head shows: its skin or only the bones */
+export type FigureView = 'skin' | 'bones';
+
 export interface MannequinState {
+  view: FigureView;
   shape: BodyShape;
   hands: Record<HandSide, HandCurls>;
   /** Only the head model has a face to change */
@@ -24,12 +29,14 @@ export interface MannequinState {
 export const FINGER_NAMES = ['thumb', 'index', 'middle', 'ring', 'pinky'] as const;
 
 export const createDefaultMannequinState = (): MannequinState => ({
+  view: 'skin',
   shape: { gender: 0.5, age: 0.5, muscle: 0.5, weight: 0.5 },
   hands: { left: [0, 0, 0, 0, 0], right: [0, 0, 0, 0, 0] },
   face: {},
 });
 
 export const cloneMannequinState = (s: MannequinState): MannequinState => ({
+  view: s.view,
   shape: { ...s.shape },
   hands: { left: [...s.hands.left], right: [...s.hands.right] },
   face: { ...s.face },
@@ -61,6 +68,8 @@ export interface MannequinBody {
   hands: HandSide[];
   isFullFigure: boolean;
   hasFace: boolean;
+  /** Added by `addSkeleton` the first time the bones are shown */
+  skeleton: FigureSkeleton | null;
 }
 
 const AXIS_ORDER: Array<keyof BodyShape> = ['gender', 'age', 'muscle', 'weight'];
@@ -123,6 +132,7 @@ export function setupMannequinBody(root: THREE.Object3D): MannequinBody | null {
     hands: (['left', 'right'] as const).filter((s) => extras!.joints.includes(`hand_${s[0]}`)),
     isFullFigure: extras.joints.includes('hips'),
     hasFace: extras.joints.includes('eye_l'),
+    skeleton: null,
   };
   found[0].userData.restPosition = found[0].position.clone();
   return body;
@@ -171,6 +181,44 @@ export function applyBodyShape(body: MannequinBody, shape: BodyShape, face: Face
   bones[0].updateMatrixWorld(true);
   // three rebuilds these lazily from null, its types just don't say so
   Object.assign(mesh, { boundingBox: null, boundingSphere: null });
+}
+
+/** How far the skin and joints are from the rest shape */
+function figureShift(body: MannequinBody, shape: BodyShape, face: FaceValues): FigureShift {
+  const { extras, restPositions, shapeDeltas } = body;
+  const weights = new Map([...shapeWeights(shape, extras.axes), ...faceShapeWeights(face)]);
+  const skin = new Float32Array(restPositions.length);
+  for (const { name, deltas } of shapeDeltas) {
+    const w = weights.get(name);
+    if (!w) continue;
+    for (let i = 0; i < skin.length; i++) skin[i] += w * deltas[i];
+  }
+  // In the order of the skeleton, which the skin weights use
+  const joints = body.mesh.skeleton.bones.map((bone) => {
+    const b = body.bones.indexOf(bone);
+    const shift = new THREE.Vector3();
+    for (const [name, w] of weights) {
+      const d = extras.jointShifts[name]?.[b];
+      if (d) shift.addScaledVector(new THREE.Vector3(...d), w);
+    }
+    return shift;
+  });
+  return { skin, joints };
+}
+
+/** Shows the skin or the bones, and fits the bones to the body sliders. Hidden ones wait until they are shown. */
+export function applyFigureView(
+  body: MannequinBody,
+  { view, shape, face }: Pick<MannequinState, 'view' | 'shape' | 'face'>
+): void {
+  showSkinOrBones(body, view);
+  if (!body.skeleton || view === 'skin') return;
+  const follow = figureShift(body, { ...shape, muscle: 0.5, weight: 0.5 }, boneFace(face));
+  shapeSkeleton(body.skeleton, follow, figureShift(body, shape, face), face.exprMouthOpen ?? 0);
+}
+
+export function addSkeleton(body: MannequinBody, model: Parameters<typeof createSkeleton>[1]): void {
+  body.skeleton ??= createSkeleton(body, model);
 }
 
 const fingerBone = (body: MannequinBody, finger: string, joint: number, side: HandSide) =>

@@ -5,6 +5,7 @@ import {
   VectorStroke,
 } from '../types/editor';
 import { computeMangaTextLayout, renderMangaTextToCanvas } from './mangaTextEngine';
+import { cleanTextTransform, invertTextMatrix, textMatrix, transformedBox } from './textTransform';
 import { releaseTemporaryCanvas } from './tauriEnv';
 import {
   clearNativeLayer,
@@ -30,7 +31,15 @@ export function renderTextLayerData(
   textData: TextLayerData
 ): void {
   if (!textData.text || !textData.text.trim()) return;
-  renderMangaTextToCanvas(ctx, textData.text, textData.x, textData.y, {
+  // A turned or stretched text is drawn through its matrix, a plain one straight at its place
+  const isShaped = Object.keys(cleanTextTransform(textData)).length > 0;
+  if (isShaped) {
+    const { a, b, c, d } = textMatrix(textData);
+    ctx.save();
+    ctx.translate(textData.x, textData.y);
+    ctx.transform(a, b, c, d, 0, 0);
+  }
+  renderMangaTextToCanvas(ctx, textData.text, isShaped ? 0 : textData.x, isShaped ? 0 : textData.y, {
     fontSize: textData.fontSize,
     fontFamily: textData.fontFamily,
     writingMode: textData.writingMode || 'horizontal-tb',
@@ -49,17 +58,11 @@ export function renderTextLayerData(
     maxWidth: textData.maxWidth,
     anchorTopLeft: true,
   });
+  if (isShaped) ctx.restore();
 }
 
-/**
- * Computes approximate hit-test bounding box for a non-destructive text layer in document coordinates.
- */
-export function getTextLayerBounds(textData: TextLayerData): {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-} {
+/** Size of the text before it is stretched, slanted or turned. */
+function getTextBoxSize(textData: TextLayerData): { width: number; height: number } {
   const layout = computeMangaTextLayout(textData.text || ' ', {
     fontSize: textData.fontSize,
     fontFamily: textData.fontFamily,
@@ -75,11 +78,21 @@ export function getTextLayerBounds(textData: TextLayerData): {
     anchorTopLeft: true,
   });
   return {
-    x: textData.x,
-    y: textData.y,
     width: Math.max(24, Math.ceil(layout.width)),
     height: Math.max(24, Math.ceil(layout.height)),
   };
+}
+
+/** The upright box around the text as it lies on the canvas. */
+export function getTextLayerBounds(textData: TextLayerData): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} {
+  const { width, height } = getTextBoxSize(textData);
+  const box = transformedBox(textData, 0, 0, width, height);
+  return { x: textData.x + box.x, y: textData.y + box.y, width: box.width, height: box.height };
 }
 
 /**
@@ -90,12 +103,17 @@ export function hitTestTextLayer(
   pt: { x: number; y: number },
   padding = 12
 ): boolean {
-  const b = getTextLayerBounds(textData);
+  const { width, height } = getTextBoxSize(textData);
+  // In the box's own units; the padding stays the same size on the canvas
+  const m = textMatrix(textData);
+  const local = invertTextMatrix(m, pt.x - textData.x, pt.y - textData.y);
+  const padX = padding / Math.hypot(m.a, m.b);
+  const padY = padding / Math.hypot(m.c, m.d);
   return (
-    pt.x >= b.x - padding &&
-    pt.x <= b.x + b.width + padding &&
-    pt.y >= b.y - padding &&
-    pt.y <= b.y + b.height + padding
+    local.x >= -padX &&
+    local.x <= width + padX &&
+    local.y >= -padY &&
+    local.y <= height + padY
   );
 }
 
@@ -136,7 +154,11 @@ function renderTextLayerChunks(
 ): TextLayerChunk[] | null {
   if (!textData) return [];
   const b = getTextLayerBounds(textData);
-  const pad = Math.ceil(Math.max(32, (textData.outlineWidth ?? 0) * 4 + textData.fontSize));
+  const stretch = Math.max(1, textData.scaleX ?? 1, textData.scaleY ?? 1);
+  const slant = 1 + Math.abs(Math.tan(((textData.skewX ?? 0) * Math.PI) / 180));
+  const pad = Math.ceil(
+    Math.max(32, (textData.outlineWidth ?? 0) * 4 + textData.fontSize) * stretch * slant
+  );
   const minX = Math.max(0, Math.floor(b.x - pad));
   const minY = Math.max(0, Math.floor(b.y - pad));
   const maxX = Math.min(dimensions.width, Math.ceil(b.x + b.width + pad));

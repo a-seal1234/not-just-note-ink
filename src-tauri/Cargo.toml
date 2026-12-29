@@ -1,6 +1,6 @@
 [package]
 name = "ink-studio"
-version = "2.4.0"
+version = "2.4.1"
 description = "Collaborative Drawing Studio"
 authors = ["Sora"]
 license = "GPL-3.0"

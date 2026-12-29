@@ -392,6 +392,7 @@ export const ES_MENU: TranslationDictionary = {
   'Lasso (L)': 'Lazo (L)',
   'Magic Wand (W)': 'Varita mágica (W)',
   'Selection Pen': 'Pluma de selección',
+  'Selection: Marquee (M) / Lasso (L) / Magic Wand (W) / Pen': 'Selección: marco (M), lazo (L), varita mágica (W), pluma',
   'Fill (G)': 'Rellenar (G)',
   'Gradient: Linear / Radial / Mesh (Shift+G)': 'Degradado: lineal / radial / de malla (Mayús+G)',
   'Shapes (U)': 'Formas (U)',

@@ -22,6 +22,7 @@ import {
   detachPanelToFloatingInLayout,
   findPanelLocation,
   getColumnWidthBounds,
+  getFloatingSizeBounds,
   getPresetLayout,
   listVisiblePanelIds,
   mirrorWorkspaceLayout,
@@ -496,6 +497,36 @@ describe('Pass 5: Workspace Archetypes, Left-Handed Mirror & Custom Workspaces',
       }
     }
     workspaceStoreActions.setLeftHandedMode(false);
+  });
+
+  it('lets the Brush Size panel be as narrow as one column of sizes, but not the panels stacked with it', () => {
+    workspaceStoreActions.applyPreset('clip-studio');
+    workspaceStoreActions.movePanel('brush-size', { side: 'left' });
+    const own = findPanelLocation(useWorkspaceStore.getState().layout, 'brush-size')!;
+    workspaceStoreActions.resizeColumn(own.colId!, 20);
+    expect(findColumn(own.colId!)?.width).toBe(72);
+    // The narrow width survives storing and loading the layout
+    const stored = sanitizeLayout(JSON.parse(JSON.stringify(useWorkspaceStore.getState().layout)))!;
+    expect([...stored.leftDocks, ...stored.rightDocks].find((c) => c.id === own.colId)?.width).toBe(72);
+    expect(getFloatingSizeBounds(['brush-size']).minWidth).toBe(72);
+
+    workspaceStoreActions.movePanel('tool-property', { side: 'left', targetColId: own.colId });
+    workspaceStoreActions.resizeColumn(own.colId!, 20);
+    expect(findColumn(own.colId!)?.width).toBe(DOCK_PANEL_META['tool-property'].minWidth);
+    expect(getFloatingSizeBounds(['brush-size', 'tool-property']).minWidth).toBe(176);
+
+    // Stacked with the tools, the column is at once as wide as it has to be
+    for (const [first, second] of [['tools', 'brush-size'], ['brush-size', 'tools']] as const) {
+      workspaceStoreActions.applyPreset('clip-studio');
+      workspaceStoreActions.movePanel(first, { side: 'left' });
+      const { colId } = findPanelLocation(useWorkspaceStore.getState().layout, first)!;
+      workspaceStoreActions.resizeColumn(colId!, 80);
+      workspaceStoreActions.movePanel(second, { side: 'left', targetColId: colId });
+      const width = findColumn(colId!)!.width;
+      workspaceStoreActions.resizeColumn(colId!, width);
+      expect(width).toBeGreaterThan(100);
+      expect(findColumn(colId!)!.width).toBe(width);
+    }
   });
 
   it('keeps the Pages panel where the user moved it', () => {
@@ -990,6 +1021,7 @@ describe('Pass 5 UI Components: ToolOptionsBar Isolation, Left-Handed HUDs, Head
   });
 
   it('mirrors automatic edge anchoring for QuickBrushPanel and FloatingBrushPill when Left-Handed Mode toggles', () => {
+    workspaceStoreActions.setQuickBrushPanelVisible(true);
     act(() => {
       root = createRoot(dom.container as unknown as Element);
       root.render(

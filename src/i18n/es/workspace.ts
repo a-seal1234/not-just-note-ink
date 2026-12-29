@@ -464,6 +464,8 @@ export const ES_WORKSPACE: TranslationDictionary = {
   'Desktop': 'Escritorio',
   'Web': 'Web',
   'License': 'Licencia',
+  '3D Skeleton': 'Esqueleto 3D',
+  'modified': 'modificado',
   'Stack': 'Tecnologías',
   "What's New in v{version}": 'Novedades de la versión v{version}',
   'Updates': 'Actualizaciones',

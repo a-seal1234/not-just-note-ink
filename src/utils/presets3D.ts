@@ -6,6 +6,7 @@ import {
   cloneMannequinState,
   FINGER_NAMES,
   type BodyShape,
+  type FigureView,
   type HandCurls,
   type HandSide,
 } from './mannequinBody';
@@ -34,6 +35,8 @@ export interface Preset3DData {
   curls?: HandCurls;
   shape?: BodyShape;
   face?: FaceValues;
+  /** Missing in presets from before the figure could show its bones */
+  view?: FigureView;
   /** Rotation and size of the whole model */
   rotation?: Quat;
   scale?: Vec3;
@@ -142,7 +145,10 @@ export function capturePreset(obj: StageObject, { kind, side = 'left' }: Preset3
     if (kind === 'shape' || kind === 'face' || kind === 'model') data.shape = state.shape;
     if (kind === 'face') data.face = pickExpression(state.face, false);
     if (kind === 'expression') data.face = pickExpression(state.face, true);
-    if (kind === 'model') data.face = state.face;
+    if (kind === 'model') {
+      data.face = state.face;
+      data.view = state.view;
+    }
   }
   if (kind === 'model') {
     data.rotation = toQuat(obj.root.quaternion);
@@ -158,6 +164,7 @@ export function applyPreset(obj: StageObject, data: Preset3DData, side?: HandSid
 
   if (body && state) {
     if (data.shape) state.shape = { ...data.shape };
+    if (data.view) state.view = data.view;
     if (data.face) {
       // A face keeps the current expression, and an expression keeps the face
       const kept =

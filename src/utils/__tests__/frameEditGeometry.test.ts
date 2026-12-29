@@ -104,7 +104,7 @@ describe('frameEditGeometry', () => {
       handle: { kind: 'body' },
     });
     expect(hitTestFrames(folders, null, { x: 500, y: 300 }, 1)).toBeNull();
-    // Selected: vertex, edge and extend triangle (16 px outside the right edge midpoint)
+    // Selected: vertex, edge and extend triangle (26 px outside the right edge midpoint)
     expect(hitTestFrames(folders, A, { x: 103, y: 98 }, 1)?.handle).toEqual({
       kind: 'vertex',
       index: 0,
@@ -113,10 +113,15 @@ describe('frameEditGeometry', () => {
       kind: 'edge',
       index: 1,
     });
-    expect(hitTestFrames(folders, A, { x: 496, y: 300 }, 1)?.handle).toEqual({
+    expect(hitTestFrames(folders, A, { x: 506, y: 300 }, 1)?.handle).toEqual({
       kind: 'extend',
       index: 1,
     });
+    // Handles are easy to hit: 12 px next to the corner or the edge is enough
+    expect(hitTestFrames(folders, A, { x: 88, y: 100 }, 1)?.handle.kind).toBe('vertex');
+    expect(hitTestFrames(folders, A, { x: 468, y: 200 }, 1)?.handle.kind).toBe('edge');
+    // A panel that is small on the screen can still be moved by its inside
+    expect(hitTestFrames(folders, A, { x: 290, y: 300 }, 0.06)?.handle.kind).toBe('body');
     // Tolerance scales with zoom: 10 doc px is a miss at 2x zoom
     expect(hitTestFrames(folders, A, { x: 490, y: 200 }, 2)?.handle.kind).not.toBe('edge');
   });

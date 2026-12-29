@@ -2,6 +2,7 @@
 import { useSyncExternalStore } from 'react';
 import * as THREE from 'three';
 import type { HandSide } from '../utils/mannequinBody';
+import { showSkinOrBones } from '../utils/figureSkeleton';
 import type { Preset3DChoice, Preset3DData } from '../utils/presets3D';
 import type { StageObject } from '../utils/stageObjects3D';
 import { handleIndexedDbError } from '../utils/safeStorage';
@@ -144,6 +145,12 @@ export function presetThumbnail(obj: StageObject, { kind, side = 'left' }: Prese
   const putBack: Array<() => void> = [];
   try {
     root.visible = true;
+    const { body, mannequin } = obj;
+    if (body && mannequin && kind !== 'model') {
+      // Only whole-model presets keep the bones view
+      showSkinOrBones(body, 'skin');
+      putBack.push(() => showSkinOrBones(body, mannequin.view));
+    }
     root.traverse((o) => {
       if (o.userData.is3DOutline || o.userData.is3DHelper) {
         const shown = o.visible;
@@ -157,7 +164,7 @@ export function presetThumbnail(obj: StageObject, { kind, side = 'left' }: Prese
       let part = shareGeometry(geometry);
       if (mesh.isSkinnedMesh) {
         // Measured again in the current pose
-        Object.assign(mesh, { boundingBox: null, boundingSphere: null });
+        if (!mesh.userData.isSkeleton) Object.assign(mesh, { boundingBox: null, boundingSphere: null });
         if (kind === 'hand') {
           const inHand = new RegExp(`^(hand|thumb|index|middle|ring|pinky)_.*${side === 'left' ? 'l' : 'r'}$`);
           part = onlyHand(geometry, new Set(mesh.skeleton.bones.flatMap((b, i) => (inHand.test(b.name) ? [i] : []))));

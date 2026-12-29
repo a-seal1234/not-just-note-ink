@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Hash, X } from 'lucide-react';
+import { useTextFont } from '../hooks/usePrivateFonts';
 import { isImeComposing, useI18n } from '../i18n';
 import { projectManager } from '../services/projectManager';
 import { useProjectStore } from '../stores/useProjectStore';
@@ -324,6 +325,7 @@ const NumberPreview: React.FC<{ project: ComicProject; numbers: PageNumbers }> =
   // First two facing pages with a number, else the row of the first numbered page
   const { pages } = project;
   const { start, firstPage, fontFamily, sizeMm, color, outline, place } = numbers;
+  const fontVersion = useTextFont(fontFamily);
   const sheets = useMemo(() => {
     const marks = getPageMarks(numbers, pages, layout);
     const rows = arrangePages(pages, layout);
@@ -342,7 +344,7 @@ const NumberPreview: React.FC<{ project: ComicProject; numbers: PageNumbers }> =
       });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pages, layout, start, firstPage, fontFamily, sizeMm, color, outline, place]);
+  }, [pages, layout, start, firstPage, fontFamily, sizeMm, color, outline, place, fontVersion]);
 
   const guide = (widthMm: number, heightMm: number, stroke: string) => {
     const width = mmToPixels(widthMm, PREVIEW_DPI);

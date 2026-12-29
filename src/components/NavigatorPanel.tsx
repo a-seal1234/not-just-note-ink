@@ -552,8 +552,6 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         ctx.lineTo(pts[3].x, pts[3].y);
         ctx.closePath();
 
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.08)';
-        ctx.fill();
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 1.5;
         ctx.stroke();

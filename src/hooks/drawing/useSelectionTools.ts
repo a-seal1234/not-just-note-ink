@@ -62,6 +62,7 @@ import { t } from '../../i18n';
 import { meshWarpNeedsGpuMessage } from '../../utils/nativeGpuApi';
 import { PushHistoryStepFn } from './types';
 import { guardCollabEdit } from '../../utils/collabEditGuard';
+import { getEffectiveLockReason } from '../layerManager/layerTreeOps';
 
 /** True when edits go to the layer's mask instead of its pixels. */
 function isEditingLayerMask(layer: LayerItem | null | undefined): boolean {
@@ -447,8 +448,13 @@ export function useSelectionTools({
 
   const handleClearSelection = useCallback(() => {
     if (!selection) return;
+    const lockReason = getEffectiveLockReason(layers, activeLayerId);
+    if (lockReason) {
+      showToast(lockReason === 'group' ? t('Group is locked') : t('Layer is locked'));
+      return;
+    }
     const targetMask = isEditingLayerMask(activeLayer);
-    if (!activeLayer || (activeLayer.type !== 'raster' && !targetMask) || activeLayer.locked) {
+    if (!activeLayer || (activeLayer.type !== 'raster' && !targetMask)) {
       showToast(t('Select an unlocked raster layer'));
       return;
     }
@@ -461,12 +467,17 @@ export function useSelectionTools({
         if (res?.modified) updateLayerThumbnail(lid, true);
       })
       .catch(() => {});
-  }, [selection, activeLayer, activeLayerId, flushPendingHistoryTasks, updateLayerThumbnail, showToast]);
+  }, [selection, layers, activeLayer, activeLayerId, flushPendingHistoryTasks, updateLayerThumbnail, showToast]);
 
   const handleDeleteOutsideSelection = useCallback(() => {
     if (!selection) return;
+    const lockReason = getEffectiveLockReason(layers, activeLayerId);
+    if (lockReason) {
+      showToast(lockReason === 'group' ? t('Group is locked') : t('Layer is locked'));
+      return;
+    }
     const targetMask = isEditingLayerMask(activeLayer);
-    if (!activeLayer || (activeLayer.type !== 'raster' && !targetMask) || activeLayer.locked) {
+    if (!activeLayer || (activeLayer.type !== 'raster' && !targetMask)) {
       showToast(t('Select an unlocked raster layer'));
       return;
     }
@@ -479,7 +490,7 @@ export function useSelectionTools({
         if (res?.modified) updateLayerThumbnail(lid, true);
       })
       .catch(() => {});
-  }, [selection, activeLayer, activeLayerId, flushPendingHistoryTasks, updateLayerThumbnail, showToast]);
+  }, [selection, layers, activeLayer, activeLayerId, flushPendingHistoryTasks, updateLayerThumbnail, showToast]);
 
   const handleCopySelection = useCallback(() => {
     if (!activeLayer || activeLayer.type !== 'raster') {

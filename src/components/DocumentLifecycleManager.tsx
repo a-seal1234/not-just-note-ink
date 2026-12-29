@@ -60,6 +60,9 @@ import {
 } from '../utils/inkbBrushFormat';
 import { documentStore } from '../utils/documentStore';
 import {
+  getDeleteLockReason,
+} from '../hooks/layerManager/layerTreeOps';
+import {
   computeRecommendedSettings,
   NativeAdapterHint,
   performanceManager,
@@ -948,6 +951,11 @@ export function useDocumentLifecycle({
   }, [onDeselectAfterPaste, onStartTransformImportedLayer, pasteLayer, pushHistoryStep, showToast]);
 
   const handleDeleteSelectedLayer = useCallback(() => {
+    const lockReason = getDeleteLockReason(layers, [activeLayerId]);
+    if (lockReason) {
+      showToast(lockReason === 'group' ? t('Group is locked') : t('Layer is locked'));
+      return;
+    }
     const rasterCount = layers.filter((l) => l.type === 'raster').length;
     if (rasterCount <= 1) {
       showToast(t('Cannot delete the only raster layer'));

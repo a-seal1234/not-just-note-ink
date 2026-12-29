@@ -84,6 +84,8 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     const activeMeta = activePanelId ? DOCK_PANEL_META[activePanelId] : undefined;
     const isMultiTab = safePanelIds.length > 1;
     const isNarrow = panel.width < 150;
+    // Only the menu, which can collapse the panel too, and the close button fit
+    const isTiny = panel.width < 96;
     useTabStripTouchAction(tabStripRef, 'x', safePanelIds.join('|'));
     const panelShortcutLabel = useDockPanelShortcutLabel(activePanelId);
 
@@ -454,25 +456,27 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 <Pin className="w-3 h-3" />
               </button>
             )}
-            <button
-              type="button"
-              data-testid={`floating-collapse-btn-${activePanelId}`}
-              onClick={() => workspaceStoreActions.toggleFloatingCollapsed(panel.id)}
-              title={panel.collapsed ? t('Expand Panel') : t('Hide / Collapse Panel')}
-              aria-label={
-                panel.collapsed
-                  ? t('Expand {title}', { title: td(activeMeta.title) })
-                  : t('Hide {title}', { title: td(activeMeta.title) })
-              }
-              aria-expanded={!panel.collapsed}
-              className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
-                panel.collapsed
-                  ? 'text-ui-accent bg-ui-control-active'
-                  : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
-              }`}
-            >
-              <Minus className="w-3 h-3" />
-            </button>
+            {!isTiny && (
+              <button
+                type="button"
+                data-testid={`floating-collapse-btn-${activePanelId}`}
+                onClick={() => workspaceStoreActions.toggleFloatingCollapsed(panel.id)}
+                title={panel.collapsed ? t('Expand Panel') : t('Hide / Collapse Panel')}
+                aria-label={
+                  panel.collapsed
+                    ? t('Expand {title}', { title: td(activeMeta.title) })
+                    : t('Hide {title}', { title: td(activeMeta.title) })
+                }
+                aria-expanded={!panel.collapsed}
+                className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
+                  panel.collapsed
+                    ? 'text-ui-accent bg-ui-control-active'
+                    : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
+                }`}
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+            )}
             <button
               type="button"
               data-testid={`floating-close-btn-${activePanelId}`}

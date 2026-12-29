@@ -319,6 +319,44 @@ describe('projectManager', () => {
       }
     });
 
+    it('waits for the font of the numbers', async () => {
+      const fonts = new Set<unknown>();
+      let fails = true;
+      const drawnWith: number[] = [];
+      const box = { actualBoundingBoxAscent: 70, actualBoundingBoxDescent: 0, actualBoundingBoxLeft: 0, actualBoundingBoxRight: 9 };
+      const ctx = { measureText: () => box, strokeText: () => {}, fillText: () => drawnWith.push(fonts.size) };
+      const createElement = () => ({ getContext: () => ctx, toDataURL: () => `data:image/png;base64,${btoa('a')}` });
+      vi.stubGlobal('document', { createElement, fonts });
+      vi.stubGlobal(
+        'FontFace',
+        class {
+          load = async () => {
+            if (fails) throw new Error('rejected');
+            return this;
+          };
+        }
+      );
+      const numbers = { ...DEFAULT_PAGE_NUMBERS, fontFamily: "'Walrus Manga', sans-serif" };
+      useProjectStore.setState({ project: { ...project('a'), pageNumbers: numbers } });
+      try {
+        // No export with a substitute
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        expect(await projectManager.exportPages(['a'], pdf)).toBe(false);
+        expect(commands()).not.toContain('project_export');
+
+        fails = false;
+        const now = Date.now();
+        vi.spyOn(Date, 'now').mockReturnValue(now + 5000);
+        expect(await projectManager.exportPages(['a'], pdf)).toBe(true);
+        // Regular, italic, bold and bold italic
+        expect(drawnWith).toEqual([4]);
+      } finally {
+        vi.mocked(Date.now).mockRestore?.();
+        vi.mocked(console.warn).mockRestore?.();
+        vi.unstubAllGlobals();
+      }
+    });
+
     it('fails instead of leaving the numbers out', async () => {
       vi.stubGlobal('document', { createElement: () => ({ getContext: () => null }) });
       try {

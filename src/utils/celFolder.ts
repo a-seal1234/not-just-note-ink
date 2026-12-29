@@ -47,6 +47,9 @@ function getLooseCels(layers: LayerItem[], timeline: AnimationTimeline): string[
 }
 
 export function planCelFolder(layers: LayerItem[], timeline: AnimationTimeline): CelFolder {
+  // With several rows of cels, a new cel goes into the folder of the selected row
+  const row = layers.find((l) => l.id === timeline.trackId);
+  if (row) return { id: row.id, name: row.name, members: [] };
   const folder = findCelFolder(layers, timeline);
   if (folder) return { id: folder.id, name: folder.name, members: [] };
   return {

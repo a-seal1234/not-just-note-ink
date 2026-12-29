@@ -26,7 +26,9 @@ import {
   HumanoidBones,
 } from '../utils/mannequin3D';
 import {
+  addSkeleton,
   applyBodyShape,
+  applyFigureView,
   applyGaze,
   applyHandCurls,
   createDefaultMannequinState,
@@ -37,6 +39,8 @@ import {
   resetMannequinPose,
   setupMannequinBody,
 } from '../utils/mannequinBody';
+import { loadSkeleton, skeletonFile } from '../utils/figureSkeleton';
+import { modelAssetUrl } from '../utils/materials3D';
 import {
   createJointHandles,
   JOINT_HANDLE_PREFIX,
@@ -256,6 +260,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   const toonGradientTexRef = useRef<THREE.DataTexture | null>(null);
   const mannequinBonesRef = useRef<HumanoidBones | null>(null);
   const mannequinBodyRef = useRef<MannequinBody | null>(null);
+  const applyShadingRef = useRef<(mode: Shading3DMode, roughness: number, outline: boolean) => void>(() => {});
   const jointHandlesRef = useRef<JointHandles | null>(null);
   const ikHandlesRef = useRef<Record<string, THREE.Mesh> | null>(null);
   const ikHandlesContainerRef = useRef<THREE.Group | null>(null);
@@ -538,6 +543,30 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     );
   }, []);
 
+  // Shows the skin or bones each model is set to. A skeleton file is loaded on first use.
+  const syncFigureViews = useCallback(() => {
+    for (const obj of objectsRef.current) {
+      const { body, mannequin } = obj;
+      if (!body || !mannequin) continue;
+      applyFigureView(body, mannequin);
+      if (mannequin.view === 'skin' || body.skeleton) continue;
+      const file = skeletonFile(body);
+      loadSkeleton(modelAssetUrl(file))
+        .then((model) => {
+          // It may have been removed for good, or loaded by an earlier call
+          if (body.skeleton || objectPoolRef.current.get(obj.id) !== obj) return;
+          addSkeleton(body, model);
+          applyFigureView(body, obj.mannequin ?? mannequin);
+          const s = use3DStore.getState();
+          applyShadingRef.current(s.shadingMode, s.materialRoughness, s.toonOutline);
+        })
+        .catch((err) => {
+          console.error('[3D] Skeleton load error:', err);
+          uiStoreActions.showToast(t('Failed to load 3D model "{name}".', { name: file }));
+        });
+    }
+  }, [t]);
+
   // Points every "current model" ref and store field at one model
   const setActiveObject = useCallback(
     (obj: StageObject | null) => {
@@ -563,8 +592,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       publishObjects();
       syncHandleVisibility();
       syncGizmoAttachment();
+      syncFigureViews();
     },
-    [publishObjects, syncGizmoAttachment, syncHandleVisibility]
+    [publishObjects, syncFigureViews, syncGizmoAttachment, syncHandleVisibility]
   );
 
   const setActiveMannequin = useCallback((next: MannequinState) => {
@@ -662,6 +692,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           publishObjects();
           syncHandleVisibility();
           syncGizmoAttachment();
+          syncFigureViews();
         } else {
           setActiveObject(
             objectsRef.current.find((o) => o.id === snap.activeObjectId) ?? objectsRef.current[objectsRef.current.length - 1] ?? null
@@ -705,6 +736,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       requestRender,
       schedulePerspectiveRulerSync,
       setActiveObject,
+      syncFigureViews,
       syncGizmoAttachment,
       syncHandleVisibility,
       syncHistoryFlagsToStore,
@@ -931,6 +963,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     },
     [requestRender]
   );
+
+  applyShadingRef.current = applyShadingAndStyle;
 
   // Initialize Three.js scene strictly locally on a fresh canvas per lifecycle
   useEffect(() => {
@@ -1997,10 +2031,12 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       applyHandCurls(body, 'left', next.hands.left, prev.hands.left);
       applyHandCurls(body, 'right', next.hands.right, prev.hands.right);
       setActiveMannequin(next);
+      const look = ({ view, shape, face }: MannequinState) => JSON.stringify([view, shape, face]);
+      if (look(prev) !== look(next)) syncFigureViews();
       syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
       requestRender();
     },
-    [requestRender, setActiveMannequin]
+    [requestRender, setActiveMannequin, syncFigureViews]
   );
 
   const captureActivePreset = useCallback((choice: Preset3DChoice) => {

@@ -67,7 +67,7 @@ describe('frame edit overlay on the artboard', () => {
       const svg = svgOf(render({ selectedPolygon: square, previewPolygons: [] }, zoom));
       return Number(svg.match(/<rect [^>]* width="([\d.]+)"/)![1]) * zoom;
     };
-    for (const zoom of [0.25, 1, 4]) expect(width(zoom)).toBeCloseTo(7);
+    for (const zoom of [0.25, 1, 4]) expect(width(zoom)).toBeCloseTo(12);
   });
 
   it('draws the panels that a drag changes, also without a selection', () => {

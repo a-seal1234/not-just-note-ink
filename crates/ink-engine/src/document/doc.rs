@@ -689,12 +689,47 @@ impl Document {
         layer_meta
     }
 
+    /// Returns true if the layer itself or any ancestor folder is locked.
+    pub fn is_layer_effectively_locked(&self, layer_id: &str) -> bool {
+        let mut cur_id: Option<&str> = Some(layer_id);
+        let mut depth = 0usize;
+        while let Some(id) = cur_id {
+            if depth >= 64 {
+                break;
+            }
+            let Some(node) = self.layer(id) else {
+                break;
+            };
+            if node.meta.locked {
+                return true;
+            }
+            cur_id = node.meta.parent_id.as_deref();
+            depth += 1;
+        }
+        false
+    }
+
+    /// Returns true if the layer cannot be deleted because it, any ancestor folder,
+    /// or any descendant inside it is locked.
+    pub fn is_layer_protected_from_delete(&self, layer_id: &str) -> bool {
+        if self.is_layer_effectively_locked(layer_id) {
+            return true;
+        }
+        let subtree = self.collect_subtree_ids(layer_id);
+        subtree
+            .iter()
+            .any(|id| self.layer(id).is_some_and(|l| l.meta.locked))
+    }
+
     /// Deletes a layer (and any descendant layers if it is a folder), retaining O(1) CoW grid
     /// snapshots in history so Undo restores every pixel instantaneously.
     pub fn delete_layer(&mut self, layer_id: &str, record_history: bool) -> Result<Vec<LayerId>, String> {
         let Some(_) = self.layer_index(layer_id) else {
             return Err(format!("Layer not found: {layer_id}"));
         };
+        if self.is_layer_protected_from_delete(layer_id) {
+            return Err("Target layer is locked".to_string());
+        }
         let before_layers: Vec<LayerNodeMeta> =
             self.layers.iter().map(|l| l.meta.clone()).collect();
         let before_active = self.active_layer_id.clone();
@@ -1089,12 +1124,12 @@ impl Document {
     pub fn clear_layer(&mut self, layer_id: &str, record_history: bool) -> Result<(), String> {
         let is_bg = Self::is_background_layer_id(layer_id);
         let dims = self.dimensions;
+        if self.is_layer_effectively_locked(layer_id) {
+            return Err("Target layer is locked".to_string());
+        }
         let Some(node) = self.layer_mut(layer_id) else {
             return Err(format!("Layer not found: {layer_id}"));
         };
-        if node.meta.locked {
-            return Err("Target layer is locked".to_string());
-        }
         let before_snap = node.grid.snapshot_all_cow(TileKind::Raster);
         let before_impasto_snap = node.grid.snapshot_all_cow(TileKind::ImpastoHeight);
         // Capture the stroke list before clearing so the history can bring it back on undo.
@@ -1338,6 +1373,9 @@ impl Document {
         let before_active = self.active_layer_id.clone();
         let dims = self.dimensions;
 
+        if self.is_layer_effectively_locked(layer_id) {
+            return Err("Target layer is locked".to_string());
+        }
         let Some(node) = self.layer_mut(layer_id) else {
             return Err(format!("Layer not found: {layer_id}"));
         };

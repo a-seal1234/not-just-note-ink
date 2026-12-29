@@ -177,7 +177,7 @@ pub fn is_animated(doc: &Document) -> bool {
             Some(Value::Object(o)) => !o.is_empty(),
             _ => false,
         };
-        ["cels", "audioClips", "camera", "motions", "symbols"].into_iter().any(filled)
+        ["cels", "otherTracks", "audioClips", "camera", "motions", "symbols"].into_iter().any(filled)
             || timeline.get("parked").is_some_and(has_content)
     }
     doc.animation_timeline.as_ref().is_some_and(has_content)

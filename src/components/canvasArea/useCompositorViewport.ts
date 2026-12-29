@@ -247,7 +247,9 @@ export function useCompositorViewport({
   const groupCels = useUiStore((s) => s.appSettings.groupAnimationCels);
   const autoCreateCelFolder = useMemo(
     () =>
-      groupCels && animationTimeline && autoCreateCelForFrame !== null
+      (groupCels || animationTimeline?.trackId) &&
+      animationTimeline &&
+      autoCreateCelForFrame !== null
         ? planCelFolder(layers, animationTimeline)
         : null,
     [groupCels, animationTimeline, autoCreateCelForFrame, layers]

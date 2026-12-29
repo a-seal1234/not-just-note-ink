@@ -431,7 +431,7 @@ export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
     shortTitle: 'Size',
     defaultSide: 'left',
     defaultWidth: 196,
-    minWidth: 148,
+    minWidth: 72,
     maxWidth: 340,
     defaultFloatWidth: 236,
     defaultFloatHeight: 280,

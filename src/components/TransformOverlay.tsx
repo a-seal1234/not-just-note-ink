@@ -64,6 +64,9 @@ const AFFINE_HANDLE_NORMALS: Record<AffineHandleKey, [number, number]> = {
   w: [-1, 0],
 };
 
+/** In the order of the corners of the transform quad. */
+const AFFINE_CORNERS: readonly AffineHandleKey[] = ['nw', 'ne', 'se', 'sw'];
+
 export function normalizeAngleDeg(deg: number): number {
   let a = ((deg + 180) % 360 + 360) % 360 - 180;
   if (a <= -180) a += 360;
@@ -242,6 +245,13 @@ function computeAffineQuad(s: TransformSession): [Point2D, Point2D, Point2D, Poi
     y: cy + lx * sin + ly * cos,
   });
   return [rot(-hw, -hh), rot(hw, -hh), rot(hw, hh), rot(-hw, hh)];
+}
+
+/** Corners of the Free Transform box in the order of the picture's own corners, also when flipped. */
+export function affineToPerspectiveQuad(s: TransformSession): [Point2D, Point2D, Point2D, Point2D] {
+  const [nw, ne, se, sw] = computeAffineQuad(s);
+  const [a, b, c, d] = s.flipH ? [ne, nw, sw, se] : [nw, ne, se, sw];
+  return s.flipV ? [d, c, b, a] : [a, b, c, d];
 }
 
 function buildUpdatePayload(s: TransformSession): NativeTransformUpdatePayload {
@@ -834,6 +844,22 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
     });
   };
 
+  /** Ctrl+drag: moves one corner on its own, which turns the box into a perspective quad. */
+  const handleAffineDistort = (e: React.PointerEvent, corner: number) => {
+    const baseQuad = affineToPerspectiveQuad(session);
+    const base = computeAffineQuad(session)[corner];
+    const index = baseQuad.findIndex((p) => p.x === base.x && p.y === base.y);
+    startPointerDrag(e, (dx, dy) => {
+      updateAndSync((prev) => ({
+        ...prev,
+        mode: 'perspective',
+        perspectiveQuad: baseQuad.map((p, i) =>
+          i === index ? { x: p.x + dx, y: p.y + dy } : p
+        ) as [Point2D, Point2D, Point2D, Point2D],
+      }));
+    });
+  };
+
   const handleAffineRotate = (e: React.PointerEvent) => {
     const cx = session.x + session.width * 0.5;
     const cy = session.y + session.height * 0.5;
@@ -1162,6 +1188,11 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
           key={m.id}
           type="button"
           onClick={() => handleSwitchMode(m.id)}
+          title={
+            m.id === 'affine'
+              ? t('Drag a corner to scale, Shift keeps proportions, Ctrl+drag a corner to distort')
+              : undefined
+          }
           className={`px-1.5 py-0.5 rounded-ui-xs transition-colors cursor-pointer ${
             mode === m.id
               ? 'bg-ui-accent text-ui-accent-contrast font-medium'
@@ -1468,7 +1499,11 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
                     fill="transparent"
                     className={navBlocked ? 'pointer-events-none' : 'pointer-events-auto'}
                     style={{ cursor: handleCursor }}
-                    onPointerDown={(ev) => handleAffineResize(ev, key)}
+                    onPointerDown={(ev) => {
+                      const corner = AFFINE_CORNERS.indexOf(key);
+                      if ((ev.ctrlKey || ev.metaKey) && corner >= 0) handleAffineDistort(ev, corner);
+                      else handleAffineResize(ev, key);
+                    }}
                   />
                 </g>
               );

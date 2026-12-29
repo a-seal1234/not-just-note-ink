@@ -288,6 +288,13 @@ export function faceShapeWeights(face: FaceValues): Map<string, number> {
   return out;
 }
 
+/** Sliders that change the skull and neck bones. The rest only move skin, fat, or cartilage. */
+const BONE_SLIDERS =
+  /^(head|skull|forehead|temples|browRidge|eyeSpacing|eyeHeight|cheekbones|jaw|chin(Width|Height|Forward|Pointed)|neckLength|face(Oval|Round|Square|Long|Triangle|Heart|Diamond))/;
+
+export const boneFace = (face: FaceValues): FaceValues =>
+  Object.fromEntries(Object.entries(face).filter(([key]) => BONE_SLIDERS.test(key)));
+
 /** Shapes that move mostly one part of the face, to tell which part a point belongs to */
 const PART_PROBES: Array<[group: string, shapes: string[]]> = [
   ['brows', ['browHeight_l-', 'browHeight_r-']],

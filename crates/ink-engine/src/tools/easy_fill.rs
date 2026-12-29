@@ -13,14 +13,14 @@
 //! Steps 1 to 3 do not depend on the trail. `EasyFillCache` keeps their result, so the areas can be
 //! shown while the brush is down and the release only has to write the pixels.
 
-use crate::document::{BlendMode, Document, LayerNode, LayerNodeMeta, LayerType};
+use crate::document::{Document, LayerNode, LayerNodeMeta, LayerType};
 use crate::memory::ScratchBackend;
 use crate::tiles::{parse_hex_rgba8, RectI32};
 use crate::tools::fill::{
     binary_mask_to_coverage, build_reference_rgba, commit_fill_coverage_mask,
-    composite_document_rect_rgba, dilate_1d_horiz, dilate_1d_vert, erode_1d_horiz, erode_1d_vert,
-    is_layer_or_ancestor_reference, morph_close_isotropic, premul_diff_linf, premul_rgba8,
-    resolve_target_layer_id, CompositeLayerFilter, FillOutcome, FillReferMode,
+    colors_under_fill, dilate_1d_horiz, dilate_1d_vert, erode_1d_horiz, erode_1d_vert,
+    is_layer_or_ancestor_reference, morph_close_isotropic, neighbors4, premul_diff_linf, premul_rgba8,
+    resolve_target_layer_id, FillOutcome, FillReferMode,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -78,20 +78,6 @@ const LINE_WIDTH: u32 = 12;
 const BLACK_LINE_WIDTH: u32 = 40;
 /// How deep (px) lines are explored when measuring their thickness.
 const MAX_LINE_DEPTH: u8 = 48;
-
-/// Neighbors of pixel `i`: left, right, up, down.
-#[inline]
-fn neighbors4(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
-    let (x, y) = (i % w, i / w);
-    [
-        (x > 0).then(|| i - 1),
-        (x + 1 < w).then_some(i + 1),
-        (y > 0).then(|| i - w),
-        (y + 1 < h).then_some(i + w),
-    ]
-    .into_iter()
-    .flatten()
-}
 
 /// Brightness over white paper. Transparent counts as slightly brighter than opaque white, so
 /// white ink on an empty layer still reads as ink.
@@ -1510,16 +1496,7 @@ impl Scene {
             (x1 - x0 + 1) as u32,
             (y1 - y0 + 1) as u32,
         );
-        // Lines below a Multiply layer show through it, only its own ones can be painted over
-        let see_through = matches!(
-            doc.layers[top].meta.blend_mode,
-            BlendMode::Multiply | BlendMode::Darken | BlendMode::LinearBurn | BlendMode::ColorBurn
-        );
-        let below = to_premul(&if see_through {
-            build_reference_rgba(doc, layer_id, FillReferMode::ReferActive, used, scratch)?
-        } else {
-            composite_document_rect_rgba(doc, used, CompositeLayerFilter::UpToLayer(top), scratch)?
-        });
+        let below = to_premul(&colors_under_fill(doc, layer_id, used, scratch)?);
         let used_w = x1 - x0 + 1;
         coverage
             .par_iter_mut()

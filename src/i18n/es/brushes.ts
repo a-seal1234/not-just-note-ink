@@ -966,8 +966,8 @@ export const ES_BRUSHES: TranslationDictionary = {
   'New Group with Brush...': 'Grupo nuevo con pincel...',
   'Custom Group {n}': 'Grupo personalizado {n}',
   'Create Custom Sub Tool Group': 'Crear grupo de subherramientas personalizado',
-  'Create Custom Sub Tool Group (click or drag any brush here)':
-    'Crear grupo de subherramientas personalizado (haz clic o arrastra un pincel aquí)',
+  'Create Custom Sub Tool Group (click or Ctrl+drag any brush here)':
+    'Crear grupo de subherramientas personalizado (haz clic o arrastra un pincel aquí con Ctrl)',
   'Created Sub Tool group "{name}"': 'Se creó el grupo de subherramientas “{name}”',
   'Created "{group}" with "{brush}"': 'Se creó “{group}” con “{brush}”',
   'Rename Group': 'Renombrar grupo',
@@ -1013,26 +1013,26 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Returned "{name}" to default section': '“{name}” volvió a su sección original',
   'Add or manage brushes in "{name}"': 'Añadir o gestionar pinceles en “{name}”',
   'Assign brushes to “{name}”': 'Asignar pinceles a “{name}”',
-  'Drag any brush here or add sub tools':
-    'Arrastra un pincel aquí o añade subherramientas',
-  'Drag any brush here to add to {label}':
-    'Arrastra un pincel aquí para añadirlo a {label}',
+  'Ctrl+drag any brush here or add sub tools':
+    'Arrastra con Ctrl un pincel aquí o añade subherramientas',
+  'Ctrl+drag any brush here to add to {label}':
+    'Arrastra con Ctrl un pincel aquí para añadirlo a {label}',
   'Show all Sub Tool groups': 'Mostrar todos los grupos de subherramientas',
   'Show all Decoration sub tools': 'Mostrar todas las subherramientas de decoración',
-  '{label} sub tools — Drag any brush here to move it into {label}':
-    'Subherramientas de {label}: arrastra un pincel aquí para moverlo a {label}',
-  '{label} decoration brushes — Drag any brush here to move it into {label}':
-    'Pinceles de decoración de {label}: arrastra un pincel aquí para moverlo a {label}',
-  'Imported & custom brushes — Drag any brush here to move it into Imported':
-    'Pinceles importados y personalizados: arrastra un pincel aquí para moverlo a Importados',
+  '{label} sub tools — Ctrl+drag any brush here to move it into {label}':
+    'Subherramientas de {label}: arrastra con Ctrl un pincel aquí para moverlo a {label}',
+  '{label} decoration brushes — Ctrl+drag any brush here to move it into {label}':
+    'Pinceles de decoración de {label}: arrastra con Ctrl un pincel aquí para moverlo a {label}',
+  'Imported & custom brushes — Ctrl+drag any brush here to move it into Imported':
+    'Pinceles importados y personalizados: arrastra con Ctrl un pincel aquí para moverlo a Importados',
   '{name} (double-click to rename, right-click for options)':
     '{name} (doble clic para renombrar, clic derecho para opciones)',
-  '{name}{shortcut} — Drag brushes here or right-click for options':
-    '{name}{shortcut}: arrastra pinceles aquí o haz clic derecho para opciones',
-  '{name} — {desc}{shortcut} · Drag to move or reorder':
-    '{name}: {desc}{shortcut} · Arrastra para mover o reordenar',
-  '{name}{shortcut} · Drag to move or reorder':
-    '{name}{shortcut} · Arrastra para mover o reordenar',
+  '{name}{shortcut} — Ctrl+drag brushes here or right-click for options':
+    '{name}{shortcut}: arrastra con Ctrl pinceles aquí o haz clic derecho para opciones',
+  '{name} — {desc}{shortcut} · Ctrl+drag to move or reorder':
+    '{name}: {desc}{shortcut} · Ctrl+arrastrar para mover o reordenar',
+  '{name}{shortcut} · Ctrl+drag to move or reorder':
+    '{name}{shortcut} · Ctrl+arrastrar para mover o reordenar',
   'Reorder (before)': 'Reordenar (antes)',
   'Reorder (after)': 'Reordenar (después)',
   '{badge} brush': 'Pincel {badge}',
@@ -1056,6 +1056,18 @@ export const ES_BRUSHES: TranslationDictionary = {
   'Are you sure you want to delete this brush?': '¿Seguro que quieres eliminar este pincel?',
   'This permanently removes the brush from your library and cannot be undone.':
     'El pincel se quitará de forma permanente de la biblioteca y no se podrá deshacer.',
+  'Delete Selected Brushes': 'Eliminar pinceles seleccionados',
+  'Delete the selected brushes ({count})?': '¿Eliminar los pinceles seleccionados ({count})?',
+  'Your own and imported brushes ({count}) are removed permanently. This cannot be undone.':
+    'Los pinceles propios e importados ({count}) se eliminan de forma permanente. No se puede deshacer.',
+  'Selected: {count}': 'Seleccionados: {count}',
+  'Cancel Brush Selection (Esc)': 'Cancelar la selección de pinceles (Esc)',
+  'Select Several Brushes': 'Seleccionar varios pinceles',
+  'Ctrl+click or Shift+click brushes to select several':
+    'Ctrl+clic o Mayús+clic en los pinceles para seleccionar varios',
+  "Don't ask again until Ink Studio is restarted": 'No volver a preguntar hasta reiniciar Ink Studio',
+  'Never ask again (can be turned back on in Settings)':
+    'No volver a preguntar nunca (se puede reactivar en Ajustes)',
   'Import Brush': 'Importar pincel',
   'Import Brush...': 'Importar pincel...',
   'Import Brush (.inkb, .sut, .sutg)': 'Importar pincel (.inkb, .sut, .sutg)',

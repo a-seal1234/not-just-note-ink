@@ -4,6 +4,7 @@ import {
   CameraTransformState,
   CanvasNavigationHandle,
 } from '../hooks/useCanvasNavigation';
+import { useTextFont } from '../hooks/usePrivateFonts';
 import { useDocumentStore } from '../stores';
 import { findPageIndexOfDocument, useProjectStore } from '../stores/useProjectStore';
 import { CanvasDimensions } from '../types/editor';
@@ -36,13 +37,14 @@ export const PrintGuidesOverlay: React.FC<PrintGuidesOverlayProps> = React.memo(
       )
     );
     const numbers = project?.pageNumbers;
+    const fontVersion = useTextFont(numbers?.enabled ? numbers.fontFamily : '');
     const marks = useMemo(() => {
       if (!project || !numbers || pageIndex < 0) return [];
       return getPageMarks(numbers, project.pages, project.layout)[pageIndex].flatMap((mark) => {
         const image = renderNumberImage(mark.text, numbers, dimensions.dpi ?? 300);
         return image ? [{ ...mark, image }] : [];
       });
-    }, [project, numbers, pageIndex, dimensions.dpi]);
+    }, [project, numbers, pageIndex, dimensions.dpi, fontVersion]);
     const visible = pageIndex >= 0 && Boolean(guides || marks.length);
     const groupRef = useRef<SVGGElement>(null);
     const dimsRef = useRef(dimensions);

@@ -54,6 +54,47 @@ commit), web bake for collab-hydrated strokes, and bezier-handle fidelity in the
 outline pipeline (handles render as a smooth polyline — same as the PDF export). PNG
 export on web is still blocked on the window engine (deferred to the Parity Audit round;
 the error message now explains what works instead). The f64 Deep Zoom round follows.
+## v2.4.1
+
+### New
+- Added a `Bones` view for 3D figures, separate hands, and heads: switch between `Body` and `Bones` at the top of the figure settings to see the same pose as a skeleton. It follows the pose, fingers, and body sliders. The skull also follows the head, jaw, and chin sliders, and its jaw opens with `Open Mouth`. Made from BodyParts3D, © The Database Center for Life Science, CC BY 4.0
+- Added tracks to the animation timeline: `+ Track` adds a row with its own drawings and frame lengths, so a character, effects, and a background can be animated separately without duplicating folders. Each track is a folder in the Layers panel, and their order there is the order they are drawn in. Click a track to edit it. Onion skin shows the drawings of the selected track
+- Text can be rotated and stretched right in the text editor, without the Transform tool: drag the round handle to rotate (`Shift` snaps to 15°), drag the side and corner handles to stretch (`Shift` on a corner keeps proportions), and `Ctrl`+drag the top or bottom handle to slant. The text stays editable. Setting the word-wrap width is now `Ctrl`+drag on the right handle, and the corner handle no longer changes the font size
+- Several brushes can be deleted at once: `Ctrl`+click brushes in the Sub Tool list, `Shift`+click to select everything in between, or choose `Select Several Brushes` in the brush menu, then click the trash can below the list
+- The question before deleting brushes can be turned off, until restart or for good. It can be turned back on in the settings with `Confirm before deleting brushes`
+- Added the `Walrus Manga` font to the `Text` tool and page numbers, in regular, italic, bold, and bold italic. It comes with the app, so nothing has to be installed. Japanese characters use the fonts of your system
+- `Ctrl`+drag a corner in `Free Transform` to move just that corner and distort the picture, without switching to another mode first
+- Added a `Delete Layer` shortcut, `Shift+Del` by default. You can change it in the keyboard shortcuts
+
+### Improvements
+- The first strokes after launch no longer freeze the canvas: their shaders are ready before you start drawing
+- The first line with a newly picked brush starts smoothly, most noticeably with textured brushes like pencil and charcoal: its tip and paper are prepared when you select it
+- Ink Studio starts faster on Windows: the graphics engine now loads while the windows are being created
+- `engine.log` now shows how many milliseconds after launch each thing happened, and names any shader that made the canvas wait
+- Drag the Sub Tool list with the mouse or pen to scroll it. To move a brush, hold `Ctrl` or `Alt` while dragging, or hold the pen or finger on it for a moment first
+- GPU errors and details about the graphics card and its driver are now written to `engine.log`, so problems like a blank canvas are easier to track down. Repeated errors don't flood the file
+- The floating `Quick Brush` panel is now hidden by default, turn it on with `Shift+B`. If you already use Ink Studio, it stays the way you left it
+- The `Brush Size` panel can now be as narrow as a single column of sizes, which leaves more room for the canvas
+- Layer and folder colors in Clip Studio files (`.clip`) are now imported as the nearest color label, and reference layers stay reference layers
+- While you drag a layer, the drop line is now indented to show which folder it will land in. Drop it at the bottom edge of the last layer in a folder to move it out of the folder
+- The `Navigator` no longer tints the art red inside the view frame, only the frame itself is drawn
+- `Layer Style` now shows stroke, drop shadow, and outer glow on the canvas while you change them. `Cancel` brings the layer back, and the dialog no longer darkens the canvas
+- The handles of manga panels are bigger and easier to grab
+- The selection tools share one `Selection` button in the `Tool` panel. It brings back the one you used last, and you switch between them in `Tool Property` or with the same shortcuts as before
+
+### Bug Fixes
+- `Enclose and Fill` and `Paint Unfilled Area` no longer paint outside of round and slanted lines when `Close Gap` is on, and no longer leave a light seam between the line and the fill
+- Thin straight lines, like quick hatching, no longer swerve to the side at the tip when you lift the pen
+- If the tablet driver (WinTab) refuses to start at launch, Ink Studio now keeps trying instead of staying on Windows Ink, where thin lines came out less even
+- The canvas grid no longer draws over palettes that pop out of a collapsed dock. Rulers and the size and opacity slider no longer cover them either
+- Locked layers, layers in locked folders, and folders with locked layers inside can no longer be deleted, and neither can their masks. The message now says whether the layer or the group is locked
+- Dropping a layer below an open folder no longer puts it between the folder and its layers in the list
+- Rotated text in Clip Studio files no longer comes in too low on the page
+
+### Contributors
+- @alexrayu (4 pull requests)
+- @gui-milky (2 pull requests)
+
 ## v2.4.0
 
 ### New

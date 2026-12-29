@@ -2778,3 +2778,48 @@ fn natural_tips_never_reshape_what_was_on_screen_before_the_lift() {
         assert!(fin.last().unwrap().width < 0.1 * fin.iter().fold(0.0f32, |m, p| m.max(p.width)), "stab={stab}: no point at all");
     }
 }
+
+/// Straight thin hatches must stay straight to the tip even when the pen position arrives rounded
+/// to whole pixels (Windows Ink through the web view): the tip used to swerve off by 4 px / 17 deg.
+#[test]
+fn natural_tips_keep_straight_hatches_straight_with_whole_pixel_input() {
+    for &(step, max_dev, max_turn) in &[(1.0 / 16.0, 0.15f64, 1.0f64), (1.0, 1.0, 4.5)] {
+        for &speed in &[0.2f64, 0.5, 1.0, 2.0] {
+            for &zoom in &[0.5f64, 1.0] {
+                for k in 0..40 {
+                    let ang = (80.0 + k as f64 * 0.37).to_radians();
+                    let (c, s) = (ang.cos(), ang.sin());
+                    let (x0, y0) = (300.3 + k as f64 * 0.13, 200.7);
+                    let n = (110.0 / (speed * DT)) as usize;
+                    let tr: Vec<_> = (0..=n)
+                        .map(|i| {
+                            let d = i as f64 * speed * DT;
+                            let x = ((x0 + c * d) / step).floor() * step;
+                            let y = ((y0 + s * d) / step).floor() * step;
+                            let u = i as f64 / n as f64;
+                            let p = 0.5 * (u / 0.1).min(1.0) * ((1.0 - u) / 0.12).clamp(0.05, 1.0);
+                            (x / zoom, y / zoom, p as f32, i as f64 * DT)
+                        })
+                        .collect();
+                    let mut cfg = tips_cfg(10.0, true);
+                    cfg.zoom = zoom;
+                    cfg.base_size = (8.0 / zoom) as f32;
+                    let pts = run_with_lift(&tr, tr.last().unwrap().3 + DT, cfg);
+                    // Distance from the true line, in screen px.
+                    let dev = |p: &StrokePoint| {
+                        let dx = p.x * zoom + 0.5 * step - x0;
+                        let dy = p.y * zoom + 0.5 * step - y0;
+                        (dy * c - dx * s).abs()
+                    };
+                    let worst = pts.iter().map(dev).fold(0.0, f64::max);
+                    let (a, b) = (&pts[pts.len() - 3], &pts[pts.len() - 1]);
+                    let turn = ((b.y - a.y).atan2(b.x - a.x) - ang).abs().to_degrees();
+                    assert!(
+                        worst <= max_dev && turn <= max_turn,
+                        "step={step} speed={speed} zoom={zoom} k={k}: off by {worst:.2} px, tip turned {turn:.1} deg"
+                    );
+                }
+            }
+        }
+    }
+}

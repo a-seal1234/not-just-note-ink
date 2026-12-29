@@ -146,6 +146,8 @@ pub struct AssembledLayer {
     /// `TextLayerData` of a `text` layer.
     pub text_data: Option<serde_json::Value>,
     pub tone: Option<LayerTone>,
+    pub color_label: Option<ink_engine::LayerColorLabel>,
+    pub is_reference: bool,
 }
 
 /// Complete parsed document ready for direct zero-copy hydration into `ink-engine`

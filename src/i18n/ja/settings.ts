@@ -68,6 +68,8 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Cursor Coordinates': 'カーソル座標',
   'Stylus Pressure Readout': '筆圧インジケーター',
   'Application': 'アプリケーション',
+  'Confirm before deleting brushes': 'ブラシを削除する前に確認する',
+  'Deleting a whole group of brushes always asks': 'グループごと削除するときは常に確認します',
   'Confirm before closing Ink Studio': 'Ink Studio を閉じる前に確認する',
   'Ask for confirmation when closing the application with no unsaved canvases':
     '未保存のキャンバスがない状態でアプリを終了するときに確認メッセージを表示します',
@@ -388,6 +390,7 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Clone active layer': '現在のレイヤーを複製',
   'Group Selected Layers': '選択レイヤーをフォルダー化',
   'Place selected layers in a folder': '選択中のレイヤーをフォルダーにまとめる',
+  'Delete the active or selected unlocked layers': 'ロックされていない選択中のレイヤーを削除',
   'Undo': '元に戻す',
   'Undo last canvas action': '直前の操作を取り消す',
   'Redo': 'やり直す',

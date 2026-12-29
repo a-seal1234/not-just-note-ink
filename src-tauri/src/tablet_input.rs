@@ -3241,6 +3241,9 @@ mod win_impl {
             unsafe {
                 PostMessageW(wt_hwnd as HWND, WM_APP_WINTAB_FOCUS, 0, 0);
             }
+        } else {
+            // The app the user came back from may have held the tablet.
+            schedule_wintab_late_start(&[500]);
         }
     }
 
@@ -6414,7 +6417,8 @@ mod win_impl {
         stop_locked();
     }
 
-    /// Set while the automatic start-up settled for Windows Ink because WinTab offered no tablet.
+    /// Set while the automatic start-up settled for Windows Ink because WinTab offered no tablet
+    /// or refused to open.
     /// Holds what a later WinTab start needs.
     static WINTAB_LATE_START: LazyLock<Mutex<Option<(tauri::AppHandle, isize)>>> =
         LazyLock::new(|| Mutex::new(None));
@@ -6425,6 +6429,15 @@ mod win_impl {
     /// its driver has Windows Ink turned off. Never blocks. Once WinTab runs, `WT_INFOCHANGE`
     /// covers later changes.
     pub fn notify_devices_changed() {
+        // The driver's service needs a few seconds to pick up a new tablet.
+        schedule_wintab_late_start(&[1500, 2500, 5000]);
+    }
+
+    /// Tries WinTab again in the background while the session runs on Windows Ink. The driver may
+    /// refuse a context at launch (its service is still starting, or another app holds the tablet),
+    /// and Windows Ink only delivers pen positions rounded to whole pixels, so thin lines wobble.
+    /// Does nothing when WinTab already runs or was not asked for. Never blocks.
+    fn schedule_wintab_late_start(waits_ms: &'static [u64]) {
         let driver_missing = matches!(WINTAB_LIB_CACHE.get(), Some(None));
         if driver_missing
             || WINTAB_RUNNING.load(Ordering::Acquire)
@@ -6435,10 +6448,13 @@ mod win_impl {
         }
         let spawned = std::thread::Builder::new()
             .name("inkstudio-wintab-late".to_string())
-            .spawn(|| {
-                // The driver's service needs a few seconds to pick up a new tablet.
-                for wait_ms in [1500, 2500, 5000] {
+            .spawn(move || {
+                for &wait_ms in waits_ms {
                     std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    // Taking the pen over in the middle of a stroke would split it.
+                    while is_stylus_recently_active(400.0) {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
                     if std::panic::catch_unwind(late_start_wintab).unwrap_or(true) {
                         break;
                     }
@@ -6468,7 +6484,7 @@ mod win_impl {
             *slot = None;
         }
         crate::native_engine::log_engine_line(&format!(
-            "WinTab started after a tablet was connected (device={device_name:?})"
+            "WinTab took over from Windows Ink (device={device_name:?})"
         ));
         if let Ok(mut st) = CURRENT_STATUS.lock() {
             st.backend = "wintab".to_string();
@@ -6568,6 +6584,7 @@ mod win_impl {
                                 main_hwnd_raw,
                             ));
                         }
+                        schedule_wintab_late_start(&[1000, 2000, 4000, 8000, 15000, 30000]);
                     }
 
                     crate::native_engine::log_engine_line(&format!(

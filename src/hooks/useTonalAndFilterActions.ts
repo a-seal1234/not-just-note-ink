@@ -92,6 +92,7 @@ export interface UseTonalAndFilterActionsParams {
   ) => void;
   updateAdjustmentData: (layerId: string, data: AdjustmentLayerData) => void;
   updateLayerStyles: (layerId: string, styles: LayerStyles) => void;
+  previewLayerStyles: (layerId: string | undefined, styles: LayerStyles | null) => void;
   fillScreentoneSelection: (
     selection: CanvasSelection | null,
     density: number,
@@ -131,6 +132,7 @@ export function useTonalAndFilterActions({
   addAdjustmentLayer,
   updateAdjustmentData,
   updateLayerStyles,
+  previewLayerStyles,
   fillScreentoneSelection,
   applyExpressionColorOfPreview,
   applyLayerColorPermanently,
@@ -173,7 +175,7 @@ export function useTonalAndFilterActions({
   const handleOpenLayerStylesModal = useCallback(
     (layerId?: string) => {
       const targetId = layerId || activeLayerId;
-      if (targetId) {
+      if (targetId && guardCollabEdit(targetId)) {
         uiStoreActions.setLayerStylesModalState({
           isOpen: true,
           layerId: targetId,
@@ -194,6 +196,13 @@ export function useTonalAndFilterActions({
       uiStoreActions.setLayerStylesModalState({ isOpen: false });
     },
     [updateLayerStyles, showToast]
+  );
+
+  const handlePreviewLayerStyles = useCallback(
+    (styles: LayerStyles | null) => {
+      previewLayerStyles(useUiStore.getState().layerStylesModalState.layerId, styles);
+    },
+    [previewLayerStyles]
   );
 
   /** Tells the user what is wrong and returns false when `type` can't run on the active layer. */
@@ -625,6 +634,7 @@ export function useTonalAndFilterActions({
     handleApplyAdjustment,
     handleOpenLayerStylesModal,
     handleApplyLayerStyles,
+    handlePreviewLayerStyles,
     handleOpenFilter,
     handleFilterPreviewChange,
     handleFilterClose,

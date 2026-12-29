@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.github.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
   <title>Ink Studio: free drawing and painting app</title>
-  <meta name="description" content="Ink Studio is a free drawing app for Windows, Mac and Linux. 58 brushes, paint that mixes like real paint, comics tools, and Clip Studio brush import. No subscription, no account, no AI.">
+  <meta name="description" content="Ink Studio is a free drawing app for Windows, Mac and Linux. 58 brushes, paint that mixes like real paint, comic projects, 3D figures you can pose, and Clip Studio brush import. No subscription, no account, no AI.">
   <meta name="theme-color" content="#ffffff">
 
   <meta property="og:site_name" content="Ink Studio">
   <meta property="og:title" content="Ink Studio: free drawing and painting app">
-  <meta property="og:description" content="58 brushes, paint that mixes like real paint, comics tools, and Clip Studio brush import. Free for Windows, Mac and Linux.">
+  <meta property="og:description" content="58 brushes, paint that mixes like real paint, comic projects, 3D figures you can pose, and Clip Studio brush import. Free for Windows, Mac and Linux.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://praisesora.github.io/inkstudio/">
   <meta property="og:image" content="https://praisesora.github.io/inkstudio/assets/og-preview.jpg?v=2">
@@ -27,7 +27,7 @@
   <link rel="icon" href="./assets/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" href="./assets/app-icon.png">
   <link rel="preload" href="./assets/fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="./styles.css?v=2.3.1">
+  <link rel="stylesheet" href="./styles.css?v=2.4.0">
   <script src="./app.js?v=2.3.0" defer></script>
   <script src="./mix.js?v=2.3.0" defer></script>
 </head>
@@ -39,6 +39,8 @@
         <a href="#brushes">Brushes</a>
         <a href="#color">Color</a>
         <a href="#comics">Comics</a>
+        <a href="#figures">3D</a>
+        <a href="#animation">Animation</a>
         <a href="#together">Draw together</a>
         <a href="#questions">Questions</a>
       </nav>
@@ -123,7 +125,7 @@
           <h3>Make a brush your own</h3>
           <p>Open any brush in Brush Studio, change it, and try it on the paper right there. You can turn a picture, or a piece of your own canvas, into a brush tip.</p>
           <h3>Bring the ones you already love</h3>
-          <p>Clip Studio brushes (<b>.sut</b>) and whole brush packs (<b>.sutg</b>) import directly. Your own brushes save as small files you can send to friends.</p>
+          <p>Clip Studio brushes (<b>.sut</b>) and whole brush packs (<b>.sutg</b>) import directly. If Clip Studio is on your computer, you can bring in all its brushes at once. Your own brushes save as small files you can send to friends.</p>
           <h3>Lines that end the way you lift the pen</h3>
           <p>Line art brushes start and finish in a sharp point. Pressure, tilt and stabilization can be set for everything, or for one brush.</p>
         </div>
@@ -181,11 +183,57 @@
         <div class="comics-side">
           <h2>For comics and manga</h2>
           <p class="lead">Cut a page into panels, drag their edges until they fit, drop in screentones, letter it across or top to bottom. Pick the Manga Studio workspace and the tools for it are already in place.</p>
+          <div class="words comics-words">
+            <h3>The whole comic in one project</h3>
+            <p>See all your pages side by side, drag them into order and join two into a spread. Page numbers follow the order on their own once you turn them on, and the finished book exports as a PDF, a CBZ or pictures.</p>
+          </div>
           <button type="button" class="shot" data-lightbox-src="./assets/shots/perspective.webp" data-lightbox-caption="Two-point perspective ruler">
             <img src="./assets/shots/perspective.webp" width="1920" height="1032" loading="lazy"
               alt="A street corner drawn with a pen over a two-point perspective ruler">
           </button>
           <p class="cap">Perspective rulers with 1, 2 or 3 points. With snap on, your lines go to the vanishing point by themselves.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="figures" class="part grey">
+      <div class="wrap">
+        <div class="part-head">
+          <h2>3D figures you pose by hand</h2>
+          <p>Drag a body, a hand or a head onto the canvas, set it up the way you need, and draw over it. You can put several in one scene.</p>
+        </div>
+        <div class="pair">
+          <div>
+            <button type="button" class="shot" data-lightbox-src="./assets/shots/3d-pose.webp" data-lightbox-caption="A mannequin posed by its hands and feet">
+              <img src="./assets/shots/3d-pose.webp" width="960" height="675" loading="lazy"
+                alt="A grey 3D mannequin jumping with its arms up, with colored handles on its hands, feet and head">
+            </button>
+            <h3>Pull an arm and the body follows</h3>
+            <p>Drag hands and feet, turn single joints, bend the fingers. Sliders set the age, muscle and weight. Save a pose you like and use it again.</p>
+          </div>
+          <div>
+            <button type="button" class="shot" data-lightbox-src="./assets/shots/3d-face.webp" data-lightbox-caption="A 3D head and the sliders for its eyes">
+              <img src="./assets/shots/3d-face.webp" width="960" height="675" loading="lazy"
+                alt="A grey 3D head next to a panel with sliders for eye size, tilt and spacing">
+            </button>
+            <h3>Over 100 sliders for the face</h3>
+            <p>Change the eyes, nose, jaw, ears and expression until it’s your character. Then turn the head to any angle you have to draw.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="animation" class="part wrap">
+      <div class="two two-wide-left">
+        <button type="button" class="shot" data-lightbox-src="./assets/shots/animation.webp" data-lightbox-caption="Bouncing ball with onion skin">
+          <img src="./assets/shots/animation.webp" width="1920" height="1032" loading="lazy"
+            alt="A bouncing ball drawn frame by frame, with the frames before and after showing through">
+        </button>
+        <div class="words">
+          <h2>Animate it</h2>
+          <p>Draw frame by frame, with the frames before and after showing through. Or set two keys and let a layer move, turn and scale between them.</p>
+          <p>Put sound on the timeline, and add a camera that pans, zooms and rotates.</p>
+          <p>Export a GIF, an MP4, a MOV with a transparent background for your video editor, or separate pictures.</p>
         </div>
       </div>
     </section>
@@ -196,7 +244,7 @@
           <h2>Draw with friends on one canvas</h2>
           <p>Start a room and send the code or the link. You see each other’s cursors and strokes while they’re being drawn.</p>
           <p>There’s a chat, you can lock layers so nobody paints over your lineart, and you can borrow a friend’s brush to try it. Up to 16 people by link.</p>
-          <p>Everyone needs Ink Studio installed. It’s free for them too.</p>
+          <p>Everyone needs Ink Studio installed, best in the same version. It’s free for them too.</p>
         </div>
         <button type="button" class="shot" data-lightbox-src="./assets/shots/together.webp" data-lightbox-caption="Two people in one room">
           <img src="./assets/shots/together.webp" width="1590" height="918" loading="lazy"
@@ -208,7 +256,7 @@
     <section id="workspace" class="part wrap">
       <div class="part-head">
         <h2>Set it up how you like to work</h2>
-        <p>Coming from another app? Start with a layout you already know, then move things around. Shortcuts can match Photoshop, Clip Studio or Krita, every one of them can be changed, and there’s a mirrored layout for left-handers.</p>
+        <p>Coming from another app? Start with a layout you already know (there are ones like Adobe Animate and OpenToonz too), then move things around. Shortcuts can match Photoshop, Clip Studio or Krita, every one of them can be changed, and there’s a mirrored layout for left-handers.</p>
       </div>
       <div class="tabs" role="tablist" aria-label="Layouts">
         <button type="button" class="tour-tab active" role="tab" aria-selected="true"
@@ -234,25 +282,7 @@
     </section>
 
     <section class="part wrap">
-      <div class="extras">
-        <div>
-          <button type="button" class="shot" data-lightbox-src="./assets/shots/3d-studio.webp" data-lightbox-caption="3D Studio with an Asaro head">
-            <img src="./assets/shots/3d-studio.webp" width="1158" height="778" loading="lazy"
-              alt="A planar Asaro head lit by a movable light">
-          </button>
-          <h3>A head you can light</h3>
-          <p>Study planes and shadows on an Asaro head, or load your own model. Drag the light around, then send the view to a layer or your references.</p>
-        </div>
-        <div>
-          <button type="button" class="shot" data-lightbox-src="./assets/shots/animation.webp" data-lightbox-caption="Bouncing ball with onion skin">
-            <img src="./assets/shots/animation.webp" width="1920" height="1032" loading="lazy"
-              alt="A bouncing ball drawn frame by frame, with the frames before and after showing through">
-          </button>
-          <h3>Animate frame by frame</h3>
-          <p>Onion skin shows the frames before and after. Export a GIF, a video or separate pictures.</p>
-        </div>
-      </div>
-      <p class="also">Also in there: timelapse recording, liquify, mesh and puppet warp, vector layers, curves and gradient maps, a references board, a symmetry ruler, and recovery if the power goes out.</p>
+      <p class="also">Also in there: timelapse recording, liquify, mesh and puppet warp, vector layers, curves and gradient maps, an Asaro head you can light, a references board, a symmetry ruler, and recovery if the power goes out.</p>
     </section>
 
     <section id="artists" class="part wrap">
@@ -281,7 +311,7 @@
           <div><dt>Can I sell what I draw in it?</dt><dd>Yes. Your drawings are yours, commissions and prints included.</dd></div>
           <div><dt>Is there any AI in it?</dt><dd>No. It has no AI features.</dd></div>
           <div><dt>Will my tablet work?</dt><dd>Pen tablets and pen displays work with pressure and tilt, through Wintab or Windows Ink on Windows, and natively on Mac and Linux. Touch gestures work too, and so does the trackpad on a Mac.</dd></div>
-          <div><dt>Can I open my old files?</dt><dd>Photoshop (.psd, .psb) and Clip Studio (.clip) files open with their layers. You can save back to PSD.</dd></div>
+          <div><dt>Can I open my old files?</dt><dd>Photoshop (.psd, .psb) and Clip Studio (.clip) files open with their layers. You can save back to PSD, and save what you draw on the layers of a .clip file back into it. Clip Studio comics with many pages (.cmc) open as a project.</dd></div>
           <div><dt>My computer is old. Will it run?</dt><dd>On Windows and Linux, if your graphics card can’t handle it, the app draws on the processor instead. That’s slower, but it works.</dd></div>
           <div><dt>Does it run on a Mac?</dt><dd>Yes, as a beta, on Macs with Apple Silicon (M1 or newer) and macOS 12 or later. Intel Macs aren’t supported.</dd></div>
           <div><dt>Why does my Mac block it?</dt><dd>The beta isn’t notarized by Apple yet. You run one command after installing. It’s in the <a href="#download">download section</a>, under Mac.</dd></div>
@@ -325,12 +355,13 @@
         <div>
           <h3>Files it works with</h3>
           <dl class="keys">
-            <div><dt>Opens</dt><dd>ink, psd, psb, clip, csp, lip, png, jpg, webp, gif, bmp, svg</dd></div>
-            <div><dt>Saves</dt><dd>ink, psd, psb, png, jpg, webp</dd></div>
+            <div><dt>Opens</dt><dd>ink, psd, psb, clip, csp, lip, cmc, png, jpg, webp, gif, bmp, svg</dd></div>
+            <div><dt>Saves</dt><dd>ink, psd, psb, png, jpg, webp, and clip for files you opened</dd></div>
+            <div><dt>Comic pages</dt><dd>pdf, cbz, png, jpg</dd></div>
             <div><dt>Brushes</dt><dd>inkb, and sut or sutg from Clip Studio</dd></div>
             <div><dt>Palettes</dt><dd>cls, png</dd></div>
             <div><dt>3D models</dt><dd>glb, gltf, obj</dd></div>
-            <div><dt>Animation</dt><dd>gif, apng, webm, mp4, png frames</dd></div>
+            <div><dt>Animation</dt><dd>gif, apng, webm, mp4, mov, png frames</dd></div>
           </dl>
         </div>
       </div>

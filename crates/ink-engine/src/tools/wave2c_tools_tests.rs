@@ -1936,3 +1936,99 @@ fn test_wave2c_transform_preview_tone_next_to_plain_layer() {
     assert!((0.15..0.45).contains(&tone), "tone layer in a group transform: {tone}");
     assert!(plain > 0.99, "plain layer in a group transform: {plain}");
 }
+
+/// Fills shapes drawn with soft-edged lines on a reference layer above the target layer, like in
+/// issue 81. `sdf` is the distance to the middle of the line, negative inside the shape.
+fn enclose_soft_shape(
+    sdf: &dyn Fn(f32, f32) -> f32,
+    area_scale: i32,
+    close_gap: u32,
+) -> (Vec<u8>, Vec<f32>) {
+    const N: i32 = 200;
+    let mut doc = make_doc("enclose-soft", N as u32, N as u32, "#ffffff");
+    let fill_id = "fill-soft".to_string();
+    doc.add_layer(LayerNodeMeta::new_raster(&fill_id, "Fill"), Some(0), false, false);
+    let mut lines = LayerNodeMeta::new_raster("lines", "Lines");
+    lines.is_reference = Some(true);
+    doc.add_layer(lines, Some(0), false, false);
+
+    let mut buf = vec![0u8; (N * N * 4) as usize];
+    let mut dist = Vec::new();
+    for y in 0..N {
+        for x in 0..N {
+            let d = sdf(x as f32 + 0.5, y as f32 + 0.5);
+            dist.push(d);
+            // 4 px wide line whose rim fades over 2 px
+            let a = ((3.0 - d.abs()) / 2.0).clamp(0.0, 1.0);
+            buf[((y * N + x) * 4 + 3) as usize] = (a * 255.0).round() as u8;
+        }
+    }
+    doc.layer_mut("lines")
+        .unwrap()
+        .grid
+        .write_rgba8_rect(&buf, RectI32::new(0, 0, N as u32, N as u32), 128, None)
+        .unwrap();
+    let edge = N as f32 - 5.0;
+    enclose_and_fill_document(
+        &mut doc,
+        &EncloseFillParams {
+            points: vec![[5.0, 5.0], [edge, 5.0], [edge, edge], [5.0, edge]],
+            color: "#1f5e17".to_string(),
+            tolerance: 32,
+            area_scale,
+            close_gap: close_gap as _,
+            anti_alias: false,
+            opacity: 1.0,
+            enclose_target: EncloseTarget::AllEnclosed,
+            refer_mode: FillReferMode::ReferReference,
+            layer_id: Some(fill_id.clone()),
+        },
+        None,
+    )
+    .unwrap();
+    let rgba = doc
+        .layer(&fill_id)
+        .unwrap()
+        .grid
+        .read_rgba8_rect(RectI32::new(0, 0, N as u32, N as u32), false, None)
+        .unwrap();
+    (rgba.chunks_exact(4).map(|p| p[3]).collect(), dist)
+}
+
+#[test]
+fn test_enclose_fill_neither_bleeds_out_nor_leaves_a_gap() {
+    let circle = |x: f32, y: f32| (x - 100.0).hypot(y - 100.0) - 60.0;
+    let diamond = |x: f32, y: f32| ((x - 100.0).abs() + (y - 100.0).abs() - 70.0) * 0.707;
+    // Two overlapping circles: the notches between them are outside of the shape
+    let notched = |x: f32, y: f32| {
+        ((x - 70.0).hypot(y - 100.0) - 40.0).min((x - 130.0).hypot(y - 100.0) - 40.0)
+    };
+    let shapes: [(&str, &dyn Fn(f32, f32) -> f32); 3] =
+        [("circle", &circle), ("diamond", &diamond), ("notched", &notched)];
+    for (name, sdf) in shapes {
+        for area_scale in [-1, 0, 1, 3, 20] {
+            for close_gap in [0, 10, 20] {
+                let (alpha, dist) = enclose_soft_shape(sdf, area_scale, close_gap);
+                let case = format!("{name}, scale {area_scale}, gap {close_gap}");
+                let outside = (0..alpha.len()).filter(|&i| dist[i] > 1.0 && alpha[i] > 0).count();
+                assert_eq!(outside, 0, "{case}: painted outside of the line");
+                let gaps = (0..alpha.len()).filter(|&i| dist[i] < -2.6 && alpha[i] == 0).count();
+                assert_eq!(gaps, 0, "{case}: unpainted next to the line");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_enclose_fill_closes_gaps_in_small_shapes() {
+    // 15 px wide circle, smaller than the closed gap, open for 5 px on the right
+    let open_ring = |x: f32, y: f32| {
+        if x > 100.0 && (y - 100.0).abs() < 2.5 {
+            return 50.0;
+        }
+        (x - 100.0).hypot(y - 100.0) - 10.0
+    };
+    let (alpha, _) = enclose_soft_shape(&open_ring, 1, 20);
+    assert!(alpha[100 * 200 + 97] > 0, "the inside is filled");
+    assert_eq!(alpha[100 * 200 + 116], 0, "the gap does not leak");
+}

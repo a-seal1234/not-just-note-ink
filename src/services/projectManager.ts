@@ -26,6 +26,7 @@ import { extractFilenameFromPath } from '../utils/fileDropImport';
 import { getRememberedSaveDir, rememberSaveDir } from '../utils/fileSaveDialog';
 import { findOpenDocumentBySourcePath, normalizePathForComparison } from '../utils/osFileOpen';
 import { createNumberStamps } from '../utils/pageNumbers';
+import { ensureTextFont, isTextFontReady } from '../utils/privateFonts';
 import { saveRecentDocument } from '../utils/recentDocumentsManager';
 
 /** Document operations the app provides to the page manager. */
@@ -223,6 +224,9 @@ async function writeExport(
       // A cancel sent before the export had started was not seen by it.
       if (isExportCanceled) sendCancel('project_export_cancel');
     });
+    const numberFont = withNumbers && project.pageNumbers?.enabled ? project.pageNumbers.fontFamily : '';
+    await ensureTextFont(numberFont);
+    if (!isTextFontReady(numberFont)) throw new Error(t('The page numbers could not be drawn.'));
     const stamps = withNumbers ? createNumberStamps(project, ids) : [];
     return await call<string | null>('project_export', {
       path: project.path,

@@ -464,6 +464,8 @@ export const JA_WORKSPACE: TranslationDictionary = {
   'Desktop': 'デスクトップ',
   'Web': 'Web',
   'License': 'ライセンス',
+  '3D Skeleton': '3D骨格モデル',
+  'modified': '改変あり',
   'Stack': '技術構成',
   "What's New in v{version}": 'v{version} の新機能',
   'Updates': 'アップデート',

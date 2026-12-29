@@ -287,18 +287,50 @@ fn test_mask_add_undo_clears_has_mask_and_locked_clear_rejected() {
     );
     let layer_id = doc.active_layer_id.clone().unwrap();
 
-    // Locked layer cannot be cleared
+    // Locked layer cannot be cleared, deleted, or have its mask removed
     doc.layer_mut(&layer_id).unwrap().meta.locked = true;
     assert!(doc.clear_layer(&layer_id, true).is_err());
+    assert!(doc.delete_layer(&layer_id, true).is_err());
     doc.layer_mut(&layer_id).unwrap().meta.locked = false;
 
-    // Add mask, then Undo -> both meta.has_mask and grid.has_mask must become false
+    // Add mask, then verify locked layer cannot remove its mask
     doc.add_layer_mask(&layer_id, 255, true).unwrap();
     assert!(doc.layer(&layer_id).unwrap().grid.has_mask);
+    doc.layer_mut(&layer_id).unwrap().meta.locked = true;
+    assert!(doc.remove_layer_mask(&layer_id, false, true, None).is_err());
+    assert!(doc.layer(&layer_id).unwrap().grid.has_mask);
+    doc.layer_mut(&layer_id).unwrap().meta.locked = false;
+
+    // Undo add_layer_mask -> both meta.has_mask and grid.has_mask must become false
     let undo_change = doc.undo();
     assert!(undo_change.layers_changed);
     assert!(!doc.layer(&layer_id).unwrap().grid.has_mask);
     assert!(!doc.layer(&layer_id).unwrap().meta.has_mask);
+
+    // Folder/child lock hierarchy protection
+    let folder_meta = LayerNodeMeta::new_folder("folder-lock-test", "Folder 1");
+    let folder = doc.add_layer(folder_meta, None, false, false);
+    let mut child_meta = LayerNodeMeta::new_raster("child-lock-test", "Child 1");
+    child_meta.parent_id = Some(folder.id.clone());
+    let child = doc.add_layer(child_meta, None, false, false);
+
+    // Locked folder protects child from delete and clear
+    doc.layer_mut(&folder.id).unwrap().meta.locked = true;
+    assert!(doc.delete_layer(&folder.id, false).is_err());
+    assert!(doc.delete_layer(&child.id, false).is_err());
+    assert!(doc.clear_layer(&child.id, false).is_err());
+    doc.layer_mut(&folder.id).unwrap().meta.locked = false;
+
+    // Unlocked folder containing a locked child cannot be deleted
+    doc.layer_mut(&child.id).unwrap().meta.locked = true;
+    assert!(doc.delete_layer(&folder.id, false).is_err());
+    assert!(doc.layer(&child.id).is_some());
+    doc.layer_mut(&child.id).unwrap().meta.locked = false;
+
+    // Once unlocked, folder deletion succeeds
+    assert!(doc.delete_layer(&folder.id, false).is_ok());
+    assert!(doc.layer(&folder.id).is_none());
+    assert!(doc.layer(&child.id).is_none());
 }
 
 #[test]

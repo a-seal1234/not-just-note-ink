@@ -1374,6 +1374,7 @@ impl GpuRibbonPipeline {
         device: &wgpu::Device,
         bgl: &wgpu::BindGroupLayout,
     ) -> RibbonCompiledPipelines {
+        let _stall = crate::shader_stall::compiling("pipelines");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-ribbon-mesh-wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(RIBBON_MESH_WGSL)),

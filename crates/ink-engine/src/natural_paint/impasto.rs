@@ -1134,6 +1134,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         r32_to_r16_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::RenderPipeline {
+        let _stall = crate::shader_stall::compiling("r32_to_r16_pipe");
         let r32_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-r32-to-r16-wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(R32F_TO_R16F_BLIT_WGSL)),
@@ -1174,6 +1175,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         ground_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("ground_pipe");
         let ground_wgsl = build_ground_composite_wgsl();
         let ground_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-ground-wgsl"),
@@ -1198,6 +1200,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         pack_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("pack_pipe");
         let pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-pack-rgba8-wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(NP_PACK_RGBA8_WGSL)),

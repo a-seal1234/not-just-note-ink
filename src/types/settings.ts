@@ -295,6 +295,7 @@ export interface AppSettings {
   showCursorCoordinates: boolean;
   showPressureInStatusBar: boolean;
   confirmBeforeCloseApp: boolean;
+  confirmBrushDeletion: boolean;
   startupMode: StartupMode;
 
   // Canvas Defaults
@@ -400,6 +401,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   showCursorCoordinates: true,
   showPressureInStatusBar: true,
   confirmBeforeCloseApp: true,
+  confirmBrushDeletion: true,
   startupMode: 'home',
 
   defaultWidth: 1920,
@@ -863,6 +865,10 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.confirmBeforeCloseApp === 'boolean'
           ? parsed.confirmBeforeCloseApp
           : DEFAULT_APP_SETTINGS.confirmBeforeCloseApp;
+      const validConfirmBrushDeletion: boolean =
+        typeof parsed.confirmBrushDeletion === 'boolean'
+          ? parsed.confirmBrushDeletion
+          : DEFAULT_APP_SETTINGS.confirmBrushDeletion;
       const validStartupMode: StartupMode = sanitizeStartupMode(parsed.startupMode);
       const validSkippedUpdateVersion: string =
         typeof parsed.skippedUpdateVersion === 'string'
@@ -959,6 +965,7 @@ export function loadAppSettings(): AppSettings {
         preview3DAntialias: validPreview3DAntialias,
         autoCheckUpdates: validAutoCheckUpdates,
         confirmBeforeCloseApp: validConfirmBeforeCloseApp,
+        confirmBrushDeletion: validConfirmBrushDeletion,
         startupMode: validStartupMode,
         skippedUpdateVersion: validSkippedUpdateVersion,
         shortcuts: sanitizeShortcuts(parsed.shortcuts),

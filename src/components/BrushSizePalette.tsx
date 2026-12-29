@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Menu,
   Pencil,
@@ -12,6 +13,10 @@ import { ToolType } from '../types/editor';
 import { ThemePreset } from '../types/settings';
 import { BRUSH_SIZE_PRESETS } from '../utils/brushPresetManager';
 import { useI18n } from '../i18n';
+import { getActiveCssZoom } from '../utils/interfaceScale';
+
+const MENU_WIDTH = 176;
+const MENU_HEIGHT = 92;
 
 export interface BrushSizePaletteProps {
   currentSize: number;
@@ -39,20 +44,47 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
   themePreset = 'modern',
 }) => {
   const { t, td } = useI18n();
-  const [showMenu, setShowMenu] = useState(false);
+  // The menu is wider than a narrow panel, which would cut it off, so it opens on top of the page
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const showMenu = menuPos !== null;
+  const menuBtnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const displayBrushName = activeBrushName ? td(activeBrushName) : t('Brush');
 
   useEffect(() => {
     if (!showMenu) return;
-    const handleOutsideClick = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setShowMenu(false);
-      }
+    const close = () => setMenuPos(null);
+    const handleOutsidePress = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (!menuRef.current?.contains(target) && !menuBtnRef.current?.contains(target)) close();
     };
-    window.addEventListener('mousedown', handleOutsideClick);
-    return () => window.removeEventListener('mousedown', handleOutsideClick);
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    // Panels and the canvas keep their presses to themselves, so look at them first
+    window.addEventListener('pointerdown', handleOutsidePress, true);
+    window.addEventListener('keydown', handleKey);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutsidePress, true);
+      window.removeEventListener('keydown', handleKey);
+      window.removeEventListener('resize', close);
+    };
   }, [showMenu]);
+
+  const toggleMenu = () => {
+    const rect = menuBtnRef.current?.getBoundingClientRect();
+    if (showMenu || !rect) {
+      setMenuPos(null);
+      return;
+    }
+    // The web build scales the interface with CSS zoom, which scales `left` and `top` again
+    const zoom = getActiveCssZoom();
+    setMenuPos({
+      left: Math.max(8, Math.min(rect.left / zoom, window.innerWidth / zoom - MENU_WIDTH - 8)),
+      top: Math.max(8, Math.min(rect.bottom / zoom + 2, window.innerHeight / zoom - MENU_HEIGHT - 8)),
+    });
+  };
 
   const renderToolIcon = () => {
     if (tool === 'eraser') {
@@ -137,29 +169,34 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
     <div
       data-testid="brush-size-palette"
       data-theme-preset={themePreset}
-      className={`flex flex-col h-full min-h-0 select-none bg-ui-panel text-ui-primary ${className}`}
+      className={`@container flex flex-col h-full min-h-0 select-none bg-ui-panel text-ui-primary ${className}`}
     >
       {!hideHeader && (
-        <div className="h-7 px-2 flex items-center justify-between shrink-0 relative bg-ui-header border-b border-ui-subtle text-ui-primary">
+        <div className="h-7 px-2 @max-[7rem]:px-0.5 flex items-center justify-between shrink-0 relative bg-ui-header border-b border-ui-subtle text-ui-primary">
           <div className="flex items-center space-x-1.5 min-w-0">
-            <div className="relative" ref={menuRef}>
+            <div className="relative">
               <button
+                ref={menuBtnRef}
                 type="button"
-                onClick={() => setShowMenu((prev) => !prev)}
+                onClick={toggleMenu}
                 title={t('Brush Size Options')}
                 className="p-1 rounded-ui-xs transition-colors cursor-pointer text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover"
               >
                 <Menu className="w-3.5 h-3.5" />
               </button>
 
-              {showMenu && (
-                <div className="absolute top-6 left-0 w-44 rounded-ui-md shadow-ui-popover py-1 z-50 text-[11px] bg-ui-elevated border border-ui-default text-ui-secondary">
+              {menuPos && createPortal(
+                <div
+                  ref={menuRef}
+                  data-testid="brush-size-menu"
+                  style={{ left: menuPos.left, top: menuPos.top, width: MENU_WIDTH }}
+                  className="fixed rounded-ui-md shadow-ui-popover py-1 z-50 text-[11px] bg-ui-elevated border border-ui-default text-ui-secondary">
                   {onResetSizeToDefault && (
                     <button
                       type="button"
                       onClick={() => {
                         onResetSizeToDefault();
-                        setShowMenu(false);
+                        setMenuPos(null);
                       }}
                       className="w-full px-3 py-1.5 text-left hover:bg-ui-control-hover hover:text-ui-primary flex items-center space-x-2 cursor-pointer"
                     >
@@ -172,7 +209,7 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
                       type="button"
                       onClick={() => {
                         onResetAllSettings();
-                        setShowMenu(false);
+                        setMenuPos(null);
                       }}
                       className="w-full px-3 py-1.5 text-left hover:bg-ui-danger/15 hover:text-ui-danger flex items-center space-x-2 cursor-pointer"
                     >
@@ -183,28 +220,30 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
                   <div className="px-3 py-1 text-[10px] font-ui-mono tabular-nums text-ui-muted border-t border-ui-subtle mt-1">
                     {t('Current: {size} px', { size: currentSize })}
                   </div>
-                </div>
+                </div>,
+                document.body
               )}
             </div>
 
-            {renderToolIcon()}
+            {/* A single column of sizes only has room for the menu and the size */}
+            <span className="contents @max-[7rem]:hidden">{renderToolIcon()}</span>
 
             <span
-              className="text-[11px] font-medium tracking-tight truncate"
+              className="text-[11px] font-medium tracking-tight truncate @max-[7rem]:hidden"
               title={t('Brush size [{name}]', { name: displayBrushName })}
             >
               {displayBrushName}
             </span>
           </div>
 
-          <span className="text-[10px] font-ui-mono tabular-nums px-1.5 py-0.5 rounded-ui-xs shrink-0 bg-ui-input text-ui-accent">
+          <span className="text-[10px] font-ui-mono tabular-nums px-1.5 @max-[7rem]:px-0.5 py-0.5 rounded-ui-xs shrink-0 bg-ui-input text-ui-accent">
             {currentSize}px
           </span>
         </div>
       )}
 
       {/* Responsive CSP-style grid of brush size presets */}
-      <div className="px-2 py-1 flex-1 min-h-0 overflow-y-auto">
+      <div className="px-2 @max-[7rem]:px-1 py-1 flex-1 min-h-0 overflow-y-auto">
         <div className="grid grid-cols-[repeat(auto-fill,minmax(32px,1fr))] gap-px">
           {BRUSH_SIZE_PRESETS.map((preset) => {
             const isSelected = Math.abs(currentSize - preset) < 0.05;

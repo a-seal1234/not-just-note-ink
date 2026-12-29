@@ -230,6 +230,7 @@ pub fn previous_engine_log_path() -> PathBuf {
 }
 
 pub fn reset_engine_log(header: &str) {
+    ink_engine::gpu_log::set_sink(log_engine_line);
     let path = engine_log_path();
     let _guard = ENGINE_LOG_LOCK.lock();
     if let Some(parent) = path.parent() {
@@ -244,7 +245,17 @@ pub fn reset_engine_log(header: &str) {
     }
 }
 
+static LAUNCHED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Starts the clock for the times in `engine.log`. Called first thing in `run`.
+pub fn mark_launch() {
+    let _ = LAUNCHED_AT.set(std::time::Instant::now());
+}
+
+/// Appends one line to `engine.log`, with the milliseconds since launch in front.
 pub fn log_engine_line(message: &str) {
+    let ms = LAUNCHED_AT.get_or_init(std::time::Instant::now).elapsed().as_millis();
+    let message = format!("[{ms:>6} ms] {message}");
     eprintln!("[native_engine] {message}");
     let path = engine_log_path();
     let _guard = ENGINE_LOG_LOCK.lock();
@@ -1689,6 +1700,31 @@ mod win_host {
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 
+    /// Opens this launch's `engine.log`. The early start and the engine both call it; only the
+    /// first call clears the old log.
+    fn start_engine_log() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if !STARTED.swap(true, Ordering::SeqCst) {
+            reset_engine_log(&format!(
+                "=== InkStudio v{} Native DX12 Engine Log ===",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+    }
+
+    /// Starts the graphics device while Tauri is still creating the windows, so the engine does
+    /// not have to begin from zero once they exist. Only call it when this process is the running
+    /// instance: a second launch exits right away and must not leave the crash guard behind.
+    pub fn start_gpu_early(gpu_preferences: GpuInitPreferences) {
+        if gpu_preferences.force_cpu_renderer || gpu_preferences.force_software_adapter {
+            return;
+        }
+        start_engine_log();
+        log_engine_line("Starting the graphics device while the windows are created");
+        crate::gpu_guard::arm();
+        ink_engine::start_gpu_early(gpu_preferences);
+    }
+
     pub fn init_for_main_window<F>(
         app_handle: tauri::AppHandle,
         main_window: &tauri::WebviewWindow,
@@ -1702,10 +1738,7 @@ mod win_host {
         SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
         clear_init_error();
         let init_started = std::time::Instant::now();
-        reset_engine_log(&format!(
-            "=== InkStudio v{} Native DX12 Engine Log ===",
-            env!("CARGO_PKG_VERSION")
-        ));
+        start_engine_log();
         log_engine_line(&format!(
             "Starting native DX12 initialization (power_preference={:?}, force_software_adapter={}, force_cpu_renderer={})",
             gpu_preferences.power_preference,
@@ -3547,6 +3580,8 @@ mod win_host {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub use win_host::start_gpu_early;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[allow(unused_imports)]

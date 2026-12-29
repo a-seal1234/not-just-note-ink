@@ -1321,6 +1321,7 @@ impl GpuBrushEngine {
         dab_bgl: &wgpu::BindGroupLayout,
         viewport_format: wgpu::TextureFormat,
     ) -> DabRenderPipelines {
+        let _stall = crate::shader_stall::compiling("dab_pipelines");
         let dab_shader_src = build_brush_dab_wgsl();
         let dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-brush-dab-shader"),
@@ -1448,6 +1449,7 @@ impl GpuBrushEngine {
         device: &wgpu::Device,
         dab_compute_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("dab_compute_pipeline");
         let dab_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-brush-dab-compute-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_stroke_dab_compute_wgsl())),
@@ -1471,6 +1473,7 @@ impl GpuBrushEngine {
         device: &wgpu::Device,
         post_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("post_pipeline");
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-brush-post-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_stroke_post_tile_wgsl())),
@@ -1494,6 +1497,7 @@ impl GpuBrushEngine {
         device: &wgpu::Device,
         wet_bgl: &wgpu::BindGroupLayout,
     ) -> WetEdgePipelines {
+        let _stall = crate::shader_stall::compiling("wet_pipelines");
         let wet_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-brush-wet-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_wet_edge_tile_wgsl())),
@@ -1526,6 +1530,7 @@ impl GpuBrushEngine {
         device: &wgpu::Device,
         commit_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("commit_pipeline");
         let commit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-tile-commit-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_tile_commit_compute_wgsl())),
@@ -2425,6 +2430,34 @@ impl GpuBrushEngine {
         self.avg_pressure = 0.5;
         self.use_resolved_output = self.needs_post_pass();
         self.active = true;
+    }
+
+    /// Does the slow part of a brush's first stroke in advance: tip and paper uploads and the
+    /// first page of stroke memory. Only between strokes.
+    pub fn prepare_brush(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        brush: &NativeBrushConfig,
+    ) {
+        if self.active || self.natural_paint.is_active() {
+            return;
+        }
+        let secondary = brush.build_secondary_brush_config();
+        // The primary goes last, so it is the most recently used one and idle trimming keeps it.
+        for b in secondary.iter().chain(std::iter::once(brush)) {
+            let _ = self.tip_cache.resolve_tip_and_paper(
+                device,
+                queue,
+                b.tip_key.as_deref(),
+                &b.sub_tip_keys,
+                b.paper_texture_key.as_deref(),
+                b.surface_texture_id.as_deref(),
+            );
+        }
+        if !brush.is_natural_paint_brush() && !brush.is_color_mixing_stamp_brush() {
+            self.primary_pool.reserve_new_tiles(device, 1);
+        }
     }
 
     /// Resets stroke buffers after commit or cancel.

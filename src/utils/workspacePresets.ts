@@ -115,7 +115,7 @@ export const WORKSPACE_STORAGE_KEY = 'ink_studio_workspace_v1';
 
 const VALID_PANEL_SET = new Set<string>(ALL_DOCK_PANEL_IDS);
 /** Panels that stay usable in a column narrower than the others allow. */
-const SLIM_PANEL_IDS = new Set<DockPanelId>(['color-history', 'color-sets', 'pages']);
+const SLIM_PANEL_IDS = new Set<DockPanelId>(['brush-size', 'color-history', 'color-sets', 'pages']);
 const VALID_COMMAND_SET = new Set<string>(COMMAND_CATALOG.map((c) => c.id));
 
 export const DEFAULT_ILLUSTRATION_LAYOUT: WorkspaceLayout = {
@@ -759,7 +759,7 @@ function isLegacyDefaultQuickBrushIds(brushIds: BrushPresetId[]): boolean {
 
 export function createDefaultQuickBrushPanelState(): QuickBrushPanelState {
   return {
-    visible: true,
+    visible: false,
     orientation: 'vertical',
     position: null,
     locked: false,
@@ -1501,8 +1501,9 @@ export function movePanelInLayout(
         activePanelId: panelId,
         heightRatio: newRatio,
       });
-      if (col.width < meta.minWidth) {
-        col.width = meta.defaultWidth;
+      const { min } = getColumnWidthBounds(col);
+      if (col.width < Math.max(meta.minWidth, min)) {
+        col.width = Math.max(meta.defaultWidth, min);
       }
       return next;
     }

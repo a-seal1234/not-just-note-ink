@@ -31,9 +31,12 @@ export interface FollowerEdge extends FrameRef {
 export const MIN_FRAME_AREA = 64;
 
 // Screen-pixel sizes of the edit handles; divided by zoom for document space.
-export const FRAME_HANDLE_HIT_PX = 8;
-export const FRAME_EXTEND_OFFSET_PX = 16;
-export const FRAME_EXTEND_SIZE_PX = 9;
+export const FRAME_HANDLE_SIZE_PX = 12;
+export const FRAME_HANDLE_HIT_PX = 14;
+export const FRAME_EXTEND_OFFSET_PX = 26;
+export const FRAME_EXTEND_SIZE_PX = 13;
+/** Reach of the border of a panel that is not selected, and slack when looking for neighbors. */
+const FRAME_BORDER_HIT_PX = 8;
 
 const PARALLEL_COS = Math.cos((2 * Math.PI) / 180);
 
@@ -158,6 +161,18 @@ export function findFrame(
     ?.frames.find((fr) => fr.id === ref.frameId);
 }
 
+/** Reach of the selected panel's handles, smaller on small panels so their inside can be grabbed. */
+function handleReach(polygon: Point2D[], zoom: number): number {
+  const shortest = Math.min(
+    ...polygon.map((p, i) => {
+      const q = polygon[(i + 1) % polygon.length];
+      return Math.hypot(q.x - p.x, q.y - p.y);
+    })
+  );
+  const px = Math.min(FRAME_HANDLE_HIT_PX, (shortest * zoom) / 4);
+  return Math.max(FRAME_BORDER_HIT_PX, px) / zoom;
+}
+
 /**
  * Resolves the handle under `pt`. Handles of the selected panel win; otherwise the
  * topmost panel whose border or interior is hit is returned as a `body` hit.
@@ -168,10 +183,11 @@ export function hitTestFrames(
   pt: Point2D,
   zoom: number
 ): FrameHit | null {
-  const tol = FRAME_HANDLE_HIT_PX / zoom;
+  const borderTol = FRAME_BORDER_HIT_PX / zoom;
   const sel = selected ? findFrame(folders, selected) : undefined;
   if (selected && sel && sel.polygon.length >= 3) {
     const poly = sel.polygon;
+    const tol = handleReach(poly, zoom);
     const extendTol = FRAME_EXTEND_SIZE_PX / zoom;
     for (let i = 0; i < poly.length; i++) {
       const c = extendHandleCenter(poly, i, zoom);
@@ -199,7 +215,7 @@ export function hitTestFrames(
       if (poly.length < 3) continue;
       let onBorder = false;
       for (let i = 0; i < poly.length && !onBorder; i++) {
-        onBorder = distToSegment(pt, poly[i], poly[(i + 1) % poly.length]) <= tol;
+        onBorder = distToSegment(pt, poly[i], poly[(i + 1) % poly.length]) <= borderTol;
       }
       if (onBorder || isPointInsidePolygon(pt, poly)) {
         return { folderId: folder.folderId, frameId: frame.id, handle: { kind: 'body' } };
@@ -270,7 +286,7 @@ function gutterNeighbors(
   const frame = findFrame(folders, ref);
   if (!frame || frame.polygon.length < 3) return [];
   const nrm = edgeOutwardNormal(frame.polygon, edgeIndex);
-  const maxGap = edgeGutter(frame, nrm) * 1.5 + frame.borderWidth + FRAME_HANDLE_HIT_PX / zoom;
+  const maxGap = edgeGutter(frame, nrm) * 1.5 + frame.borderWidth + FRAME_BORDER_HIT_PX / zoom;
   return facingEdges(folders, ref, frame.polygon, edgeIndex)
     .filter((e) => e.distance > -1 && e.distance <= maxGap)
     .map(({ folderId, frameId, edgeIndex: idx }) => ({ folderId, frameId, edgeIndex: idx }));

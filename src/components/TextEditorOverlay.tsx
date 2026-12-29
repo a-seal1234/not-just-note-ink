@@ -15,6 +15,7 @@ import {
   SlidersHorizontal,
   Trash2,
   Underline,
+  Undo2,
   X,
 } from 'lucide-react';
 import { FontFamilySelect } from './FontFamilySelect';
@@ -27,6 +28,19 @@ import {
   TEXT_FONT_PRESETS,
   TEXT_QUICK_COLORS,
 } from '../utils/textSettings';
+import {
+  applyTextMatrix,
+  cleanTextTransform,
+  HandleSide,
+  slantText,
+  stretchText,
+  TextBox,
+  textMatrix,
+  transformedBox,
+  turnText,
+  Vec,
+  withTextTransform,
+} from '../utils/textTransform';
 import { isImeComposing, useI18n } from '../i18n';
 import { getEffectivePhysicalDpr } from '../utils/interfaceScale';
 import { TATE_CHU_YOKO_HINT, TateChuYokoControl } from './TateChuYokoControl';
@@ -47,6 +61,21 @@ interface TextEditorOverlayProps {
   onCancel: () => void;
   onDelete?: () => void;
 }
+
+const STRETCH_HANDLES: ReadonlyArray<{ id: string; hx: HandleSide; hy: HandleSide }> = [
+  { id: 'nw', hx: -1, hy: -1 },
+  { id: 'n', hx: 0, hy: -1 },
+  { id: 'ne', hx: 1, hy: -1 },
+  { id: 'e', hx: 1, hy: 0 },
+  { id: 'se', hx: 1, hy: 1 },
+  { id: 's', hx: 0, hy: 1 },
+  { id: 'sw', hx: -1, hy: 1 },
+  { id: 'w', hx: -1, hy: 0 },
+];
+
+const RESIZE_CURSORS = ['ew-resize', 'nwse-resize', 'ns-resize', 'nesw-resize'];
+
+type DragMode = 'none' | 'move' | 'resize-width' | 'stretch' | 'slant' | 'turn';
 
 export const MANGA_FONTS = TEXT_FONT_PRESETS.map((f) => ({ id: f.value, label: f.label }));
 
@@ -155,7 +184,11 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
     const cssW = boxWidth + canvasPad * 2;
     const cssH = boxHeight + canvasPad * 2;
     const dpr = getEffectivePhysicalDpr();
-    const renderScale = Math.max(1, Math.min(3, dpr * Math.min(2, safeZoom)));
+    const stretch = Math.max(1, settings.scaleX ?? 1, settings.scaleY ?? 1);
+    const renderScale = Math.min(
+      Math.max(1, Math.min(3, dpr * Math.min(2, safeZoom))) * stretch,
+      Math.max(1, 4096 / Math.max(cssW, cssH))
+    );
     const pixelW = Math.max(1, Math.round(cssW * renderScale));
     const pixelH = Math.max(1, Math.round(cssH * renderScale));
 
@@ -196,6 +229,8 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
     boxHeight,
     canvasPad,
     safeZoom,
+    settings.scaleX,
+    settings.scaleY,
     settings.text,
     settings.fontSize,
     settings.fontFamily,
@@ -230,18 +265,23 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
   );
 
   // Move drag state
-  const dragModeRef = useRef<'none' | 'move' | 'resize-width' | 'scale-font'>('none');
+  const dragModeRef = useRef<DragMode>('none');
   const dragStartRef = useRef({
     clientX: 0,
     clientY: 0,
-    initX: x,
-    initY: y,
     initWidth: boxWidth,
-    initFontSize: settings.fontSize,
+    box: { x, y, width: boxWidth, height: boxHeight } as TextBox,
+    handle: { hx: 0 as HandleSide, hy: 0 as HandleSide },
+    fromMiddle: { x: 0, y: 0 } as Vec,
   });
 
   const startDrag = useCallback(
-    (mode: 'move' | 'resize-width' | 'scale-font', e: React.PointerEvent) => {
+    (
+      mode: DragMode,
+      e: React.PointerEvent,
+      handle: { hx: HandleSide; hy: HandleSide } = { hx: 0, hy: 0 },
+      fromMiddle: Vec = { x: 0, y: 0 }
+    ) => {
       e.stopPropagation();
       e.preventDefault();
       try {
@@ -253,13 +293,13 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
       dragStartRef.current = {
         clientX: e.clientX,
         clientY: e.clientY,
-        initX: x,
-        initY: y,
         initWidth: settings.maxWidth ?? boxWidth,
-        initFontSize: settings.fontSize,
+        box: { ...cleanTextTransform(settings), x, y, width: boxWidth, height: boxHeight },
+        handle,
+        fromMiddle,
       };
     },
-    [x, y, settings.maxWidth, boxWidth, settings.fontSize]
+    [x, y, settings, boxWidth, boxHeight]
   );
 
   const handleDragMove = useCallback(
@@ -271,23 +311,25 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
         e.clientX - dragStartRef.current.clientX,
         e.clientY - dragStartRef.current.clientY
       );
+      const { box, handle, fromMiddle, initWidth } = dragStartRef.current;
 
       if (mode === 'move') {
-        onMove(
-          Math.round(dragStartRef.current.initX + dx),
-          Math.round(dragStartRef.current.initY + dy)
-        );
+        onMove(Math.round(box.x + dx), Math.round(box.y + dy));
       } else if (mode === 'resize-width') {
-        const nextW = Math.max(48, Math.round(dragStartRef.current.initWidth + dx));
+        const m = textMatrix(box);
+        // How far the pointer went along the lines of the text, in the box's own units
+        const along = (dx * m.a + dy * m.b) / (m.a * m.a + m.b * m.b);
+        const nextW = Math.max(48, Math.round(initWidth + along));
         onUpdateSettings((prev) => ({ ...prev, maxWidth: nextW }));
-      } else if (mode === 'scale-font') {
-        const delta = Math.abs(dy) > Math.abs(dx) ? dy : dx;
-        const scaleFactor = Math.max(0.25, 1 + delta / Math.max(60, dragStartRef.current.initFontSize * 2));
-        const nextSize = Math.max(
-          6,
-          Math.min(400, Math.round(dragStartRef.current.initFontSize * scaleFactor))
-        );
-        onUpdateSettings((prev) => ({ ...prev, fontSize: nextSize }));
+      } else {
+        const change =
+          mode === 'turn'
+            ? turnText(box, fromMiddle, dx, dy, e.shiftKey)
+            : mode === 'slant'
+              ? slantText(box, handle.hy as -1 | 1, dx, dy)
+              : stretchText(box, handle.hx, handle.hy, dx, dy, e.shiftKey);
+        onMove(Math.round(change.x), Math.round(change.y));
+        onUpdateSettings((prev) => withTextTransform(prev, change.transform));
       }
     },
     [screenDeltaToCanvas, onMove, onUpdateSettings]
@@ -418,11 +460,42 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
       ...DEFAULT_TEXT_SETTINGS,
       text: prev.text,
       maxWidth: prev.maxWidth ?? null,
+      ...cleanTextTransform(prev),
     }));
   }, [onUpdateSettings]);
 
   const borderPx = Math.max(1, 1.25 / safeZoom);
   const handleSize = Math.max(7, 9 / safeZoom);
+
+  const matrix = textMatrix(settings);
+  const pointOfBox = (hx: HandleSide, hy: HandleSide) =>
+    applyTextMatrix(matrix, (boxWidth * (hx + 1)) / 2, (boxHeight * (hy + 1)) / 2);
+  const outerBox = transformedBox(settings, 0, 0, boxWidth, boxHeight);
+  const middle = pointOfBox(0, 0);
+  const topMiddle = pointOfBox(0, -1);
+  const upLength = Math.hypot(topMiddle.x - middle.x, topMiddle.y - middle.y) || 1;
+  const knob = {
+    x: topMiddle.x + ((topMiddle.x - middle.x) / upLength) * handleSize * 2.6,
+    y: topMiddle.y + ((topMiddle.y - middle.y) / upLength) * handleSize * 2.6,
+  };
+  const framePoints = [pointOfBox(-1, -1), pointOfBox(1, -1), pointOfBox(1, 1), pointOfBox(-1, 1)]
+    .map((p) => `${p.x},${p.y}`)
+    .join(' ');
+  const isShaped = Object.keys(cleanTextTransform(settings)).length > 0;
+
+  /** The resize cursor that points from the middle to the handle as seen on screen. */
+  const cursorAt = (p: Vec) => {
+    const vx = (p.x - middle.x) * (flipX ? -1 : 1);
+    const vy = (p.y - middle.y) * (flipY ? -1 : 1);
+    const angle = (Math.atan2(vy, vx) * 180) / Math.PI + rotation;
+    return RESIZE_CURSORS[((Math.round(angle / 45) % 4) + 4) % 4];
+  };
+  const handleStyle = (p: Vec, size: number): React.CSSProperties => ({
+    left: `${p.x - size / 2}px`,
+    top: `${p.y - size / 2}px`,
+    width: `${size}px`,
+    height: `${size}px`,
+  });
 
   return (
     <div
@@ -436,10 +509,15 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
     >
       {/* Direct On-Canvas WYSIWYG Text Bounding Box */}
       <div
+        data-testid="text-box"
         className="relative"
         style={{
           width: `${boxWidth}px`,
           height: `${boxHeight}px`,
+          transform: isShaped
+            ? `matrix(${matrix.a}, ${matrix.b}, ${matrix.c}, ${matrix.d}, 0, 0)`
+            : undefined,
+          transformOrigin: '0 0',
         }}
       >
         {/* Pixel-exact Canvas Renderer (1:1 parity with committed layer) */}
@@ -452,16 +530,6 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
             top: `${-canvasPad}px`,
             width: `${boxWidth + canvasPad * 2}px`,
             height: `${boxHeight + canvasPad * 2}px`,
-          }}
-        />
-
-        {/* Crisp Zoom-Compensated Dashed Bounding Frame */}
-        <div
-          className="pointer-events-none absolute inset-0 rounded-[2px]"
-          style={{
-            outline: `${borderPx}px dashed rgba(56, 189, 248, 0.85)`,
-            outlineOffset: `${Math.max(2, 3 / safeZoom)}px`,
-            boxShadow: `0 0 0 ${borderPx}px rgba(0, 0, 0, 0.35)`,
           }}
         />
 
@@ -533,72 +601,109 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
           />
         )}
 
-        {/* Top-Left Move Grip Pill (always easy to grab & reposition text) */}
-        <div
-          data-testid="text-move-handle"
-          onPointerDown={(e) => startDrag('move', e)}
-          onPointerMove={handleDragMove}
-          onPointerUp={handleDragUp}
-          title={t('Drag to move text (or Alt+Drag / Alt+Arrow keys)')}
-          className="absolute flex items-center justify-center rounded-full bg-sky-500 text-white shadow cursor-move hover:bg-sky-400 transition-colors"
-          style={{
-            left: `${-handleSize * 1.1}px`,
-            top: `${-handleSize * 1.1}px`,
-            width: `${handleSize * 2.1}px`,
-            height: `${handleSize * 2.1}px`,
-          }}
-        >
-          <Move style={{ width: `${handleSize * 1.2}px`, height: `${handleSize * 1.2}px` }} />
-        </div>
+      </div>
 
-        {/* Right-Edge Wrap Width Handle (horizontal mode) */}
-        {!isVertical && (
+      {/* Frame and handles keep their own shape while the text is stretched or turned */}
+      <svg
+        className="pointer-events-none absolute left-0 top-0 overflow-visible"
+        width="1"
+        height="1"
+        aria-hidden="true"
+      >
+        <polygon
+          points={framePoints}
+          fill="none"
+          stroke="rgba(0, 0, 0, 0.35)"
+          strokeWidth={borderPx * 2.5}
+        />
+        <polygon
+          points={framePoints}
+          fill="none"
+          stroke="rgba(56, 189, 248, 0.95)"
+          strokeWidth={borderPx}
+        />
+        <line
+          x1={topMiddle.x}
+          y1={topMiddle.y}
+          x2={knob.x}
+          y2={knob.y}
+          stroke="rgba(56, 189, 248, 0.95)"
+          strokeWidth={borderPx}
+        />
+      </svg>
+
+      {STRETCH_HANDLES.map(({ id, hx, hy }) => {
+        const at = pointOfBox(hx, hy);
+        const wraps = id === 'e' && !isVertical;
+        const slants = hx === 0;
+        return (
           <div
-            data-testid="text-width-handle"
-            onPointerDown={(e) => startDrag('resize-width', e)}
+            key={id}
+            data-testid={`text-handle-${id}`}
+            onPointerDown={(e) => {
+              const ctrl = e.ctrlKey || e.metaKey;
+              const mode = ctrl && wraps ? 'resize-width' : ctrl && slants ? 'slant' : 'stretch';
+              startDrag(mode, e, { hx, hy });
+            }}
             onPointerMove={handleDragMove}
             onPointerUp={handleDragUp}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-              onUpdateSettings((prev) => ({ ...prev, maxWidth: null }));
-            }}
-            title={
-              settings.maxWidth
-                ? t('Wrap width: {width}px (drag to resize, double-click for auto width)', {
-                    width: settings.maxWidth,
-                  })
-                : t('Drag to set word-wrap box width')
+            onDoubleClick={
+              wraps
+                ? (e) => {
+                    e.stopPropagation();
+                    onUpdateSettings((prev) => ({ ...prev, maxWidth: null }));
+                  }
+                : undefined
             }
-            className="absolute top-1/2 -translate-y-1/2 rounded-full bg-white border border-sky-500 shadow cursor-ew-resize hover:bg-sky-100"
-            style={{
-              right: `${-handleSize * 0.75}px`,
-              width: `${handleSize * 0.85}px`,
-              height: `${Math.max(handleSize * 2.2, Math.min(boxHeight * 0.5, handleSize * 3.5))}px`,
-            }}
+            title={
+              wraps
+                ? t('Drag to stretch, Ctrl+drag to set the word-wrap width (double-click for auto width)')
+                : slants
+                  ? t('Drag to stretch, Ctrl+drag to slant')
+                  : hy === 0
+                    ? t('Drag to stretch')
+                    : t('Drag to stretch (Shift keeps proportions)')
+            }
+            className="absolute rounded-[2px] bg-white border border-sky-500 shadow hover:bg-sky-100"
+            style={{ ...handleStyle(at, handleSize), cursor: cursorAt(at) }}
           />
-        )}
+        );
+      })}
 
-        {/* Bottom-Right Corner Font Scale Handle */}
-        <div
-          data-testid="text-scale-handle"
-          onPointerDown={(e) => startDrag('scale-font', e)}
-          onPointerMove={handleDragMove}
-          onPointerUp={handleDragUp}
-          title={t('Drag diagonally to scale font size')}
-          className="absolute rounded-[2px] bg-white border border-sky-500 shadow cursor-nwse-resize hover:bg-sky-100"
-          style={{
-            right: `${-handleSize * 0.75}px`,
-            bottom: `${-handleSize * 0.75}px`,
-            width: `${handleSize * 1.25}px`,
-            height: `${handleSize * 1.25}px`,
-          }}
-        />
+      <div
+        data-testid="text-rotate-handle"
+        onPointerDown={(e) =>
+          startDrag('turn', e, undefined, { x: knob.x - middle.x, y: knob.y - middle.y })
+        }
+        onPointerMove={handleDragMove}
+        onPointerUp={handleDragUp}
+        title={t('Drag to rotate (Shift snaps to 15°)')}
+        className="absolute rounded-full bg-white border border-sky-500 shadow cursor-grab hover:bg-sky-100"
+        style={handleStyle(knob, handleSize * 1.3)}
+      />
+
+      {/* Move Grip Pill, clear of the corner handle */}
+      <div
+        data-testid="text-move-handle"
+        onPointerDown={(e) => startDrag('move', e)}
+        onPointerMove={handleDragMove}
+        onPointerUp={handleDragUp}
+        title={t('Drag to move text (or Alt+Drag / Alt+Arrow keys)')}
+        className="absolute flex items-center justify-center rounded-full bg-sky-500 text-white shadow cursor-move hover:bg-sky-400 transition-colors"
+        style={handleStyle(
+          { x: pointOfBox(-1, -1).x - handleSize * 1.8, y: pointOfBox(-1, -1).y - handleSize * 1.8 },
+          handleSize * 2.1
+        )}
+      >
+        <Move style={{ width: `${handleSize * 1.2}px`, height: `${handleSize * 1.2}px` }} />
       </div>
 
       {/* Compact Zoom-Compensated Floating Quick Bar */}
       <div
-        className="mt-2"
+        className="absolute"
         style={{
+          left: `${outerBox.x}px`,
+          top: `${outerBox.y + outerBox.height + handleSize}px`,
           transform: `scale(${invScaleX}, ${invScaleY})`,
           transformOrigin: 'top left',
         }}
@@ -857,6 +962,18 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
 
             <span className="h-4 w-px bg-ui-subtle shrink-0" />
 
+            {isShaped && (
+              <button
+                type="button"
+                data-testid="text-reset-shape-btn"
+                onClick={() => onUpdateSettings((prev) => withTextTransform(prev, {}))}
+                title={t('Reset rotation and stretch')}
+                className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+
             {/* Delete / Cancel / Apply */}
             {editingLayerId && onDelete && (
               <button
@@ -1067,7 +1184,7 @@ export const TextEditorOverlay: React.FC<TextEditorOverlayProps> = ({
 
               <div className="flex items-center justify-between text-[10px] text-ui-muted pt-1 border-t border-ui-subtle">
                 <span>{t('Click outside or Ctrl+Enter to apply')}</span>
-                <span>{t('Alt+Arrows to nudge • Drag edge to wrap')}</span>
+                <span>{t('Alt+Arrows to nudge • Ctrl+drag right handle to wrap')}</span>
               </div>
             </div>
           )}

@@ -1,11 +1,9 @@
 import React, { useEffect, useRef } from 'react';
 import {
   Blend,
-  BoxSelect,
   Droplets,
   Eraser,
   Feather,
-  Lasso,
   PaintBucket,
   PaintRoller,
   Paintbrush,
@@ -13,10 +11,11 @@ import {
   Scaling,
   Shapes,
 } from 'lucide-react';
-import { ToolType } from '../../types/editor';
+import { ToolType, isSelectionTool } from '../../types/editor';
 import { FocusHudPoint } from '../../types/workspace';
 import { toolStoreActions, useToolStore } from '../../stores';
 import { LiquifyIcon } from '../LiquifyIcon';
+import { SelectionToolIcon } from '../SelectionToolIcon';
 import {
   FocusGripDots,
   getFocusHudSurfaceStyle,
@@ -45,6 +44,8 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
   }) => {
     const { t } = useI18n();
     const currentTool = useToolStore((s) => s.tool);
+    const lastSelectionTool = useToolStore((s) => s.lastSelectionTool);
+    const selectionTool = isSelectionTool(currentTool) ? currentTool : lastSelectionTool;
     const primaryColor = useToolStore((s) => s.primaryColor);
     const secondaryColor = useToolStore((s) => s.secondaryColor);
     const isTransparentColor = useToolStore((s) => s.isTransparentColor);
@@ -63,6 +64,7 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
 
     const tools: Array<{
       id: ToolType;
+      testId?: string;
       label: string;
       icon: React.ReactNode;
       onClick?: () => void;
@@ -70,8 +72,12 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
       { id: 'brush', label: t('Brush (B)'), icon: <Paintbrush className="w-3.5 h-3.5" /> },
       { id: 'eraser', label: t('Eraser (E)'), icon: <Eraser className="w-3.5 h-3.5" /> },
       { id: 'pipette', label: t('Eyedropper (I)'), icon: <Pipette className="w-3.5 h-3.5" /> },
-      { id: 'select-lasso', label: t('Lasso (L)'), icon: <Lasso className="w-3.5 h-3.5" /> },
-      { id: 'select-rect', label: t('Marquee (M)'), icon: <BoxSelect className="w-3.5 h-3.5" /> },
+      {
+        id: selectionTool,
+        testId: 'selection',
+        label: t('Selection: Marquee (M) / Lasso (L) / Magic Wand (W) / Pen'),
+        icon: <SelectionToolIcon tool={selectionTool} className="w-3.5 h-3.5" />,
+      },
       { id: 'fill', label: t('Fill (G)'), icon: <PaintBucket className="w-3.5 h-3.5" /> },
       { id: 'easy-fill', label: t('Easy Fill Brush'), icon: <PaintRoller className="w-3.5 h-3.5" /> },
       { id: 'gradient', label: t('Gradient (Shift+G)'), icon: <Blend className="w-3.5 h-3.5" /> },
@@ -143,9 +149,9 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
           const isActive = currentTool === item.id;
           return (
             <button
-              key={item.id}
+              key={item.testId ?? item.id}
               type="button"
-              data-testid={`focus-tool-${item.id}`}
+              data-testid={`focus-tool-${item.testId ?? item.id}`}
               aria-label={item.label}
               aria-pressed={isActive}
               title={item.label}

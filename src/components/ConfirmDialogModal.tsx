@@ -170,6 +170,32 @@ export const ConfirmDialogModal: React.FC = React.memo(() => {
               )}
             </label>
           )}
+
+          {dialog.offerSkip && (
+            <div className="space-y-1.5 text-[11.5px] text-ui-secondary">
+              {(
+                [
+                  ['session', t("Don't ask again until Ink Studio is restarted")],
+                  ['always', t("Never ask again (can be turned back on in Settings)")],
+                ] as const
+              ).map(([choice, label]) => (
+                <label
+                  key={choice}
+                  className="flex items-center gap-2 hover:text-ui-primary cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    data-testid={`app-dialog-skip-${choice}`}
+                    checked={dialog.skipChoice === choice}
+                    onChange={(e) =>
+                      uiStoreActions.setAppDialogSkipChoice(e.target.checked ? choice : null)
+                    }
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Footer */}

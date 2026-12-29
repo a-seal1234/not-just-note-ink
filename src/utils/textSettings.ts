@@ -1,4 +1,5 @@
 import { TateChuYokoMax, TextLayerData, TextSettings } from '../types/editor';
+import { cleanTextTransform } from './textTransform';
 import { hasTateChuYokoRun } from './mangaTextEngine';
 import { isPrivateFontName } from './privateFonts';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from './safeStorage';
@@ -52,6 +53,12 @@ export const TEXT_FONT_PRESETS: ReadonlyArray<TextFontOption> = [
     value: "'Palatino Linotype', 'Book Antiqua', Palatino, serif",
     label: 'Palatino',
     category: 'Serif',
+  },
+  {
+    value:
+      "'Walrus Manga', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', 'Meiryo', 'Noto Sans JP', sans-serif",
+    label: 'Walrus Manga',
+    category: 'Manga',
   },
   {
     value: "'Neucha', 'Anime Ace', 'Comic Sans MS', sans-serif",
@@ -215,6 +222,7 @@ export function normalizeTextSettings(raw?: Partial<TextSettings> | null): TextS
     ...safeStyle,
     text: typeof raw?.text === 'string' ? raw.text : '',
     maxWidth,
+    ...cleanTextTransform(raw ?? {}),
   };
 }
 
