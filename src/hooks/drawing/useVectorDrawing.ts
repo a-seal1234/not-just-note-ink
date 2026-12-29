@@ -8,7 +8,6 @@ import {
 } from '../../types/editor';
 import { documentStore } from '../../utils/documentStore';
 import {
-  isTauriDesktopRuntime,
   nativeRasterizeVectorLayer,
   type NativeVectorStrokePath,
 } from '../../utils/nativeEngineBridge';
