@@ -111,19 +111,7 @@ export function commitVectorStrokeOrErase({
     const updatedStrokes = eraserResult.updatedStrokes;
     activeLayer.vectorStrokes = updatedStrokes;
 
-    if (isTauriDesktopRuntime()) {
-      void nativeRasterizeVectorLayer(
-        currentLayerId,
-        toNativeVectorStrokes(updatedStrokes),
-        true,
-        docId
-      ).catch(() => {});
-    } else {
-      // Web: Phase 2 GPU vector pass handles rendering — skip raster bake
-      // to avoid ghost pixels from old OPFS documents. The GPU pass renders
-      // committed strokes at viewport resolution (crisp at any zoom).
-      // Desktop path is unchanged; OPFS schema is untouched.
-    }
+    // The stroke-list change reaches Rust through this call on every runtime.
     void nativeRasterizeVectorLayer(
       currentLayerId,
       toNativeVectorStrokes(updatedStrokes),
@@ -187,6 +175,14 @@ export function commitVectorStrokeOrErase({
   const updatedStrokes = [...prevStrokes, newStroke];
   activeLayer.vectorStrokes = updatedStrokes;
 
+  const vPad = Math.ceil(Math.max(16, bs.size || 10));
+  const vx = Math.max(0, Math.floor(bounds.minX - vPad));
+  const vy = Math.max(0, Math.floor(bounds.minY - vPad));
+  const vw = Math.max(0, Math.min(dims.width, Math.ceil(bounds.maxX + vPad)) - vx);
+  const vh = Math.max(0, Math.min(dims.height, Math.ceil(bounds.maxY + vPad)) - vy);
+
+  // The stroke-list change reaches Rust through this call on every runtime;
+  // the desktop raster bake is a no-op on web (the GPU pass renders).
   void nativeRasterizeVectorLayer(
     currentLayerId,
     toNativeVectorStrokes(updatedStrokes),
@@ -194,22 +190,6 @@ export function commitVectorStrokeOrErase({
     docId,
     { before: prevStrokes, after: updatedStrokes }
   ).catch(() => {});
-
-  const vPad = Math.ceil(Math.max(16, bs.size || 10));
-  const vx = Math.max(0, Math.floor(bounds.minX - vPad));
-  const vy = Math.max(0, Math.floor(bounds.minY - vPad));
-  const vw = Math.max(0, Math.min(dims.width, Math.ceil(bounds.maxX + vPad)) - vx);
-  const vh = Math.max(0, Math.min(dims.height, Math.ceil(bounds.maxY + vPad)) - vy);
-
-  if (isTauriDesktopRuntime()) {
-    void nativeRasterizeVectorLayer(
-      currentLayerId,
-      toNativeVectorStrokes(updatedStrokes),
-      true,
-      docId
-    ).catch(() => {});
-  }
-  // Web: Phase 2 GPU vector pass handles rendering — skip raster bake.
 
   pushHistoryStep(
     isPencil ? 'pencil' : 'brush',
