@@ -19,6 +19,8 @@ use ink_engine::collab::{
 };
 use ink_engine::types::{CameraState, EngineCommand, NativeInputSample, ViewportRect};
 use ink_engine::TileCoord;
+// [NJN] Seam #1: NJN command payload.
+use ink_engine::NjnCommand;
 use serde_json::{json, Value};
 
 // ---- arg helpers (camelCase, Tauri IPC style) ----
@@ -252,16 +254,18 @@ pub fn set_world_layout(
         return Err("World layout bounds must be finite".to_string());
     }
     app.handle
-        .send_command(EngineCommand::SetWorldLayout(Some(ink_engine::WorldLayoutBounds {
-            bounds,
-            active_rect,
-        })));
+        .send_command(EngineCommand::Njn(NjnCommand::SetWorldLayout(Some(
+            ink_engine::WorldLayoutBounds {
+                bounds,
+                active_rect,
+            },
+        ))));
     Ok(json!({ "applied": true }))
 }
 
 /// Continuous Scroll — clears the World-Space layout (back to single-page camera clamping).
 pub fn clear_world_layout(app: &mut WasmApp) -> Result<Value, String> {
-    app.handle.send_command(EngineCommand::SetWorldLayout(None));
+    app.handle.send_command(EngineCommand::Njn(NjnCommand::SetWorldLayout(None)));
     Ok(json!({ "cleared": true }))
 }
 
@@ -977,13 +981,13 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 typed_arg(&args, "style")?.ok_or("style required")?;
             let sample: ink_engine::vector::RawPointerSample =
                 typed_arg(&args, "sample")?.ok_or("sample required")?;
-            app.handle.send_command(EngineCommand::VectorStrokeBegin {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeBegin {
                 doc_id,
                 layer_id,
                 temp_id,
                 style,
                 sample,
-            });
+            }));
             Ok(json!(null))
         }
         "native_engine_vector_push_points" => {
@@ -992,12 +996,12 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             let temp_id = str_arg(&args, "tempId").ok_or("tempId required")?;
             let samples: Vec<ink_engine::vector::RawPointerSample> =
                 typed_arg(&args, "samples")?.ok_or("samples required")?;
-            app.handle.send_command(EngineCommand::VectorStrokePushPoints {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::VectorStrokePushPoints {
                 doc_id,
                 layer_id,
                 temp_id,
                 samples,
-            });
+            }));
             Ok(json!(null))
         }
         "native_engine_vector_end" => {
@@ -1009,13 +1013,13 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-            app.handle.send_command(EngineCommand::VectorStrokeEnd {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeEnd {
                 doc_id,
                 layer_id,
                 temp_id,
                 defer_to_host,
                 reply: Some(reply_tx),
-            });
+            }));
             #[cfg(target_arch = "wasm32")]
             {
                 app.handle.wasm_drain_one();
@@ -1030,11 +1034,11 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             let doc_id = doc_id_of(app, &args);
             let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
             let temp_id = str_arg(&args, "tempId").ok_or("tempId required")?;
-            app.handle.send_command(EngineCommand::VectorStrokeCancel {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeCancel {
                 doc_id,
                 layer_id,
                 temp_id,
-            });
+            }));
             Ok(json!(null))
         }
         "native_engine_vector_promote_pending" => {
@@ -1062,10 +1066,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 layer.grid.bump_version();
                 promoted
             };
-            app.handle.send_command(EngineCommand::RebuildVectorMesh {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
-            });
+            }));
             Ok(json!({ "vecNum": promoted.vec_num, "bounds": promoted.bounds, "rev": promoted.rev }))
         }
         "native_engine_vector_add_strokes" => {
@@ -1090,10 +1094,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 layer.grid.bump_version();
                 nums
             };
-            app.handle.send_command(EngineCommand::RebuildVectorMesh {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
-            });
+            }));
             Ok(json!({ "vecNums": vec_nums }))
         }
         "native_engine_vector_patch" => {
@@ -1120,10 +1124,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 layer.grid.bump_version();
                 rev
             };
-            app.handle.send_command(EngineCommand::RebuildVectorMesh {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
-            });
+            }));
             Ok(json!({ "rev": rev }))
         }
         "native_engine_vector_transform" => {
@@ -1155,10 +1159,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 layer.grid.bump_version();
                 rev
             };
-            app.handle.send_command(EngineCommand::RebuildVectorMesh {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
-            });
+            }));
             Ok(json!({ "rev": rev }))
         }
         "native_engine_vector_update_geometry" => {
@@ -1194,10 +1198,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 layer.grid.bump_version();
                 rev
             };
-            app.handle.send_command(EngineCommand::RebuildVectorMesh {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
-            });
+            }));
             Ok(json!({ "rev": rev }))
         }
         "native_engine_vector_delete" => {
@@ -1224,10 +1228,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 }
                 deleted
             };
-            app.handle.send_command(EngineCommand::RebuildVectorMesh {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
-            });
+            }));
             Ok(json!({ "deleted": deleted }))
         }
         "native_engine_vector_reorder" => {
@@ -1254,10 +1258,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 }
                 moved
             };
-            app.handle.send_command(EngineCommand::RebuildVectorMesh {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
-            });
+            }));
             Ok(json!({ "moved": moved }))
         }
         "native_engine_vector_undo" => {
@@ -1283,10 +1287,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 }
                 undone
             };
-            app.handle.send_command(EngineCommand::RebuildVectorMesh {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
-            });
+            }));
             Ok(json!({ "undone": undone }))
         }
         "native_engine_vector_redo" => {
@@ -1312,10 +1316,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 }
                 redone
             };
-            app.handle.send_command(EngineCommand::RebuildVectorMesh {
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
-            });
+            }));
             Ok(json!({ "redone": redone }))
         }
         "native_engine_vector_get_summary" => {

@@ -1,7 +1,7 @@
 //! Phase 2: Transient vector mesh storage for the GPU vector pass.
 //!
 //! The TS side triangulates `vectorStrokeGeometry` outlines into flat 2D
-//! triangles and uploads them here via `EngineCommand::UpdateVectorMesh`.
+//! triangles and uploads them here via `EngineCommand::Njn(NjnCommand::UpdateVectorMesh)`.
 //! The compositor draws these triangles in the Vector Layer's z-order slot
 //! with a flat-color shader — crisp at viewport resolution, no doc-res
 //! tile grid dependency.

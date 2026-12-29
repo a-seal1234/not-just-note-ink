@@ -25,7 +25,7 @@ use ink_engine::{
     BrushParams, BrushTextureKind, CameraState, CommittedStrokePoint, CompositorDisplayConfig,
     CursorConfig, CursorProConfig, EngineCommand, EngineDiagnostics, FlattenOptions,
     GlobalPressureCurve, GpuInitPreferences, GpuPoolStats, GpuPowerPreference,
-    HistoryStateSnapshot, InteractionPolicy, ModifierAction, NativeBrushConfig,
+    HistoryStateSnapshot, InteractionPolicy, ModifierAction, NativeBrushConfig, NjnCommand,
     PerspectiveRulerConfig, RectI32, ScratchpadStrokeInput, SelectionMetaSnapshot, StabilizerMode,
     StraightRulerConfig, SymmetryRulerConfig, ThumbnailUpdate, UiRect, ViewportRect,
 };
@@ -3311,13 +3311,13 @@ mod win_host {
     ) {
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
-                rt.engine.send_command(EngineCommand::VectorStrokeBegin {
+                rt.engine.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeBegin {
                     doc_id,
                     layer_id,
                     temp_id,
                     style,
                     sample,
-                });
+                }));
             }
         }
     }
@@ -3330,12 +3330,12 @@ mod win_host {
     ) {
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
-                rt.engine.send_command(EngineCommand::VectorStrokePushPoints {
+                rt.engine.send_command(EngineCommand::Njn(NjnCommand::VectorStrokePushPoints {
                     doc_id,
                     layer_id,
                     temp_id,
                     samples,
-                });
+                }));
             }
         }
     }
@@ -3350,13 +3350,13 @@ mod win_host {
             let guard = RUNTIME.lock().ok()?;
             let rt = guard.as_ref()?;
             let (tx, rx) = crossbeam_channel::bounded(1);
-            rt.engine.send_command(EngineCommand::VectorStrokeEnd {
+            rt.engine.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeEnd {
                 doc_id,
                 layer_id,
                 temp_id,
                 defer_to_host,
                 reply: Some(tx),
-            });
+            }));
             rx
         };
         rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()
@@ -3369,11 +3369,11 @@ mod win_host {
     ) {
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
-                rt.engine.send_command(EngineCommand::VectorStrokeCancel {
+                rt.engine.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeCancel {
                     doc_id,
                     layer_id,
                     temp_id,
-                });
+                }));
             }
         }
     }

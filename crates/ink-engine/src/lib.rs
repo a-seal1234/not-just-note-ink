@@ -98,6 +98,8 @@ pub use document::{
     LayerType, NeighborPageSlot, NeighborSlotTexture, ToneDensityType, ToneDotShape,
 };
 pub use engine::{EngineConfig, EngineCore, EngineHandle, EnginePerfSnapshot, EnginePerfStages};
+// [NJN] Seam #1: NJN command payload re-exported at the crate root.
+pub use engine::njn::command::NjnCommand;
 pub use history::{
     AppliedHistoryChange, CanvasResizeDelta, HistoryEntry, HistoryItemMeta, HistoryStack,
     HistoryStateSnapshot, LayerTreeMutation, SelectionDelta, SelectiveUndoOutcome,
