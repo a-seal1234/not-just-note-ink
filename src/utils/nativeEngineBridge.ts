@@ -47,6 +47,7 @@ import {
   webInvoke,
   webListen,
 } from './engineTransport';
+import { wrapRawBodyForAndroid } from '../njn/bridgeHelpers';
 
 export type ToneAreaDisplay = 'off' | 'selected' | 'all';
 type ToneDotShape = NonNullable<LayerItem['toneDotShape']>;
@@ -969,8 +970,10 @@ async function getTauriInvoke(): Promise<TauriInvokeFn> {
   if (!tauriInvokePromise) {
     tauriInvokePromise = import('@tauri-apps/api/core')
       .then((m) => {
-        cachedTauriInvoke = m.invoke;
-        return m.invoke;
+        cachedTauriInvoke = wrapRawBodyForAndroid(
+          m.invoke as unknown as (cmd: string, args?: unknown, options?: unknown) => Promise<unknown>
+        ) as unknown as TauriInvokeFn;
+        return cachedTauriInvoke;
       })
       .catch((err) => {
         tauriInvokePromise = null;
@@ -5448,10 +5451,33 @@ export async function readNativeLayerMaskRgba(
   return { width, height, defaultColor, rgba };
 }
 
-// ── NJN stubs (vector/PDF/stylus system not yet ported to v2.4.0) ──
-export const setNativeStylusOnly = (..._args: any[]): Promise<void> => Promise.resolve();
-export const subscribeNativeStylusGesture = (_cb: any): (() => void) => () => {};
-export const subscribeNativeStylusRotation = (_cb: any): (() => void) => () => {};
+// ── Stylus system (restored after conflict-cleanup drop) ──
+export function setNativeStylusOnly(enabled: boolean): Promise<void> {
+  return invokeFireAndForget('native_engine_set_stylus_only', { enabled });
+}
+
+export interface NativeStylusGestureEvent {
+  keyCode: number;
+  action: number;
+  repeatCount: number;
+}
+
+export function subscribeNativeStylusGesture(
+  cb: (ev: NativeStylusGestureEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeStylusGestureEvent>('native-engine://stylus-gesture', cb);
+}
+
+/** TASK-200: barrel roll in degrees (-180..180) from the vendor posture stream. */
+export interface NativeStylusRotationEvent {
+  degrees: number;
+}
+
+export function subscribeNativeStylusRotation(
+  cb: (ev: NativeStylusRotationEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeStylusRotationEvent>('native-engine://stylus-rotation', cb);
+}
 /**
  * PR 6 — Upload a transient RGBA8 quad buffer (`base` or `lod`) for a decoupled
  * `PdfLinked` layer. Bypasses `SparseLayerGrid` and the `Rgba16Float` tile pool.
@@ -5563,16 +5589,173 @@ export async function clearNativeNeighborPageSlots(docId: string): Promise<unkno
   return null;
 }
 
-// ── NJN stubs continued ──
-export const vectorAddStrokes = async (..._args: any[]): Promise<any> => null;
-export const vectorExportLayer = async (..._args: any[]): Promise<any> => null;
+// ================= Phase 2 Hard Cutover: Rust-first vector runtime =================
+// Restored from the pre-merge fork bridge (dropped by 927954b conflict cleanup).
 
-// ── NJN vector stubs continued ──
-export const vectorStrokeBegin = async (..._args: any[]): Promise<any> => null;
-export const vectorStrokePushPoints = async (..._args: any[]): Promise<any> => null;
-export const vectorStrokeEnd = async (..._args: any[]): Promise<any> => null;
-export const vectorStrokeCancel = async (..._args: any[]): Promise<any> => null;
-export const vectorDeleteStroke = async (..._args: any[]): Promise<any> => null;
+export interface VectorStrokeSummaryItem {
+  vecNum: number;
+  name?: string;
+  parentId?: string;
+  visible: boolean;
+  locked: boolean;
+  tool: import('../types/editor').VectorTool;
+  color: string;
+  fillColor?: string;
+  baseWidth: number;
+  opacity: number;
+  closed: boolean;
+  bounds: import('../types/editor').VectorBounds;
+  rev: number;
+}
+
+export interface VectorLayerSummary {
+  nextVecNum: number;
+  order: number[];
+  items: VectorStrokeSummaryItem[];
+  canUndo: boolean;
+  canRedo: boolean;
+}
+
+export function vectorStrokeBegin(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+  style: import('../njn/bridgeHelpers').ActiveVectorToolStyle;
+  sample: import('../njn/bridgeHelpers').RawPointerSample;
+}): Promise<void> {
+  return invokeNative<void>('native_engine_vector_begin', params);
+}
+
+export function vectorStrokePushPoints(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+  samples: import('../njn/bridgeHelpers').RawPointerSample[];
+}): Promise<void> {
+  return invokeNative<void>('native_engine_vector_push_points', params);
+}
+
+export function vectorStrokeEnd(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+  deferToHost?: boolean;
+}): Promise<import('../njn/bridgeHelpers').VectorStrokeEndResult | null> {
+  return invokeNative<import('../njn/bridgeHelpers').VectorStrokeEndResult | null>(
+    'native_engine_vector_end',
+    {
+      ...params,
+      deferToHost: params.deferToHost ?? false,
+    }
+  );
+}
+
+export function vectorStrokeCancel(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+}): Promise<void> {
+  return invokeNative<void>('native_engine_vector_cancel', params);
+}
+
+export function vectorPromotePending(params: {
+  docId: string;
+  layerId: string;
+  tempId: string;
+  vecNum: number;
+}): Promise<{ vecNum: number; bounds: import('../types/editor').VectorBounds; rev: number }> {
+  return invokeNative('native_engine_vector_promote_pending', params);
+}
+
+export function vectorAddStrokes(params: {
+  docId: string;
+  layerId: string;
+  strokes: import('../types/editor').VectorStroke[];
+}): Promise<{ vecNums: number[] }> {
+  return invokeNative('native_engine_vector_add_strokes', params);
+}
+
+export function vectorPatchStroke(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+  patch: import('../types/editor').VectorStrokePatch;
+}): Promise<{ rev: number | null }> {
+  return invokeNative('native_engine_vector_patch', params);
+}
+
+export function vectorTransformStroke(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+  transform: import('../types/editor').VectorTransform;
+}): Promise<{ rev: number | null }> {
+  return invokeNative('native_engine_vector_transform', params);
+}
+
+export function vectorUpdateGeometry(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+  knots: import('../types/editor').VectorKnot[];
+  closed: boolean;
+}): Promise<{ rev: number | null }> {
+  return invokeNative('native_engine_vector_update_geometry', params);
+}
+
+export function vectorDeleteStroke(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+}): Promise<{ deleted: boolean }> {
+  return invokeNative('native_engine_vector_delete', params);
+}
+
+export function vectorReorderStroke(params: {
+  docId: string;
+  layerId: string;
+  vecNum: number;
+  toIndex: number;
+}): Promise<{ moved: boolean }> {
+  return invokeNative('native_engine_vector_reorder', params);
+}
+
+export function vectorUndo(docId: string, layerId: string): Promise<{ undone: boolean }> {
+  return invokeNative('native_engine_vector_undo', { docId, layerId });
+}
+
+export function vectorRedo(docId: string, layerId: string): Promise<{ redone: boolean }> {
+  return invokeNative('native_engine_vector_redo', { docId, layerId });
+}
+
+export function vectorGetSummary(docId: string, layerId: string): Promise<VectorLayerSummary> {
+  return invokeNative('native_engine_vector_get_summary', { docId, layerId });
+}
+
+export function vectorGetStroke(
+  docId: string,
+  layerId: string,
+  vecNum: number
+): Promise<import('../types/editor').VectorStroke | null> {
+  return invokeNative('native_engine_vector_get_stroke', { docId, layerId, vecNum });
+}
+
+export function vectorHitTest(params: {
+  docId: string;
+  layerId: string;
+  docX: number;
+  docY: number;
+  tolerance?: number;
+}): Promise<number | null> {
+  return invokeNative('native_engine_vector_hit_test', params);
+}
+
+export function vectorExportLayer(
+  docId: string,
+  layerId: string
+): Promise<import('../types/editor').VectorLayerState> {
+  return invokeNative('native_engine_vector_export_layer', { docId, layerId });
+}
 
 // [NJN] Re-export helpers
 // [NJN] Re-export helpers

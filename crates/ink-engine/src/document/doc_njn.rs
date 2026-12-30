@@ -301,7 +301,33 @@ impl Document {
         self.neighbor_textures.get(page_id)
     }
 }
-pub(super) fn vector_state_to_json_list(state: &crate::vector::VectorLayerState) -> Vec<serde_json::Value> {
+/// Full stroke JSON snapshots in list order, with the stable `id` key the
+/// history stroke-list diff uses. Unlike `vector_state_to_json_list` (summary
+/// only), undo/redo can rebuild the real geometry from these.
+pub(crate) fn vector_state_to_stroke_json_list(
+    state: &crate::vector::VectorLayerState,
+) -> Vec<serde_json::Value> {
+    state
+        .order
+        .iter()
+        .filter_map(|&n| {
+            state.strokes.get(&n).map(|s| {
+                let mut v = serde_json::to_value(&**s).unwrap_or_default();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.entry("id".to_string()).or_insert_with(|| {
+                        serde_json::json!(s
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| n.to_string()))
+                    });
+                }
+                v
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn vector_state_to_json_list(state: &crate::vector::VectorLayerState) -> Vec<serde_json::Value> {
     state
         .order
         .iter()

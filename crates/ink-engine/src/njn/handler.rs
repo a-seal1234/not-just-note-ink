@@ -289,11 +289,26 @@ impl EngineCore {
                                     taper,
                                     tol,
                                 );
+                                if stroke.name.is_none() {
+                                    stroke.name = Some(temp_id.clone());
+                                }
                                 self.last_stroke_end_point = finalized_pts.last().copied();
                                 let bounds = stroke.bounds;
                                 let mut docs = self.documents.write();
                                 let vec_num = if let Some(doc) = docs.get_document_mut(&doc_id) {
-                                    if let Some(layer) = doc.layer_mut(&layer_id) {
+                                    let mut stroke_lists: Option<(
+                                        Vec<serde_json::Value>,
+                                        Vec<serde_json::Value>,
+                                    )> = None;
+                                    let assigned = if let Some(layer) = doc.layer_mut(&layer_id) {
+                                        let before = layer
+                                            .meta
+                                            .vector_strokes
+                                            .as_ref()
+                                            .map(|s| {
+                                                crate::document::doc::doc_njn::vector_state_to_stroke_json_list(s)
+                                            })
+                                            .unwrap_or_default();
                                         let state = layer.meta.vector_strokes.get_or_insert_with(
                                             crate::vector::VectorLayerState::new,
                                         );
@@ -306,10 +321,39 @@ impl EngineCore {
                                         if assigned.is_some() {
                                             layer.grid.bump_version();
                                         }
+                                        let after = layer
+                                            .meta
+                                            .vector_strokes
+                                            .as_ref()
+                                            .map(|s| {
+                                                crate::document::doc::doc_njn::vector_state_to_stroke_json_list(s)
+                                            })
+                                            .unwrap_or_default();
+                                        stroke_lists = Some((before, after));
                                         assigned
                                     } else {
                                         None
+                                    };
+                                    if assigned.is_some() {
+                                        if let Some((before, after)) = stroke_lists {
+                                            if let Some(delta) =
+                                                crate::history::StrokeListDelta::between(
+                                                    &layer_id, &before, &after,
+                                                )
+                                            {
+                                                doc.record_layer_step(
+                                                    &layer_id,
+                                                    "vector_stroke",
+                                                    "Vector Stroke",
+                                                    Vec::new(),
+                                                    Some(delta),
+                                                    None,
+                                                    None,
+                                                );
+                                            }
+                                        }
                                     }
+                                    assigned
                                 } else {
                                     None
                                 };

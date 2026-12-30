@@ -490,12 +490,8 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 let doc = mgr
                     .get_document_mut(&doc_id)
                     .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-                let _change = doc.jump_to_history_with_scratch(target, Some(scratch.as_ref()));
-                json!({
-                    "ok": true,
-                    "history": serde_json::to_value(doc.history.snapshot()).map_err(|e| e.to_string())?,
-                    "doc": snap_json(doc)?,
-                })
+                let change = doc.jump_to_history_with_scratch(target, Some(scratch.as_ref()));
+                history_result_json(doc, change)?
             };
             app.handle.send_command(EngineCommand::SyncActiveDocument);
             Ok(result)
@@ -1749,19 +1745,47 @@ fn history_mutation(app: &mut WasmApp, args: &Value, redo: bool) -> Result<Value
         let doc = mgr
             .get_document_mut(&doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-        let _change = if redo {
+        let change = if redo {
             doc.redo_with_scratch(Some(scratch.as_ref()))
         } else {
             doc.undo_with_scratch(Some(scratch.as_ref()))
         };
-        // Simplified result — the TS client adapts to NativeHistoryMutationResult;
-        // history events carry the full snapshot anyway.
-        json!({
-            "ok": true,
-            "doc": snap_json(doc)?,
-            "history": serde_json::to_value(doc.history.snapshot()).map_err(|e| e.to_string())?,
-        })
+        history_result_json(doc, change)?
     };
     app.handle.send_command(EngineCommand::SyncActiveDocument);
     Ok(result)
+}
+
+/// Mirrors the native `NativeHistoryMutationResult` (camelCase) so the React
+/// history layer can apply undo/redo deltas, thumbnails and vector stroke-list
+/// changes on the web build too.
+fn history_result_json(
+    doc: &ink_engine::document::Document,
+    change: ink_engine::AppliedHistoryChange,
+) -> Result<Value, String> {
+    let mut changed_layer_ids: Vec<String> = change.changed_layer_ids.into_iter().collect();
+    changed_layer_ids.sort();
+    let mut changed_mask_layer_ids: Vec<String> =
+        change.changed_mask_layer_ids.into_iter().collect();
+    changed_mask_layer_ids.sort();
+    let contested = change.contested_tile_count;
+    let selection = change.selection_changed.then(|| {
+        doc.selection.as_ref().map_or_else(
+            ink_engine::selection::SelectionMetaSnapshot::empty,
+            |sel| sel.snapshot_meta(),
+        )
+    });
+    Ok(json!({
+        "doc": snap_json(doc)?,
+        "dimensionsChanged": change.dimensions_changed,
+        "layersChanged": change.layers_changed,
+        "changedLayerIds": changed_layer_ids,
+        "documentStateDelta": change.document_state_delta,
+        "changedTiles": change.changed_tiles,
+        "changedMaskLayerIds": changed_mask_layer_ids,
+        "strokeChanges": serde_json::to_value(&change.stroke_changes).map_err(|e| e.to_string())?,
+        "contestedTileCount": contested,
+        "preservedPeerEdits": contested > 0,
+        "selection": selection,
+    }))
 }

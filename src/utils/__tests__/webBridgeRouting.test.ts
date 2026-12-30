@@ -122,6 +122,86 @@ describe('web bridge routing (regression: web wiring dropped in merge cleanup)',
     expect(mockState.webClearNeighborPageSlots).toHaveBeenCalledTimes(1);
   });
 
+  it('routes all 17 vector runtime commands through invoke (not stubs)', async () => {
+    await bridge.vectorStrokeBegin({
+      docId: 'doc-1',
+      layerId: 'vec-1',
+      tempId: 'tmp-1',
+      style: {} as never,
+      sample: { screenX: 1, screenY: 2, pressure: 0.5, timestampMs: 3 },
+    });
+    await bridge.vectorStrokePushPoints({ docId: 'doc-1', layerId: 'vec-1', tempId: 'tmp-1', samples: [] });
+    await bridge.vectorStrokeEnd({ docId: 'doc-1', layerId: 'vec-1', tempId: 'tmp-1' });
+    await bridge.vectorStrokeCancel({ docId: 'doc-1', layerId: 'vec-1', tempId: 'tmp-1' });
+    await bridge.vectorPromotePending({ docId: 'doc-1', layerId: 'vec-1', tempId: 'tmp-1', vecNum: 1 });
+    await bridge.vectorAddStrokes({ docId: 'doc-1', layerId: 'vec-1', strokes: [] });
+    await bridge.vectorPatchStroke({ docId: 'doc-1', layerId: 'vec-1', vecNum: 1, patch: {} as never });
+    await bridge.vectorTransformStroke({ docId: 'doc-1', layerId: 'vec-1', vecNum: 1, transform: {} as never });
+    await bridge.vectorUpdateGeometry({ docId: 'doc-1', layerId: 'vec-1', vecNum: 1, knots: [], closed: false });
+    await bridge.vectorDeleteStroke({ docId: 'doc-1', layerId: 'vec-1', vecNum: 1 });
+    await bridge.vectorReorderStroke({ docId: 'doc-1', layerId: 'vec-1', vecNum: 1, toIndex: 0 });
+    await bridge.vectorUndo('doc-1', 'vec-1');
+    await bridge.vectorRedo('doc-1', 'vec-1');
+    await bridge.vectorGetSummary('doc-1', 'vec-1');
+    await bridge.vectorGetStroke('doc-1', 'vec-1', 1);
+    await bridge.vectorHitTest({ docId: 'doc-1', layerId: 'vec-1', docX: 1, docY: 2 });
+    await bridge.vectorExportLayer('doc-1', 'vec-1');
+    const cmds = (mockState.webInvoke.mock.calls as unknown as unknown[][]).map((c) => c[0]);
+    expect(cmds).toEqual([
+      'native_engine_vector_begin',
+      'native_engine_vector_push_points',
+      'native_engine_vector_end',
+      'native_engine_vector_cancel',
+      'native_engine_vector_promote_pending',
+      'native_engine_vector_add_strokes',
+      'native_engine_vector_patch',
+      'native_engine_vector_transform',
+      'native_engine_vector_update_geometry',
+      'native_engine_vector_delete',
+      'native_engine_vector_reorder',
+      'native_engine_vector_undo',
+      'native_engine_vector_redo',
+      'native_engine_vector_get_summary',
+      'native_engine_vector_get_stroke',
+      'native_engine_vector_hit_test',
+      'native_engine_vector_export_layer',
+    ]);
+  });
+
+  it('routes stylus commands and event subscriptions (not no-op stubs)', async () => {
+    await bridge.setNativeStylusOnly(true);
+    expect(mockState.webInvoke).toHaveBeenCalledWith('native_engine_set_stylus_only', { enabled: true });
+
+    const unsubGesture = bridge.subscribeNativeStylusGesture(() => {});
+    const unsubRotation = bridge.subscribeNativeStylusRotation(() => {});
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockState.webListen).toHaveBeenCalledWith('native-engine://stylus-gesture', expect.any(Function));
+    expect(mockState.webListen).toHaveBeenCalledWith('native-engine://stylus-rotation', expect.any(Function));
+    unsubGesture();
+    unsubRotation();
+  });
+
+  it('gates document creation and layer ops on isEngineBackendActive in web mode', async () => {
+    await bridge.createNativeDocument({
+      docId: 'doc-web-1',
+      name: 'Web Doc',
+      dimensions: { width: 100, height: 100, dpi: 72 },
+    });
+    await bridge.addNativeLayer('doc-web-1', {
+      id: 'layer-1',
+      name: 'Layer 1',
+      type: 'raster',
+      visible: true,
+      locked: false,
+      opacity: 1,
+      blendMode: 'normal',
+    } as never);
+    const cmds = (mockState.webInvoke.mock.calls as unknown as unknown[][]).map((c) => c[0]);
+    expect(cmds).toContain('native_engine_create_document');
+    expect(cmds).toContain('native_engine_add_layer');
+  });
+
   it('subscribes engine events through webListen', async () => {
     const unsub = bridge.subscribeNativeCamera(() => {});
     await Promise.resolve();

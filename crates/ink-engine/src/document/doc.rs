@@ -3202,6 +3202,11 @@ impl Document {
     ) {
         let mut delta = delta.clone();
         if self.apply_stroke_list_delta(&mut delta, is_undo) {
+            // Vector textures are cached by `grid.layer_version`: bump it so an
+            // undo/redo stroke-list change invalidates the rendered layer texture.
+            if let Some(node) = self.layer_mut(&delta.layer_id) {
+                node.grid.bump_version();
+            }
             change.changed_layer_ids.insert(delta.layer_id.clone());
             change.stroke_changes.push(if is_undo { delta.inverse() } else { delta.clone() });
         }
