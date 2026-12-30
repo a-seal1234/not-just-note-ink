@@ -9,10 +9,11 @@ use super::input::InFlightVectorStroke;
 use super::layer::VectorLayerState;
 use super::runtime::{compute_world_bounds, parse_css_color_opt};
 use super::stroke::{
-    identity_transform, Bounds, VectorCapStyle, VectorCurveType, VectorJoinStyle, VectorKnot,
-    VectorStroke, VectorTool,
+    BezierHandleType, identity_transform, Bounds, VectorCapStyle, VectorCurveType,
+    VectorJoinStyle, VectorKnot, VectorStroke, VectorTool,
 };
 use crate::types::CameraState;
+use crate::stroke::{polyline_to_bezier_segments, CubicBezierSegment, StrokePoint};
 use kurbo::{Affine, BezPath, Cap, Circle, Join, Point, Shape, Stroke};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::peniko::Fill;
@@ -169,9 +170,130 @@ fn knots_have_variable_width(knots: &[VectorKnot], base_width: f32) -> bool {
         .any(|k| (resolve_knot_width(k, base_width) - w0).abs() > 1e-3)
 }
 
+/// Adapter: promotes `VectorKnot`s (schema v2) into engine `StrokePoint`s for the
+/// upstream centripetal Catmull–Rom spline (`stroke/spline.rs`). Coordinates are
+/// already `f64`; width is resolved via `resolve_knot_width` and stays `f32` in
+/// `StrokePoint`. `handle_type == Corner` maps to `is_corner` so the spline's
+/// built-in C0 corner cutting, handle clamping, and monotone Hermite
+/// `pressure_tan`/`width_tan` work out of the box.
+fn knots_to_stroke_points(knots: &[VectorKnot], base_width: f32) -> Vec<StrokePoint> {
+    let mut out: Vec<StrokePoint> = Vec::with_capacity(knots.len());
+    for k in knots {
+        if !k.x.is_finite() || !k.y.is_finite() {
+            continue;
+        }
+        if let Some(last) = out.last() {
+            if (last.x - k.x).abs() < 1e-9 && (last.y - k.y).abs() < 1e-9 {
+                continue;
+            }
+        }
+        out.push(StrokePoint {
+            x: k.x,
+            y: k.y,
+            pressure: k.pressure.clamp(0.0, 1.0),
+            width: resolve_knot_width(k, base_width) as f32,
+            tilt_x: k.tilt_x.unwrap_or(0.0),
+            tilt_y: k.tilt_y.unwrap_or(0.0),
+            twist: k.twist.unwrap_or(0.0),
+            velocity: 0.0,
+            timestamp_ms: k.timestamp,
+            is_corner: k.handle_type == Some(BezierHandleType::Corner),
+        });
+    }
+    out
+}
+
+/// Builds centripetal Catmull–Rom Bézier segments for a `CatmullRom` vector stroke.
+/// Open strokes delegate to `polyline_to_bezier_segments`; closed loops wrap the
+/// first two points so the seam segment gets correct neighbours, then trim the
+/// duplicated trailing segment.
+fn catmull_rom_segments(points: &[StrokePoint], closed: bool) -> Vec<CubicBezierSegment> {
+    if !closed || points.len() < 3 {
+        return polyline_to_bezier_segments(points, 0.0);
+    }
+    let mut ext = Vec::with_capacity(points.len() + 2);
+    ext.extend_from_slice(points);
+    ext.push(points[0]);
+    ext.push(points[1]);
+    let segs = polyline_to_bezier_segments(&ext, 0.0);
+    segs.into_iter().take(points.len()).collect()
+}
+
+/// Uniform-width `CatmullRom` centerline: true cubic Bézier segments from the
+/// upstream spline (replaces the old polyline `line_to` approximation).
+fn build_catmull_rom_centerline(knots: &[VectorKnot], base_width: f32, closed: bool) -> BezPath {
+    let mut path = BezPath::new();
+    let pts = knots_to_stroke_points(knots, base_width);
+    if pts.is_empty() {
+        return path;
+    }
+    let segs = catmull_rom_segments(&pts, closed);
+    if segs.is_empty() {
+        path.move_to((pts[0].x, pts[0].y));
+        return path;
+    }
+    path.move_to((segs[0].p0.x, segs[0].p0.y));
+    for seg in &segs {
+        path.curve_to(
+            (seg.cp1x, seg.cp1y),
+            (seg.cp2x, seg.cp2y),
+            (seg.p3.x, seg.p3.y),
+        );
+    }
+    if closed {
+        path.close_path();
+    }
+    path
+}
+
+/// Variable-width `CatmullRom` centerline sampled through the upstream spline:
+/// `CubicBezierSegment::sample_point` interpolates width with monotone Hermite
+/// (`width_tan`), so the outline thickness follows the spline, not a linear blend.
+fn spline_centerline_for_outline(
+    knots: &[VectorKnot],
+    base_width: f32,
+    closed: bool,
+) -> Vec<GeoPt> {
+    let pts = knots_to_stroke_points(knots, base_width);
+    let segs = catmull_rom_segments(&pts, closed);
+    let mut out = Vec::new();
+    for seg in &segs {
+        let chord = (seg.p3.x - seg.p0.x).hypot(seg.p3.y - seg.p0.y);
+        let steps = ((chord / 3.0).ceil() as usize).clamp(4, 24);
+        for s in 0..steps {
+            let t = s as f64 / steps as f64;
+            let sp = seg.sample_point(t);
+            out.push(GeoPt {
+                x: sp.x,
+                y: sp.y,
+                w: sp.width as f64,
+            });
+        }
+    }
+    if !closed {
+        if let Some(last) = segs.last() {
+            let sp = last.sample_point(1.0);
+            out.push(GeoPt {
+                x: sp.x,
+                y: sp.y,
+                w: sp.width as f64,
+            });
+        }
+    }
+    out
+}
+
 /// Builds a `kurbo::BezPath` from stroke knots, supporting absolute Cubic Bézier handles
 /// (`handle_out` / `handle_in`) and closing the path when `closed == true`.
-fn build_centerline_bezpath(knots: &[VectorKnot], closed: bool) -> BezPath {
+fn build_centerline_bezpath(
+    knots: &[VectorKnot],
+    base_width: f32,
+    closed: bool,
+    curve_type: VectorCurveType,
+) -> BezPath {
+    if curve_type == VectorCurveType::CatmullRom && !knots_have_bezier_handles(knots) {
+        return build_catmull_rom_centerline(knots, base_width, closed);
+    }
     let mut path = BezPath::new();
     if knots.is_empty() {
         return path;
@@ -224,72 +346,6 @@ fn sanitize_knots_for_outline(knots: &[VectorKnot], base_width: f32) -> Vec<GeoP
             }
         }
         out.push(GeoPt { x: k.x, y: k.y, w });
-    }
-    out
-}
-
-/// Centripetal Catmull-Rom evaluation (alpha = 0.5) matching `src/utils/vectorStrokeGeometry.ts`.
-fn catmull_rom_eval(p0: GeoPt, p1: GeoPt, p2: GeoPt, p3: GeoPt, t: f64) -> GeoPt {
-    let d01 = (p1.x - p0.x).hypot(p1.y - p0.y).sqrt().max(1e-6);
-    let d12 = (p2.x - p1.x).hypot(p2.y - p1.y).sqrt().max(1e-6);
-    let d23 = (p3.x - p2.x).hypot(p3.y - p2.y).sqrt().max(1e-6);
-    let t0 = 0.0;
-    let t1 = t0 + d01;
-    let t2 = t1 + d12;
-    let t3 = t2 + d23;
-    let u = t1 + t * (t2 - t1);
-    let mix = |a: f64, b: f64, f: f64| a + (b - a) * f;
-    let ax = mix(p0.x, p1.x, (u - t0) / (t1 - t0));
-    let ay = mix(p0.y, p1.y, (u - t0) / (t1 - t0));
-    let bx = mix(p1.x, p2.x, (u - t1) / (t2 - t1));
-    let by = mix(p1.y, p2.y, (u - t1) / (t2 - t1));
-    let cx = mix(p2.x, p3.x, (u - t2) / (t3 - t2));
-    let cy = mix(p2.y, p3.y, (u - t2) / (t3 - t2));
-    let dx = mix(ax, bx, (u - t0) / (t2 - t0));
-    let dy = mix(ay, by, (u - t0) / (t2 - t0));
-    let ex = mix(bx, cx, (u - t1) / (t3 - t1));
-    let ey = mix(by, cy, (u - t1) / (t3 - t1));
-    GeoPt {
-        x: mix(dx, ex, (u - t1) / (t2 - t1)),
-        y: mix(dy, ey, (u - t1) / (t2 - t1)),
-        w: mix(p1.w, p2.w, t),
-    }
-}
-
-fn catmull_rom_resample(pts: Vec<GeoPt>, closed: bool) -> Vec<GeoPt> {
-    let n = pts.len();
-    if n < 3 {
-        return pts;
-    }
-    let at = |i: isize| -> GeoPt {
-        if closed {
-            pts[i.rem_euclid(n as isize) as usize]
-        } else {
-            pts[i.clamp(0, (n - 1) as isize) as usize]
-        }
-    };
-    let segs = if closed { n } else { n - 1 };
-    let mut out = Vec::with_capacity(segs * 3);
-    for i in 0..segs {
-        let ii = i as isize;
-        let p0 = at(ii - 1);
-        let p1 = at(ii);
-        let p2 = at(ii + 1);
-        let p3 = at(ii + 2);
-        let seg_len = (p2.x - p1.x).hypot(p2.y - p1.y);
-        let subdiv = if seg_len <= 2.0 {
-            1usize
-        } else if seg_len <= 6.0 {
-            2
-        } else {
-            ((seg_len / 3.0).ceil() as usize).min(8)
-        };
-        for s in 0..subdiv {
-            out.push(catmull_rom_eval(p0, p1, p2, p3, s as f64 / subdiv as f64));
-        }
-    }
-    if !closed {
-        out.push(pts[n - 1]);
     }
     out
 }
@@ -455,7 +511,9 @@ fn build_variable_width_outline(stroke: &VectorStroke) -> Option<BezPath> {
     } else {
         let sanitized = sanitize_knots_for_outline(&stroke.knots, stroke.base_width);
         match stroke.curve_type {
-            VectorCurveType::CatmullRom => catmull_rom_resample(sanitized, stroke.closed),
+            VectorCurveType::CatmullRom => {
+                spline_centerline_for_outline(&stroke.knots, stroke.base_width, stroke.closed)
+            }
             VectorCurveType::Bezier => sanitized,
         }
     };
@@ -578,7 +636,8 @@ fn emit_single_stroke(
             if let Some(mut fill_rgba) = parse_css_color_opt(fill_str) {
                 fill_rgba[3] *= opacity;
                 if fill_rgba[3] > 0.0005 {
-                    let mut fill_path = build_centerline_bezpath(&stroke.knots, true);
+                    let mut fill_path =
+                        build_centerline_bezpath(&stroke.knots, stroke.base_width, true, stroke.curve_type);
                     fill_path.apply_affine(full_affine);
                     sink.fill_path(&fill_path, VectorFillRule::NonZero, fill_rgba);
                 }
@@ -604,7 +663,8 @@ fn emit_single_stroke(
                 sink.fill_path(&outline, VectorFillRule::NonZero, stroke_rgba);
             }
         } else {
-            let mut path = build_centerline_bezpath(&stroke.knots, stroke.closed);
+            let mut path =
+                build_centerline_bezpath(&stroke.knots, stroke.base_width, stroke.closed, stroke.curve_type);
             path.apply_affine(full_affine);
             let w = resolve_knot_width(&stroke.knots[0], stroke.base_width);
             let scale = affine_avg_scale(&full_affine);
@@ -795,6 +855,8 @@ mod tests {
     use super::*;
     use crate::vector::runtime::parse_hex_color;
     use crate::vector::stroke::{Point2D, VectorCurveType};
+    use kurbo::PathEl;
+    use kurbo::Vec2;
 
     fn make_knot(x: f64, y: f64, width: f32) -> VectorKnot {
         VectorKnot {
@@ -1087,5 +1149,131 @@ mod tests {
         let p_orig = pixel_at(&tbuf, 80, 15, 5);
         assert!(p_moved[1] > 200 && p_moved[3] > 200, "transformed stroke should be at (40,40): {p_moved:?}");
         assert_eq!(p_orig[3], 0, "original location (15,5) should be empty: {p_orig:?}");
+    }
+
+    /// Corner knots must keep a sharp C0 break: both segments adjacent to the apex
+    /// become straight chords (no overshoot, no hairpin loop).
+    #[test]
+    fn catmull_rom_corner_preserves_sharp_c0() {
+        let mut apex = make_knot(100.0, 0.0, 4.0);
+        apex.handle_type = Some(BezierHandleType::Corner);
+        let knots = vec![
+            make_knot(0.0, 0.0, 4.0),
+            apex,
+            make_knot(50.0, -60.0, 4.0),
+        ];
+        let path = build_catmull_rom_centerline(&knots, 4.0, false);
+        let curves: Vec<(kurbo::Point, kurbo::Point, kurbo::Point)> = path
+            .elements()
+            .iter()
+            .filter_map(|el| match el {
+                PathEl::CurveTo(c1, c2, p) => Some((*c1, *c2, *p)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(curves.len(), 2, "V-stroke should emit 2 cubic segments");
+        let (c1, c2, end) = curves[1];
+        let start = kurbo::Point::new(100.0, 0.0);
+        let cross = |a: kurbo::Vec2, b: kurbo::Vec2| a.x * b.y - a.y * b.x;
+        let to_vec = |p: kurbo::Point| kurbo::Vec2::new(p.x, p.y);
+        let chord = to_vec(end) - to_vec(start);
+        assert!(
+            cross(chord, to_vec(c1) - to_vec(start)).abs() < 1e-6
+                && cross(chord, to_vec(c2) - to_vec(start)).abs() < 1e-6,
+            "corner segment must stay on the chord (got c1={c1:?}, c2={c2:?})"
+        );
+        // No overshoot: every path point stays inside the knots' bounding box.
+        let bb = path.bounding_box();
+        assert!(bb.x0 >= -1e-6 && bb.x1 <= 100.0 + 1e-6, "x overshoot: {bb:?}");
+        assert!(bb.y0 >= -60.0 - 1e-6 && bb.y1 <= 1e-6, "y overshoot: {bb:?}");
+    }
+
+    /// Uniform-width CatmullRom must emit true cubic Bézier segments, not polylines.
+    #[test]
+    fn uniform_catmull_rom_emits_curve_to() {
+        let knots = vec![
+            make_knot(0.0, 0.0, 4.0),
+            make_knot(30.0, -10.0, 4.0),
+            make_knot(60.0, 0.0, 4.0),
+        ];
+        let path = build_catmull_rom_centerline(&knots, 4.0, false);
+        let els = path.elements();
+        let curve_count = els.iter().filter(|el| matches!(el, PathEl::CurveTo(..))).count();
+        assert_eq!(curve_count, 2, "expected 2 cubic segments, got {curve_count}");
+        assert!(
+            !els.iter().any(|el| matches!(el, PathEl::LineTo(..))),
+            "uniform CatmullRom should not emit LineTo"
+        );
+    }
+
+    /// Variable-width outline and closed loops must produce finite geometry (no NaN).
+    #[test]
+    fn variable_width_and_closed_catmull_rom_no_nan() {
+        let assert_finite_path = |path: &BezPath| {
+            for el in path.elements() {
+                match el {
+                    PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+                        assert!(p.x.is_finite() && p.y.is_finite(), "NaN point in path");
+                    }
+                    PathEl::QuadTo(c, p) => {
+                        assert!(c.x.is_finite() && c.y.is_finite() && p.x.is_finite() && p.y.is_finite(), "NaN control point in path");
+                    }
+                    PathEl::CurveTo(c1, c2, p) => {
+                        assert!(
+                            c1.x.is_finite()
+                                && c1.y.is_finite()
+                                && c2.x.is_finite()
+                                && c2.y.is_finite()
+                                && p.x.is_finite()
+                                && p.y.is_finite(),
+                            "NaN control point in path"
+                        );
+                    }
+                    PathEl::ClosePath => {}
+                }
+            }
+        };
+        let var_stroke = make_stroke(
+            "#ff0000",
+            None,
+            8.0,
+            1.0,
+            false,
+            vec![
+                make_knot(10.0, 40.0, 4.0),
+                make_knot(40.0, 30.0, 14.0),
+                make_knot(70.0, 40.0, 6.0),
+            ],
+        );
+        let outline = build_variable_width_outline(&var_stroke)
+            .expect("variable-width outline should not be None");
+        assert_finite_path(&outline);
+
+        let closed_stroke = make_stroke(
+            "#00ff00",
+            Some("#00ff00"),
+            4.0,
+            1.0,
+            true,
+            vec![
+                make_knot(10.0, 70.0, 4.0),
+                make_knot(50.0, 60.0, 4.0),
+                make_knot(70.0, 80.0, 4.0),
+            ],
+        );
+        let loop_path = build_centerline_bezpath(
+            &closed_stroke.knots,
+            closed_stroke.base_width,
+            true,
+            closed_stroke.curve_type,
+        );
+        assert_finite_path(&loop_path);
+
+        // Full CPU render smoke test: both strokes rasterize without crashing.
+        let mut state = VectorLayerState::new();
+        state.insert_stroke(var_stroke);
+        state.insert_stroke(closed_stroke);
+        let buf = render_vector_layer_cpu_straight(&state, None, Affine::IDENTITY, 80, 80);
+        assert_eq!(buf.len(), 80 * 80 * 4);
     }
 }
