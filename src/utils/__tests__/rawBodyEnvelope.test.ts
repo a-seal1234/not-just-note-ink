@@ -72,3 +72,41 @@ describe('isAndroidTauriRuntime', () => {
     expect(isAndroidTauriRuntime()).toBe(false);
   });
 });
+
+describe('nativeEngineBridge getTauriInvoke Android raw-body wiring', () => {
+  it('wraps @tauri-apps/api/core invoke with wrapRawBodyForAndroid on Android Tauri', async () => {
+    setUA('Mozilla/5.0 (Linux; Android 16; Pad) AppleWebKit/537.36 Chrome WebView');
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    const rawInvoke = vi.fn(async () => ({ doc: null, previewDataUrl: null, sourceFormat: 'png', fileSizeBytes: 3 }));
+    try {
+      vi.resetModules();
+      vi.doMock('@tauri-apps/api/core', () => ({ invoke: rawInvoke }));
+      vi.doMock('../engineTransport', () => ({
+        isEngineBackendActive: () => true,
+        isWebEngineEnabled: () => false,
+        isWebEngineMode: () => false,
+        pushPenSamplesWeb: () => false,
+        pushTouchSamplesWeb: () => false,
+        waitForWebEngineReady: async () => false,
+        webEngineReadyState: async () => false,
+        webInvoke: async () => null,
+        webListen: async () => () => {},
+      }));
+      const freshBridge = await import('../nativeEngineBridge');
+      await freshBridge.openNativeDocumentBytes('doc-a', 'photo.png', new Uint8Array([9, 8, 7]));
+      expect(rawInvoke).toHaveBeenCalledTimes(1);
+      const [cmd, envelope] = rawInvoke.mock.calls[0] as unknown as [
+        string,
+        { __rawBodyB64: string; __headers: Record<string, string> }
+      ];
+      expect(cmd).toBe('native_engine_open_file_bytes');
+      expect(envelope.__rawBodyB64).toBe(bytesToBase64(new Uint8Array([9, 8, 7])));
+      expect(envelope.__headers).toBeDefined();
+    } finally {
+      vi.doUnmock('@tauri-apps/api/core');
+      vi.doUnmock('../engineTransport');
+      vi.resetModules();
+      vi.unstubAllGlobals();
+    }
+  });
+});

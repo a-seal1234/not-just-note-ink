@@ -47,7 +47,17 @@ done
 check "vite.config.ts imports vite.config.njn" \
   grep -q 'vite.config.njn' "$REPO_ROOT/vite.config.ts"
 
-# 5. Optional: dist check (only with --check-dist flag).
+# 5. nativeEngineBridge.ts NJN wiring intact (guards against merge-conflict drops like 927954b).
+check "nativeEngineBridge.ts calls wrapRawBodyForAndroid(" \
+  grep -q 'wrapRawBodyForAndroid(' "$REPO_ROOT/src/utils/nativeEngineBridge.ts"
+
+check "nativeEngineBridge.ts has no NJN stub placeholders" \
+  bash -c "! grep -qE 'NJN stubs|not yet ported' '$REPO_ROOT/src/utils/nativeEngineBridge.ts'"
+
+check "nativeEngineBridge.ts retains web-engine routing branches (>=15 isWebEngineMode)" \
+  bash -c 'test "$(grep -c "isWebEngineMode(" "'"$REPO_ROOT"'/src/utils/nativeEngineBridge.ts")" -ge 15'
+
+# 6. Optional: dist check (only with --check-dist flag).
 if [[ "${1:-}" == "--check-dist" ]]; then
   check "no pdfium in dist/assets/main-*.js" \
     bash -c "! grep -rl 'pdfium' '$REPO_ROOT/dist/assets/main-'*.js 2>/dev/null | head -3 | read -r"
