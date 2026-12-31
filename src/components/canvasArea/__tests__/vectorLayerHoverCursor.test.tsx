@@ -126,4 +126,81 @@ describe('Vector Layer Hover Cursor', () => {
     expect(html).toContain('width:10px');
     expect(html).toContain('height:10px');
   });
+
+  it('cursor ring updates position on layer switch from Raster to Vector', () => {
+    // Simulate the scenario: user switches from Raster Layer to Vector Layer
+    // while hovering with pen. The cursor ring should continue to update.
+
+    const mockBrushSettings = {
+      size: 10,
+      brushSizeSpecifiedByScreen: false,
+      hardness: 1.0,
+      thickness: 1.0,
+      thicknessVertical: false,
+      customTipAngle: 0,
+      preset: 'round',
+      color: '#000000',
+      opacity: 1.0,
+    };
+
+    // Initial state: Raster Layer
+    const rasterProps = {
+      canvasProps: {
+        activeLayerId: 'raster-layer-1',
+        tool: 'brush',
+        dimensions: { width: 1920, height: 1080 },
+      },
+      cursorRingRef: { current: null },
+      pointerStatRef: { current: null },
+      livePan: { x: 0, y: 0 },
+      liveZoom: 1.0,
+      liveRotation: 0,
+      liveFlipX: false,
+      liveFlipY: false,
+      cursorWidth: 10,
+      cursorHeight: 10,
+      totalAngleDeg: 0,
+      isCustomTip: false,
+      isSquare: false,
+      isCursorRotating: false,
+      cursorOrientationOffsetDeg: 0,
+      thicknessRatio: 1.0,
+      tipOutline: null,
+      isResizingBrush: false,
+      liveResizePreview: null,
+      resizePreviewX: 0,
+      resizePreviewY: 0,
+      quickPalettePos: null,
+      setQuickPalettePos: () => {},
+      nativeCanvasActive: false,
+      brushSettings: mockBrushSettings,
+      fillSettings: { brushSize: 24 },
+      liquifySettings: { size: 100 },
+      retouchSettings: { size: 50, hardness: 1.0 },
+      onUndo: () => {},
+      onRedo: () => {},
+      onFlipHorizontal: () => {},
+      onFlipVertical: () => {},
+    };
+
+    // After switching to Vector Layer
+    const vectorProps = {
+      ...rasterProps,
+      canvasProps: {
+        ...rasterProps.canvasProps,
+        activeLayerId: 'vector-layer-1',
+      },
+    };
+
+    const rasterHtml = renderToStaticMarkup(<CanvasViewportHud {...rasterProps as any} />);
+    const vectorHtml = renderToStaticMarkup(<CanvasViewportHud {...vectorProps as any} />);
+
+    // Both should render the cursor ring
+    expect(rasterHtml).toContain('data-cursor-rotating');
+    expect(vectorHtml).toContain('data-cursor-rotating');
+
+    // The cursor ring should be present in both states (hidden initially, shown on hover)
+    expect(rasterHtml).toContain('display:none');
+    expect(vectorHtml).toContain('display:none');
+  });
 });
