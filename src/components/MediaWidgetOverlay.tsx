@@ -13,6 +13,7 @@
 import { useMemo } from 'react';
 import type { LayerItem, MediaBounds } from '../types/editor';
 import type { CameraTransformState } from '../hooks/useCanvasNavigation';
+import { injectPosterBridge } from '../utils/posterCapture';
 
 export type WidgetInteractionMode = 'draw' | 'interact';
 
@@ -92,9 +93,9 @@ export function MediaWidgetOverlay({
         const node = layer.mediaNode!;
         if (node.payload.kind !== 'html') return null;
         const opacity = getEffectiveOpacity ? getEffectiveOpacity(layer) : layer.opacity ?? 1.0;
-        const srcdoc = buildWidgetSrcdoc(
+        const srcdoc = injectPosterBridge(buildWidgetSrcdoc(
           `<div style="width:${node.bounds.width}px;height:${node.bounds.height}px;background:#fff;border:1px solid #ccc;display:flex;align-items:center;justify-content:center;font-family:sans-serif;">Widget: ${node.id}</div>`,
-        );
+        ));
         const transform = computeWidgetTransform(node.bounds, camera);
         return (
           <div
