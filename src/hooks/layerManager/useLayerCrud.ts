@@ -70,6 +70,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
           adjustment: 'Adjustment {n}',
           raster: 'Layer {n}',
           'pdf-linked': 'PDF Page {n}',
+          media: 'Media {n}',
         };
         const templateKey = keyMap[type] ?? 'Layer {n}';
         const enPrefix = templateKey.replace('{n}', '');

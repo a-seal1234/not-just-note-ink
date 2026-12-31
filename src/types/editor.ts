@@ -1850,7 +1850,42 @@ export type LayerType =
    * and is NOT directly drawable — the LayerCapability mismatch guard on the
    * engine side and `isDirectlyDrawableLayer()` on this side agree.
    */
-  | 'pdf-linked';
+  | 'pdf-linked'
+  /** D3.2 — metadata-only playable media layer (HTML widget / GIF / vector anim / 3D scene). */
+  | 'media';
+
+/** D3.2: Placement bounds for a media node in document coordinates. */
+export interface MediaBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotationDeg?: number;
+}
+
+/** D3.2: Playback loop mode for animated media. */
+export type MediaLoopMode = 'loop' | 'once' | 'ping_pong';
+
+/** D3.2: Discriminated payload for a playable media node. */
+export type MediaPayload =
+  | { kind: 'html'; entryAssetHash: string; sandboxFlags?: string[]; initialState?: Record<string, unknown> | null }
+  | { kind: 'gif'; assetHash: string; loopMode?: MediaLoopMode; fpsOverride?: number | null }
+  | { kind: 'vector_anim'; dslAssetHash?: string | null; inlineDsl?: string | null; targetLayerId?: string | null; durationMs?: number; fps?: number }
+  | { kind: 'scene_3d'; sceneAssetHash: string; cameraState?: Record<string, unknown>; lightingState?: Record<string, unknown> | null };
+
+/** D3.2: A playable media node attached to a layer. */
+export interface PlayableMediaNode {
+  id: string;
+  layerId: string;
+  bounds: MediaBounds;
+  posterAssetHash?: string | null;
+  payload: MediaPayload;
+  visible?: boolean;
+  locked?: boolean;
+  opacity?: number;
+  rev: number;
+  extra?: Record<string, unknown> | null;
+}
 
 // ---- TASK-214 Slice 3: `.noteink` (noteink-v1) shared contract mirror ----
 //
@@ -2030,6 +2065,8 @@ export interface LayerItem {
   ownerPeerName?: string;
   reservedByPeerId?: string | number;
   reservedByPeerName?: string;
+  /** D3.2 — playable media node; present when `type === 'media'`. */
+  mediaNode?: PlayableMediaNode;
 }
 
 export function isFolderLikeLayer(layer: Pick<LayerItem, 'type'> | null | undefined): boolean {

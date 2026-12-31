@@ -529,6 +529,12 @@ pub fn decode_mask_blob(
 pub fn collect_document_content_refs(doc: &crate::document::Document) -> CollectRefs {
     let mut refs = CollectRefs::default();
     for layer in &doc.layers {
+        // D3.2: collect media node asset refs (poster + payload hashes).
+        if let Some(ref node) = layer.meta.media_node {
+            for h in node.referenced_asset_hashes() {
+                refs.add_asset(Some(&h));
+            }
+        }
         let Some(state) = layer.meta.vector_strokes.as_ref() else {
             continue;
         };

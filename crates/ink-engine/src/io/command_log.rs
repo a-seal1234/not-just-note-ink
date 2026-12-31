@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Log format version — bump when `DocOp` variants change.
-pub const OP_VERSION: u32 = 1;
+pub const OP_VERSION: u32 = 2;
 
 /// Engine version string (for cross-version compatibility checks).
 pub fn engine_version() -> String {
@@ -142,6 +142,24 @@ pub enum DocOp {
         /// `[a, b, c, d, tx, ty]` placement matrix.
         matrix: [f64; 6],
     },
+    /// D3.2: A media node was inserted or updated on a layer.
+    UpsertMediaNode {
+        layer_id: String,
+        node: crate::document::media::PlayableMediaNode,
+    },
+    /// D3.2: The static poster image for a media node was re-captured.
+    UpdateMediaPoster {
+        layer_id: String,
+        node_id: String,
+        poster_asset_hash: String,
+    },
+    /// D3.2: A media node was deleted (snapshot kept for undo).
+    DeleteMediaNode {
+        layer_id: String,
+        node_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<crate::document::media::PlayableMediaNode>,
+    },
 }
 
 impl DocOp {
@@ -170,6 +188,21 @@ impl DocOp {
             }
             DocOp::PasteImage { asset_hash, .. } => {
                 assets.insert(asset_hash.clone());
+            }
+            DocOp::UpsertMediaNode { node, .. } => {
+                for h in node.referenced_asset_hashes() {
+                    assets.insert(h);
+                }
+            }
+            DocOp::UpdateMediaPoster { poster_asset_hash, .. } => {
+                assets.insert(poster_asset_hash.clone());
+            }
+            DocOp::DeleteMediaNode { snapshot, .. } => {
+                if let Some(node) = snapshot {
+                    for h in node.referenced_asset_hashes() {
+                        assets.insert(h);
+                    }
+                }
             }
             _ => {}
         }

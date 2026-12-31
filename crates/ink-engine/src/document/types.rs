@@ -144,6 +144,9 @@ pub enum LayerType {
     /// Metadata-only: never allocates raster tiles (`has_tiles()` is false); the payload
     /// lives in [`PdfLinkedMeta`] and the PDF bytes in `.noteink` `sources/`.
     PdfLinked,
+    /// D3.2: Playable media node (HTML widget / GIF / vector anim / 3D scene).
+    /// Metadata-only: never allocates raster tiles (`has_tiles()` is false).
+    Media,
 }
 
 impl LayerType {
@@ -156,6 +159,7 @@ impl LayerType {
             "adjustment" => Self::Adjustment,
             "text" => Self::Text,
             "pdf-linked" => Self::PdfLinked,
+            "media" => Self::Media,
             _ => Self::Raster,
         }
     }
@@ -165,9 +169,9 @@ impl LayerType {
         matches!(self, Self::Folder | Self::FrameFolder)
     }
 
-    /// Layer types that own raster tile storage. `PdfLinked` is metadata-only and
-    /// deliberately returns `false` — no `SparseLayerGrid` tile allocation
-    /// (TASK-214 Rev. 2 §2.1).
+    /// Layer types that own raster tile storage. `PdfLinked` and `Media` are metadata-only
+    /// and deliberately return `false` — no `SparseLayerGrid` tile allocation
+    /// (TASK-214 Rev. 2 §2.1, D3.2).
     #[inline]
     pub fn has_tiles(self) -> bool {
         matches!(self, Self::Raster | Self::Vector | Self::Frame | Self::Text)
@@ -555,6 +559,10 @@ pub struct LayerNodeMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf_linked: Option<PdfLinkedMeta>,
 
+    // D3.2: Playable media node (HTML widget / GIF / vector anim / 3D scene).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_node: Option<super::media::PlayableMediaNode>,
+
     // Persistent 3D impasto relief lighting parameters (when layer has R16F impasto height tiles)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impasto_light: Option<ImpastoLayerLight>,
@@ -624,6 +632,7 @@ impl LayerNodeMeta {
             comic_frames: None,
             text_data: None,
             pdf_linked: None,
+            media_node: None,
             impasto_light: None,
             owner_peer_id: None,
             owner_peer_name: None,

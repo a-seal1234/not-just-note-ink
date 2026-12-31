@@ -189,6 +189,29 @@ fn apply_doc_op(doc: &mut Document, op: &DocOp, warnings: &mut Vec<String>) {
                 }
             }
         }
+        DocOp::UpsertMediaNode { layer_id, node } => {
+            if let Some(layer) = doc.layer_mut(layer_id) {
+                layer.meta.media_node = Some(node.clone());
+            }
+        }
+        DocOp::UpdateMediaPoster { layer_id, node_id, poster_asset_hash } => {
+            if let Some(layer) = doc.layer_mut(layer_id) {
+                if let Some(ref mut node) = layer.meta.media_node {
+                    if node.id == *node_id {
+                        node.poster_asset_hash = Some(poster_asset_hash.clone());
+                    }
+                }
+            }
+        }
+        DocOp::DeleteMediaNode { layer_id, node_id, .. } => {
+            if let Some(layer) = doc.layer_mut(layer_id) {
+                if let Some(ref node) = layer.meta.media_node {
+                    if node.id == *node_id {
+                        layer.meta.media_node = None;
+                    }
+                }
+            }
+        }
         DocOp::Transform { .. } | DocOp::FloodFill { .. } | DocOp::LassoFill { .. }
         | DocOp::Gradient { .. } | DocOp::Filter { .. } | DocOp::PasteImage { .. } => {
             warnings.push(format!(
@@ -224,6 +247,22 @@ fn apply_stroke(
     }
     if vec_num >= state.next_vec_num {
         state.next_vec_num = vec_num.saturating_add(1);
+    }
+}
+
+/// D3.2: Resolves `poster_asset_hash` from a `ContentStore` (static PNG/RGBA8 fallback).
+pub struct ContentStorePosterResolver<'a> {
+    pub store: &'a ContentStore,
+}
+
+impl<'a> MediaPosterResolver for ContentStorePosterResolver<'a> {
+    fn resolve_poster(&self, poster_asset_hash: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let (meta, bytes) = self.store.assets.get(poster_asset_hash)?;
+        match meta.encoding.as_str() {
+            "png" => crate::io::png_codec::decode_png_rgba8(bytes).ok(),
+            "rgba8" => Some((meta.width, meta.height, bytes.clone())),
+            _ => None,
+        }
     }
 }
 

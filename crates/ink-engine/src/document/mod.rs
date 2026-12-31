@@ -4,6 +4,7 @@
 pub mod cel_folder;
 pub mod doc;
 pub mod manager;
+pub mod media;
 pub mod merge_layers;
 pub mod types;
 
@@ -13,6 +14,9 @@ pub use doc::{
     NeighborSlotTexture,
 };
 pub use manager::{DocumentManager, MemoryPurgeOutcome};
+pub use media::{
+    MediaBounds, MediaLoopMode, MediaNodeId, MediaPayload, PlayableMediaNode,
+};
 pub use types::{
     BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, ComicFrame, DocumentId,
     DocumentMetaSnapshot, ExpressionColor, ImpastoLayerLight, LayerColorLabel, LayerId,
