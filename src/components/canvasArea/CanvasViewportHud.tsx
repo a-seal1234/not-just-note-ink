@@ -715,6 +715,20 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
           transformOrigin: 'center center',
         }}
       >
+        {/* Fallback crosshair/dot for very small cursor sizes (< 4px) */}
+        {cursorWidth < 4 || cursorHeight < 4 ? (
+          <svg
+            viewBox="0 0 12 12"
+            className="w-full h-full overflow-visible pointer-events-none select-none"
+            style={{ display: 'block' }}
+          >
+            {/* Crosshair */}
+            <line x1="6" y1="0" x2="6" y2="12" stroke="rgba(255, 255, 255, 0.9)" strokeWidth="1" />
+            <line x1="0" y1="6" x2="12" y2="6" stroke="rgba(255, 255, 255, 0.9)" strokeWidth="1" />
+            {/* Center dot */}
+            <circle cx="6" cy="6" r="1.5" fill="rgba(255, 255, 255, 0.95)" />
+          </svg>
+        ) : (
         <svg
           viewBox={isCustomTip && tipOutline ? tipOutline.viewBox : '0 0 100 100'}
           preserveAspectRatio="none"
@@ -812,6 +826,7 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
             </>
           )}
         </svg>
+        )}
       </div>
 
       {/* Floating Visual Preview for On-Canvas Brush Resizing (Ctrl + Alt + Drag) */}

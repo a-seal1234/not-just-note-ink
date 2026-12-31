@@ -281,11 +281,17 @@ export function useBrushStrokeSession(
         bs.color,
         isMonochrome ? 'monochrome' : p.colorModeRef.current
       );
+      // Screen-space brush size: calculate effective canvas width based on zoom
+      const baseBrushSize = bs.size || 10;
+      const currentZoom = zoomRef.current;
+      const effectiveCanvasPx = bs.brushSizeSpecifiedByScreen
+        ? Math.max(0.05, Math.min(2000.0, baseBrushSize / Math.max(0.05, currentZoom)))
+        : baseBrushSize;
       return {
         tool: isEraser ? 'eraser' : bs.preset?.startsWith('pencil') ? 'pencil' : 'brush',
         curveType: 'catmull-rom',
         color,
-        baseWidth: bs.size || 10,
+        baseWidth: effectiveCanvasPx,
         opacity: bs.opacity ?? 1.0,
         capStyle: bs.vectorCapStyle ?? 'round',
         joinStyle: bs.vectorJoinStyle ?? 'round',
@@ -814,6 +820,7 @@ export function useBrushStrokeSession(
               },
               strokeId: s.strokeId,
               pushHistoryStep: p.pushHistoryStep,
+              zoom: zoomRef.current,
             });
           }
           // Clear the live preview overlay after commit
