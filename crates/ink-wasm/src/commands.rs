@@ -1123,8 +1123,8 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             // Phase D: append EditStroke to command log.
             {
                 let docs = app.handle.documents();
-                let mgr = docs.read();
-                if let Some(doc) = mgr.get_document(&doc_id) {
+                let mut mgr = docs.write();
+                if let Some(doc) = mgr.get_document_mut(&doc_id) {
                     if let Some(stroke) = doc.layer(&layer_id).and_then(|l| l.meta.vector_strokes.as_ref()).and_then(|s| s.strokes.get(&vec_num)) {
                         doc.command_log.append(ink_engine::io::command_log::DocOp::EditStroke {
                             layer_id: layer_id.clone(),
@@ -1176,8 +1176,8 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             // Phase D: append Transform to command log.
             {
                 let docs = app.handle.documents();
-                let mgr = docs.read();
-                if let Some(doc) = mgr.get_document(&doc_id) {
+                let mut mgr = docs.write();
+                if let Some(doc) = mgr.get_document_mut(&doc_id) {
                     doc.command_log.append(ink_engine::io::command_log::DocOp::Transform {
                         layer_id: layer_id.clone(),
                         matrix: transform,
@@ -1263,8 +1263,8 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             // Phase D: append DeleteStroke to command log with snapshot.
             {
                 let docs = app.handle.documents();
-                let mgr = docs.read();
-                if let Some(doc) = mgr.get_document(&doc_id) {
+                let mut mgr = docs.write();
+                if let Some(doc) = mgr.get_document_mut(&doc_id) {
                     doc.command_log.append(ink_engine::io::command_log::DocOp::DeleteStroke {
                         layer_id: layer_id.clone(),
                         vec_num,
