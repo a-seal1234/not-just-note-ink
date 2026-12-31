@@ -58,6 +58,7 @@ export interface CommitVectorStrokeArgs {
   strokeId: string | null;
   labelOverride?: string;
   pushHistoryStep: PushHistoryStepFn;
+  zoom?: number;
 }
 
 export function commitVectorStrokeOrErase({
@@ -73,6 +74,7 @@ export function commitVectorStrokeOrErase({
   strokeId,
   labelOverride,
   pushHistoryStep,
+  zoom = 1.0,
 }: CommitVectorStrokeArgs): VectorStroke | undefined {
   // Brush smoothing/stabilization (panel values) shape the centerline BEFORE
   // knots are committed — the same smoothed path is what the web bake AND the
@@ -104,8 +106,14 @@ export function commitVectorStrokeOrErase({
   const prevStrokes = [...(activeLayer.vectorStrokes || [])];
   const docId = documentStore.getActiveDocumentId();
 
+  // Screen-space brush size: calculate effective canvas width based on zoom
+  const baseBrushSize = bs.size || 10;
+  const effectiveCanvasPx = bs.brushSizeSpecifiedByScreen
+    ? Math.max(0.05, Math.min(2000.0, baseBrushSize / Math.max(0.05, zoom)))
+    : baseBrushSize;
+
   if (isEraser) {
-    const eraserRadius = Math.max(1, (bs.size || 10) * 0.5);
+    const eraserRadius = Math.max(1, effectiveCanvasPx * 0.5);
     const eraserPath = allPoints.map((p) => ({ x: p.x, y: p.y }));
     const eraserResult = applyVectorEraser(eraserPath, eraserRadius, prevStrokes, 'intersection');
     const updatedStrokes = eraserResult.updatedStrokes;
@@ -166,7 +174,7 @@ export function commitVectorStrokeOrErase({
     closed: false,
     knots: taperedKnots,
     color: strokeColor,
-    baseWidth: bs.size || 10,
+    baseWidth: effectiveCanvasPx,
     opacity: bs.opacity ?? 1.0,
     capStyle: bs.vectorCapStyle ?? 'round',
     joinStyle: bs.vectorJoinStyle ?? 'round',

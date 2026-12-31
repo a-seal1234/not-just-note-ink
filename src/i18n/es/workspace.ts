@@ -871,4 +871,6 @@ export const ES_WORKSPACE: TranslationDictionary = {
   'Symmetry Ruler: ON ({mode}) — Click to disable': 'Regla de simetría: activada ({mode}). Haz clic para desactivarla',
   'Quadrant': 'Cuadrantes',
   'Kaleidoscope': 'Caleidoscopio',
+  'Size on Screen': 'Tamaño en pantalla',
+  'Scale brush size with zoom so it appears constant on screen': 'Ajusta el tamaño del pincel con el zoom para que se mantenga constante en pantalla',
 };
