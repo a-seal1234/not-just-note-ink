@@ -154,7 +154,11 @@ export function useCanvasEffects({
           : brushSettings.size;
   const activeToolSize =
     isResizingBrush && liveResizePreview ? liveResizePreview.size : baseActiveToolSize;
-  const cursorBaseWidth = Math.max(4, activeToolSize * liveZoom);
+  // Screen-space brush size: when brushSizeSpecifiedByScreen is enabled, the cursor
+  // should reflect the screen-space size (brushSize as-is) rather than canvas-space * zoom.
+  const cursorBaseWidth = brushSettings.brushSizeSpecifiedByScreen
+    ? Math.max(4, activeToolSize)
+    : Math.max(4, activeToolSize * liveZoom);
   const thicknessRatio = isBrushOrEraser ? (brushSettings.thickness ?? 1.0) : 1.0;
   const thicknessVertical = Boolean(brushSettings.thicknessVertical && isBrushOrEraser);
   const tipAngleDeg = isBrushOrEraser ? (brushSettings.customTipAngle ?? 0) : 0;
