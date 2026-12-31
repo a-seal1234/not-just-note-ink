@@ -977,7 +977,7 @@ pub(super) fn render_vector_layer_texture(
     source_atop: bool,
     scissor: ScissorRect,
 ) {
-    vec_log(&format!("[render_vector_layer_texture] called for layer {}", layer.meta.id));
+    // D3.1 (Pitfall 2): removed hot-path vec_log — was firing every frame.
     if eff_opacity < 0.0 || scissor.is_empty() {
         vec_log(&format!("[render_vector_layer_texture] skipped: opacity={} scissor={}", eff_opacity, scissor.is_empty()));
         return;
