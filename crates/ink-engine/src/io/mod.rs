@@ -4,6 +4,7 @@
 
 pub mod audio_sources;
 pub mod camera_view;
+pub mod command_log;
 pub mod compositor_cpu;
 pub mod content_store;
 pub mod image_codec;

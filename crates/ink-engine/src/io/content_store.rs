@@ -632,7 +632,11 @@ pub fn build_content_store_for_doc(
     for key in implied_assets {
         refs.add_asset(Some(&key));
     }
-    let (rb, ra, rm) = store.gc(&refs.brushes, &refs.assets, &refs.masks);
+    // Phase D: command log refs keep brush/asset/mask entries alive even after
+    // the live stroke is deleted (the log is the authoritative history).
+    let (cmd_brushes, cmd_assets, cmd_masks) = doc.command_log.collect_refs();
+    refs.add_command_log_refs(cmd_brushes, cmd_assets, cmd_masks);
+    let (rb, ra, rm) = store.gc(&refs.all_brushes(), &refs.all_assets(), &refs.all_masks());
     if rb + ra + rm > 0 {
         // GC counts are intentionally not logged (pure filter).
     }

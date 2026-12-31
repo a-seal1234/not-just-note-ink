@@ -130,6 +130,10 @@ pub struct Document {
     /// outside `manifest.json` on `.ink` / `.noteink` save after GC. Never serialized to the
     /// manifest itself.
     pub content_store: HashMap<String, crate::io::content_store::StoredContent>,
+    /// Phase D: document-scoped append-only command log for replay/reconstruction.
+    /// Stored as `command_log.json` outside `manifest.json`. Never duplicated into
+    /// `Document::history` or `VectorLayerState::history`.
+    pub command_log: crate::io::command_log::CommandLog,
 }
 
 impl Document {
@@ -234,6 +238,7 @@ impl Document {
             dirty_for_render: true,
             last_accessed_ms: now,
             content_store: HashMap::new(),
+            command_log: crate::io::command_log::CommandLog::new(),
         };
 
         // Generate tiny 64×64 PNG thumbnail for the background layer immediately
@@ -291,6 +296,7 @@ impl Document {
             dirty_for_render: true,
             last_accessed_ms: now,
             content_store: HashMap::new(),
+            command_log: crate::io::command_log::CommandLog::new(),
         }
     }
 
@@ -2912,6 +2918,7 @@ impl Document {
             dirty_for_render: false,
             last_accessed_ms: self.last_accessed_ms,
             content_store: self.content_store.clone(),
+            command_log: self.command_log.clone(),
         }
     }
 

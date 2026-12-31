@@ -874,6 +874,16 @@ fn write_ink_to_writer<W: Write>(
         )?)?;
     }
 
+    // 2c. Phase D: document-scoped command log (outside manifest.json).
+    if !doc.command_log.entries.is_empty() {
+        let cmd_log_bytes = doc.command_log.to_bytes()?;
+        zip.write_entry(prepare_zip_entry(
+            "command_log.json".to_string(),
+            &cmd_log_bytes,
+            Some(level),
+        )?)?;
+    }
+
     // 3. Stream compact manifest.json (no base64 thumbnail bloat)
     let manifest = InkProjectManifest {
         format: "ink-v2".to_string(),
@@ -1444,6 +1454,15 @@ pub fn parse_ink_document(
     let content_store = crate::io::content_store::parse_content_store_from_entries(&entries);
     crate::io::content_store::attach_content_store_to_doc(&mut doc, content_store);
 
+    // Phase D: rehydrate command log (old files have none -> empty log).
+    if let Some(entry) = entries.iter().find(|e| e.name == "command_log.json") {
+        if let Ok(raw) = inflate_zip_entry(entry, 4 * 1024 * 1024) {
+            if let Some(cmd_log) = crate::io::command_log::CommandLog::from_bytes(&raw) {
+                doc.command_log = cmd_log;
+            }
+        }
+    }
+
     Ok(doc)
 }
 
@@ -1505,7 +1524,7 @@ mod content_store_tests {
         s
     }
 
-    fn doc_with_vector_layer() -> Document {
+    pub(crate) fn doc_with_vector_layer() -> Document {
         let dims = CanvasDimensions { width: 256, height: 256, dpi: 300 };
         let mut doc = Document::new_blank("d", "D", dims, CanvasColorMode::Color, "#ffffff", 60.0, 20);
         let mut meta = LayerNodeMeta::new_raster("v1", "Vector");
@@ -1777,6 +1796,53 @@ mod content_store_tests {
         assert!(loaded.content_store.is_empty());
         assert_eq!(loaded.dimensions.width, 256);
     }
+
+    #[test]
+    fn command_log_roundtrip_in_ink_zip() {
+        let mut doc = doc_with_vector_layer();
+        // Append a few ops to the command log.
+        doc.command_log.append(crate::io::command_log::DocOp::FloodFill {
+            layer_id: "v1".into(),
+            x: 5.0,
+            y: 5.0,
+            color: "#ff0000".into(),
+            tolerance: 0.3,
+        });
+        doc.command_log.append(crate::io::command_log::DocOp::Transform {
+            layer_id: "v1".into(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 10.0, 20.0],
+        });
+        let file = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        // Verify the ZIP entry exists.
+        let names: Vec<String> = parse_zip_directory(&file)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(names.contains(&"command_log.json".to_string()), "command_log.json missing from ZIP");
+        // Parse and verify the log is intact.
+        let loaded = parse_ink_document(&file, "d", "d", 1).unwrap();
+        assert_eq!(loaded.command_log.entries.len(), 2);
+        assert_eq!(loaded.command_log.header.next_seq, 3);
+        assert_eq!(loaded.command_log.entries[0].seq, 1);
+        assert_eq!(loaded.command_log.entries[1].seq, 2);
+    }
+
+    #[test]
+    fn legacy_ink_without_command_log_opens_normally() {
+        let doc = doc_with_vector_layer();
+        let file = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        // The file should not have a command_log.json entry (empty log).
+        let names: Vec<String> = parse_zip_directory(&file)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(!names.contains(&"command_log.json".to_string()));
+        // Parse succeeds.
+        let loaded = parse_ink_document(&file, "d", "d", 1).unwrap();
+        assert_eq!(loaded.command_log.entries.len(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -1819,6 +1885,7 @@ mod tone_rules_tests {
         assert_eq!(tone(&file), (Some(30.0), None));
         assert_eq!(tone(&old_file), (Some(60.0), Some(false)));
     }
+
 }
 
 #[cfg(test)]

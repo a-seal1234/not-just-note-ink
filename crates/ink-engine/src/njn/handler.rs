@@ -492,6 +492,23 @@ impl EngineCore {
                                 } else {
                                     None
                                 };
+                                // Phase D: append to command log for replay/reconstruction.
+                                if let Some(vnum) = vec_num {
+                                    if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                        doc.command_log.append(
+                                            crate::io::command_log::DocOp::Stroke {
+                                                layer_id: layer_id.clone(),
+                                                vec_num: vnum,
+                                                stroke: stroke.clone(),
+                                                brush_hash: stroke.brush_hash.clone(),
+                                                seed: stroke.seed,
+                                                draw_zoom: stroke.draw_zoom,
+                                                active_mask_hash: stroke.active_mask_hash.clone(),
+                                                alpha_locked: false,
+                                            },
+                                        );
+                                    }
+                                }
                                 if let Some(vnum) = vec_num {
                                     stroke.vec_num = vnum;
                                 }

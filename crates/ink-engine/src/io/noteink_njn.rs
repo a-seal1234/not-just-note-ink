@@ -452,6 +452,15 @@ fn write_noteink_to_writer<W: Write>(
         )?)?;
     }
 
+    // 2c. Phase D: per-page command logs (outside page manifest.json).
+    for page in pages {
+        if !page.document.command_log.entries.is_empty() {
+            let cmd_log_bytes = page.document.command_log.to_bytes()?;
+            let path = format!("command_log/{}.json", page.id);
+            zip.write_entry(prepare_zip_entry(path, &cmd_log_bytes, Some(level))?)?;
+        }
+    }
+
     // 3. Pack source PDFs with STORE (compression_method = 0) so byte-range readers can
     //    stream them directly. Skipped entirely when `include_sources` is false (Slice 2
     //    OPFS recovery checkpoints never re-pack large embedded PDFs).
@@ -865,6 +874,18 @@ pub fn parse_noteink_document(
     {
         for page in &mut pages_out {
             crate::io::content_store::attach_content_store_to_doc(&mut page.document, root_content.clone());
+        }
+    }
+
+    // Phase D: per-page command logs (old notebooks without them -> empty log).
+    for page in &mut pages_out {
+        let path = format!("command_log/{}.json", page.id);
+        if let Some(entry) = entries.iter().find(|e| e.name == path) {
+            if let Ok(raw) = inflate_zip_entry(entry, 4 * 1024 * 1024) {
+                if let Some(cmd_log) = crate::io::command_log::CommandLog::from_bytes(&raw) {
+                    page.document.command_log = cmd_log;
+                }
+            }
         }
     }
 
