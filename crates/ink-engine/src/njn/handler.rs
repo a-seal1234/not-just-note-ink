@@ -137,23 +137,6 @@ impl EngineCore {
                                 );
                                 state.set_layer_brush_defaults(brush_defaults.clone());
                             }
-                            // Phase D: append ChangeLayerBrush to command log + bump preview_gen.
-                            let brush_snapshot = serde_json::to_value(&self.full_brush).unwrap_or(serde_json::Value::Null);
-                            let brush_hash = crate::io::content_store::stored_hash(&brush_snapshot);
-                            doc.command_log.append(
-                                crate::io::command_log::DocOp::ChangeLayerBrush {
-                                    layer_id: layer_id.clone(),
-                                    brush_config: brush_snapshot,
-                                    brush_hash: Some(brush_hash.clone()),
-                                },
-                            );
-                            doc.preview_gen += 1;
-                            // Update layer_brush_hash for GC.
-                            if let Some(layer) = doc.layer_mut(&layer_id) {
-                                if let Some(state) = layer.meta.vector_strokes.as_mut() {
-                                    state.set_layer_brush_hash(Some(brush_hash));
-                                }
-                            }
                         }
                     }
                     let (dx, dy) = crate::vector::canvas_css_to_doc(
@@ -512,6 +495,11 @@ impl EngineCore {
                                 // Phase D: append to command log for replay/reconstruction.
                                 if let Some(vnum) = vec_num {
                                     if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                        // Capture the actual alpha_locked state from the layer.
+                                        let alpha_locked = doc
+                                            .layer(&layer_id)
+                                            .map(|l| l.meta.alpha_locked.unwrap_or(false))
+                                            .unwrap_or(false);
                                         doc.command_log.append(
                                             crate::io::command_log::DocOp::Stroke {
                                                 layer_id: layer_id.clone(),
@@ -521,7 +509,7 @@ impl EngineCore {
                                                 seed: stroke.seed,
                                                 draw_zoom: stroke.draw_zoom,
                                                 active_mask_hash: stroke.active_mask_hash.clone(),
-                                                alpha_locked: false,
+                                                alpha_locked,
                                             },
                                         );
                                     }

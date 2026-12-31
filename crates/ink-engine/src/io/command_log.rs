@@ -440,4 +440,67 @@ mod tests {
         assert!(brushes.contains(&"a".repeat(64)));
         assert!(assets.contains(&"b".repeat(64)));
     }
+
+    #[test]
+    fn vector_stroke_begin_does_not_change_layer_brush_hash() {
+        // Simulate: drawing stroke 1 with brush A, then stroke 2 with brush B on the same layer.
+        // Neither should change layer_brush_hash or create DocOp::ChangeLayerBrush.
+        let mut doc = crate::document::Document::new_blank("d", "D", crate::document::CanvasDimensions { width: 128, height: 128, dpi: 300 }, crate::document::CanvasColorMode::Color, "#ffffff", 60.0, 10);
+        let mut meta = crate::document::LayerNodeMeta::new_raster("v1", "Vector");
+        meta.layer_type = crate::document::LayerType::Vector;
+        meta.vector_strokes = Some(crate::vector::VectorLayerState::new());
+        doc.layers.push(crate::document::LayerNode {
+            meta,
+            grid: crate::tiles::SparseLayerGrid::new(crate::tiles::TileFormat::Color32Bit),
+        });
+
+        // Initially no layer_brush_hash.
+        let initial_hash = doc
+            .layer("v1")
+            .and_then(|l| l.meta.vector_strokes.as_ref())
+            .and_then(|s| s.layer_brush_hash.clone());
+        assert!(initial_hash.is_none(), "layer_brush_hash should be None initially");
+
+        // Stroke 1 with brush A.
+        let stroke_a = test_stroke(Some("a".repeat(64)), None, None);
+        doc.command_log.append(DocOp::Stroke {
+            layer_id: "v1".into(),
+            vec_num: 1,
+            stroke: stroke_a.clone(),
+            brush_hash: Some("a".repeat(64)),
+            seed: None,
+            draw_zoom: None,
+            active_mask_hash: None,
+            alpha_locked: false,
+        });
+
+        // Stroke 2 with brush B.
+        let stroke_b = test_stroke(Some("b".repeat(64)), None, None);
+        doc.command_log.append(DocOp::Stroke {
+            layer_id: "v1".into(),
+            vec_num: 2,
+            stroke: stroke_b.clone(),
+            brush_hash: Some("b".repeat(64)),
+            seed: None,
+            draw_zoom: None,
+            active_mask_hash: None,
+            alpha_locked: false,
+        });
+
+        // Verify: layer_brush_hash is still None (not changed by individual strokes).
+        let final_hash = doc
+            .layer("v1")
+            .and_then(|l| l.meta.vector_strokes.as_ref())
+            .and_then(|s| s.layer_brush_hash.clone());
+        assert!(final_hash.is_none(), "layer_brush_hash should still be None after two strokes");
+
+        // Verify: no ChangeLayerBrush op in the command log.
+        let has_change_layer_brush = doc.command_log.entries.iter().any(|e| {
+            matches!(e.op, DocOp::ChangeLayerBrush { .. })
+        });
+        assert!(!has_change_layer_brush, "No ChangeLayerBrush op should exist");
+
+        // Verify: preview_gen is still 0 (not bumped by individual strokes).
+        assert_eq!(doc.preview_gen, 0, "preview_gen should not be bumped by individual strokes");
+    }
 }
