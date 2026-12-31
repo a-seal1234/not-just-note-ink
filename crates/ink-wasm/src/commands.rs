@@ -1129,7 +1129,7 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                         doc.command_log.append(ink_engine::io::command_log::DocOp::EditStroke {
                             layer_id: layer_id.clone(),
                             vec_num,
-                            stroke: stroke.clone(),
+                            stroke: (*stroke).clone(),
                             brush_hash: stroke.brush_hash.clone(),
                             seed: stroke.seed,
                             draw_zoom: stroke.draw_zoom,
@@ -1248,7 +1248,7 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                     .vector_strokes
                     .as_ref()
                     .and_then(|s| s.strokes.get(&vec_num))
-                    .cloned();
+                    .map(|s| (*s).clone());
                 let deleted = layer
                     .meta
                     .vector_strokes
