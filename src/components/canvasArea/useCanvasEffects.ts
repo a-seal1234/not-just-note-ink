@@ -33,6 +33,7 @@ export interface UseCanvasEffectsParams {
   retouchSettings?: RetouchSettings;
   onUpdateRetouchSettings?: (newSettings: Partial<RetouchSettings>) => void;
   tool: ToolType;
+  activeLayer?: { type: string } | null;
   liveZoom: number;
   liveRotation: number;
   liveFlipX: boolean;
@@ -66,6 +67,7 @@ export function useCanvasEffects({
   retouchSettings,
   onUpdateRetouchSettings,
   tool,
+  activeLayer,
   liveZoom,
   liveRotation,
   liveFlipX,
@@ -312,7 +314,7 @@ export function useCanvasEffects({
   const isResizeCanvasModalOpen = useUiStore((s) => s.isResizeCanvasModalOpen);
 
   const shouldHideCursorRing =
-    Boolean(nativeCanvasActive && isNativeStrokeTool(tool)) ||
+    (Boolean(nativeCanvasActive && isNativeStrokeTool(tool) && activeLayer?.type !== 'vector')) ||
     isResizeCanvasModalOpen ||
     isSpaceDown ||
     isPanning ||

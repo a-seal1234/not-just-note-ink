@@ -231,6 +231,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     retouchSettings,
     onUpdateRetouchSettings,
     tool: effectiveTool,
+    activeLayer,
     liveZoom,
     liveRotation,
     liveFlipX,
