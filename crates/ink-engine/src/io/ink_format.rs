@@ -1456,7 +1456,7 @@ pub fn parse_ink_document(
 
     // Phase D: rehydrate command log (old files have none -> empty log).
     if let Some(entry) = entries.iter().find(|e| e.name == "command_log.json") {
-        if let Ok(raw) = inflate_zip_entry(entry, 4 * 1024 * 1024) {
+        if let Ok(raw) = inflate_zip_entry(entry, 64 * 1024 * 1024) {
             if let Some(cmd_log) = crate::io::command_log::CommandLog::from_bytes(&raw) {
                 doc.command_log = cmd_log;
             }

@@ -19,7 +19,8 @@ use crate::stroke::{calculate_stroke_width, evaluate_csp_taper_factors, CspTaper
 /// parameter. Mirrors the parts of `NativeBrushConfig` / `StrokePipelineConfig` that affect
 /// width. `None` means "use the neutral default" (use_pressure = true, min_size = 0.05,
 /// gamma = 1.0, no LUT).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StrokeDefaultDynamics {
     pub use_pressure: Option<bool>,
     pub min_size_factor: Option<f32>,

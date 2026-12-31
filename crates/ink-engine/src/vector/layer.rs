@@ -151,6 +151,19 @@ pub enum VectorOp {
         order_index: usize,
         snapshot: Arc<VectorStroke>,
     },
+    /// Layer-wide brush swap (non-destructive). Records before/after hash + defaults so
+    /// undo/redo restores the previous brush and invalidates cached geometry via
+    /// `layer_brush_rev`.
+    SetLayerBrush {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_defaults: Option<StrokeDefaultDynamics>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_defaults: Option<StrokeDefaultDynamics>,
+    },
 }
 
 impl VectorOp {
@@ -162,6 +175,7 @@ impl VectorOp {
             Self::Geometry { .. } => VectorOpKind::Geometry,
             Self::Reorder { .. } => VectorOpKind::Reorder,
             Self::Delete { .. } => VectorOpKind::Delete,
+            Self::SetLayerBrush { .. } => VectorOpKind::SetLayerBrush,
         }
     }
 
@@ -173,6 +187,7 @@ impl VectorOp {
             | Self::Geometry { vec_num, .. }
             | Self::Delete { vec_num, .. } => *vec_num,
             Self::Reorder { moves } => moves.iter().map(|m| m.vec_num).max().unwrap_or(0),
+            Self::SetLayerBrush { .. } => 0,
         }
     }
 }
@@ -185,6 +200,7 @@ pub enum VectorOpKind {
     Geometry,
     Reorder,
     Delete,
+    SetLayerBrush,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -792,6 +808,11 @@ impl VectorLayerState {
                     }
                 }
             }
+            VectorOp::SetLayerBrush { before_hash, before_defaults, .. } => {
+                self.layer_brush_hash = before_hash.clone();
+                self.layer_brush_defaults = before_defaults.clone().map(std::sync::Arc::new);
+                self.bump_layer_brush_rev();
+            }
         }
         self.redo_stack.push_back(op);
         self.mark_dirty();
@@ -873,6 +894,11 @@ impl VectorLayerState {
                     }
                 }
             }
+            VectorOp::SetLayerBrush { after_hash, after_defaults, .. } => {
+                self.layer_brush_hash = after_hash.clone();
+                self.layer_brush_defaults = after_defaults.clone().map(std::sync::Arc::new);
+                self.bump_layer_brush_rev();
+            }
         }
         self.history.push_back(op);
         self.mark_dirty();
@@ -899,6 +925,29 @@ impl VectorLayerState {
         }
         self.layer_brush_defaults = Some(std::sync::Arc::new(defaults));
         self.bump_layer_brush_rev();
+    }
+
+    /// D2.1: Layer-wide brush swap with undo/redo support. Captures `before_hash` /
+    /// `before_defaults`, applies the new hash + defaults, records `VectorOp::SetLayerBrush`
+    /// in history (clearing redo), and bumps `layer_brush_rev` so cached geometry misses.
+    /// Returns the new `layer_brush_rev`.
+    pub fn set_layer_brush(
+        &mut self,
+        hash: Option<String>,
+        defaults: Option<StrokeDefaultDynamics>,
+    ) -> u64 {
+        let before_hash = self.layer_brush_hash.clone();
+        let before_defaults = self.layer_brush_defaults.as_deref().cloned();
+        self.layer_brush_hash = hash.filter(|h| !h.is_empty());
+        self.layer_brush_defaults = defaults.map(std::sync::Arc::new);
+        self.push_op(VectorOp::SetLayerBrush {
+            before_hash,
+            after_hash: self.layer_brush_hash.clone(),
+            before_defaults,
+            after_defaults: self.layer_brush_defaults.as_deref().cloned(),
+        });
+        self.bump_layer_brush_rev();
+        self.layer_brush_rev
     }
 
     /// Bumps the layer-wide brush-defaults revision, invalidating every cached stroke's

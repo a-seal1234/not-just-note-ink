@@ -2426,6 +2426,59 @@ pub fn native_engine_vector_cancel(
     Ok(())
 }
 
+/// D2.1: Layer-wide brush swap for vector layers.
+#[tauri::command]
+pub fn native_engine_vector_set_layer_brush(
+    doc_id: Option<String>,
+    layer_id: String,
+    brush_config: serde_json::Value,
+    preset_key: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let did = resolve_doc_id(doc_id.as_deref())?;
+    let docs = native_docs::documents_handle();
+    let (layer_brush_rev, preview_gen) = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        let layer = doc
+            .layer_mut(&layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        let state = layer
+            .meta
+            .vector_strokes
+            .get_or_insert_with(ink_engine::vector::VectorLayerState::new);
+        // Derive layer-wide stroke defaults from the brush config.
+        let defaults =
+            serde_json::from_value::<ink_engine::vector::StrokeDefaultDynamics>(brush_config.clone())
+                .unwrap_or_default();
+        let brush_hash = ink_engine::io::content_store::stored_hash(&brush_config);
+        doc.content_store.insert(
+            brush_hash.clone(),
+            ink_engine::io::content_store::StoredContent::Brush {
+                config: brush_config.clone(),
+                preset_key,
+            },
+        );
+        let rev = state.set_layer_brush(Some(brush_hash.clone()), Some(defaults));
+        layer.grid.bump_version();
+        doc.command_log.append(
+            ink_engine::io::command_log::DocOp::ChangeLayerBrush {
+                layer_id: layer_id.clone(),
+                brush_config,
+                brush_hash: Some(brush_hash.clone()),
+            },
+        );
+        doc.preview_gen = doc.preview_gen.wrapping_add(1);
+        (rev, doc.preview_gen)
+    };
+    native_engine::sync_active_document();
+    Ok(serde_json::json!({
+        "layerBrushRev": layer_brush_rev,
+        "previewGen": preview_gen,
+    }))
+}
+
 #[tauri::command]
 pub fn native_engine_vector_promote_pending(
     doc_id: Option<String>,

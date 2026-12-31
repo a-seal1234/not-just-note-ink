@@ -5658,6 +5658,16 @@ export function vectorStrokeCancel(params: {
   return invokeNative<void>('native_engine_vector_cancel', params);
 }
 
+/// D2.1: Layer-wide brush swap for vector layers.
+export function vectorSetLayerBrush(params: {
+  docId: string;
+  layerId: string;
+  brushConfig: Record<string, unknown>;
+  presetKey?: string;
+}): Promise<{ layerBrushRev: number; previewGen: number }> {
+  return invokeNative('native_engine_vector_set_layer_brush', params);
+}
+
 export function vectorPromotePending(params: {
   docId: string;
   layerId: string;

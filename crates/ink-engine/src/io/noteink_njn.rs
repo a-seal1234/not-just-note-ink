@@ -881,7 +881,7 @@ pub fn parse_noteink_document(
     for page in &mut pages_out {
         let path = format!("command_log/{}.json", page.id);
         if let Some(entry) = entries.iter().find(|e| e.name == path) {
-            if let Ok(raw) = inflate_zip_entry(entry, 4 * 1024 * 1024) {
+            if let Ok(raw) = inflate_zip_entry(entry, 64 * 1024 * 1024) {
                 if let Some(cmd_log) = crate::io::command_log::CommandLog::from_bytes(&raw) {
                     page.document.command_log = cmd_log;
                 }

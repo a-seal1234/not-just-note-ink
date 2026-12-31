@@ -4174,6 +4174,7 @@ pub fn run() {
             native_tools::native_engine_vector_push_points,
             native_tools::native_engine_vector_end,
             native_tools::native_engine_vector_cancel,
+            native_tools::native_engine_vector_set_layer_brush,
             native_tools::native_engine_vector_promote_pending,
             native_tools::native_engine_vector_add_strokes,
             native_tools::native_engine_vector_patch,

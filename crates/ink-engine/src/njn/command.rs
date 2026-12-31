@@ -78,4 +78,22 @@ pub enum NjnCommand {
         layer_id: String,
         temp_id: crate::vector::TempId,
     },
+    /// D2.1: Layer-wide brush swap — records `DocOp::ChangeLayerBrush`, inserts the brush
+    /// snapshot into `ContentStore`, bumps `preview_gen`, and rebuilds the vector mesh.
+    SetVectorLayerBrush {
+        doc_id: String,
+        layer_id: String,
+        brush_config: serde_json::Value,
+        preset_key: Option<String>,
+        reply: Option<crossbeam_channel::Sender<Result<SetVectorLayerBrushResult, String>>>,
+    },
+}
+
+/// D2.1: Result payload for `NjnCommand::SetVectorLayerBrush`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetVectorLayerBrushResult {
+    pub brush_hash: String,
+    pub layer_brush_rev: u64,
+    pub preview_gen: u64,
 }

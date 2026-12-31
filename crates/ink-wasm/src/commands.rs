@@ -1037,6 +1037,35 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             }));
             Ok(json!(null))
         }
+        "native_engine_vector_set_layer_brush" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let brush_config = args
+                .get("brushConfig")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let preset_key = args
+                .get("presetKey")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+            app.handle.send_command(EngineCommand::Njn(NjnCommand::SetVectorLayerBrush {
+                doc_id,
+                layer_id,
+                brush_config,
+                preset_key,
+                reply: Some(reply_tx),
+            }));
+            #[cfg(target_arch = "wasm32")]
+            {
+                app.handle.wasm_drain_one();
+            }
+            match reply_rx.try_recv() {
+                Ok(Ok(result)) => serde_json::to_value(result).map_err(|e| e.to_string()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Ok(json!(null)),
+            }
+        }
         "native_engine_vector_promote_pending" => {
             let doc_id = doc_id_of(app, &args);
             let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
@@ -1173,15 +1202,29 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 layer.grid.bump_version();
                 rev
             };
-            // Phase D: append Transform to command log.
+            // D2.1 (Pitfall 4): append EditStroke (per-stroke) with post-transform snapshot
+            // instead of layer-wide Transform (which carries no vec_num).
             {
                 let docs = app.handle.documents();
                 let mut mgr = docs.write();
                 if let Some(doc) = mgr.get_document_mut(&doc_id) {
-                    doc.command_log.append(ink_engine::io::command_log::DocOp::Transform {
-                        layer_id: layer_id.clone(),
-                        matrix: transform,
-                    });
+                    if let Some(layer) = doc.layer_mut(&layer_id) {
+                        if let Some(state) = layer.meta.vector_strokes.as_ref() {
+                            if let Some(stroke_arc) = state.strokes.get(&vec_num) {
+                                doc.command_log.append(
+                                    ink_engine::io::command_log::DocOp::EditStroke {
+                                        layer_id: layer_id.clone(),
+                                        vec_num,
+                                        stroke: (**stroke_arc).clone(),
+                                        brush_hash: stroke_arc.brush_hash.clone(),
+                                        seed: stroke_arc.seed,
+                                        draw_zoom: stroke_arc.draw_zoom,
+                                        active_mask_hash: stroke_arc.active_mask_hash.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
             }
             app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {

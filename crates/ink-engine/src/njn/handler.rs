@@ -124,21 +124,9 @@ impl EngineCore {
                     if style.active_mask_hash.is_none() {
                         style.active_mask_hash = active_mask_hash;
                     }
-                    // Phase B: push the active brush width dynamics as the layer's defaults so
-                    // non-baked strokes without self-contained overrides resolve identically and
-                    // brush changes invalidate the per-stroke geometry cache.
-                    let brush_defaults = crate::vector::StrokeDefaultDynamics::from_brush(&self.full_brush);
-                    {
-                        let mut docs = self.documents.write();
-                        if let Some(doc) = docs.get_document_mut(&doc_id) {
-                            if let Some(layer) = doc.layer_mut(&layer_id) {
-                                let state = layer.meta.vector_strokes.get_or_insert_with(
-                                    crate::vector::VectorLayerState::new,
-                                );
-                                state.set_layer_brush_defaults(brush_defaults.clone());
-                            }
-                        }
-                    }
+                    // D2.1 (Pitfall 3): per-stroke dynamics live in `brush_overrides` only.
+                    // Starting a stroke must NOT mutate layer-wide `layer_brush_defaults` /
+                    // `layer_brush_rev` — only `SetVectorLayerBrush` may do that.
                     let (dx, dy) = crate::vector::canvas_css_to_doc(
                         &self.camera,
                         doc_w,
@@ -569,6 +557,91 @@ impl EngineCore {
                     self.vector_stroke_pipeline.reset();
                     self.in_flight_vector_stroke = None;
                     self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
+                }
+            }
+
+            NjnCommand::SetVectorLayerBrush {
+                doc_id,
+                layer_id,
+                brush_config,
+                preset_key,
+                reply,
+            } => {
+                let result = (|| -> Result<super::command::SetVectorLayerBrushResult, String> {
+                    // 1. Content-addressed hash of the brush config.
+                    let brush_hash = crate::io::content_store::stored_hash(&brush_config);
+                    // 2. Register the brush snapshot in the document content store.
+                    {
+                        let mut docs = self.documents.write();
+                        if let Some(doc) = docs.get_document_mut(&doc_id) {
+                            doc.content_store.insert(
+                                brush_hash.clone(),
+                                crate::io::content_store::StoredContent::Brush {
+                                    config: brush_config.clone(),
+                                    preset_key,
+                                },
+                            );
+                        }
+                    }
+                    // 3. Derive layer-wide stroke defaults from the brush config.
+                    let defaults = serde_json::from_value::<crate::vector::StrokeDefaultDynamics>(
+                        brush_config.clone(),
+                    )
+                    .unwrap_or_default();
+                    // 4. Apply the layer brush swap (records VectorOp::SetLayerBrush).
+                    let layer_brush_rev = {
+                        let mut docs = self.documents.write();
+                        let doc = docs
+                            .get_document_mut(&doc_id)
+                            .ok_or_else(|| format!("document not found: {doc_id}"))?;
+                        let layer = doc
+                            .layer_mut(&layer_id)
+                            .ok_or_else(|| format!("layer not found: {layer_id}"))?;
+                        let state = layer
+                            .meta
+                            .vector_strokes
+                            .get_or_insert_with(crate::vector::VectorLayerState::new);
+                        state.set_layer_brush(Some(brush_hash.clone()), Some(defaults))
+                    };
+                    // 5. Bump the grid version + preview generation.
+                    {
+                        let mut docs = self.documents.write();
+                        if let Some(doc) = docs.get_document_mut(&doc_id) {
+                            if let Some(layer) = doc.layer_mut(&layer_id) {
+                                layer.grid.bump_version();
+                            }
+                            doc.preview_gen = doc.preview_gen.wrapping_add(1);
+                        }
+                    }
+                    // 6. Record the command-log entry for offline reconstruction.
+                    {
+                        let mut docs = self.documents.write();
+                        if let Some(doc) = docs.get_document_mut(&doc_id) {
+                            doc.command_log.append(
+                                crate::io::command_log::DocOp::ChangeLayerBrush {
+                                    layer_id: layer_id.clone(),
+                                    brush_config: brush_config.clone(),
+                                    brush_hash: Some(brush_hash.clone()),
+                                },
+                            );
+                        }
+                    }
+                    // 7. Rebuild the vector mesh so the new brush renders immediately.
+                    self.rebuild_vector_layer_mesh(&doc_id, &layer_id);
+                    let preview_gen = {
+                        let docs = self.documents.read();
+                        docs.get_document(&doc_id)
+                            .map(|d| d.preview_gen)
+                            .unwrap_or(0)
+                    };
+                    Ok(super::command::SetVectorLayerBrushResult {
+                        brush_hash,
+                        layer_brush_rev,
+                        preview_gen,
+                    })
+                })();
+                if let Some(tx) = reply {
+                    let _ = tx.send(result);
                 }
             }
 

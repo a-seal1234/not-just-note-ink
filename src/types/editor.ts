@@ -1499,7 +1499,22 @@ export type VectorOp =
       nextRev: number;
     }
   | { op: 'reorder'; moves: VectorOrderMove[] }
-  | { op: 'delete'; vecNum: VecNum; orderIndex: number; snapshot: VectorStroke };
+  | { op: 'delete'; vecNum: VecNum; orderIndex: number; snapshot: VectorStroke }
+  | {
+      op: 'set-layer-brush';
+      beforeHash?: string | null;
+      afterHash?: string | null;
+      beforeDefaults?: StrokeDefaultDynamics | null;
+      afterDefaults?: StrokeDefaultDynamics | null;
+    };
+
+/** Layer-wide brush width defaults (mirrors Rust `StrokeDefaultDynamics`). */
+export interface StrokeDefaultDynamics {
+  usePressure?: boolean | null;
+  minSizeFactor?: number | null;
+  pressureCurve?: [number, number][] | null;
+  taper?: CspTaperSettings | null;
+}
 
 /** Serialized wire representation of `crates/ink-engine/src/vector::VectorLayerState`. */
 export interface VectorLayerState {
