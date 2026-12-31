@@ -1423,6 +1423,12 @@ export interface VectorStroke {
   /** Canvas zoom at draw time (used to scale simplification tolerance). */
   drawZoom?: number;
   brushId?: string;
+  /** Phase C: content hash of the brush snapshot in `.ink` `brushes.json` (canonical SHA-256). */
+  brushHash?: string;
+  /** Phase C: content hash of a binary asset in `assets/<sha256>.bin` (tip/paper/image). */
+  assetHash?: string;
+  /** Phase C: content hash of a write-time selection mask in `masks/<sha256>.bin`. */
+  activeMaskHash?: string;
   brushOverrides?: BrushOverrides;
   seed?: number;
   /**
@@ -1480,6 +1486,18 @@ export type VectorOp =
       prevRev: number;
       nextRev: number;
     }
+  | {
+      op: 'geometry';
+      vecNum: VecNum;
+      beforeKnots: VectorKnot[];
+      afterKnots: VectorKnot[];
+      beforeClosed: boolean;
+      afterClosed: boolean;
+      beforeBounds: VectorBounds;
+      afterBounds: VectorBounds;
+      prevRev: number;
+      nextRev: number;
+    }
   | { op: 'reorder'; moves: VectorOrderMove[] }
   | { op: 'delete'; vecNum: VecNum; orderIndex: number; snapshot: VectorStroke };
 
@@ -1489,6 +1507,8 @@ export interface VectorLayerState {
   strokes: Record<string, VectorStroke>;
   order: VecNum[];
   history: VectorOp[];
+  /** Phase C: content hash of the layer-level active brush snapshot (persists across save/reload). */
+  layerBrushHash?: string;
 }
 
 export type PenToolMode = 'draw' | 'edit';

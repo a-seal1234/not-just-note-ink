@@ -53,6 +53,13 @@ pub struct ActiveVectorToolStyle {
     pub miter_limit: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush_id: Option<String>,
+    /// Phase C: content hash of the active brush snapshot (see `content_store.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brush_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mask_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush_overrides: Option<BrushOverrides>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

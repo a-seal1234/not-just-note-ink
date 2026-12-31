@@ -69,6 +69,61 @@ impl EngineCore {
                         .unwrap_or((0.0, 0.0))
                 };
                 if doc_w > 0.0 && doc_h > 0.0 {
+                    // Phase C: capture a deterministic per-stroke seed + content-addressed brush
+                    // snapshot hash, and register the brush in the document content store so the
+                    // save pass GC keeps it alive while strokes reference it.
+                    let brush_snapshot =
+                        serde_json::to_value(&self.full_brush).unwrap_or(serde_json::Value::Null);
+                    let brush_hash = crate::io::content_store::stored_hash(&brush_snapshot);
+                    let stroke_seed = style.seed.unwrap_or_else(|| {
+                        let next = self.stroke_id_counter.wrapping_add(1);
+                        next.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95
+                    });
+                    let active_mask_hash = {
+                        let docs = self.documents.read();
+                        docs.get_document(&doc_id)
+                            .and_then(|doc| doc.selection.as_ref())
+                            .map(|sel| {
+                                let (desc, tiles) =
+                                    crate::io::content_store::mask_snapshot_from_selection(sel);
+                                crate::io::content_store::stored_mask_hash(&desc, &tiles)
+                            })
+                    };
+                    {
+                        let mut docs = self.documents.write();
+                        if let Some(doc) = docs.get_document_mut(&doc_id) {
+                            doc.content_store.insert(
+                                brush_hash.clone(),
+                                crate::io::content_store::StoredContent::Brush {
+                                    config: brush_snapshot,
+                                    preset_key: style.brush_id.clone(),
+                                },
+                            );
+                            if let (Some(sel), Some(mask_hash)) =
+                                (doc.selection.as_ref(), active_mask_hash.as_ref())
+                            {
+                                let (descriptor, tile_bytes) =
+                                    crate::io::content_store::mask_snapshot_from_selection(sel);
+                                doc.content_store.insert(
+                                    mask_hash.clone(),
+                                    crate::io::content_store::StoredContent::Mask {
+                                        descriptor,
+                                        tile_bytes,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let mut style = style.clone();
+                    if style.seed.is_none() {
+                        style.seed = Some(stroke_seed);
+                    }
+                    if style.brush_hash.is_none() {
+                        style.brush_hash = Some(brush_hash);
+                    }
+                    if style.active_mask_hash.is_none() {
+                        style.active_mask_hash = active_mask_hash;
+                    }
                     // Phase B: push the active brush width dynamics as the layer's defaults so
                     // non-baked strokes without self-contained overrides resolve identically and
                     // brush changes invalidate the per-stroke geometry cache.
@@ -346,6 +401,31 @@ impl EngineCore {
                                 );
                                 if stroke.name.is_none() {
                                     stroke.name = Some(temp_id.clone());
+                                }
+                                // Phase C: guarantee deterministic seed + brush snapshot hash
+                                // survive even when Begin supplied neither.
+                                if stroke.seed.is_none() {
+                                    stroke.seed = Some(in_flight.style.seed.unwrap_or_else(|| {
+                                        let next = self.stroke_id_counter.wrapping_add(1);
+                                        next.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                            ^ 0x517C_C1B7_2722_0A95
+                                    }));
+                                }
+                                if stroke.brush_hash.is_none() {
+                                    let snap = serde_json::to_value(&self.full_brush)
+                                        .unwrap_or(serde_json::Value::Null);
+                                    let hash = crate::io::content_store::stored_hash(&snap);
+                                    stroke.brush_hash = Some(hash.clone());
+                                    let mut docs = self.documents.write();
+                                    if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                        doc.content_store.insert(
+                                            hash,
+                                            crate::io::content_store::StoredContent::Brush {
+                                                config: snap,
+                                                preset_key: stroke.brush_id.clone(),
+                                            },
+                                        );
+                                    }
                                 }
                                 self.last_stroke_end_point = finalized_pts.last().copied();
                                 let bounds = stroke.bounds;

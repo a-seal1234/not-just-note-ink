@@ -11,7 +11,7 @@
  * Pure logic — identity canvas→PDF mapping keeps the math readable.
  */
 import { describe, expect, it } from 'vitest';
-import { convertVectorStrokesToOverlay } from '../notebookInkCapture';
+import { convertVectorStrokesToOverlay, sanitizeManifestStroke } from '../notebookInkCapture';
 import type { CanvasToPdfMapping, StrokeOverlaySource } from '../notebookInkCapture';
 import type { VectorKnot, VectorStroke } from '../../types/editor';
 
@@ -254,5 +254,35 @@ describe('convertVectorStrokesToOverlay — skip rules & normalization', () => {
     expect(overlay!.height).toBe(600);
     expect(overlay!.paths).toHaveLength(2);
     expect(overlay!.paths[1].points[0]).toEqual({ x: 10, y: 10, width: 4 });
+  });
+
+
+  it('preserves Phase C content refs (brushHash/assetHash/activeMaskHash) + seed when sanitizing manifest strokes', () => {
+    const raw = {
+      ...makeStroke({ knots: [makeKnot(0, 0), makeKnot(10, 0)] }),
+      brushHash: 'a'.repeat(64),
+      assetHash: 'b'.repeat(64),
+      activeMaskHash: 'c'.repeat(64),
+      seed: 42,
+    };
+    const sanitized = sanitizeManifestStroke(raw);
+    expect(sanitized?.brushHash).toBe('a'.repeat(64));
+    expect(sanitized?.assetHash).toBe('b'.repeat(64));
+    expect(sanitized?.activeMaskHash).toBe('c'.repeat(64));
+    expect(sanitized?.seed).toBe(42);
+  });
+
+  it('drops empty content hashes from sanitized strokes', () => {
+    const raw = {
+      ...makeStroke({ knots: [makeKnot(0, 0), makeKnot(10, 0)] }),
+      brushHash: '',
+      assetHash: '',
+      activeMaskHash: '',
+    };
+    const sanitized = sanitizeManifestStroke(raw);
+    expect(sanitized).not.toBeNull();
+    expect('brushHash' in sanitized!).toBe(false);
+    expect('assetHash' in sanitized!).toBe(false);
+    expect('activeMaskHash' in sanitized!).toBe(false);
   });
 });

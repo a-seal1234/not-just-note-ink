@@ -219,6 +219,21 @@ pub struct VectorStroke {
     pub miter_limit: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush_id: Option<String>,
+    /// Phase C: content hash of the brush snapshot stored in `.ink` `brushes.json`
+    /// (canonical SHA-256 of the `FullBrushConfig`). Lets decoupled-taper strokes render
+    /// identically on another machine without the original preset library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brush_hash: Option<String>,
+    /// Phase C: content hash of a referenced binary asset in `assets/<sha256>.bin`
+    /// (custom brush tip, paper grain, pasted image).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_hash: Option<String>,
+    /// Phase C: content hash of a write-time `SparseSelectionMask` snapshot in
+    /// `masks/<sha256>.bin`. This is the mask that clipped/bounded the stroke at write
+    /// time (`alpha_lock` / active selection), kept distinct from compositor-time
+    /// `clipped` / `layer_mask` flags that are evaluated during rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mask_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush_overrides: Option<BrushOverrides>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -66,6 +66,17 @@ struct RecoveryManifest {
     timelapse: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     canvas_texture: Option<CanvasTextureConfig>,
+    /// Phase C: content-addressed brushes table (same `brushes.json` schema as `.ink`,
+    /// embedded in recovery manifest so a recovered session can render decoupled strokes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brushes_json: Option<String>,
+    /// Phase C: asset hashes whose binaries live as sibling files in the recovery session
+    /// directory (`assets/<hash>.bin`); listed here so recovery knows what to rehydrate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asset_hashes: Vec<String>,
+    /// Phase C: mask-snapshot hashes (`masks/<hash>.bin` siblings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mask_hashes: Vec<String>,
 }
 
 fn default_dpi() -> u32 {
@@ -334,7 +345,15 @@ pub fn encode_document_checkpoint(
         .finish()
         .map_err(|e| format!("WAL checkpoint deflate finish error: {e}"))?;
 
-    let manifest = RecoveryManifest {
+    let content_store = super::content_store::build_content_store_for_doc(doc)?;
+    let brushes_json = if content_store.brushes.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8(content_store.brushes_json()?).map_err(|e| e.to_string())?)
+    };
+    let asset_hashes: Vec<String> = content_store.assets.keys().cloned().collect();
+    let mask_hashes: Vec<String> = content_store.masks.keys().cloned().collect();
+    let mut manifest = RecoveryManifest {
         session_id: doc.id.clone(),
         document_name: doc.name.clone(),
         width: doc.dimensions.width,
@@ -360,6 +379,9 @@ pub fn encode_document_checkpoint(
         animation_timeline: doc.animation_timeline.clone(),
         timelapse: doc.timelapse.clone(),
         canvas_texture: doc.canvas_texture.clone(),
+        brushes_json,
+        asset_hashes,
+        mask_hashes,
     };
     let manifest_json = serde_json::to_string(&manifest)
         .map_err(|e| format!("Failed to serialize recovery manifest: {e}"))?;
@@ -514,6 +536,33 @@ pub fn replay_recovery_into_document(
     doc.animation_timeline = manifest.animation_timeline;
     doc.timelapse = manifest.timelapse;
     doc.canvas_texture = manifest.canvas_texture.and_then(|c| c.sanitized());
+    // Phase C: rehydrate content store from the recovery manifest (if present). Asset/mask
+    // binaries are looked up in memory via their hashes when re-embedded; old manifests
+    // have no content tables and load unchanged.
+    if let Some(brushes_json) = manifest.brushes_json.as_deref() {
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_slice::<serde_json::Value>(brushes_json.as_bytes())
+        {
+            for (hash, val) in map {
+                let obj = val.as_object();
+                let config = obj
+                    .and_then(|o| o.get("config"))
+                    .cloned()
+                    .unwrap_or_else(|| val.clone());
+                let preset_key = obj
+                    .and_then(|o| o.get("presetKey"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                doc.content_store.insert(
+                    hash,
+                    crate::io::content_store::StoredContent::Brush {
+                        config,
+                        preset_key,
+                    },
+                );
+            }
+        }
+    }
     Ok((doc, strokes_replayed, mutations_replayed))
 }
 

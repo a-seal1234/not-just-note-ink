@@ -415,7 +415,7 @@ function cloneTaperSettings(src: Record<string, unknown>): CspTaperSettings {
   return out as unknown as CspTaperSettings;
 }
 
-function sanitizeManifestStroke(raw: unknown): VectorStroke | null {
+export function sanitizeManifestStroke(raw: unknown): VectorStroke | null {
   if (!raw || typeof raw !== 'object') return null;
   const s = raw as Record<string, unknown>;
   if (!Array.isArray(s.knots)) return null;
@@ -479,6 +479,15 @@ function sanitizeManifestStroke(raw: unknown): VectorStroke | null {
     ...(typeof s.parentId === 'string' ? { parentId: s.parentId } : {}),
     ...(typeof s.name === 'string' ? { name: s.name } : {}),
     ...(typeof s.brushId === 'string' ? { brushId: s.brushId } : {}),
+    ...(typeof s.brushHash === 'string' && s.brushHash.length > 0
+      ? { brushHash: s.brushHash }
+      : {}),
+    ...(typeof s.assetHash === 'string' && s.assetHash.length > 0
+      ? { assetHash: s.assetHash }
+      : {}),
+    ...(typeof s.activeMaskHash === 'string' && s.activeMaskHash.length > 0
+      ? { activeMaskHash: s.activeMaskHash }
+      : {}),
     ...(s.bakedWidths === false ? { bakedWidths: false } : { bakedWidths: true }),
     ...(s.brushOverrides && typeof s.brushOverrides === 'object'
       ? { brushOverrides: cloneBrushOverrides(s.brushOverrides as BrushOverrides) }

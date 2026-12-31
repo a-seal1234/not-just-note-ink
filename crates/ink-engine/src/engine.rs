@@ -5358,6 +5358,27 @@ impl EngineCore {
                     height,
                     data,
                 } => {
+                    // Phase C: mirror the uploaded tip/paper bytes into the active document's
+                    // content store (`assets/<sha256>.bin`) so they survive save/reload on
+                    // another machine. Key = upload hash (same key the brush config references).
+                    if let Some(doc) = self.documents.write().active_document_mut() {
+                        let asset_kind = match kind {
+                            crate::brush::BrushTextureKind::Tip => "brush-tip",
+                            crate::brush::BrushTextureKind::Paper => "paper-grain",
+                        };
+                        let encoding = if is_png { "png" } else { "rgba8" };
+                        doc.content_store.insert(
+                            hash.clone(),
+                            crate::io::content_store::StoredContent::Asset {
+                                asset_kind: asset_kind.to_string(),
+                                encoding: encoding.to_string(),
+                                width,
+                                height,
+                                name: None,
+                                bytes: data.clone(),
+                            },
+                        );
+                    }
                     if let Err(err) = self
                         .renderer
                         .upload_brush_texture(hash, kind, is_png, width, height, data)

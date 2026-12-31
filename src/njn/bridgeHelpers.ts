@@ -55,6 +55,9 @@ export interface ActiveVectorToolStyle {
   joinStyle: import('../types/editor').VectorJoinStyle;
   miterLimit?: number;
   brushId?: string;
+  brushHash?: string;
+  assetHash?: string;
+  activeMaskHash?: string;
   brushOverrides?: import('../types/editor').BrushOverrides;
   seed?: number;
   stabilization?: number;

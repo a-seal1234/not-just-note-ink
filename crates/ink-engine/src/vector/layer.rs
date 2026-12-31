@@ -213,6 +213,10 @@ pub struct VectorLayerStateWire {
     pub order: Vec<VecNum>,
     #[serde(default)]
     pub history: VecDeque<VectorOp>,
+    /// Phase C: content hash of the layer's active brush snapshot (persists across
+    /// save/reload). `None` for legacy files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_brush_hash: Option<String>,
 }
 
 /// Borrowed serialization helper so `Serialize` never clones `strokes`, `order`, or `history`.
@@ -223,6 +227,8 @@ struct VectorLayerStateRef<'a> {
     strokes: &'a BTreeMap<VecNum, Arc<VectorStroke>>,
     order: &'a [VecNum],
     history: &'a VecDeque<VectorOp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer_brush_hash: &'a Option<String>,
 }
 
 /// Source of truth for a single Vector Layer inside `ink-engine` (schema v2).
@@ -234,6 +240,8 @@ pub struct VectorLayerState {
     pub strokes: BTreeMap<VecNum, Arc<VectorStroke>>,
     pub order: Vec<VecNum>,
     pub history: VecDeque<VectorOp>,
+    /// Phase C persisted layer-level brush content hash (brush swap for the whole layer).
+    pub layer_brush_hash: Option<String>,
 
     // --- Runtime-only (never serialized to `.ink`/`.noteink`/OPFS) ---
     pub pending_strokes: HashMap<TempId, VectorStroke>,
@@ -257,6 +265,7 @@ impl Default for VectorLayerState {
             strokes: BTreeMap::new(),
             order: Vec::new(),
             history: VecDeque::new(),
+            layer_brush_hash: None,
             pending_strokes: HashMap::new(),
             pending_order: Vec::new(),
             spatial_index: VectorSpatialIndex { dirty: true },
@@ -288,6 +297,7 @@ impl Clone for VectorLayerState {
             strokes: self.strokes.clone(),
             order: self.order.clone(),
             history: self.history.clone(),
+            layer_brush_hash: self.layer_brush_hash.clone(),
             pending_strokes: HashMap::new(),
             pending_order: Vec::new(),
             spatial_index: VectorSpatialIndex { dirty: true },
@@ -311,6 +321,7 @@ impl Serialize for VectorLayerState {
             strokes: &self.strokes,
             order: &self.order,
             history: &self.history,
+            layer_brush_hash: &self.layer_brush_hash,
         };
         view.serialize(serializer)
     }
@@ -353,6 +364,7 @@ impl From<VectorLayerStateWire> for VectorLayerState {
             strokes: w.strokes,
             order,
             history,
+            layer_brush_hash: w.layer_brush_hash.filter(|h| !h.is_empty()),
             pending_strokes: HashMap::new(),
             pending_order: Vec::new(),
             spatial_index: VectorSpatialIndex { dirty: true },
@@ -375,6 +387,16 @@ impl VectorLayerState {
         Self {
             max_history_len,
             ..Self::default()
+        }
+    }
+
+    /// Sets the layer's persisted brush content hash and bumps `layer_brush_rev` so the
+    /// geometry cache re-evaluates non-baked strokes against the new brush defaults.
+    pub fn set_layer_brush_hash(&mut self, hash: Option<String>) {
+        let normalized = hash.filter(|h| !h.is_empty());
+        if self.layer_brush_hash != normalized {
+            self.layer_brush_hash = normalized;
+            self.bump_layer_brush_rev();
         }
     }
 
@@ -980,6 +1002,9 @@ mod tests {
             join_style: Default::default(),
             miter_limit: Some(4.0),
             brush_id: Some("g-pen".to_string()),
+            brush_hash: None,
+            asset_hash: None,
+            active_mask_hash: None,
             brush_overrides: None,
             seed: Some(42),
             draw_zoom: None,

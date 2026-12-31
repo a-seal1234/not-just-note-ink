@@ -710,6 +710,11 @@ function isVectorStrokeEqualFast(
     Boolean(sa.closed) !== Boolean(sb.closed) ||
     sa.fillColor !== sb.fillColor ||
     sa.drawZoom !== sb.drawZoom ||
+    sa.brushId !== sb.brushId ||
+    sa.brushHash !== sb.brushHash ||
+    sa.assetHash !== sb.assetHash ||
+    sa.activeMaskHash !== sb.activeMaskHash ||
+    sa.seed !== sb.seed ||
     // `bakedWidths` defaults to true (missing ≡ true, matching Rust serde default)
     (sa.bakedWidths !== false) !== (sb.bakedWidths !== false)
   ) {

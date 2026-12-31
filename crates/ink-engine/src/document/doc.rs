@@ -125,6 +125,11 @@ pub struct Document {
     pub neighbor_textures: HashMap<String, NeighborSlotTexture>,
     pub dirty_for_render: bool,
     pub last_accessed_ms: u64,
+    /// Phase C runtime-only content-addressed store (brushes/assets/masks). Populated by the
+    /// engine when brushes, tips, paper textures or pasted images are registered; written
+    /// outside `manifest.json` on `.ink` / `.noteink` save after GC. Never serialized to the
+    /// manifest itself.
+    pub content_store: HashMap<String, crate::io::content_store::StoredContent>,
 }
 
 impl Document {
@@ -228,6 +233,7 @@ impl Document {
             neighbor_textures: HashMap::new(),
             dirty_for_render: true,
             last_accessed_ms: now,
+            content_store: HashMap::new(),
         };
 
         // Generate tiny 64×64 PNG thumbnail for the background layer immediately
@@ -284,6 +290,7 @@ impl Document {
             neighbor_textures: HashMap::new(),
             dirty_for_render: true,
             last_accessed_ms: now,
+            content_store: HashMap::new(),
         }
     }
 
@@ -2904,6 +2911,7 @@ impl Document {
             neighbor_textures: self.neighbor_textures.clone(),
             dirty_for_render: false,
             last_accessed_ms: self.last_accessed_ms,
+            content_store: self.content_store.clone(),
         }
     }
 

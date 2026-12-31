@@ -112,6 +112,9 @@ pub fn finalize_in_flight_stroke(in_flight: &InFlightVectorStroke) -> VectorStro
         join_style: in_flight.style.join_style,
         miter_limit: in_flight.style.miter_limit,
         brush_id: in_flight.style.brush_id.clone(),
+        brush_hash: None,
+        asset_hash: None,
+        active_mask_hash: None,
         brush_overrides: in_flight.style.brush_overrides.clone(),
         seed: in_flight.style.seed,
         draw_zoom: in_flight.style.zoom.filter(|z| z.is_finite() && *z > 0.0),
@@ -237,6 +240,9 @@ pub fn finalize_vector_stroke_from_points(
         join_style: in_flight.style.join_style,
         miter_limit: in_flight.style.miter_limit,
         brush_id: in_flight.style.brush_id.clone(),
+        brush_hash: in_flight.style.brush_hash.clone(),
+        asset_hash: None,
+        active_mask_hash: None,
         brush_overrides: Some(overrides.clone()),
         seed: in_flight.style.seed,
         draw_zoom: in_flight.style.zoom.filter(|z| z.is_finite() && *z > 0.0),
@@ -283,6 +289,9 @@ pub fn finalize_vector_stroke_from_points(
         join_style: in_flight.style.join_style,
         miter_limit: in_flight.style.miter_limit,
         brush_id: in_flight.style.brush_id.clone(),
+        brush_hash: in_flight.style.brush_hash.clone(),
+        asset_hash: in_flight.style.asset_hash.clone(),
+        active_mask_hash: in_flight.style.active_mask_hash.clone(),
         brush_overrides: Some(overrides),
         seed: in_flight.style.seed,
         draw_zoom: in_flight.style.zoom.filter(|z| z.is_finite() && *z > 0.0),
@@ -718,6 +727,9 @@ pub fn preview_stroke_from_in_flight(active: &InFlightVectorStroke) -> VectorStr
         join_style: active.style.join_style,
         miter_limit: active.style.miter_limit,
         brush_id: active.style.brush_id.clone(),
+        brush_hash: active.style.brush_hash.clone(),
+        asset_hash: active.style.asset_hash.clone(),
+        active_mask_hash: active.style.active_mask_hash.clone(),
         brush_overrides: Some(overrides),
         seed: active.style.seed,
         draw_zoom: active.style.zoom.filter(|z| z.is_finite() && *z > 0.0),
@@ -855,6 +867,9 @@ mod tests {
             join_style: VectorJoinStyle::Round,
             miter_limit: None,
             brush_id: None,
+            brush_hash: None,
+            asset_hash: None,
+            active_mask_hash: None,
             brush_overrides: None,
             seed: None,
             stabilization: 0.0,
@@ -1131,5 +1146,46 @@ mod tests {
         let pt = pipe.committed_points()[0];
         assert!((pt.x - 100.0).abs() < 1e-6);
         assert!((pt.y - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn phase_c_seed_and_brush_hash_propagate_from_style_to_stroke() {
+        let mut style = test_style(VectorTool::Brush);
+        style.base_width = 10.0;
+        style.simplify_tolerance = Some(0.0);
+        style.seed = Some(0xDEAD_BEEF);
+        style.brush_hash = Some("a".repeat(64));
+        style.active_mask_hash = Some("c".repeat(64));
+        let in_flight = InFlightVectorStroke {
+            doc_id: "d".into(),
+            layer_id: "l".into(),
+            temp_id: "t".into(),
+            style,
+            knots: Vec::new(),
+            erased_vec_nums: Vec::new(),
+        };
+        let pts: Vec<StrokePoint> = (0..4)
+            .map(|i| StrokePoint {
+                x: (i as f64) * 5.0,
+                y: 0.0,
+                pressure: 0.8,
+                width: 6.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                velocity: 0.0,
+                timestamp_ms: (i as f64) * 10.0,
+                is_corner: false,
+            })
+            .collect();
+        let stroke = finalize_vector_stroke_from_points(&in_flight, &pts, None, 0.0);
+        assert_eq!(stroke.seed, Some(0xDEAD_BEEF), "deterministic seed persists on stroke");
+        assert_eq!(stroke.brush_hash.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(stroke.active_mask_hash.as_deref(), Some("c".repeat(64).as_str()));
+        // Live preview carries the same refs/seed.
+        let preview = preview_stroke_from_in_flight(&in_flight);
+        assert_eq!(preview.seed, stroke.seed);
+        assert_eq!(preview.brush_hash, stroke.brush_hash);
+        assert_eq!(preview.active_mask_hash, stroke.active_mask_hash);
     }
 }
