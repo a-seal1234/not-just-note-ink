@@ -69,6 +69,76 @@ impl EngineCore {
                         .unwrap_or((0.0, 0.0))
                 };
                 if doc_w > 0.0 && doc_h > 0.0 {
+                    // Phase C: capture a deterministic per-stroke seed + content-addressed brush
+                    // snapshot hash, and register the brush in the document content store so the
+                    // save pass GC keeps it alive while strokes reference it.
+                    let brush_snapshot =
+                        serde_json::to_value(&self.full_brush).unwrap_or(serde_json::Value::Null);
+                    let brush_hash = crate::io::content_store::stored_hash(&brush_snapshot);
+                    let stroke_seed = style.seed.unwrap_or_else(|| {
+                        let next = self.stroke_id_counter.wrapping_add(1);
+                        next.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95
+                    });
+                    let active_mask_hash = {
+                        let docs = self.documents.read();
+                        docs.get_document(&doc_id)
+                            .and_then(|doc| doc.selection.as_ref())
+                            .map(|sel| {
+                                let (desc, tiles) =
+                                    crate::io::content_store::mask_snapshot_from_selection(sel);
+                                crate::io::content_store::stored_mask_hash(&desc, &tiles)
+                            })
+                    };
+                    {
+                        let mut docs = self.documents.write();
+                        if let Some(doc) = docs.get_document_mut(&doc_id) {
+                            doc.content_store.insert(
+                                brush_hash.clone(),
+                                crate::io::content_store::StoredContent::Brush {
+                                    config: brush_snapshot,
+                                    preset_key: style.brush_id.clone(),
+                                },
+                            );
+                            if let (Some(sel), Some(mask_hash)) =
+                                (doc.selection.as_ref(), active_mask_hash.as_ref())
+                            {
+                                let (descriptor, tile_bytes) =
+                                    crate::io::content_store::mask_snapshot_from_selection(sel);
+                                doc.content_store.insert(
+                                    mask_hash.clone(),
+                                    crate::io::content_store::StoredContent::Mask {
+                                        descriptor,
+                                        tile_bytes,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let mut style = style.clone();
+                    if style.seed.is_none() {
+                        style.seed = Some(stroke_seed);
+                    }
+                    if style.brush_hash.is_none() {
+                        style.brush_hash = Some(brush_hash);
+                    }
+                    if style.active_mask_hash.is_none() {
+                        style.active_mask_hash = active_mask_hash;
+                    }
+                    // Phase B: push the active brush width dynamics as the layer's defaults so
+                    // non-baked strokes without self-contained overrides resolve identically and
+                    // brush changes invalidate the per-stroke geometry cache.
+                    let brush_defaults = crate::vector::StrokeDefaultDynamics::from_brush(&self.full_brush);
+                    {
+                        let mut docs = self.documents.write();
+                        if let Some(doc) = docs.get_document_mut(&doc_id) {
+                            if let Some(layer) = doc.layer_mut(&layer_id) {
+                                let state = layer.meta.vector_strokes.get_or_insert_with(
+                                    crate::vector::VectorLayerState::new,
+                                );
+                                state.set_layer_brush_defaults(brush_defaults.clone());
+                            }
+                        }
+                    }
                     let (dx, dy) = crate::vector::canvas_css_to_doc(
                         &self.camera,
                         doc_w,
@@ -235,7 +305,7 @@ impl EngineCore {
                     });
                     if !matches {
                         None
-                    } else if let Some(in_flight) = self.in_flight_vector_stroke.take() {
+                    } else if let Some(mut in_flight) = self.in_flight_vector_stroke.take() {
                         if in_flight.style.tool == crate::vector::VectorTool::Eraser {
                             self.vector_stroke_pipeline.reset();
                             Some(crate::vector::VectorStrokeEndResult {
@@ -277,23 +347,103 @@ impl EngineCore {
                             if finalized_pts.is_empty() {
                                 None
                             } else {
+                                // Persist the width dynamics that produced this stroke so it can be
+                                // re-evaluated non-destructively on any machine (Phase B).
+                                let bo = in_flight.style.brush_overrides.get_or_insert_with(
+                                    crate::vector::BrushOverrides::default,
+                                );
+                                if bo.use_pressure.is_none() {
+                                    bo.use_pressure = Some(
+                                        in_flight
+                                            .style
+                                            .use_pressure
+                                            .unwrap_or(self.full_brush.use_pressure),
+                                    );
+                                }
+                                if bo.min_size_factor.is_none() {
+                                    bo.min_size_factor = Some(
+                                        in_flight
+                                            .style
+                                            .min_size_factor
+                                            .unwrap_or(self.full_brush.min_size_factor),
+                                    );
+                                }
+                                if bo.pressure_curve.is_none() {
+                                    bo.pressure_curve = self
+                                        .full_brush
+                                        .effective_pressure_curve()
+                                        .map(|p| p.to_vec());
+                                }
                                 let taper = in_flight
                                     .style
                                     .taper
                                     .as_ref()
                                     .or(self.full_brush.taper.as_ref());
-                                let tol = in_flight.style.simplify_tolerance.unwrap_or(0.5);
+                                // Resolve draw zoom: prefer the zoom captured on Begin, otherwise
+                                // fall back to the live camera zoom.
+                                let draw_zoom = in_flight
+                                    .style
+                                    .zoom
+                                    .filter(|z| z.is_finite() && *z > 0.0)
+                                    .map(f64::from)
+                                    .unwrap_or_else(|| (self.camera.zoom as f64).max(0.05));
+                                in_flight.style.zoom = Some(draw_zoom as f32);
+                                let tol = crate::vector::simplify::resolve_effective_tolerance(
+                                    in_flight.style.simplify_tolerance.unwrap_or(0.35),
+                                    draw_zoom,
+                                    in_flight.style.base_width as f64,
+                                );
                                 let mut stroke = crate::vector::finalize_vector_stroke_from_points(
                                     &in_flight,
                                     &finalized_pts,
                                     taper,
                                     tol,
                                 );
+                                if stroke.name.is_none() {
+                                    stroke.name = Some(temp_id.clone());
+                                }
+                                // Phase C: guarantee deterministic seed + brush snapshot hash
+                                // survive even when Begin supplied neither.
+                                if stroke.seed.is_none() {
+                                    stroke.seed = Some(in_flight.style.seed.unwrap_or_else(|| {
+                                        let next = self.stroke_id_counter.wrapping_add(1);
+                                        next.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                            ^ 0x517C_C1B7_2722_0A95
+                                    }));
+                                }
+                                if stroke.brush_hash.is_none() {
+                                    let snap = serde_json::to_value(&self.full_brush)
+                                        .unwrap_or(serde_json::Value::Null);
+                                    let hash = crate::io::content_store::stored_hash(&snap);
+                                    stroke.brush_hash = Some(hash.clone());
+                                    let mut docs = self.documents.write();
+                                    if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                        doc.content_store.insert(
+                                            hash,
+                                            crate::io::content_store::StoredContent::Brush {
+                                                config: snap,
+                                                preset_key: stroke.brush_id.clone(),
+                                            },
+                                        );
+                                    }
+                                }
                                 self.last_stroke_end_point = finalized_pts.last().copied();
                                 let bounds = stroke.bounds;
                                 let mut docs = self.documents.write();
                                 let vec_num = if let Some(doc) = docs.get_document_mut(&doc_id) {
-                                    if let Some(layer) = doc.layer_mut(&layer_id) {
+                                    let mut stroke_lists: Option<(
+                                        Vec<serde_json::Value>,
+                                        Vec<serde_json::Value>,
+                                    )> = None;
+                                    let assigned = if let Some(layer) = doc.layer_mut(&layer_id) {
+                                        let before = layer
+                                            .meta
+                                            .vector_strokes
+                                            .as_ref()
+                                            .map(|s| {
+                                                crate::document::doc::doc_njn::vector_state_to_stroke_json_list(s)
+                                            })
+                                            .unwrap_or_default();
                                         let state = layer.meta.vector_strokes.get_or_insert_with(
                                             crate::vector::VectorLayerState::new,
                                         );
@@ -306,13 +456,64 @@ impl EngineCore {
                                         if assigned.is_some() {
                                             layer.grid.bump_version();
                                         }
+                                        let after = layer
+                                            .meta
+                                            .vector_strokes
+                                            .as_ref()
+                                            .map(|s| {
+                                                crate::document::doc::doc_njn::vector_state_to_stroke_json_list(s)
+                                            })
+                                            .unwrap_or_default();
+                                        stroke_lists = Some((before, after));
                                         assigned
                                     } else {
                                         None
+                                    };
+                                    if assigned.is_some() {
+                                        if let Some((before, after)) = stroke_lists {
+                                            if let Some(delta) =
+                                                crate::history::StrokeListDelta::between(
+                                                    &layer_id, &before, &after,
+                                                )
+                                            {
+                                                doc.record_layer_step(
+                                                    &layer_id,
+                                                    "vector_stroke",
+                                                    "Vector Stroke",
+                                                    Vec::new(),
+                                                    Some(delta),
+                                                    None,
+                                                    None,
+                                                );
+                                            }
+                                        }
                                     }
+                                    assigned
                                 } else {
                                     None
                                 };
+                                // Phase D: append to command log for replay/reconstruction.
+                                if let Some(vnum) = vec_num {
+                                    if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                        // Capture the actual alpha_locked state from the layer.
+                                        let alpha_locked = doc
+                                            .layer(&layer_id)
+                                            .map(|l| l.meta.alpha_locked.unwrap_or(false))
+                                            .unwrap_or(false);
+                                        doc.command_log.append(
+                                            crate::io::command_log::DocOp::Stroke {
+                                                layer_id: layer_id.clone(),
+                                                vec_num: vnum,
+                                                stroke: stroke.clone(),
+                                                brush_hash: stroke.brush_hash.clone(),
+                                                seed: stroke.seed,
+                                                draw_zoom: stroke.draw_zoom,
+                                                active_mask_hash: stroke.active_mask_hash.clone(),
+                                                alpha_locked,
+                                            },
+                                        );
+                                    }
+                                }
                                 if let Some(vnum) = vec_num {
                                     stroke.vec_num = vnum;
                                 }
@@ -345,6 +546,26 @@ impl EngineCore {
                     s.doc_id == doc_id && s.layer_id == layer_id && s.temp_id == temp_id
                 });
                 if matches {
+                    // Eraser cancel: strokes hard-deleted during this drag must be restored
+                    // (snapshots live in the layer's VectorOp::Delete history entries).
+                    if let Some(in_flight) = self.in_flight_vector_stroke.take() {
+                        if in_flight.style.tool == crate::vector::VectorTool::Eraser
+                            && !in_flight.erased_vec_nums.is_empty()
+                        {
+                            let mut docs = self.documents.write();
+                            if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                if let Some(layer) = doc.layer_mut(&layer_id) {
+                                    if let Some(state) = layer.meta.vector_strokes.as_mut() {
+                                        let restored =
+                                            state.cancel_erased(&in_flight.erased_vec_nums);
+                                        if restored > 0 {
+                                            layer.grid.bump_version();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     self.vector_stroke_pipeline.reset();
                     self.in_flight_vector_stroke = None;
                     self.rebuild_vector_layer_mesh(&doc_id, &layer_id);

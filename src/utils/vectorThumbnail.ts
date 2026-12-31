@@ -11,6 +11,7 @@ import {
   sanitizeStrokePoints,
   catmullRomResample,
   buildStrokeOutline,
+  evaluateStrokeWidths,
   resolveStrokeCapStyle,
   resolveStrokeJoinStyle,
   type VectorGeometryPoint,
@@ -48,10 +49,11 @@ export function renderVectorLayerThumbnail(
   ctx.scale(scale, scale);
 
   for (const stroke of visible) {
-    const rawPoints = stroke.knots.map((k) => ({
+    const widths = evaluateStrokeWidths(stroke);
+    const rawPoints = stroke.knots.map((k, i) => ({
       x: k.x,
       y: k.y,
-      width: k.width,
+      width: widths[i],
     }));
     const center: VectorGeometryPoint[] = sanitizeStrokePoints(rawPoints);
     if (center.length === 0) continue;

@@ -125,6 +125,18 @@ pub struct Document {
     pub neighbor_textures: HashMap<String, NeighborSlotTexture>,
     pub dirty_for_render: bool,
     pub last_accessed_ms: u64,
+    /// Phase C runtime-only content-addressed store (brushes/assets/masks). Populated by the
+    /// engine when brushes, tips, paper textures or pasted images are registered; written
+    /// outside `manifest.json` on `.ink` / `.noteink` save after GC. Never serialized to the
+    /// manifest itself.
+    pub content_store: HashMap<String, crate::io::content_store::StoredContent>,
+    /// Phase D: document-scoped append-only command log for replay/reconstruction.
+    /// Stored as `command_log.json` outside `manifest.json`. Never duplicated into
+    /// `Document::history` or `VectorLayerState::history`.
+    pub command_log: crate::io::command_log::CommandLog,
+    /// Phase D: viewport-first preview generation counter. Incremented when brush
+    /// or dynamics change; stale renders with an older `preview_gen` are cancelled.
+    pub preview_gen: u64,
 }
 
 impl Document {
@@ -228,6 +240,9 @@ impl Document {
             neighbor_textures: HashMap::new(),
             dirty_for_render: true,
             last_accessed_ms: now,
+            content_store: HashMap::new(),
+            command_log: crate::io::command_log::CommandLog::new(),
+            preview_gen: 0,
         };
 
         // Generate tiny 64×64 PNG thumbnail for the background layer immediately
@@ -284,6 +299,9 @@ impl Document {
             neighbor_textures: HashMap::new(),
             dirty_for_render: true,
             last_accessed_ms: now,
+            content_store: HashMap::new(),
+            command_log: crate::io::command_log::CommandLog::new(),
+            preview_gen: 0,
         }
     }
 
@@ -2904,6 +2922,9 @@ impl Document {
             neighbor_textures: self.neighbor_textures.clone(),
             dirty_for_render: false,
             last_accessed_ms: self.last_accessed_ms,
+            content_store: self.content_store.clone(),
+            command_log: self.command_log.clone(),
+            preview_gen: self.preview_gen,
         }
     }
 
@@ -3202,6 +3223,11 @@ impl Document {
     ) {
         let mut delta = delta.clone();
         if self.apply_stroke_list_delta(&mut delta, is_undo) {
+            // Vector textures are cached by `grid.layer_version`: bump it so an
+            // undo/redo stroke-list change invalidates the rendered layer texture.
+            if let Some(node) = self.layer_mut(&delta.layer_id) {
+                node.grid.bump_version();
+            }
             change.changed_layer_ids.insert(delta.layer_id.clone());
             change.stroke_changes.push(if is_undo { delta.inverse() } else { delta.clone() });
         }

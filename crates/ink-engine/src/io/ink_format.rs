@@ -776,6 +776,10 @@ fn write_ink_to_writer<W: Write>(
         }
     }
 
+    // Phase C: content-addressed brushes/assets/masks (GC'd against stroke/layer refs) live
+    // as separate ZIP entries outside the 64 MiB manifest.json.
+    let content_store = crate::io::content_store::build_content_store_for_doc(doc)?;
+
     // Generate preview.png directly in Rust from live tiles
     let preview = doc
         .render_flattened_png(PREVIEW_MAX_DIM, true, scratch)
@@ -843,6 +847,41 @@ fn write_ink_to_writer<W: Write>(
         {
             zip.write_entry(prepare_zip_entry(path, &bytes, None)?)?;
         }
+    }
+
+    // 2b. Phase C content-addressed tables (outside manifest.json): brushes.json,
+    //     assets/<sha256>.bin and hash-named masks/<sha256>.bin snapshots.
+    if !content_store.brushes.is_empty() {
+        let brushes_json = content_store.brushes_json()?;
+        zip.write_entry(prepare_zip_entry(
+            "brushes.json".to_string(),
+            &brushes_json,
+            Some(level),
+        )?)?;
+    }
+    for (hash, (_meta, blob)) in &content_store.assets {
+        zip.write_entry(prepare_zip_entry(
+            format!("assets/{hash}.bin"),
+            blob,
+            Some(level),
+        )?)?;
+    }
+    for (hash, (_desc, blob)) in &content_store.masks {
+        zip.write_entry(prepare_zip_entry(
+            format!("masks/{hash}.bin"),
+            blob,
+            Some(level),
+        )?)?;
+    }
+
+    // 2c. Phase D: document-scoped command log (outside manifest.json).
+    if !doc.command_log.entries.is_empty() {
+        let cmd_log_bytes = doc.command_log.to_bytes()?;
+        zip.write_entry(prepare_zip_entry(
+            "command_log.json".to_string(),
+            &cmd_log_bytes,
+            Some(level),
+        )?)?;
     }
 
     // 3. Stream compact manifest.json (no base64 thumbnail bloat)
@@ -1411,7 +1450,399 @@ pub fn parse_ink_document(
     doc.work_time_ms = manifest.work_time_ms;
     doc.preview_data_url = preview_data_url;
 
+    // Phase C: rehydrate embedded content tables (old files have none -> empty store).
+    let content_store = crate::io::content_store::parse_content_store_from_entries(&entries);
+    crate::io::content_store::attach_content_store_to_doc(&mut doc, content_store);
+
+    // Phase D: rehydrate command log (old files have none -> empty log).
+    if let Some(entry) = entries.iter().find(|e| e.name == "command_log.json") {
+        if let Ok(raw) = inflate_zip_entry(entry, 4 * 1024 * 1024) {
+            if let Some(cmd_log) = crate::io::command_log::CommandLog::from_bytes(&raw) {
+                doc.command_log = cmd_log;
+            }
+        }
+    }
+
     Ok(doc)
+}
+
+#[cfg(test)]
+mod content_store_tests {
+    use super::*;
+    use crate::io::content_store::{
+        StoredContent, MaskSnapshotEntry,
+    };
+    use crate::vector::{
+        identity_transform, Bounds, VectorKnot, VectorLayerState, VectorStroke, VectorTool,
+    };
+
+    fn stroke(brush_hash: &str, seed: u64) -> VectorStroke {
+        let mut s = VectorStroke {
+            vec_num: 0,
+            layer_id: "v1".into(),
+            parent_id: None,
+            name: None,
+            visible: true,
+            locked: false,
+            tool: VectorTool::Brush,
+            curve_type: Default::default(),
+            closed: false,
+            color: "#000".into(),
+            fill_color: None,
+            base_width: 10.0,
+            opacity: 1.0,
+            cap_style: Default::default(),
+            join_style: Default::default(),
+            miter_limit: None,
+            brush_id: Some("g-pen".into()),
+            brush_hash: Some(brush_hash.to_string()),
+            asset_hash: None,
+            active_mask_hash: None,
+            brush_overrides: None,
+            seed: Some(seed),
+            draw_zoom: None,
+            baked_widths: false,
+            knots: vec![VectorKnot {
+                x: 0.0,
+                y: 0.0,
+                pressure: 1.0,
+                width: 5.0,
+                timestamp: 0.0,
+                angle: None,
+                handle_in: None,
+                handle_out: None,
+                handle_type: None,
+                tilt_x: None,
+                tilt_y: None,
+                twist: None,
+                velocity: None,
+            }],
+            transform: identity_transform(),
+            bounds: Bounds::default(),
+            rev: 0,
+        };
+        s
+    }
+
+    pub(crate) fn doc_with_vector_layer() -> Document {
+        let dims = CanvasDimensions { width: 256, height: 256, dpi: 300 };
+        let mut doc = Document::new_blank("d", "D", dims, CanvasColorMode::Color, "#ffffff", 60.0, 20);
+        let mut meta = LayerNodeMeta::new_raster("v1", "Vector");
+        meta.layer_type = crate::document::LayerType::Vector;
+        meta.vector_strokes = Some(VectorLayerState::new());
+        doc.layers.push(LayerNode {
+            meta,
+            grid: crate::tiles::SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc
+    }
+
+    fn brush_entry() -> StoredContent {
+        StoredContent::Brush {
+            config: serde_json::json!({"size": 10.0, "usePressure": true, "taper": {"useIn": true}}),
+            preset_key: Some("g-pen".into()),
+        }
+    }
+
+    #[test]
+    fn ink_roundtrip_embeds_brush_asset_and_mask() {
+        let mut doc = doc_with_vector_layer();
+        let brush = brush_entry();
+        let brush_hash = brush.content_hash().unwrap();
+        let tex = StoredContent::Asset {
+            asset_kind: "paper-grain".into(),
+            encoding: "rgba8".into(),
+            width: 2,
+            height: 2,
+            name: Some("grain".into()),
+            bytes: vec![1, 2, 3, 4],
+        };
+        let tex_hash = tex.content_hash().unwrap();
+        let sel = crate::selection::SparseSelectionMask::new_empty(256, 256);
+        let (desc, tiles) = crate::io::content_store::mask_snapshot_from_selection(&sel);
+        let mask = StoredContent::Mask { descriptor: desc, tile_bytes: tiles };
+        let mask_hash = mask.content_hash().unwrap();
+
+        doc.content_store.insert(brush_hash.clone(), brush.clone());
+        doc.content_store.insert(tex_hash.clone(), tex.clone());
+        doc.content_store.insert(mask_hash.clone(), mask.clone());
+
+        let mut st = stroke(&brush_hash, 7);
+        st.asset_hash = Some(tex_hash.clone());
+        st.active_mask_hash = Some(mask_hash.clone());
+        st.layer_id = "v1".into();
+        let layer = doc.layers.iter_mut().find(|l| l.meta.id == "v1").unwrap();
+        let state = layer.meta.vector_strokes.as_mut().unwrap();
+        state.insert_stroke(st);
+        state.set_layer_brush_hash(Some(brush_hash.clone()));
+
+        let file = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        let loaded = parse_ink_document(&file, "d2", "D", 5).unwrap();
+
+        // Round-trip references + content store entries.
+        let layer = loaded.layers.iter().find(|l| l.meta.id == "v1").unwrap();
+        let state = layer.meta.vector_strokes.as_ref().unwrap();
+        let loaded_stroke = state.strokes.values().next().unwrap();
+        assert_eq!(loaded_stroke.brush_hash.as_deref(), Some(brush_hash.as_str()));
+        assert_eq!(loaded_stroke.asset_hash.as_deref(), Some(tex_hash.as_str()));
+        assert_eq!(loaded_stroke.active_mask_hash.as_deref(), Some(mask_hash.as_str()));
+        assert_eq!(state.layer_brush_hash.as_deref(), Some(brush_hash.as_str()));
+        assert!(loaded.content_store.contains_key(&brush_hash));
+        assert!(loaded.content_store.contains_key(&tex_hash));
+        assert!(loaded.content_store.contains_key(&mask_hash));
+
+        // wrinkle: unpack brush config equality
+        match &loaded.content_store[&brush_hash] {
+            StoredContent::Brush { config, .. } => {
+                assert_eq!(config["size"], 10.0);
+                assert_eq!(config["taper"]["useIn"], true);
+            }
+            other => panic!("expected brush, got {other:?}"),
+        }
+        match &loaded.content_store[&tex_hash] {
+            StoredContent::Asset { bytes, .. } => assert_eq!(bytes, &vec![1, 2, 3, 4]),
+            other => panic!("expected asset, got {other:?}"),
+        }
+        // Mask snapshot reconstructs.
+        match &loaded.content_store[&mask_hash] {
+            StoredContent::Mask { descriptor, tile_bytes } => {
+                let sel2 = crate::io::content_store::selection_from_mask_snapshot(descriptor, tile_bytes);
+                assert!(sel2.is_some());
+            }
+            other => panic!("expected mask, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ink_dedupes_100_same_brush_strokes_to_one_entry() {
+        let mut doc = doc_with_vector_layer();
+        let brush = brush_entry();
+        let brush_hash = brush.content_hash().unwrap();
+        doc.content_store.insert(brush_hash.clone(), brush);
+        {
+            let layer = doc.layers.iter_mut().find(|l| l.meta.id == "v1").unwrap();
+            let state = layer.meta.vector_strokes.as_mut().unwrap();
+            let mut base = stroke(&brush_hash, 1);
+            base.brush_hash = Some(brush_hash.clone());
+            for i in 0..100u64 {
+                let mut s = base.clone();
+                s.seed = Some(i);
+                state.insert_stroke(s);
+            }
+        }
+        let file = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        let entries = parse_zip_directory(&file).unwrap();
+        let brush_entries: Vec<_> = entries
+            .iter()
+            .filter(|e| e.name == "brushes.json")
+            .collect();
+        assert_eq!(brush_entries.len(), 1);
+        let raw = inflate_zip_entry(brush_entries[0], 8 * 1024 * 1024).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert!(v[&brush_hash].is_object(), "one deduplicated brush entry");
+    }
+
+    #[test]
+    fn ink_gc_drops_unreferenced_brush_and_asset_after_delete() {
+        let mut doc = doc_with_vector_layer();
+        let brush = brush_entry();
+        let brush_hash = brush.content_hash().unwrap();
+        doc.content_store.insert(brush_hash.clone(), brush);
+        let dead_asset = StoredContent::Asset {
+            asset_kind: "image".into(),
+            encoding: "png".into(),
+            width: 1,
+            height: 1,
+            name: None,
+            bytes: vec![42],
+        };
+        let dead_hash = dead_asset.content_hash().unwrap();
+        doc.content_store.insert(dead_hash.clone(), dead_asset);
+        {
+            let layer = doc.layers.iter_mut().find(|l| l.meta.id == "v1").unwrap();
+            let state = layer.meta.vector_strokes.as_mut().unwrap();
+            state.insert_stroke(stroke(&brush_hash, 1));
+        }
+        let before = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        let e_before: Vec<String> = parse_zip_directory(&before)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(e_before.contains(&"brushes.json".to_string()));
+        // dead asset is referenced by nothing -> GC dropped before writing
+        assert!(!e_before.iter().any(|n| n == &format!("assets/{dead_hash}.bin")));
+
+        // Delete the only stroke: the `VectorOp::Delete` snapshot still references the brush
+        // so undo can restore it -> brush survives while the history entry exists.
+        {
+            let layer = doc.layers.iter_mut().find(|l| l.meta.id == "v1").unwrap();
+            let state = layer.meta.vector_strokes.as_mut().unwrap();
+            let n = *state.order.first().unwrap();
+            state.delete_stroke(n);
+            state.set_layer_brush_hash(None);
+        }
+        let with_history = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        let e_hist: Vec<String> = parse_zip_directory(&with_history)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(
+            e_hist.contains(&"brushes.json".to_string()),
+            "Delete history snapshot keeps the brush alive for undo"
+        );
+
+        // Once the delete op is evicted from history the brush is unreferenced and swept.
+        {
+            let layer = doc.layers.iter_mut().find(|l| l.meta.id == "v1").unwrap();
+            let state = layer.meta.vector_strokes.as_mut().unwrap();
+            state.history.clear();
+        }
+        let after = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        let e_after: Vec<String> = parse_zip_directory(&after)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(!e_after.contains(&"brushes.json".to_string()), "unreferenced brush swept");
+    }
+
+    #[test]
+    fn brush_implied_tip_and_paper_assets_are_embedded_and_gc_kept() {
+        let mut doc = doc_with_vector_layer();
+        let tip = StoredContent::Asset {
+            asset_kind: "brush-tip".into(),
+            encoding: "rgba8".into(),
+            width: 2,
+            height: 2,
+            name: None,
+            bytes: vec![11, 12, 13, 14],
+        };
+        let paper = StoredContent::Asset {
+            asset_kind: "paper-grain".into(),
+            encoding: "png".into(),
+            width: 2,
+            height: 2,
+            name: Some("grain".into()),
+            bytes: vec![21, 22],
+        };
+        let tip_hash = tip.content_hash().unwrap();
+        let paper_hash = paper.content_hash().unwrap();
+        doc.content_store.insert(tip_hash.clone(), tip);
+        doc.content_store.insert(paper_hash.clone(), paper);
+        let brush = StoredContent::Brush {
+            config: serde_json::json!({
+                "size": 10.0,
+                "tipKey": tip_hash,
+                "paperTextureKey": paper_hash,
+                "subTipKeys": ["tip:round"]
+            }),
+            preset_key: Some("tex-brush".into()),
+        };
+        let brush_hash = brush.content_hash().unwrap();
+        doc.content_store.insert(brush_hash.clone(), brush);
+        {
+            let layer = doc.layers.iter_mut().find(|l| l.meta.id == "v1").unwrap();
+            let state = layer.meta.vector_strokes.as_mut().unwrap();
+            state.insert_stroke(stroke(&brush_hash, 1));
+        }
+        let file = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        let names: Vec<String> = parse_zip_directory(&file)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(names.iter().any(|n| n == &format!("assets/{tip_hash}.bin")), "tip asset kept via brush");
+        assert!(names.iter().any(|n| n == &format!("assets/{paper_hash}.bin")), "paper asset kept via brush");
+
+        // Remove the only stroke + history -> brush and both implied assets swept.
+        {
+            let layer = doc.layers.iter_mut().find(|l| l.meta.id == "v1").unwrap();
+            let state = layer.meta.vector_strokes.as_mut().unwrap();
+            state.history.clear();
+            state.strokes.clear();
+            state.order.clear();
+        }
+        let swept = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        let names2: Vec<String> = parse_zip_directory(&swept)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(!names2.contains(&"brushes.json".to_string()));
+        assert!(!names2.iter().any(|n| n.starts_with("assets/")), "implied assets swept");
+    }
+
+    #[test]
+    fn legacy_ink_without_content_tables_opens_normally() {
+        let doc = doc_with_vector_layer();
+        let modern = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        // Rebuild an archive that has ONLY legacy entries (manifest/preview/tiles), no
+        // brushes/assets/masks content tables at all.
+        let mut writer = StreamingZipWriter::new(Vec::new());
+        for entry in parse_zip_directory(&modern).unwrap() {
+            let n = entry.name.as_str();
+            if n == "brushes.json" || n.starts_with("assets/") || n.starts_with("masks/") {
+                continue;
+            }
+            let data = inflate_zip_entry(&entry, 1 << 26).unwrap().to_vec();
+            writer
+                .write_entry(prepare_zip_entry(entry.name.clone(), &data, None).unwrap())
+                .unwrap();
+        }
+        let old = writer.finish().unwrap().0;
+        let loaded = parse_ink_document(&old, "old", "Old", 5).unwrap();
+        assert!(loaded.content_store.is_empty());
+        assert_eq!(loaded.dimensions.width, 256);
+    }
+
+    #[test]
+    fn command_log_roundtrip_in_ink_zip() {
+        let mut doc = doc_with_vector_layer();
+        // Append a few ops to the command log.
+        doc.command_log.append(crate::io::command_log::DocOp::FloodFill {
+            layer_id: "v1".into(),
+            x: 5.0,
+            y: 5.0,
+            color: "#ff0000".into(),
+            tolerance: 0.3,
+        });
+        doc.command_log.append(crate::io::command_log::DocOp::Transform {
+            layer_id: "v1".into(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 10.0, 20.0],
+        });
+        let file = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        // Verify the ZIP entry exists.
+        let names: Vec<String> = parse_zip_directory(&file)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(names.contains(&"command_log.json".to_string()), "command_log.json missing from ZIP");
+        // Parse and verify the log is intact.
+        let loaded = parse_ink_document(&file, "d", "d", 1).unwrap();
+        assert_eq!(loaded.command_log.entries.len(), 2);
+        assert_eq!(loaded.command_log.header.next_seq, 3);
+        assert_eq!(loaded.command_log.entries[0].seq, 1);
+        assert_eq!(loaded.command_log.entries[1].seq, 2);
+    }
+
+    #[test]
+    fn legacy_ink_without_command_log_opens_normally() {
+        let doc = doc_with_vector_layer();
+        let file = serialize_ink_document(&doc, 1, None).unwrap().bytes;
+        // The file should not have a command_log.json entry (empty log).
+        let names: Vec<String> = parse_zip_directory(&file)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(!names.contains(&"command_log.json".to_string()));
+        // Parse succeeds.
+        let loaded = parse_ink_document(&file, "d", "d", 1).unwrap();
+        assert_eq!(loaded.command_log.entries.len(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -1454,6 +1885,7 @@ mod tone_rules_tests {
         assert_eq!(tone(&file), (Some(30.0), None));
         assert_eq!(tone(&old_file), (Some(60.0), Some(false)));
     }
+
 }
 
 #[cfg(test)]

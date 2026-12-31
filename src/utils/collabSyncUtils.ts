@@ -676,6 +676,20 @@ export type LayerTreeDiff =
       maskRemovedIds: string[];
     };
 
+/**
+ * Deep-compares two optional `brushOverrides` objects. Phase B derived-width
+ * strokes carry taper + pressure settings here, so change detection must see
+ * them (including nested taper fields and curve control-point arrays).
+ */
+function areBrushOverridesEqual(
+  a: VectorStroke['brushOverrides'],
+  b: VectorStroke['brushOverrides']
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return deepEqualWireValue(a, b);
+}
+
 function isVectorStrokeEqualFast(
   sa: VectorStroke | undefined,
   sb: VectorStroke | undefined,
@@ -694,8 +708,20 @@ function isVectorStrokeEqualFast(
     sa.tool !== sb.tool ||
     sa.curveType !== sb.curveType ||
     Boolean(sa.closed) !== Boolean(sb.closed) ||
-    sa.fillColor !== sb.fillColor
+    sa.fillColor !== sb.fillColor ||
+    sa.drawZoom !== sb.drawZoom ||
+    sa.brushId !== sb.brushId ||
+    sa.brushHash !== sb.brushHash ||
+    sa.assetHash !== sb.assetHash ||
+    sa.activeMaskHash !== sb.activeMaskHash ||
+    sa.seed !== sb.seed ||
+    // `bakedWidths` defaults to true (missing ≡ true, matching Rust serde default)
+    (sa.bakedWidths !== false) !== (sb.bakedWidths !== false)
   ) {
+    return false;
+  }
+
+  if (!areBrushOverridesEqual(sa.brushOverrides, sb.brushOverrides)) {
     return false;
   }
 
@@ -731,6 +757,11 @@ function isVectorStrokeEqualFast(
         pa.y !== pb.y ||
         pa.width !== pb.width ||
         pa.pressure !== pb.pressure ||
+        pa.velocity !== pb.velocity ||
+        pa.timestamp !== pb.timestamp ||
+        pa.tiltX !== pb.tiltX ||
+        pa.tiltY !== pb.tiltY ||
+        pa.twist !== pb.twist ||
         pa.handleType !== pb.handleType ||
         (pa.handleIn?.x ?? null) !== (pb.handleIn?.x ?? null) ||
         (pa.handleIn?.y ?? null) !== (pb.handleIn?.y ?? null) ||
@@ -754,7 +785,8 @@ function isVectorStrokeEqualFast(
       pa.x === pb.x &&
       pa.y === pb.y &&
       pa.width === pb.width &&
-      pa.pressure === pb.pressure
+      pa.pressure === pb.pressure &&
+      pa.velocity === pb.velocity
     );
   };
   return checkIdx(0) && (kLast === 0 || (checkIdx(kMid) && checkIdx(kLast)));

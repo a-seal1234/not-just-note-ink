@@ -688,7 +688,11 @@ impl NativeStrokePipeline {
         }
 
         // 2. Ballistic flick taper (when enabled and not ruler-constrained)
-        if self.config.enable_flick_taper && !self.ruler.is_active() {
+        // Raw bypass (stabilization <= 0.001): never extrapolate/tail past the raw lift point.
+        if self.config.enable_flick_taper
+            && self.config.stabilization > 0.001
+            && !self.ruler.is_active()
+        {
             let flick_pts = TaperEngine::compute_flick_taper_with_raw_motion(
                 &self.committed_points,
                 lift_timestamp_ms,
@@ -707,7 +711,11 @@ impl NativeStrokePipeline {
         sealed_segments.extend(self.spline.finish());
 
         // 4. CSP Post-Correction + exact width recomputation from post-corrected pressure
-        let finalized = if self.config.post_correction > 0 && self.committed_points.len() >= 4 {
+        // Raw bypass (stabilization <= 0.001): post-correction would alter raw geometry, so skip.
+        let finalized = if self.config.post_correction > 0
+            && self.config.stabilization > 0.001
+            && self.committed_points.len() >= 4
+        {
             let mut corrected =
                 apply_csp_post_correction(&self.committed_points, self.config.post_correction);
             for p in &mut corrected {
@@ -1234,5 +1242,46 @@ impl StrokeDabGenerator {
     pub fn end(&mut self) {
         self.active = false;
         self.residual_dist = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod raw_bypass_tests {
+    use super::*;
+
+    /// A stroke with a gentle zig-zag (post-correction would shift its interior points) and a
+    /// flick taper / catch-up tail opportunistically enabled. At stabilization 0.0 the finalized
+    /// geometry must be exactly the committed raw samples.
+    #[test]
+    fn pipeline_raw_zero_stabilization_skips_post_correction_and_taper() {
+        let cfg = StrokePipelineConfig {
+            base_size: 16.0,
+            stabilization: 0.0,
+            sharp_corners: true,
+            post_correction: 2,
+            enable_flick_taper: true,
+            smoothing: false,
+            use_pressure: true,
+            zoom: 1.0,
+            ..Default::default()
+        };
+        let mut pipe = NativeStrokePipeline::new();
+        pipe.begin(100.0, 100.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, cfg);
+        for i in 1..=30 {
+            // gentle 1.5px lateral zig-zag: Laplacian post-correction (post_correction=2) would
+            // visibly flatten it, yet raw bypass must keep every raw point exactly.
+            let y = 100.0 + if i % 2 == 0 { 1.5 } else { -1.5 };
+            pipe.push_move(100.0 + i as f64 * 5.0, y, 0.8, 0.0, 0.0, 0.0, i as f64 * 4.0, false);
+        }
+        let out = pipe.end(31.0 * 4.0).finalized_points.unwrap();
+        // 31 samples => exactly 31 raw points, no catch-up tail, no flick taper tail.
+        assert_eq!(out.len(), 31, "raw bypass must not append catch-up/taper points");
+        assert_eq!(out[0].x, 100.0);
+        assert_eq!(out[0].y, 100.0);
+        for i in 1..=30 {
+            let want_y = 100.0 + if i % 2 == 0 { 1.5 } else { -1.5 };
+            assert_eq!(out[i].x, 100.0 + i as f64 * 5.0, "raw x at {i}");
+            assert_eq!(out[i].y, want_y, "raw y at {i} (post-correction skipped)");
+        }
     }
 }

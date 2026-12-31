@@ -11,7 +11,7 @@
  * Pure logic — identity canvas→PDF mapping keeps the math readable.
  */
 import { describe, expect, it } from 'vitest';
-import { convertVectorStrokesToOverlay } from '../notebookInkCapture';
+import { convertVectorStrokesToOverlay, sanitizeManifestStroke } from '../notebookInkCapture';
 import type { CanvasToPdfMapping, StrokeOverlaySource } from '../notebookInkCapture';
 import type { VectorKnot, VectorStroke } from '../../types/editor';
 
@@ -121,6 +121,64 @@ describe('convertVectorStrokesToOverlay — shared width formula', () => {
   });
 });
 
+describe('convertVectorStrokesToOverlay — derived (bakedWidths === false) widths', () => {
+  it('derives pressure x taper widths instead of knot.width for non-baked strokes', () => {
+    const overlay = convertVectorStrokesToOverlay(
+      [
+        {
+          stroke: makeStroke({
+            baseWidth: 10,
+            bakedWidths: false,
+            brushOverrides: {
+              usePressure: true,
+              minSizeFactor: 0.2,
+              taper: {
+                useIn: true,
+                inLength: 10,
+                inRatio: 0,
+                useOut: false,
+                outLength: 0,
+                outRatio: 1,
+                inOutType: 2,
+                startingSharpness: 0.5,
+              },
+            },
+            knots: [
+              makeKnot(0, 0, { width: 99, pressure: 0.5 }),
+              makeKnot(10, 0, { width: 99, pressure: 1 }),
+            ],
+          }),
+        },
+      ],
+      identityMapping
+    );
+    const widths = overlay!.paths[0].points.map((p) => p.width);
+    // First knot: p=0.5 -> pressure width 6; taper factor at cum=0 is 0 -> 0.
+    expect(widths[0]).toBeCloseTo(0, 6);
+    // Second knot: cum=10 >= inLength -> factor 1; p=1 -> pressure width 10.
+    expect(widths[1]).toBeCloseTo(10, 6);
+  });
+
+  it('keeps baked strokes on knot.width formula unchanged', () => {
+    const overlay = convertVectorStrokesToOverlay(
+      [
+        {
+          stroke: makeStroke({
+            baseWidth: 10,
+            bakedWidths: true,
+            brushOverrides: {
+              taper: { useIn: true, inLength: 10, inRatio: 0, outLength: 0, outRatio: 1, inOutType: 2 },
+            },
+            knots: [makeKnot(0, 0, { width: 9, pressure: 0.5 })],
+          }),
+        },
+      ],
+      identityMapping
+    );
+    expect(overlay!.paths[0].points[0].width).toBe(9);
+  });
+});
+
 describe('convertVectorStrokesToOverlay — skip rules & normalization', () => {
   it('skips eraser strokes, deleted strokes, and empty-knot strokes', () => {
     const overlay = convertVectorStrokesToOverlay(
@@ -196,5 +254,35 @@ describe('convertVectorStrokesToOverlay — skip rules & normalization', () => {
     expect(overlay!.height).toBe(600);
     expect(overlay!.paths).toHaveLength(2);
     expect(overlay!.paths[1].points[0]).toEqual({ x: 10, y: 10, width: 4 });
+  });
+
+
+  it('preserves Phase C content refs (brushHash/assetHash/activeMaskHash) + seed when sanitizing manifest strokes', () => {
+    const raw = {
+      ...makeStroke({ knots: [makeKnot(0, 0), makeKnot(10, 0)] }),
+      brushHash: 'a'.repeat(64),
+      assetHash: 'b'.repeat(64),
+      activeMaskHash: 'c'.repeat(64),
+      seed: 42,
+    };
+    const sanitized = sanitizeManifestStroke(raw);
+    expect(sanitized?.brushHash).toBe('a'.repeat(64));
+    expect(sanitized?.assetHash).toBe('b'.repeat(64));
+    expect(sanitized?.activeMaskHash).toBe('c'.repeat(64));
+    expect(sanitized?.seed).toBe(42);
+  });
+
+  it('drops empty content hashes from sanitized strokes', () => {
+    const raw = {
+      ...makeStroke({ knots: [makeKnot(0, 0), makeKnot(10, 0)] }),
+      brushHash: '',
+      assetHash: '',
+      activeMaskHash: '',
+    };
+    const sanitized = sanitizeManifestStroke(raw);
+    expect(sanitized).not.toBeNull();
+    expect('brushHash' in sanitized!).toBe(false);
+    expect('assetHash' in sanitized!).toBe(false);
+    expect('activeMaskHash' in sanitized!).toBe(false);
   });
 });

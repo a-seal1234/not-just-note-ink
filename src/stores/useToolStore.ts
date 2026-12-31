@@ -205,6 +205,7 @@ function createInitialBrushSettings(): { presetId: BrushPresetId; brushSettings:
       usePressure: effective.usePressure ?? true,
       smoothing: effective.smoothing ?? true,
       stabilization: effective.stabilization ?? 6,
+      simplifyTolerance: effective.simplifyTolerance ?? 0.35,
       hardness: effective.hardness ?? 1.0,
       ...effective,
     } as BrushSettings,

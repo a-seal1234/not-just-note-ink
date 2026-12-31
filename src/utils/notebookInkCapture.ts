@@ -38,12 +38,14 @@ import type {
   HybridPdfStrokePoint,
 } from '../services/hybridPdfExport';
 import type {
+  BrushOverrides,
+  CspTaperSettings,
   LayerItem,
   NotebookDocumentMeta,
   VectorKnot,
   VectorStroke,
 } from '../types/editor';
-import { resolveKnotWidth } from './vectorStrokeGeometry';
+import { evaluateStrokeWidths } from './vectorStrokeGeometry';
 
 // ---------------------------------------------------------------------------
 // Canvas/document space → PDF page space mapping
@@ -227,24 +229,34 @@ export function convertVectorStrokesToOverlay(
       });
     }
 
+    // Resolve every knot's full width BEFORE tessellation so the derived-width
+    // (bakedWidths === false) pressure/taper dynamics stay attached to the
+    // centerline's original arc length, then tessellate the exact curve into
+    // dense samples (interpolating those resolved widths).
+    const widths = evaluateStrokeWidths({ ...stroke, knots });
+
     // True cubic Bézier paths: tessellate the exact curve into dense
     // samples (handles included) so the PDF geometry matches the screen.
+    let tessellated = false;
     if (stroke.curveType === 'bezier' && knots.length >= 2) {
-      const resolved = knots.map((k) => ({
+      const resolved = knots.map((k, i) => ({
         ...k,
-        width: resolveKnotWidth(k, stroke.baseWidth),
+        width: widths[i],
       }));
       knots = tessellateBezierStroke({ ...stroke, knots: resolved } as VectorStroke);
+      tessellated = true;
     }
 
     const points: HybridPdfStrokePoint[] = [];
     let maxWidth = 0;
-    for (const knot of knots) {
+    for (let i = 0; i < knots.length; i++) {
+      const knot = knots[i];
       if (!knot || !Number.isFinite(knot.x) || !Number.isFinite(knot.y)) continue;
-      // Shared width formula (knot.width, else baseWidth * pressure) — the
-      // web bake (vectorLayerRenderer) uses the same helper so screen and
-      // PDF resolve identical widths.
-      const widthPx = resolveKnotWidth(knot, stroke.baseWidth);
+      // Shared width formula (baked widths, or derived pressure × taper for
+      // non-baked strokes) — the web bake (vectorLayerRenderer) uses the same
+      // helper so screen and PDF resolve identical widths. Tessellated Bézier
+      // knots already carry their interpolated resolved widths.
+      const widthPx = tessellated ? (knot.width as number) : widths[i];
       const p = mapping.mapPoint(knot.x, knot.y);
       const widthPt = mapping.scaleLength(widthPx);
       if (widthPt > maxWidth) maxWidth = widthPt;
@@ -338,7 +350,72 @@ function sanitizeManifestStrokes(raw: unknown): VectorStroke[] {
   return out;
 }
 
-function sanitizeManifestStroke(raw: unknown): VectorStroke | null {
+/**
+ * Deep-clone and whitelist `brushOverrides` for the export manifest.
+ * Phase B derived-width strokes carry their width dynamics here (taper +
+ * pressure fields); legacy baked strokes keep only their scalar overrides.
+ * Arrays (taper curve control points) are copied so the manifest never aliases
+ * the live layer state.
+ */
+function cloneBrushOverrides(raw: BrushOverrides): BrushOverrides {
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const nums = [
+    'hardness',
+    'spacing',
+    'taperStart',
+    'taperEnd',
+    'pressureMin',
+    'pressureMax',
+    'stabilization',
+    'minSizeFactor',
+    'pressureCurveGamma',
+    'pressureInputMin',
+    'pressureInputMax',
+  ];
+  for (const key of nums) {
+    if (Number.isFinite(src[key])) out[key] = src[key];
+  }
+  if (typeof src.usePressure === 'boolean') out.usePressure = src.usePressure;
+  if (typeof src.ignoreGlobalPressureCurve === 'boolean') {
+    out.ignoreGlobalPressureCurve = src.ignoreGlobalPressureCurve;
+  }
+  if (Array.isArray(src.pressureCurve)) {
+    const pts: [number, number][] = [];
+    for (const p of src.pressureCurve as unknown[]) {
+      if (
+        Array.isArray(p) &&
+        p.length >= 2 &&
+        Number.isFinite(p[0]) &&
+        Number.isFinite(p[1])
+      ) {
+        pts.push([p[0] as number, p[1] as number]);
+      }
+    }
+    if (pts.length > 0) out.pressureCurve = pts;
+  }
+  if (src.taper && typeof src.taper === 'object') {
+    out.taper = cloneTaperSettings(src.taper as Record<string, unknown>);
+  }
+  if (src.extra !== undefined) {
+    out.extra = JSON.parse(JSON.stringify(src.extra));
+  }
+  return out as BrushOverrides;
+}
+
+/** Deep-clone a `CspTaperSettings` object (all numeric/boolean fields are scalars). */
+function cloneTaperSettings(src: Record<string, unknown>): CspTaperSettings {
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(src)) {
+    const v = src[key];
+    if (typeof v === 'number' && Number.isFinite(v)) out[key] = v;
+    else if (typeof v === 'boolean') out[key] = v;
+    else if (v === null) out[key] = null;
+  }
+  return out as unknown as CspTaperSettings;
+}
+
+export function sanitizeManifestStroke(raw: unknown): VectorStroke | null {
   if (!raw || typeof raw !== 'object') return null;
   const s = raw as Record<string, unknown>;
   if (!Array.isArray(s.knots)) return null;
@@ -368,6 +445,7 @@ function sanitizeManifestStroke(raw: unknown): VectorStroke | null {
     if (ht === 'corner' || ht === 'smooth' || ht === 'symmetric') {
       knot.handleType = ht;
     }
+    if (Number.isFinite(kk.velocity)) knot.velocity = kk.velocity as number;
     knots.push(knot);
   }
   if (knots.length === 0) return null;
@@ -395,6 +473,29 @@ function sanitizeManifestStroke(raw: unknown): VectorStroke | null {
         ? s.capStyle
         : 'round',
     joinStyle: s.joinStyle === 'round' || s.joinStyle === 'miter' ? s.joinStyle : 'round',
+    ...(typeof s.miterLimit === 'number' && Number.isFinite(s.miterLimit)
+      ? { miterLimit: s.miterLimit }
+      : {}),
+    ...(typeof s.parentId === 'string' ? { parentId: s.parentId } : {}),
+    ...(typeof s.name === 'string' ? { name: s.name } : {}),
+    ...(typeof s.brushId === 'string' ? { brushId: s.brushId } : {}),
+    ...(typeof s.brushHash === 'string' && s.brushHash.length > 0
+      ? { brushHash: s.brushHash }
+      : {}),
+    ...(typeof s.assetHash === 'string' && s.assetHash.length > 0
+      ? { assetHash: s.assetHash }
+      : {}),
+    ...(typeof s.activeMaskHash === 'string' && s.activeMaskHash.length > 0
+      ? { activeMaskHash: s.activeMaskHash }
+      : {}),
+    ...(s.bakedWidths === false ? { bakedWidths: false } : { bakedWidths: true }),
+    ...(s.brushOverrides && typeof s.brushOverrides === 'object'
+      ? { brushOverrides: cloneBrushOverrides(s.brushOverrides as BrushOverrides) }
+      : {}),
+    ...(typeof s.seed === 'number' && Number.isFinite(s.seed) ? { seed: s.seed } : {}),
+    ...(typeof s.drawZoom === 'number' && Number.isFinite(s.drawZoom)
+      ? { drawZoom: s.drawZoom }
+      : {}),
     transform:
       Array.isArray(s.transform) && s.transform.length === 6
         ? (s.transform as VectorStroke['transform'])

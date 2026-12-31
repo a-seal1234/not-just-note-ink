@@ -322,6 +322,7 @@ export interface BrushPersistentSettings {
   stabilization?: number;
   postCorrection?: number;
   sharpCorners?: boolean;
+  simplifyTolerance?: number;
   usePressure?: boolean;
   useVelocity?: boolean;
   useTilt?: boolean;
@@ -432,6 +433,7 @@ export const NEUTRAL_BRUSH_DEFAULTS: Partial<BrushSettings> = {
   velocityDynamics: false,
   postCorrection: 0,
   sharpCorners: true,
+  simplifyTolerance: 0.35,
   thickness: 1.0,
   thicknessVertical: false,
   thicknessSensor: undefined,
@@ -749,6 +751,7 @@ const PERSISTENT_KEYS: (keyof BrushPersistentSettings)[] = [
   'stabilization',
   'postCorrection',
   'sharpCorners',
+  'simplifyTolerance',
   'usePressure',
   'useVelocity',
   'useTilt',
@@ -1196,6 +1199,7 @@ export function getEffectiveBrushSettings(
         stabilization: cspMatch.stabilization,
         postCorrection: cspMatch.postCorrection,
         sharpCorners: cspMatch.sharpCorners ?? true,
+        simplifyTolerance: cspMatch.simplifyTolerance ?? 0.35,
         customTipDataUrl: cspMatch.tipDataUrl,
         customTipImage: tipImg,
         isColorTip: cspMatch.isColorTip,

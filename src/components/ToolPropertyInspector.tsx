@@ -566,6 +566,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
           stabilization: newSettings.stabilization ?? activeCustomBrush.stabilization,
           postCorrection: newSettings.postCorrection ?? activeCustomBrush.postCorrection,
           sharpCorners: newSettings.sharpCorners ?? activeCustomBrush.sharpCorners,
+          simplifyTolerance:
+            newSettings.simplifyTolerance ?? activeCustomBrush.simplifyTolerance ?? 0.35,
           angle: newSettings.customTipAngle ?? activeCustomBrush.angle,
           angleDynamics: newSettings.customTipAngleDynamics ?? activeCustomBrush.angleDynamics,
           rotateCursor:

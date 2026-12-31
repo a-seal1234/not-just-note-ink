@@ -463,6 +463,7 @@ export function computeNativeBrushSyncSignature(
       brushSettings.stabilization,
       brushSettings.sharpCorners,
       brushSettings.postCorrection,
+      brushSettings.simplifyTolerance,
       brushSettings.smoothing,
       brushSettings.usePressure,
       brushSettings.useTilt,

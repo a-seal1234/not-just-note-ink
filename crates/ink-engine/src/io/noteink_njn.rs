@@ -386,6 +386,25 @@ fn write_noteink_to_writer<W: Write>(
         (None, None, None)
     };
 
+    // Phase C: shared content-addressed tables across all pages (GC'd against every page's
+    // vector stroke/layer refs). Written once at the archive root outside page manifest files.
+    let mut merged_content = crate::io::content_store::ContentStore::new();
+    for page in pages {
+        let page_store = crate::io::content_store::build_content_store_for_doc(page.document)?;
+        for (h, cfg) in page_store.brushes {
+            merged_content.brushes.entry(h.clone()).or_insert(cfg.clone());
+            if let Some(pk) = page_store.brush_preset_keys.get(&h) {
+                merged_content.brush_preset_keys.entry(h).or_insert_with(|| pk.clone());
+            }
+        }
+        for (h, entry) in page_store.assets {
+            merged_content.assets.entry(h).or_insert(entry);
+        }
+        for (h, entry) in page_store.masks {
+            merged_content.masks.entry(h).or_insert(entry);
+        }
+    }
+
     let mut zip = StreamingZipWriter::new(writer);
 
     // 1. Stream preview.png (stored without re-deflation)
@@ -407,6 +426,39 @@ fn write_noteink_to_writer<W: Write>(
 
     for (path, src) in &tone_texture_blobs {
         zip.write_entry(prepare_zip_entry(path.clone(), &src.gray, Some(level))?)?;
+    }
+
+    // 2b. Phase C shared content-addressed tables (outside every page manifest.json).
+    if !merged_content.brushes.is_empty() {
+        let brushes_json = merged_content.brushes_json()?;
+        zip.write_entry(prepare_zip_entry(
+            "brushes.json".to_string(),
+            &brushes_json,
+            Some(level),
+        )?)?;
+    }
+    for (hash, (_meta, blob)) in &merged_content.assets {
+        zip.write_entry(prepare_zip_entry(
+            format!("assets/{hash}.bin"),
+            blob,
+            Some(level),
+        )?)?;
+    }
+    for (hash, (_desc, blob)) in &merged_content.masks {
+        zip.write_entry(prepare_zip_entry(
+            format!("masks/{hash}.bin"),
+            blob,
+            Some(level),
+        )?)?;
+    }
+
+    // 2c. Phase D: per-page command logs (outside page manifest.json).
+    for page in pages {
+        if !page.document.command_log.entries.is_empty() {
+            let cmd_log_bytes = page.document.command_log.to_bytes()?;
+            let path = format!("command_log/{}.json", page.id);
+            zip.write_entry(prepare_zip_entry(path, &cmd_log_bytes, Some(level))?)?;
+        }
     }
 
     // 3. Pack source PDFs with STORE (compression_method = 0) so byte-range readers can
@@ -814,6 +866,29 @@ pub fn parse_noteink_document(
         .and_then(|e| inflate_zip_entry(e, 16 * 1024 * 1024).ok())
         .map(|png| png_codec::png_bytes_to_data_url(&png));
 
+    // Phase C: shared root content tables (old notebooks without them -> empty store).
+    let root_content = crate::io::content_store::parse_content_store_from_entries(&entries);
+    if !root_content.brushes.is_empty()
+        || !root_content.assets.is_empty()
+        || !root_content.masks.is_empty()
+    {
+        for page in &mut pages_out {
+            crate::io::content_store::attach_content_store_to_doc(&mut page.document, root_content.clone());
+        }
+    }
+
+    // Phase D: per-page command logs (old notebooks without them -> empty log).
+    for page in &mut pages_out {
+        let path = format!("command_log/{}.json", page.id);
+        if let Some(entry) = entries.iter().find(|e| e.name == path) {
+            if let Ok(raw) = inflate_zip_entry(entry, 4 * 1024 * 1024) {
+                if let Some(cmd_log) = crate::io::command_log::CommandLog::from_bytes(&raw) {
+                    page.document.command_log = cmd_log;
+                }
+            }
+        }
+    }
+
     Ok(NoteinkDocument {
         name: doc_name,
         pages: pages_out,
@@ -823,6 +898,125 @@ pub fn parse_noteink_document(
     })
 }
 
+
+#[cfg(test)]
+mod content_store_tests {
+    use super::*;
+    use crate::io::content_store::StoredContent;
+    use crate::vector::VectorLayerState;
+
+    fn page_doc_with_brush() -> Document {
+        let dims = CanvasDimensions { width: 128, height: 128, dpi: 300 };
+        let mut doc = Document::new_blank("p1", "P1", dims, CanvasColorMode::Color, "#ffffff", 60.0, 10);
+        let brush = StoredContent::Brush {
+            config: serde_json::json!({"size": 12.0, "taper": {"useIn": true}}),
+            preset_key: Some("pencil".into()),
+        };
+        let brush_hash = brush.content_hash().unwrap();
+        let asset = StoredContent::Asset {
+            asset_kind: "brush-tip".into(),
+            encoding: "rgba8".into(),
+            width: 2,
+            height: 2,
+            name: None,
+            bytes: vec![9, 8, 7, 6],
+        };
+        let asset_hash = asset.content_hash().unwrap();
+        doc.content_store.insert(brush_hash.clone(), brush);
+        doc.content_store.insert(asset_hash.clone(), asset);
+        let mut meta = LayerNodeMeta::new_raster("v1", "Vector");
+        meta.layer_type = crate::document::LayerType::Vector;
+        meta.vector_strokes = Some(VectorLayerState::new());
+        let mut stroke = crate::vector::VectorStroke {
+            vec_num: 0,
+            layer_id: "v1".into(),
+            parent_id: None,
+            name: None,
+            visible: true,
+            locked: false,
+            tool: crate::vector::VectorTool::Brush,
+            curve_type: Default::default(),
+            closed: false,
+            color: "#000".into(),
+            fill_color: None,
+            base_width: 8.0,
+            opacity: 1.0,
+            cap_style: Default::default(),
+            join_style: Default::default(),
+            miter_limit: None,
+            brush_id: Some("pencil".into()),
+            brush_hash: Some(brush_hash),
+            asset_hash: Some(asset_hash),
+            active_mask_hash: None,
+            brush_overrides: None,
+            seed: Some(3),
+            draw_zoom: None,
+            baked_widths: false,
+            knots: Vec::new(),
+            transform: crate::vector::identity_transform(),
+            bounds: crate::vector::Bounds::default(),
+            rev: 0,
+        };
+        stroke.name = None;
+        meta.vector_strokes.as_mut().unwrap().insert_stroke(stroke);
+        doc.layers.push(LayerNode {
+            meta,
+            grid: crate::tiles::SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc
+    }
+
+    #[test]
+    fn noteink_roundtrip_embeds_content_tables() {
+        let doc = page_doc_with_brush();
+        let pages = vec![NoteinkPage {
+            id: "p1".into(),
+            template: None,
+            document: &doc,
+        }];
+        let bytes = serialize_noteink_document(&pages, &[], "Bk", true, 6, None)
+            .unwrap()
+            .bytes;
+        let entries = parse_zip_directory(&bytes).unwrap();
+        assert!(entries.iter().any(|e| e.name == "brushes.json"));
+        assert!(entries.iter().any(|e| e.name.starts_with("assets/")));
+
+        let parsed = parse_noteink_document(&bytes, "Bk", 5).unwrap();
+        assert_eq!(parsed.pages.len(), 1);
+        let page = &parsed.pages[0].document;
+        assert!(page.content_store.values().any(|c| matches!(c, StoredContent::Brush { .. })));
+        assert!(page.content_store.values().any(|c| matches!(c, StoredContent::Asset { .. })));
+    }
+
+    #[test]
+    fn legacy_noteink_without_content_tables_opens() {
+        let doc = page_doc_with_brush();
+        let pages = vec![NoteinkPage {
+            id: "p1".into(),
+            template: None,
+            document: &doc,
+        }];
+        let modern = serialize_noteink_document(&pages, &[], "Bk", true, 6, None)
+            .unwrap()
+            .bytes;
+        // Strip all Phase C entries to simulate a legacy notebook.
+        let mut writer = crate::io::ink_format::StreamingZipWriter::new(Vec::new());
+        for entry in parse_zip_directory(&modern).unwrap() {
+            let n = entry.name.as_str();
+            if n == "brushes.json" || n.starts_with("assets/") || n.starts_with("masks/") {
+                continue;
+            }
+            let data = inflate_zip_entry(&entry, 1 << 26).unwrap().to_vec();
+            writer
+                .write_entry(prepare_zip_entry(entry.name.clone(), &data, None).unwrap())
+                .unwrap();
+        }
+        let old = writer.finish().unwrap().0;
+        let parsed = parse_noteink_document(&old, "Bk", 5).unwrap();
+        assert_eq!(parsed.pages.len(), 1);
+        assert!(parsed.pages[0].document.content_store.is_empty());
+    }
+}
 
 #[cfg(test)]
 mod noteink_tests {
@@ -894,6 +1088,9 @@ mod noteink_tests {
             join_style: crate::vector::VectorJoinStyle::Round,
             miter_limit: None,
             brush_id: None,
+            brush_hash: None,
+            asset_hash: None,
+            active_mask_hash: None,
             brush_overrides: None,
             seed: None,
             knots: vec![
@@ -910,7 +1107,8 @@ mod noteink_tests {
                     tilt_x: None,
                     tilt_y: None,
                     twist: None,
-                },
+                
+                    velocity: None,},
                 crate::vector::VectorKnot {
                     x: 3.0,
                     y: 4.0,
@@ -924,7 +1122,8 @@ mod noteink_tests {
                     tilt_x: None,
                     tilt_y: None,
                     twist: None,
-                },
+                
+                    velocity: None,},
             ],
             transform: crate::vector::identity_transform(),
             bounds: crate::vector::Bounds {
@@ -934,7 +1133,10 @@ mod noteink_tests {
                 max_y: 4.0,
             },
             rev: 0,
-        });
+        
+            draw_zoom: None,
+        
+            baked_widths: true,});
         doc1.layer_mut(top1).unwrap().meta.vector_strokes = Some(vstate);
         // PdfLinked layer: metadata-only, zero tile allocation.
         let mut pdf_meta = LayerNodeMeta::new_raster("pdf-layer-1", "Lecture PDF");
@@ -1233,13 +1435,19 @@ mod noteink_tests {
             join_style: crate::vector::VectorJoinStyle::Round,
             miter_limit: None,
             brush_id: None,
+            brush_hash: None,
+            asset_hash: None,
+            active_mask_hash: None,
             brush_overrides: None,
             seed: None,
             knots: vec![],
             transform: crate::vector::identity_transform(),
             bounds: crate::vector::Bounds::default(),
             rev: 0,
-        });
+        
+            draw_zoom: None,
+        
+            baked_widths: true,});
         doc.layer_mut(top).unwrap().meta.vector_strokes = Some(vstate);
 
         let saved = serialize_ink_document(&doc, 1, None).unwrap();

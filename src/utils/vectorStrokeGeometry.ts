@@ -18,6 +18,7 @@
  */
 
 import type {
+  BrushOverrides,
   CspTaperSettings,
   Point,
   VectorCapStyle,
@@ -25,6 +26,7 @@ import type {
   VectorKnot,
   VectorStroke,
 } from '../types/editor';
+import { evaluateFastSpline } from './brushMath';
 
 /** A centerline sample: position + full stroke width in the target space. */
 export interface VectorGeometryPoint {
@@ -563,4 +565,237 @@ export function applyTaperToKnots(
     out[i] = factor === 1 ? knots[i] : { ...knots[i], width: Math.max(0, (knots[i].width ?? 0) * factor) };
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Phase B: derived width evaluation (parity with Rust)
+//
+// For legacy/Pen/SVG strokes (`bakedWidths !== false`) the per-knot
+// `knot.width` remains authoritative (see `resolveKnotWidth`). New Rust stylus
+// strokes (`bakedWidths === false`) store the pressure already calibrated by
+// the pipeline and never bake taper/pressure width into `knot.width`; their
+// width is derived here so screen bake, thumbnail and Hybrid PDF export all
+// resolve identical widths:
+//
+//   width = calculate_stroke_width(knot.pressure, baseWidth, usePressure,
+//                                  minSizeFactor, 1.0, pressureCurve LUT)
+//           * evaluate_csp_taper_factors(taper, arc, total, exitVelocity).size
+//
+// This MUST match `crates/ink-engine/src/stroke/curves.rs`
+// (`calculate_stroke_width`), `crates/ink-engine/src/stroke/taper.rs`
+// (`evaluate_csp_taper_factors`, `shape_taper_ramp`) and
+// `evaluate_csp_taper_factors`'s `is_active()` rule.
+// ---------------------------------------------------------------------------
+
+/** CSP taper size factor per knot — mirrors Rust `evaluate_csp_taper_factors(...).size`. */
+export function evaluateCspTaperSizeFactors(
+  knots: ReadonlyArray<{ x: number; y: number; velocity?: number }>,
+  taper: CspTaperSettings | undefined | null,
+  exitVelocity?: number
+): number[] {
+  const n = knots.length;
+  if (n === 0) return [];
+  if (!taper) return new Array<number>(n).fill(1);
+  // Rust vector path (`apply_csp_taper_to_vector_knots`) skips strokes with
+  // fewer than 2 knots (a tap has no arc length to taper).
+  if (n < 2) return [1];
+
+  const inOutType = taper.inOutType ?? 2;
+  const useIn = Boolean(taper.useIn);
+  const useOut = Boolean(taper.useOut);
+  // Rust `CspTaperSettings::is_active`: in_out_type != 0 && (use_in || use_out)
+  if (inOutType === 0 || (!useIn && !useOut)) return new Array<number>(n).fill(1);
+
+  const cum = new Array<number>(n);
+  cum[0] = 0;
+  for (let i = 1; i < n; i++) {
+    cum[i] = cum[i - 1] + Math.hypot(knots[i].x - knots[i - 1].x, knots[i].y - knots[i - 1].y);
+  }
+  const totalLen = cum[n - 1];
+  // Mirrors Rust vector widths evaluation: a degenerate (zero-length) stroke
+  // skips taper entirely (`total_len > 1e-9` guard) — every knot stays at 1×.
+  if (totalLen <= 1e-9) return new Array<number>(n).fill(1);
+  // Finalized strokes always have a known total length; a degenerate (zero
+  // length) stroke gets factor 1 everywhere (Rust returns default factors when
+  // the span checks never fire).
+  const lastKnot = knots[n - 1];
+  const exitVel =
+    Number.isFinite(exitVelocity)
+      ? (exitVelocity as number)
+      : Number.isFinite(lastKnot.velocity)
+        ? (lastKnot.velocity as number)
+        : 0;
+
+  const inRatio = clampFiniteRange(taper.inRatio ?? 0, 0, 0.95);
+  const outRatio = clampFiniteRange(taper.outRatio ?? 0, 0, 0.95);
+  const inLength = Math.max(0, Number.isFinite(taper.inLength) ? (taper.inLength as number) : 0);
+  const outLength = Math.max(0, Number.isFinite(taper.outLength) ? (taper.outLength as number) : 0);
+  const startSharp = clampFiniteRange(taper.startingSharpness ?? 0.5, 0, 1);
+  const endSharp = clampFiniteRange(taper.endingSharpness ?? 0.5, 0, 1);
+  const minSizeRatio = clampFiniteRange(taper.minSizeRatio ?? 0, 0, 1);
+
+  // Speed multiplier for the ending taper: `(0.65 + exit_vel * 0.85).clamp(0.5, 2.2)`.
+  const speedMult = taper.inOutBySpeed
+    ? Math.min(2.2, Math.max(0.5, 0.65 + exitVel * 0.85))
+    : 1;
+
+  const inSpan =
+    inOutType === 1 ? totalLen * inRatio : inOutType === 2 || inOutType === 3 ? inLength : 0;
+  const outSpan =
+    inOutType === 1
+      ? totalLen * outRatio * speedMult
+      : inOutType === 2 || inOutType === 3
+        ? outLength * speedMult
+        : 0;
+
+  const out = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    let factor = 1;
+    if (useIn && inSpan > 1e-4 && cum[i] < inSpan) {
+      const t = Math.min(1, Math.max(0, cum[i] / inSpan));
+      factor = Math.min(factor, shapeTaperRamp(t, startSharp));
+    }
+    if (useOut) {
+      const distFromEnd = Math.max(0, totalLen - cum[i]);
+      if (outSpan > 1e-4 && distFromEnd < outSpan) {
+        const t = Math.min(1, Math.max(0, distFromEnd / outSpan));
+        factor = Math.min(factor, shapeTaperRamp(t, endSharp));
+      }
+    }
+    // Rust: `size = affect_size ? lerp_min(min_size_ratio, factor) : 1.0`
+    out[i] =
+      taper.affectSize === false ? 1 : minSizeRatio + (1 - minSizeRatio) * factor;
+  }
+  return out;
+}
+
+/** Shapes a linear [0, 1] taper ramp by CSP sharpness — mirror of Rust `shape_taper_ramp`. */
+function shapeTaperRamp(t: number, sharpness: number): number {
+  const tc = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0));
+  const s = Math.min(1, Math.max(0, Number.isFinite(sharpness) ? sharpness : 0.5));
+  const exp = s < 0.5 ? 0.45 + (s / 0.5) * 0.55 : 1.0 + ((s - 0.5) / 0.5) * 1.1;
+  const curved = Math.pow(tc, exp);
+  const smooth = (() => {
+    const u = Math.min(1, Math.max(0, tc));
+    return u * u * (3 - 2 * u);
+  })();
+  return curved * 0.8 + smooth * 0.2;
+}
+
+/**
+ * Pressure-derived full stroke width at one knot — mirror of Rust
+ * `calculate_stroke_width(raw_pressure, base_size, use_pressure,
+ * min_size_factor, pressure_curve_gamma, brush_curve_lut)`.
+ *
+ * The knot pressure stored on a derived-width stroke is already calibrated by
+ * the Rust pipeline (pen input range + global pressure curve), so callers pass
+ * `pressureCurveGamma = 1.0` and the optional brush curve LUT from
+ * `brushOverrides.pressureCurve`; gamma / input min/max are provenance only.
+ */
+export function evaluatePressureWidth(
+  rawPressure: number,
+  baseWidth: number,
+  usePressure: boolean,
+  minSizeFactor: number,
+  pressureCurveGamma = 1.0,
+  pressureCurve?: readonly [number, number][]
+): number {
+  const base = Number.isFinite(baseWidth) ? Math.max(0.1, baseWidth) : 0.1;
+  if (!usePressure) return base;
+
+  const p = Number.isFinite(rawPressure) ? Math.min(1, Math.max(0, rawPressure)) : 0;
+  const minF = Number.isFinite(minSizeFactor) ? Math.min(1, Math.max(0, minSizeFactor)) : 0.05;
+
+  // Gamma sensitivity first (callers pass 1.0 for calibrated pressure), then
+  // the brush pressure curve LUT if provided. Mirrors Rust:
+  //   g = gamma.is_finite() ? gamma.clamp(0.2, 5.0) : 1.0
+  //   gamma_p = |g - 1| > 1e-4 ? p.powf(g).clamp(0,1) : p
+  //   mapped = lut ? lut.evaluate(gamma_p) : gamma_p
+  const g = Number.isFinite(pressureCurveGamma)
+    ? Math.min(5, Math.max(0.2, pressureCurveGamma))
+    : 1.0;
+  const gammaP = Math.abs(g - 1) > 1e-4 ? Math.min(1, Math.max(0, Math.pow(p, g))) : p;
+  const mapped =
+    Array.isArray(pressureCurve) && pressureCurve.length >= 2
+      ? evaluateFastSpline(gammaP, pressureCurve)
+      : gammaP;
+
+  const factor = minF + (1 - minF) * mapped;
+  const rawWidth = base * factor;
+
+  // Light-pressure anti-collapse floor (mirrors calculate_stroke_width exactly):
+  // real contact (p > 0.005) keeps a perceptible 0.25px hairline capped at
+  // 2× base; near-zero exit pressure may taper down to 0.1px.
+  if (p > 0.005) {
+    const contactFloor = Math.max(0.25, Math.min(base * minF, base));
+    return Math.min(Math.max(rawWidth, contactFloor), base * 2.0);
+  }
+  return Math.max(rawWidth, 0.1);
+}
+
+function clampFiniteRange(v: number, min: number, max: number): number {
+  return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : min;
+}
+
+/**
+ * Resolve the full stroke width for every knot of a `VectorStroke` — the SINGLE
+ * width resolver for the web bake (`vectorLayerRenderer`), thumbnail
+ * (`vectorThumbnail`) and Hybrid PDF export (`notebookInkCapture`).
+ *
+ * - `bakedWidths !== false` (legacy / Pen / SVG): identical to
+ *   `resolveKnotWidth(knot, baseWidth)` per knot — `knot.width` when positive,
+ *   else `baseWidth * pressure`.
+ * - `bakedWidths === false` (new Rust stylus strokes): width is derived from
+ *   the calibrated `knot.pressure`, `brushOverrides.usePressure` /
+ *   `minSizeFactor` / `pressureCurve` (gamma 1.0) and the CSP taper size factor
+ *   from `brushOverrides.taper` using the last knot's `velocity ?? 0` as the
+ *   exit velocity.
+ */
+export function evaluateStrokeWidths(stroke: VectorStroke): number[] {
+  const knots = stroke.knots ?? [];
+  const n = knots.length;
+  if (n === 0) return [];
+
+  if (stroke.bakedWidths !== false) {
+    return knots.map((k) => resolveKnotWidth(k, stroke.baseWidth));
+  }
+
+  const overrides: BrushOverrides | undefined = stroke.brushOverrides ?? undefined;
+  const baseWidth = Number.isFinite(stroke.baseWidth) ? stroke.baseWidth : 0;
+  const usePressure = overrides?.usePressure ?? true;
+  const minFactor = Number.isFinite(overrides?.minSizeFactor)
+    ? Math.min(1, Math.max(0, overrides?.minSizeFactor as number))
+    : 0.05;
+  const pressureCurve = overrides?.pressureCurve;
+
+  const widths = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    const k = knots[i];
+    // Pressure stored on derived-width strokes is already calibrated: gamma 1.0.
+    widths[i] = Math.min(
+      1000,
+      Math.max(
+        0,
+        evaluatePressureWidth(
+          k.pressure as number,
+          baseWidth,
+          usePressure,
+          minFactor,
+          1.0,
+          pressureCurve
+        )
+      )
+    );
+  }
+
+  const taper = overrides?.taper;
+  if (taper) {
+    const exitVel =
+      Number.isFinite(knots[n - 1].velocity) ? (knots[n - 1].velocity as number) : 0;
+    const factors = evaluateCspTaperSizeFactors(knots, taper, exitVel);
+    for (let i = 0; i < n; i++) {
+      widths[i] = Math.min(1000, Math.max(0, widths[i] * factors[i]));
+    }
+  }
+  return widths;
 }

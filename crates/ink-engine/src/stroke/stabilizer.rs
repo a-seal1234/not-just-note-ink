@@ -165,6 +165,20 @@ pub struct CornerConvergencePlan {
     pub apex_y: f64,
 }
 
+/// Result of a chord-window cusp detection: the bump-free apex (already projected forward past
+/// `last_out` when needed), the stylus channels the pen had at the apex, and an optional bounded
+/// convergence plan for lagged modes.
+#[derive(Debug, Clone, Copy)]
+struct CornerSnap {
+    apex_x: f64,
+    apex_y: f64,
+    pressure: f32,
+    tilt_x: f32,
+    tilt_y: f32,
+    twist: f32,
+    convergence: Option<CornerConvergencePlan>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RawEntry {
     x: f64,
@@ -384,6 +398,14 @@ impl InputStabilizer {
         self.config.stabilization
     }
 
+    /// True when `stabilization` is effectively 0.0 in WeightedEma mode: positions are emitted 1:1
+    /// (raw bypass) with no smoothing, no min-emit dropping, no lift-off hold, no pressure /
+    /// tilt / twist / velocity filtering. Chord-window cusp detection still runs.
+    #[inline]
+    fn is_raw_bypass(&self) -> bool {
+        self.mode == StabilizerMode::WeightedEma && self.config.stabilization <= 0.001
+    }
+
     /// Interior Bézier control points bridging `pos` smoothly toward `last_raw` when opt-in
     /// prediction catch-up is explicitly requested.
     #[inline]
@@ -483,6 +505,7 @@ impl InputStabilizer {
             self.last_pressure
         };
         let safe_zoom = (self.config.zoom as f64).clamp(0.05, 64.0);
+        let raw_bypass = self.is_raw_bypass();
 
         if !self.initialized {
             self.initialized = true;
@@ -497,7 +520,7 @@ impl InputStabilizer {
             self.motion_anchor_y = raw_y;
             self.last_timestamp_ms = timestamp_ms;
             self.last_motion_ts_ms = timestamp_ms;
-            let p_out = if self.config.pressure_smoothing <= 0.005 {
+            let p_out = if raw_bypass || self.config.pressure_smoothing <= 0.005 {
                 safe_p
             } else {
                 (self.pressure_filter.filter(safe_p as f64, 0.008) as f32).clamp(0.0, 1.0)
@@ -573,7 +596,7 @@ impl InputStabilizer {
                 && self.pressure_falling_streak >= 1
                 && safe_p < self.last_raw_pressure);
 
-        if self.has_tangent && self.total_travel_screen >= 6.0 && raw_dist_screen > 1.5 {
+        if !raw_bypass && self.has_tangent && self.total_travel_screen >= 6.0 && raw_dist_screen > 1.5 {
             let ux = raw_dx / raw_dist_doc.max(1e-6);
             let uy = raw_dy / raw_dist_doc.max(1e-6);
             let fwd_dot = ux * self.tangent_x + uy * self.tangent_y;
@@ -609,30 +632,46 @@ impl InputStabilizer {
 
         // Time-normalized EMAs (rate-invariant across 60 Hz mouse, 240 Hz WinInk, 500+ Hz WinTab)
         let inst_vel = step_dist_doc / dt_ms;
-        let vel_alpha = exp_ema_alpha(dt_ms, 12.0);
-        self.ema_vel_doc_per_ms += (inst_vel - self.ema_vel_doc_per_ms) * vel_alpha;
+        let velocity = if raw_bypass {
+            // True 0.0 bypass: direct step velocity, no EMA.
+            self.ema_vel_doc_per_ms = inst_vel;
+            inst_vel
+        } else {
+            let vel_alpha = exp_ema_alpha(dt_ms, 12.0);
+            self.ema_vel_doc_per_ms += (inst_vel - self.ema_vel_doc_per_ms) * vel_alpha;
+            self.ema_vel_doc_per_ms
+        };
 
         // Pressure 1-Euro filtering (0% smoothing = raw instantaneous zero-latency stylus response)
-        let filtered_p = if self.config.pressure_smoothing <= 0.005 {
+        let filtered_p = if raw_bypass || self.config.pressure_smoothing <= 0.005 {
             safe_p
         } else {
             (self.pressure_filter.filter(safe_p as f64, dt_sec) as f32).clamp(0.0, 1.0)
         };
-        // Time-normalized tilt smoothing (tau = 5 ms)
-        let tilt_alpha = exp_ema_alpha(dt_ms, 5.0) as f32;
-        let smooth_tx = self.last_tilt_x + (tilt_x - self.last_tilt_x) * tilt_alpha;
-        let smooth_ty = self.last_tilt_y + (tilt_y - self.last_tilt_y) * tilt_alpha;
-        self.last_tilt_x = smooth_tx;
-        self.last_tilt_y = smooth_ty;
-        // Time-normalized circular EMA for barrel twist (tau = 6 ms, wraps cleanly across 0/360)
-        let smooth_twist = if (twist - self.last_twist).abs() < 1e-6 {
-            twist
+        // Time-normalized tilt / twist EMA — bypassed entirely in raw mode (raw channels pass through).
+        let (smooth_tx, smooth_ty, smooth_twist) = if raw_bypass {
+            self.last_tilt_x = tilt_x;
+            self.last_tilt_y = tilt_y;
+            self.last_twist = twist;
+            (tilt_x, tilt_y, twist)
         } else {
-            let twist_alpha = exp_ema_alpha(dt_ms, 6.0) as f32;
-            let d_twist = wrap_angle_delta_deg(twist - self.last_twist);
-            (self.last_twist + d_twist * twist_alpha).rem_euclid(360.0)
+            // Time-normalized tilt smoothing (tau = 5 ms)
+            let tilt_alpha = exp_ema_alpha(dt_ms, 5.0) as f32;
+            let stx = self.last_tilt_x + (tilt_x - self.last_tilt_x) * tilt_alpha;
+            let sty = self.last_tilt_y + (tilt_y - self.last_tilt_y) * tilt_alpha;
+            self.last_tilt_x = stx;
+            self.last_tilt_y = sty;
+            // Time-normalized circular EMA for barrel twist (tau = 6 ms, wraps cleanly across 0/360)
+            let stw = if (twist - self.last_twist).abs() < 1e-6 {
+                twist
+            } else {
+                let twist_alpha = exp_ema_alpha(dt_ms, 6.0) as f32;
+                let d_twist = wrap_angle_delta_deg(twist - self.last_twist);
+                (self.last_twist + d_twist * twist_alpha).rem_euclid(360.0)
+            };
+            self.last_twist = stw;
+            (stx, sty, stw)
         };
-        self.last_twist = smooth_twist;
         self.last_pressure = filtered_p;
         self.last_raw_pressure = safe_p;
 
@@ -640,21 +679,51 @@ impl InputStabilizer {
         let tan_alpha = exp_ema_alpha(dt_ms, 7.0);
         let ang_alpha = exp_ema_alpha(dt_ms, 16.0);
 
-        // Zero stabilization fast-path (WeightedEma mode only): direct 1:1 pointer tracking
-        // with a screen-space micro-coil floor measured from `last_out` so sub-pixel digitizer
-        // noise never spawns zig-zag Catmull-Rom micro-knots and ultra-slow high-Hz strokes never drop.
-        if self.mode == StabilizerMode::WeightedEma && level <= 0.001 {
+        // Shared chord-window cusp check for the raw-bypass and Pull-String paths. Those paths
+        // return below, so the normal-mode corner block (which sits after them) would never run;
+        // detect the apex here instead, under the same guards, and let each path emit it.
+        let fast_corner: Option<CornerSnap> = if (raw_bypass || self.mode == StabilizerMode::PullString)
+            && self.config.sharp_corners
+            && !held_glitch
+            && !is_liftoff_pressure
+            && self.total_travel_screen >= 12.0
+            && self.recent_raw.len() >= 3
+            && self.sample_count.saturating_sub(self.last_corner_sample) >= 3
+        {
+            self.detect_sharp_corner(eff_x, eff_y, safe_zoom)
+                .map(|(apex_x, apex_y)| {
+                    self.build_corner_snap(apex_x, apex_y, safe_zoom, !raw_bypass)
+                })
+        } else {
+            None
+        };
+
+        // True 0.0 bypass (WeightedEma, stabilization <= 0.001): 1:1 raw pointer tracking. No
+        // position smoothing, no min-emit point dropping, no lift-off hold, no pressure / tilt /
+        // twist / velocity filtering. Internal tracking (history, tangent, travel) still runs so
+        // the chord-window cusp detector above can fire; a detected apex is emitted as a corner
+        // knot followed by the raw outgoing sample (never positional lag averaging).
+        if raw_bypass {
+            if let Some(corner) = fast_corner {
+                return self.emit_corner_snap(
+                    &corner,
+                    eff_x,
+                    eff_y,
+                    safe_p,
+                    filtered_p,
+                    smooth_tx,
+                    smooth_ty,
+                    smooth_twist,
+                    timestamp_ms,
+                    safe_zoom,
+                    level,
+                    true,
+                );
+            }
             let out_dx = eff_x - self.last_out_x;
             let out_dy = eff_y - self.last_out_y;
             let out_dist_doc = out_dx.hypot(out_dy);
-            let min_emit_doc = (0.45 / safe_zoom).max(0.05);
-            let moved = !held_glitch && out_dist_doc >= min_emit_doc;
-            let pressure_swelled =
-                !held_glitch && (filtered_p - self.last_emitted_pressure) > 0.03;
-            let should_emit = moved || pressure_swelled;
-            let is_stationary_pressure_update = !moved && pressure_swelled;
-
-            if moved && out_dist_doc > 1e-4 && self.total_travel_screen >= 2.0 {
+            if out_dist_doc > 1e-4 && self.total_travel_screen >= 2.0 {
                 let nx = out_dx / out_dist_doc;
                 let ny = out_dy / out_dist_doc;
                 if self.has_tangent {
@@ -684,45 +753,47 @@ impl InputStabilizer {
             self.pos_tilt_x = smooth_tx;
             self.pos_tilt_y = smooth_ty;
             self.pos_twist = smooth_twist;
-            if moved {
-                self.set_last_out(eff_x, eff_y);
-            }
-            if should_emit {
-                self.last_emitted_pressure = filtered_p;
-            }
+            self.set_last_out(eff_x, eff_y);
+            self.last_emitted_pressure = filtered_p;
             self.last_raw_x = eff_x;
             self.last_raw_y = eff_y;
             self.last_timestamp_ms = timestamp_ms;
-            if !held_glitch {
-                self.push_raw_history(eff_x, eff_y, safe_p, smooth_tx, smooth_ty, smooth_twist, timestamp_ms);
-            }
+            self.push_raw_history(eff_x, eff_y, safe_p, smooth_tx, smooth_ty, smooth_twist, timestamp_ms);
             return StabilizedSample {
-                x: if is_stationary_pressure_update {
-                    self.last_out_x
-                } else {
-                    eff_x
-                },
-                y: if is_stationary_pressure_update {
-                    self.last_out_y
-                } else {
-                    eff_y
-                },
+                x: eff_x,
+                y: eff_y,
                 pressure: filtered_p,
                 tilt_x: smooth_tx,
                 tilt_y: smooth_ty,
                 twist: smooth_twist,
                 timestamp_ms,
-                velocity: self.ema_vel_doc_per_ms,
+                velocity,
                 is_corner: false,
-                should_emit,
+                should_emit: true,
                 corner_convergence: None,
                 corner_outgoing: None,
-                is_stationary_pressure_update,
+                is_stationary_pressure_update: false,
             };
         }
 
         // Pull-String ("Lazy Mouse") mode: tip rests inside fixed deadzone radius until string pulls taut.
         if self.mode == StabilizerMode::PullString {
+            if let Some(corner) = fast_corner {
+                return self.emit_corner_snap(
+                    &corner,
+                    eff_x,
+                    eff_y,
+                    safe_p,
+                    filtered_p,
+                    smooth_tx,
+                    smooth_ty,
+                    smooth_twist,
+                    timestamp_ms,
+                    safe_zoom,
+                    level,
+                    false,
+                );
+            }
             let radius_screen = if self.pull_string_radius_px > 0.5 {
                 self.pull_string_radius_px as f64
             } else {
@@ -1054,7 +1125,7 @@ impl InputStabilizer {
     /// Returns the full-tail catch-up target when the pen lifts, converging the lagged
     /// stabilized tip smoothly all the way to the exact final raw stylus coordinate.
     pub fn get_catch_up_target(&self) -> Option<(f64, f64, f64)> {
-        if !self.initialized || self.mode == StabilizerMode::PullString {
+        if !self.initialized || self.mode == StabilizerMode::PullString || self.is_raw_bypass() {
             return None;
         }
         let dx = self.last_raw_x - self.last_out_x;
@@ -1286,6 +1357,176 @@ impl InputStabilizer {
         });
         if self.recent_raw.len() > RAW_HISTORY_LEN {
             self.recent_raw.remove(0);
+        }
+    }
+
+    /// Builds the state-independent part of a cusp snapshot from a detected apex: the stylus
+    /// channels the pen had at the apex and, for lagged modes, a bounded convergence plan when
+    /// the gap from `last_out` is too large for a direct snap. Raw bypass never converges (it
+    /// emits the apex directly with no positional smoothing).
+    fn build_corner_snap(
+        &self,
+        apex_x: f64,
+        apex_y: f64,
+        zoom: f64,
+        allow_convergence: bool,
+    ) -> CornerSnap {
+        let apex_entry = self
+            .recent_raw
+            .iter()
+            .min_by(|a, b| {
+                let da = (a.x - apex_x).powi(2) + (a.y - apex_y).powi(2);
+                let db = (b.x - apex_x).powi(2) + (b.y - apex_y).powi(2);
+                da.total_cmp(&db)
+            })
+            .copied();
+        let (pressure, tilt_x, tilt_y, twist) = match apex_entry {
+            Some(e) => (e.pressure, e.tilt_x, e.tilt_y, e.twist),
+            None => (
+                self.last_pressure,
+                self.last_tilt_x,
+                self.last_tilt_y,
+                self.last_twist,
+            ),
+        };
+        let dist_to_apex = (apex_x - self.last_out_x).hypot(apex_y - self.last_out_y);
+        let max_direct_step = (3.5 / zoom).max(1.5);
+        let convergence = if allow_convergence && dist_to_apex > max_direct_step {
+            Some(CornerConvergencePlan {
+                mid_x: self.last_out_x + (apex_x - self.last_out_x) * 0.55,
+                mid_y: self.last_out_y + (apex_y - self.last_out_y) * 0.55,
+                apex_x,
+                apex_y,
+            })
+        } else {
+            None
+        };
+        CornerSnap {
+            apex_x,
+            apex_y,
+            pressure,
+            tilt_x,
+            tilt_y,
+            twist,
+            convergence,
+        }
+    }
+
+    /// Emits a detected cusp as a corner knot. In raw bypass (`raw_mode`) the apex is emitted
+    /// directly with `is_corner: true` and no positional smoothing, followed by the raw outgoing
+    /// sample in `corner_outgoing` so no raw sample is lost. In lagged modes the tip is advanced
+    /// onto the outgoing leg using the same bounded gain as the normal-mode corner handling.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_corner_snap(
+        &mut self,
+        corner: &CornerSnap,
+        eff_x: f64,
+        eff_y: f64,
+        raw_p: f32,
+        filtered_p: f32,
+        smooth_tx: f32,
+        smooth_ty: f32,
+        smooth_twist: f32,
+        timestamp_ms: f64,
+        zoom: f64,
+        level: f32,
+        raw_mode: bool,
+    ) -> StabilizedSample {
+        let apex_x = corner.apex_x;
+        let apex_y = corner.apex_y;
+        let apex_pressure = corner.pressure;
+        let apex_tilt_x = corner.tilt_x;
+        let apex_tilt_y = corner.tilt_y;
+        let apex_twist = corner.twist;
+
+        self.last_corner_sample = self.sample_count;
+        self.pos_pressure = apex_pressure;
+        self.pos_tilt_x = apex_tilt_x;
+        self.pos_tilt_y = apex_tilt_y;
+        self.pos_twist = apex_twist;
+        self.pos_x = apex_x;
+        self.pos_y = apex_y;
+
+        // Outgoing leg tangent.
+        let out_dx = eff_x - apex_x;
+        let out_dy = eff_y - apex_y;
+        let out_len = out_dx.hypot(out_dy);
+        if out_len > 1e-4 {
+            self.tangent_x = out_dx / out_len;
+            self.tangent_y = out_dy / out_len;
+            self.has_tangent = true;
+        }
+
+        let min_emit_doc = (0.35 / zoom).max(0.05);
+        let corner_outgoing = if raw_mode {
+            // No lag averaging: emit the apex as the corner knot and keep the raw outgoing
+            // sample intact as a separate post-apex point.
+            self.pos_x = eff_x;
+            self.pos_y = eff_y;
+            if out_len >= min_emit_doc {
+                self.set_last_out(eff_x, eff_y);
+                Some((eff_x, eff_y))
+            } else {
+                self.set_last_out(apex_x, apex_y);
+                None
+            }
+        } else {
+            let eff_len_doc = (Self::csp_base_length_px(level) / zoom).max(1e-4);
+            let k_out = clamp_f64(out_len / (out_len + eff_len_doc), 0.15, 0.92);
+            self.pos_x += (eff_x - self.pos_x) * k_out;
+            self.pos_y += (eff_y - self.pos_y) * k_out;
+            self.advance_pos_channels(filtered_p, smooth_tx, smooth_ty, smooth_twist, k_out as f32);
+            let post_out_dist = (self.pos_x - apex_x).hypot(self.pos_y - apex_y);
+            if post_out_dist >= min_emit_doc {
+                self.set_last_out(self.pos_x, self.pos_y);
+                Some((self.pos_x, self.pos_y))
+            } else {
+                self.set_last_out(apex_x, apex_y);
+                None
+            }
+        };
+
+        self.last_emitted_pressure = self.pos_pressure;
+        self.last_raw_x = eff_x;
+        self.last_raw_y = eff_y;
+        self.motion_anchor_x = eff_x;
+        self.motion_anchor_y = eff_y;
+        self.last_timestamp_ms = timestamp_ms;
+        // Reset raw history to start cleanly from the snapped apex + raw outgoing sample.
+        self.recent_raw.clear();
+        self.recent_raw.push(RawEntry {
+            x: apex_x,
+            y: apex_y,
+            pressure: apex_pressure,
+            tilt_x: apex_tilt_x,
+            tilt_y: apex_tilt_y,
+            twist: apex_twist,
+            ts_ms: (timestamp_ms - 1.0).max(0.0),
+        });
+        self.recent_raw.push(RawEntry {
+            x: eff_x,
+            y: eff_y,
+            pressure: raw_p,
+            tilt_x: smooth_tx,
+            tilt_y: smooth_ty,
+            twist: smooth_twist,
+            ts_ms: timestamp_ms,
+        });
+
+        StabilizedSample {
+            x: apex_x,
+            y: apex_y,
+            pressure: apex_pressure,
+            tilt_x: apex_tilt_x,
+            tilt_y: apex_tilt_y,
+            twist: apex_twist,
+            timestamp_ms,
+            velocity: self.ema_vel_doc_per_ms,
+            is_corner: true,
+            should_emit: true,
+            corner_convergence: corner.convergence,
+            corner_outgoing,
+            is_stationary_pressure_update: false,
         }
     }
 
@@ -1636,4 +1877,124 @@ pub fn apply_csp_post_correction(points: &[StrokePoint], level: u8) -> Vec<Strok
     }
 
     cur
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_stab() -> InputStabilizer {
+        InputStabilizer::new(StabilizerConfig {
+            stabilization: 0.0,
+            sharp_corners: false,
+            zoom: 1.0,
+            pressure_smoothing: 0.35,
+        })
+    }
+
+    #[test]
+    fn raw_zero_stabilization_passes_samples_through_unfiltered() {
+        let mut stab = raw_stab();
+        let mut t = 0.0;
+        for i in 0..12 {
+            stab.process(100.0 + i as f64 * 8.0, 100.0, 0.5 + i as f32 * 0.01, 0.0, 0.0, 0.0, t);
+            t += 4.0;
+        }
+        // Sub-0.35px steps would have been dropped under the old min_emit_doc gate, and the
+        // pressure alternates strongly so a 1-Euro filter would visibly lag and smooth it.
+        let samples: Vec<(f64, f64, f32, f32, f32, f32, f64)> = [
+            (200.0, 100.0, 0.25, 7.0, -3.0, 42.0),
+            (200.2, 100.0, 0.75, -5.0, 4.0, 250.0),
+            (200.4, 100.0, 0.30, 9.0, -2.0, 120.0),
+            (200.4, 100.0, 0.90, 1.0, 1.0, 300.0),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, y, p, tx, ty, tw))| {
+            let ts = t + i as f64 * 4.0;
+            let s = stab.process(x, y, p, tx, ty, tw, ts);
+            assert!(s.should_emit, "raw mode must emit every sample (i={i})");
+            assert!(!s.is_corner);
+            assert!(!s.is_stationary_pressure_update);
+            (
+                s.x, s.y, s.pressure, s.tilt_x, s.tilt_y, s.twist, s.velocity,
+            )
+        })
+        .collect();
+        let expected = [
+            // First new sample is a 12px jump from the last loop point at x=188.
+            (200.0, 100.0, 0.25, 7.0, -3.0, 42.0, 12.0 / 4.0),
+            (200.2, 100.0, 0.75, -5.0, 4.0, 250.0, 0.2 / 4.0),
+            (200.4, 100.0, 0.30, 9.0, -2.0, 120.0, 0.2 / 4.0),
+            (200.4, 100.0, 0.90, 1.0, 1.0, 300.0, 0.0),
+        ];
+        for (i, (got, want)) in samples.iter().zip(expected).enumerate() {
+            assert_eq!(got.0, want.0, "raw x pass-through i={i}");
+            assert_eq!(got.1, want.1, "raw y pass-through i={i}");
+            assert_eq!(got.2, want.2, "raw pressure pass-through i={i}");
+            assert_eq!(got.3, want.3, "raw tilt_x pass-through i={i}");
+            assert_eq!(got.4, want.4, "raw tilt_y pass-through i={i}");
+            assert_eq!(got.5, want.5, "raw twist pass-through i={i}");
+            assert!(
+                (got.6 - want.6).abs() < 1e-9,
+                "raw velocity must be direct step dt (i={i}): {} vs {}",
+                got.6,
+                want.6
+            );
+        }
+        assert_eq!(stab.get_catch_up_target(), None);
+        assert!(stab.flush_catch_up(100.0).is_empty());
+    }
+
+    #[test]
+    fn raw_zero_stabilization_still_detects_chord_window_cusp() {
+        let mut stab = InputStabilizer::new(StabilizerConfig {
+            stabilization: 0.0,
+            sharp_corners: true,
+            zoom: 1.0,
+            pressure_smoothing: 0.35,
+        });
+        let mut t = 0.0;
+        // Straight horizontal leg (>= 10 screen px incoming chord).
+        for i in 0..12 {
+            stab.process(100.0 + i as f64 * 8.0, 100.0, 0.7, 0.0, 0.0, 0.0, t);
+            t += 4.0;
+        }
+        let apex_x = 100.0 + 11.0 * 8.0;
+        // 90-degree turn straight down, single decisive outgoing excursion (>= 14 screen px).
+        let corner = stab.process(apex_x, 124.0, 0.7, 0.0, 0.0, 0.0, t);
+        assert!(corner.is_corner, "90 deg cusp must set is_corner at stab 0.0");
+        assert_eq!(corner.x, apex_x, "raw mode must not smooth the apex position");
+        assert_eq!(corner.y, 100.0, "apex y is the raw corner point");
+        assert_eq!(corner.corner_outgoing, Some((apex_x, 124.0)));
+        assert!(corner.should_emit);
+        assert_eq!(corner.velocity, 24.0 / 4.0);
+    }
+
+    #[test]
+    fn pull_string_mode_detects_cusp() {
+        let mut stab = InputStabilizer::new(StabilizerConfig {
+            stabilization: 0.0,
+            sharp_corners: true,
+            zoom: 1.0,
+            pressure_smoothing: 0.35,
+        })
+        .with_mode(StabilizerMode::PullString, 4.0);
+        let mut t = 0.0;
+        for i in 0..12 {
+            stab.process(100.0 + i as f64 * 8.0, 100.0, 0.7, 0.0, 0.0, 0.0, t);
+            t += 4.0;
+        }
+        let apex_x = 100.0 + 11.0 * 8.0;
+        // Pull-String holds inside the radius; a long 90-degree drop pulls taut and exposes the
+        // corner in the same sample.
+        let corner = stab.process(apex_x, 150.0, 0.7, 0.0, 0.0, 0.0, t);
+        assert!(
+            corner.is_corner,
+            "Pull-String must detect the cusp instead of returning early"
+        );
+        assert_eq!(corner.x, apex_x);
+        assert_eq!(corner.y, 100.0);
+        assert!(corner.should_emit && corner.corner_outgoing.is_some());
+    }
 }

@@ -1153,6 +1153,10 @@ export async function prepareBrushSettingsForCsp(
     stabilization: brush.stabilization,
     postCorrection: brush.postCorrection,
     sharpCorners: brush.sharpCorners ?? true,
+    simplifyTolerance:
+      typeof brush.simplifyTolerance === 'number' && Number.isFinite(brush.simplifyTolerance)
+        ? brush.simplifyTolerance
+        : 0.35,
     smoothing: brush.smoothing ?? true,
     customTipDataUrl: brush.tipDataUrl,
     customTipImage: tipImg,

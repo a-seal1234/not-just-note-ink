@@ -561,6 +561,7 @@ export interface CspBrush {
   stabilization: number;
   postCorrection?: number; // 0 to 5 (CSP Post-correction)
   sharpCorners?: boolean; // CSP Sharp angles
+  simplifyTolerance?: number; // Vector stroke simplification tolerance (default 0.35; 0.0 = bypass)
   pressureCurve?: [number, number][]; // Exact CSP cubic spline control points
   velocityCurve?: [number, number][];
   // CSP Ink & Density Controls
@@ -687,6 +688,7 @@ export interface BrushSettings {
   stabilization: number; // Stroke stabilization slider (0 to 50)
   postCorrection?: number; // 0 to 5 (CSP Post-correction spline refinement)
   sharpCorners?: boolean; // CSP Sharp angles corner-snapping toggle
+  simplifyTolerance?: number; // Vector stroke simplification tolerance (default 0.35; 0.0 = bypass)
   hardness: number; // Brush hardness (0.0 to 1.0)
   thickness?: number; // Elliptical thickness ratio (0.05 to 20.0)
   thicknessVertical?: boolean;
@@ -1363,14 +1365,32 @@ export interface BrushOverrides {
   pressureMin?: number;
   pressureMax?: number;
   stabilization?: number;
+  // --- Phase B: width dynamics captured on the stroke (used when `bakedWidths === false`) ---
+  /** CSP Starting/Ending taper settings applied to width at evaluation time. */
+  taper?: CspTaperSettings;
+  /** Whether raw (already calibrated) knot pressure modulates width (default true). */
+  usePressure?: boolean;
+  /** Minimum size factor at zero pressure (0..1). */
+  minSizeFactor?: number;
+  /** Pressure gamma sensitivity (provenance; already applied before pressure is stored). */
+  pressureCurveGamma?: number;
+  /** Per-pen light-pressure activation threshold / deadzone (0..0.95). */
+  pressureInputMin?: number;
+  /** Per-pen full-pressure saturation ceiling (0.05..1). */
+  pressureInputMax?: number;
+  /** Per-pen pressure curve control points `[[x, y], ...]`. */
+  pressureCurve?: [number, number][];
+  /** Bypass the global pressure curve and use the pen's own sensitivity. */
+  ignoreGlobalPressureCurve?: boolean;
   extra?: unknown;
 }
 
-/** Single control/sample point along a vector stroke (`velocity` intentionally omitted). */
+/** Single control/sample point along a vector stroke. */
 export interface VectorKnot {
   x: number;
   y: number;
   pressure?: number;
+  velocity?: number;
   width?: number;
   timestamp?: number;
   angle?: number;
@@ -1400,9 +1420,24 @@ export interface VectorStroke {
   capStyle: VectorCapStyle;
   joinStyle: VectorJoinStyle;
   miterLimit?: number;
+  /** Canvas zoom at draw time (used to scale simplification tolerance). */
+  drawZoom?: number;
   brushId?: string;
+  /** Phase C: content hash of the brush snapshot in `.ink` `brushes.json` (canonical SHA-256). */
+  brushHash?: string;
+  /** Phase C: content hash of a binary asset in `assets/<sha256>.bin` (tip/paper/image). */
+  assetHash?: string;
+  /** Phase C: content hash of a write-time selection mask in `masks/<sha256>.bin`. */
+  activeMaskHash?: string;
   brushOverrides?: BrushOverrides;
   seed?: number;
+  /**
+   * Width storage mode. `true` (or missing) = legacy/Pen/SVG strokes whose
+   * `knot.width` is authoritative. `false` = new stylus strokes whose width is
+   * derived non-destructively from raw calibrated `knot.pressure` + `brushOverrides`
+   * pressure/taper settings (see `evaluateStrokeWidths`).
+   */
+  bakedWidths?: boolean;
   knots: VectorKnot[];
   transform: VectorTransform;
   bounds: VectorBounds;
@@ -1451,6 +1486,18 @@ export type VectorOp =
       prevRev: number;
       nextRev: number;
     }
+  | {
+      op: 'geometry';
+      vecNum: VecNum;
+      beforeKnots: VectorKnot[];
+      afterKnots: VectorKnot[];
+      beforeClosed: boolean;
+      afterClosed: boolean;
+      beforeBounds: VectorBounds;
+      afterBounds: VectorBounds;
+      prevRev: number;
+      nextRev: number;
+    }
   | { op: 'reorder'; moves: VectorOrderMove[] }
   | { op: 'delete'; vecNum: VecNum; orderIndex: number; snapshot: VectorStroke };
 
@@ -1460,6 +1507,8 @@ export interface VectorLayerState {
   strokes: Record<string, VectorStroke>;
   order: VecNum[];
   history: VectorOp[];
+  /** Phase C: content hash of the layer-level active brush snapshot (persists across save/reload). */
+  layerBrushHash?: string;
 }
 
 export type PenToolMode = 'draw' | 'edit';
