@@ -245,6 +245,17 @@ export function useCanvasEffects({
           parts.push(`${Math.round(detail.pressure * 100)}%`);
         }
         el.textContent = parts.join('  ·  ');
+        // Also update cursor ring from the same source (canvas pointer stat)
+        // to ensure it works on tablet where viewport pointermove may not fire
+        if (detail.clientX !== undefined && detail.clientY !== undefined) {
+          showRingAtLocalPosRef.current?.(
+            detail.clientX,
+            detail.clientY,
+            undefined,
+            undefined,
+            undefined
+          );
+        }
       });
     };
     window.addEventListener('canvas-pointer-stat', handlePointerStat);

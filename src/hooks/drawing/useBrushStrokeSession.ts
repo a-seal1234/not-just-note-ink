@@ -235,7 +235,7 @@ export function useBrushStrokeSession(
     maxY: number;
     cachedRect: DOMRect | null;
     statRaf: number | null;
-    pendingStat: { x: number | null; y: number | null; pressure: number } | null;
+    pendingStat: { x: number | null; y: number | null; pressure: number; clientX?: number; clientY?: number } | null;
     /** The vector stroke was announced to peers (STROKE_START sent). */
     liveAnnounced: boolean;
     liveLayerId: string | null;
@@ -329,9 +329,9 @@ export function useBrushStrokeSession(
   );
 
   const dispatchPointerStat = useCallback(
-    (x: number | null, y: number | null, pressure: number) => {
+    (x: number | null, y: number | null, pressure: number, clientX?: number, clientY?: number) => {
       const s = vectorStateRef.current;
-      s.pendingStat = { x, y, pressure };
+      s.pendingStat = { x, y, pressure, clientX, clientY };
       if (s.statRaf !== null) return;
       if (typeof requestAnimationFrame === 'function') {
         s.statRaf = requestAnimationFrame(() => {
@@ -694,7 +694,9 @@ export function useBrushStrokeSession(
       dispatchPointerStat(
         Number.isFinite(pt.x) ? Math.round(pt.x) : null,
         Number.isFinite(pt.y) ? Math.round(pt.y) : null,
-        pt.pressure
+        pt.pressure,
+        e.clientX,
+        e.clientY
       );
       p.onCollabCursorMoveRef.current?.(pt.x, pt.y, isDrawingRef.current, getTool());
 
