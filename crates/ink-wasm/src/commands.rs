@@ -1120,6 +1120,24 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 layer.grid.bump_version();
                 rev
             };
+            // Phase D: append EditStroke to command log.
+            {
+                let docs = app.handle.documents();
+                let mgr = docs.read();
+                if let Some(doc) = mgr.get_document(&doc_id) {
+                    if let Some(stroke) = doc.layer(&layer_id).and_then(|l| l.meta.vector_strokes.as_ref()).and_then(|s| s.strokes.get(&vec_num)) {
+                        doc.command_log.append(ink_engine::io::command_log::DocOp::EditStroke {
+                            layer_id: layer_id.clone(),
+                            vec_num,
+                            stroke: stroke.clone(),
+                            brush_hash: stroke.brush_hash.clone(),
+                            seed: stroke.seed,
+                            draw_zoom: stroke.draw_zoom,
+                            active_mask_hash: stroke.active_mask_hash.clone(),
+                        });
+                    }
+                }
+            }
             app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
@@ -1155,6 +1173,17 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 layer.grid.bump_version();
                 rev
             };
+            // Phase D: append Transform to command log.
+            {
+                let docs = app.handle.documents();
+                let mgr = docs.read();
+                if let Some(doc) = mgr.get_document(&doc_id) {
+                    doc.command_log.append(ink_engine::io::command_log::DocOp::Transform {
+                        layer_id: layer_id.clone(),
+                        matrix: transform,
+                    });
+                }
+            }
             app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,
@@ -1213,6 +1242,13 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 let layer = doc
                     .layer_mut(&layer_id)
                     .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+                // Phase D: capture snapshot before deletion for command log.
+                let snapshot = layer
+                    .meta
+                    .vector_strokes
+                    .as_ref()
+                    .and_then(|s| s.strokes.get(&vec_num))
+                    .cloned();
                 let deleted = layer
                     .meta
                     .vector_strokes
@@ -1224,6 +1260,18 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 }
                 deleted
             };
+            // Phase D: append DeleteStroke to command log with snapshot.
+            {
+                let docs = app.handle.documents();
+                let mgr = docs.read();
+                if let Some(doc) = mgr.get_document(&doc_id) {
+                    doc.command_log.append(ink_engine::io::command_log::DocOp::DeleteStroke {
+                        layer_id: layer_id.clone(),
+                        vec_num,
+                        snapshot,
+                    });
+                }
+            }
             app.handle.send_command(EngineCommand::Njn(NjnCommand::RebuildVectorMesh {
                 doc_id,
                 layer_id,

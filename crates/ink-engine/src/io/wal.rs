@@ -77,6 +77,9 @@ struct RecoveryManifest {
     /// Phase C: mask-snapshot hashes (`masks/<hash>.bin` siblings).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mask_hashes: Vec<String>,
+    /// Phase D: document-scoped command log for replay/reconstruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command_log_json: Option<String>,
 }
 
 fn default_dpi() -> u32 {
@@ -382,6 +385,11 @@ pub fn encode_document_checkpoint(
         brushes_json,
         asset_hashes,
         mask_hashes,
+        command_log_json: if doc.command_log.entries.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8(doc.command_log.to_bytes()?).map_err(|e| e.to_string())?)
+        },
     };
     let manifest_json = serde_json::to_string(&manifest)
         .map_err(|e| format!("Failed to serialize recovery manifest: {e}"))?;
@@ -561,6 +569,12 @@ pub fn replay_recovery_into_document(
                     },
                 );
             }
+        }
+    }
+    // Phase D: rehydrate command log from the recovery manifest (if present).
+    if let Some(command_log_json) = manifest.command_log_json.as_deref() {
+        if let Some(cmd_log) = crate::io::command_log::CommandLog::from_bytes(command_log_json.as_bytes()) {
+            doc.command_log = cmd_log;
         }
     }
     Ok((doc, strokes_replayed, mutations_replayed))

@@ -137,6 +137,23 @@ impl EngineCore {
                                 );
                                 state.set_layer_brush_defaults(brush_defaults.clone());
                             }
+                            // Phase D: append ChangeLayerBrush to command log + bump preview_gen.
+                            let brush_snapshot = serde_json::to_value(&self.full_brush).unwrap_or(serde_json::Value::Null);
+                            let brush_hash = crate::io::content_store::stored_hash(&brush_snapshot);
+                            doc.command_log.append(
+                                crate::io::command_log::DocOp::ChangeLayerBrush {
+                                    layer_id: layer_id.clone(),
+                                    brush_config: brush_snapshot,
+                                    brush_hash: Some(brush_hash.clone()),
+                                },
+                            );
+                            doc.preview_gen += 1;
+                            // Update layer_brush_hash for GC.
+                            if let Some(layer) = doc.layer_mut(&layer_id) {
+                                if let Some(state) = layer.meta.vector_strokes.as_mut() {
+                                    state.set_layer_brush_hash(Some(brush_hash));
+                                }
+                            }
                         }
                     }
                     let (dx, dy) = crate::vector::canvas_css_to_doc(

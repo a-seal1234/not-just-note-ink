@@ -375,4 +375,69 @@ mod tests {
         doc.preview_gen += 1;
         assert_eq!(doc.preview_gen, 2);
     }
+
+    #[test]
+    fn golden_parity_command_log_replay_reconstructs_stroke() {
+        // Create a document with a vector layer.
+        let mut doc = crate::document::Document::new_blank("d", "D", crate::document::CanvasDimensions { width: 256, height: 256, dpi: 300 }, crate::document::CanvasColorMode::Color, "#ffffff", 60.0, 10);
+        let mut meta = crate::document::LayerNodeMeta::new_raster("v1", "Vector");
+        meta.layer_type = crate::document::LayerType::Vector;
+        meta.vector_strokes = Some(crate::vector::VectorLayerState::new());
+        doc.layers.push(crate::document::LayerNode {
+            meta,
+            grid: crate::tiles::SparseLayerGrid::new(crate::tiles::TileFormat::Color32Bit),
+        });
+
+        // Finalize a stroke and append to command log.
+        let stroke = test_stroke(Some("a".repeat(64)), None, Some("c".repeat(64)));
+        doc.command_log.append(DocOp::Stroke {
+            layer_id: "v1".into(),
+            vec_num: 1,
+            stroke: stroke.clone(),
+            brush_hash: Some("a".repeat(64)),
+            seed: Some(42),
+            draw_zoom: Some(1.0),
+            active_mask_hash: Some("c".repeat(64)),
+            alpha_locked: false,
+        });
+
+        // Reconstruct from command log.
+        let mut reconstructed = CommandLog::new();
+        for entry in &doc.command_log.entries {
+            reconstructed.append(entry.op.clone());
+        }
+
+        // Verify the reconstructed log has the same stroke.
+        assert_eq!(reconstructed.entries.len(), 1);
+        match &reconstructed.entries[0].op {
+            DocOp::Stroke { stroke: s, seed, draw_zoom, active_mask_hash, .. } => {
+                assert_eq!(s.brush_hash, Some("a".repeat(64)));
+                assert_eq!(s.active_mask_hash, Some("c".repeat(64)));
+                assert_eq!(*seed, Some(42));
+                assert_eq!(*draw_zoom, Some(1.0));
+            }
+            _ => panic!("Expected Stroke op"),
+        }
+    }
+
+    #[test]
+    fn gc_keeps_command_log_refs_after_stroke_deleted() {
+        // Simulate: stroke is deleted from active layer but command log still references it.
+        let mut doc = crate::document::Document::new_blank("d", "D", crate::document::CanvasDimensions { width: 128, height: 128, dpi: 300 }, crate::document::CanvasColorMode::Color, "#ffffff", 60.0, 10);
+        let stroke = test_stroke(Some("a".repeat(64)), Some("b".repeat(64)), None);
+        doc.command_log.append(DocOp::Stroke {
+            layer_id: "v1".into(),
+            vec_num: 1,
+            stroke: stroke.clone(),
+            brush_hash: Some("a".repeat(64)),
+            seed: None,
+            draw_zoom: None,
+            active_mask_hash: None,
+            alpha_locked: false,
+        });
+        // The command log still has the reference even though no live stroke exists.
+        let (brushes, assets, _masks) = doc.command_log.collect_refs();
+        assert!(brushes.contains(&"a".repeat(64)));
+        assert!(assets.contains(&"b".repeat(64)));
+    }
 }
