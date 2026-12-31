@@ -92,6 +92,9 @@ pub struct ActiveVectorToolStyle {
     pub taper: Option<CspTaperSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simplify_tolerance: Option<f64>,
+    /// Camera zoom at draw time; when absent Rust falls back to the live camera zoom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
 }
 
 const fn default_one() -> f32 {

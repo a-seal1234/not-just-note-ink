@@ -74,6 +74,7 @@ export interface ActiveVectorToolStyle {
   naturalPressureTips?: boolean;
   taper?: import('../types/editor').CspTaperSettings;
   simplifyTolerance?: number;
+  zoom?: number;
 }
 
 export interface VectorStrokeEndResult {

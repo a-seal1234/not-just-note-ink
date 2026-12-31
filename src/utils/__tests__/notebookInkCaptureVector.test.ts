@@ -121,6 +121,64 @@ describe('convertVectorStrokesToOverlay — shared width formula', () => {
   });
 });
 
+describe('convertVectorStrokesToOverlay — derived (bakedWidths === false) widths', () => {
+  it('derives pressure x taper widths instead of knot.width for non-baked strokes', () => {
+    const overlay = convertVectorStrokesToOverlay(
+      [
+        {
+          stroke: makeStroke({
+            baseWidth: 10,
+            bakedWidths: false,
+            brushOverrides: {
+              usePressure: true,
+              minSizeFactor: 0.2,
+              taper: {
+                useIn: true,
+                inLength: 10,
+                inRatio: 0,
+                useOut: false,
+                outLength: 0,
+                outRatio: 1,
+                inOutType: 2,
+                startingSharpness: 0.5,
+              },
+            },
+            knots: [
+              makeKnot(0, 0, { width: 99, pressure: 0.5 }),
+              makeKnot(10, 0, { width: 99, pressure: 1 }),
+            ],
+          }),
+        },
+      ],
+      identityMapping
+    );
+    const widths = overlay!.paths[0].points.map((p) => p.width);
+    // First knot: p=0.5 -> pressure width 6; taper factor at cum=0 is 0 -> 0.
+    expect(widths[0]).toBeCloseTo(0, 6);
+    // Second knot: cum=10 >= inLength -> factor 1; p=1 -> pressure width 10.
+    expect(widths[1]).toBeCloseTo(10, 6);
+  });
+
+  it('keeps baked strokes on knot.width formula unchanged', () => {
+    const overlay = convertVectorStrokesToOverlay(
+      [
+        {
+          stroke: makeStroke({
+            baseWidth: 10,
+            bakedWidths: true,
+            brushOverrides: {
+              taper: { useIn: true, inLength: 10, inRatio: 0, outLength: 0, outRatio: 1, inOutType: 2 },
+            },
+            knots: [makeKnot(0, 0, { width: 9, pressure: 0.5 })],
+          }),
+        },
+      ],
+      identityMapping
+    );
+    expect(overlay!.paths[0].points[0].width).toBe(9);
+  });
+});
+
 describe('convertVectorStrokesToOverlay — skip rules & normalization', () => {
   it('skips eraser strokes, deleted strokes, and empty-knot strokes', () => {
     const overlay = convertVectorStrokesToOverlay(

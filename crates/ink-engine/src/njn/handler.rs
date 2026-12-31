@@ -69,6 +69,21 @@ impl EngineCore {
                         .unwrap_or((0.0, 0.0))
                 };
                 if doc_w > 0.0 && doc_h > 0.0 {
+                    // Phase B: push the active brush width dynamics as the layer's defaults so
+                    // non-baked strokes without self-contained overrides resolve identically and
+                    // brush changes invalidate the per-stroke geometry cache.
+                    let brush_defaults = crate::vector::StrokeDefaultDynamics::from_brush(&self.full_brush);
+                    {
+                        let mut docs = self.documents.write();
+                        if let Some(doc) = docs.get_document_mut(&doc_id) {
+                            if let Some(layer) = doc.layer_mut(&layer_id) {
+                                let state = layer.meta.vector_strokes.get_or_insert_with(
+                                    crate::vector::VectorLayerState::new,
+                                );
+                                state.set_layer_brush_defaults(brush_defaults.clone());
+                            }
+                        }
+                    }
                     let (dx, dy) = crate::vector::canvas_css_to_doc(
                         &self.camera,
                         doc_w,
@@ -235,7 +250,7 @@ impl EngineCore {
                     });
                     if !matches {
                         None
-                    } else if let Some(in_flight) = self.in_flight_vector_stroke.take() {
+                    } else if let Some(mut in_flight) = self.in_flight_vector_stroke.take() {
                         if in_flight.style.tool == crate::vector::VectorTool::Eraser {
                             self.vector_stroke_pipeline.reset();
                             Some(crate::vector::VectorStrokeEndResult {
@@ -277,12 +292,52 @@ impl EngineCore {
                             if finalized_pts.is_empty() {
                                 None
                             } else {
+                                // Persist the width dynamics that produced this stroke so it can be
+                                // re-evaluated non-destructively on any machine (Phase B).
+                                let bo = in_flight.style.brush_overrides.get_or_insert_with(
+                                    crate::vector::BrushOverrides::default,
+                                );
+                                if bo.use_pressure.is_none() {
+                                    bo.use_pressure = Some(
+                                        in_flight
+                                            .style
+                                            .use_pressure
+                                            .unwrap_or(self.full_brush.use_pressure),
+                                    );
+                                }
+                                if bo.min_size_factor.is_none() {
+                                    bo.min_size_factor = Some(
+                                        in_flight
+                                            .style
+                                            .min_size_factor
+                                            .unwrap_or(self.full_brush.min_size_factor),
+                                    );
+                                }
+                                if bo.pressure_curve.is_none() {
+                                    bo.pressure_curve = self
+                                        .full_brush
+                                        .effective_pressure_curve()
+                                        .map(|p| p.to_vec());
+                                }
                                 let taper = in_flight
                                     .style
                                     .taper
                                     .as_ref()
                                     .or(self.full_brush.taper.as_ref());
-                                let tol = in_flight.style.simplify_tolerance.unwrap_or(0.5);
+                                // Resolve draw zoom: prefer the zoom captured on Begin, otherwise
+                                // fall back to the live camera zoom.
+                                let draw_zoom = in_flight
+                                    .style
+                                    .zoom
+                                    .filter(|z| z.is_finite() && *z > 0.0)
+                                    .map(f64::from)
+                                    .unwrap_or_else(|| (self.camera.zoom as f64).max(0.05));
+                                in_flight.style.zoom = Some(draw_zoom as f32);
+                                let tol = crate::vector::simplify::resolve_effective_tolerance(
+                                    in_flight.style.simplify_tolerance.unwrap_or(0.35),
+                                    draw_zoom,
+                                    in_flight.style.base_width as f64,
+                                );
                                 let mut stroke = crate::vector::finalize_vector_stroke_from_points(
                                     &in_flight,
                                     &finalized_pts,
@@ -389,6 +444,26 @@ impl EngineCore {
                     s.doc_id == doc_id && s.layer_id == layer_id && s.temp_id == temp_id
                 });
                 if matches {
+                    // Eraser cancel: strokes hard-deleted during this drag must be restored
+                    // (snapshots live in the layer's VectorOp::Delete history entries).
+                    if let Some(in_flight) = self.in_flight_vector_stroke.take() {
+                        if in_flight.style.tool == crate::vector::VectorTool::Eraser
+                            && !in_flight.erased_vec_nums.is_empty()
+                        {
+                            let mut docs = self.documents.write();
+                            if let Some(doc) = docs.get_document_mut(&doc_id) {
+                                if let Some(layer) = doc.layer_mut(&layer_id) {
+                                    if let Some(state) = layer.meta.vector_strokes.as_mut() {
+                                        let restored =
+                                            state.cancel_erased(&in_flight.erased_vec_nums);
+                                        if restored > 0 {
+                                            layer.grid.bump_version();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     self.vector_stroke_pipeline.reset();
                     self.in_flight_vector_stroke = None;
                     self.rebuild_vector_layer_mesh(&doc_id, &layer_id);

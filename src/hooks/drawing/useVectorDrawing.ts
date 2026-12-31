@@ -170,6 +170,10 @@ export function commitVectorStrokeOrErase({
     opacity: bs.opacity ?? 1.0,
     capStyle: bs.vectorCapStyle ?? 'round',
     joinStyle: bs.vectorJoinStyle ?? 'round',
+    // JS fallback commits baked knots (`applyTaperToKnots` above), so the
+    // widths are authoritative; mark explicitly so the derived-width path
+    // (`bakedWidths === false`, Rust stylus strokes) never re-derives them.
+    bakedWidths: true,
     transform: [1, 0, 0, 1, 0, 0],
     bounds,
     rev: 0,

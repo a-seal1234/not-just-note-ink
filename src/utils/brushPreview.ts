@@ -1034,6 +1034,7 @@ export function renderBrushPreview(
       stabilization: 0,
       postCorrection: 0,
       sharpCorners: true,
+      simplifyTolerance: 0.35,
       pressureCurve: merged.pressureCurve,
       pressureCurveGamma: merged.pressureCurveGamma,
       pressureSmoothing: merged.pressureSmoothing,

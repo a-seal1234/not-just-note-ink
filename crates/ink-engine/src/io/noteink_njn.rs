@@ -910,7 +910,8 @@ mod noteink_tests {
                     tilt_x: None,
                     tilt_y: None,
                     twist: None,
-                },
+                
+                    velocity: None,},
                 crate::vector::VectorKnot {
                     x: 3.0,
                     y: 4.0,
@@ -924,7 +925,8 @@ mod noteink_tests {
                     tilt_x: None,
                     tilt_y: None,
                     twist: None,
-                },
+                
+                    velocity: None,},
             ],
             transform: crate::vector::identity_transform(),
             bounds: crate::vector::Bounds {
@@ -934,7 +936,10 @@ mod noteink_tests {
                 max_y: 4.0,
             },
             rev: 0,
-        });
+        
+            draw_zoom: None,
+        
+            baked_widths: true,});
         doc1.layer_mut(top1).unwrap().meta.vector_strokes = Some(vstate);
         // PdfLinked layer: metadata-only, zero tile allocation.
         let mut pdf_meta = LayerNodeMeta::new_raster("pdf-layer-1", "Lecture PDF");
@@ -1239,7 +1244,10 @@ mod noteink_tests {
             transform: crate::vector::identity_transform(),
             bounds: crate::vector::Bounds::default(),
             rev: 0,
-        });
+        
+            draw_zoom: None,
+        
+            baked_widths: true,});
         doc.layer_mut(top).unwrap().meta.vector_strokes = Some(vstate);
 
         let saved = serialize_ink_document(&doc, 1, None).unwrap();

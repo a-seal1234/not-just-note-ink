@@ -433,6 +433,7 @@ export function buildSaveableCspBrush(
     stabilization: bs.stabilization,
     postCorrection: bs.postCorrection,
     sharpCorners: bs.sharpCorners,
+    simplifyTolerance: bs.simplifyTolerance ?? 0.35,
     pressureCurve: bs.pressureCurve,
     velocityCurve: bs.velocityCurve,
     brushDensity: bs.brushDensity,

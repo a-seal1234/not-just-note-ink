@@ -336,6 +336,7 @@ export function buildSecondaryBrushSettings(
     stabilization: 0,
     postCorrection: 0,
     sharpCorners: primaryBs.sharpCorners,
+    simplifyTolerance: primaryBs.simplifyTolerance ?? 0.35,
     hardness: cfg.hardness ?? primaryBs.hardness ?? 1.0,
     thickness: cfg.thickness ?? 1.0,
     thicknessVertical: cfg.thicknessVertical ?? false,

@@ -14,6 +14,9 @@ import {
   applyTaperToKnots,
   buildStrokeOutline,
   catmullRomResample,
+  evaluateCspTaperSizeFactors,
+  evaluatePressureWidth,
+  evaluateStrokeWidths,
   resolveKnotWidth,
   resolveStrokeCapStyle,
   resolveStrokeJoinStyle,
@@ -22,7 +25,7 @@ import {
   stabilizeVectorPoints,
 } from '../vectorStrokeGeometry';
 import type { VectorGeometryPoint } from '../vectorStrokeGeometry';
-import type { CspTaperSettings, VectorKnot } from '../../types/editor';
+import type { BrushOverrides, CspTaperSettings, VectorKnot, VectorStroke } from '../../types/editor';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -311,5 +314,238 @@ describe('round2', () => {
     expect(round2(-0.001)).toBe(0);
     expect(Object.is(round2(-0.001), 0)).toBe(true);
     expect(round2(42)).toBe(42);
+  });
+});
+// ---------------------------------------------------------------------------
+// Phase B: derived widths for non-baked (`bakedWidths === false`) strokes
+// ---------------------------------------------------------------------------
+
+function makeStroke(
+  knots: VectorKnot[],
+  opts: { baseWidth?: number; bakedWidths?: boolean; brushOverrides?: BrushOverrides } = {}
+): VectorStroke {
+  return {
+    vecNum: 0,
+    layerId: 'l1',
+    visible: true,
+    locked: false,
+    tool: 'brush',
+    curveType: 'catmull-rom',
+    closed: false,
+    color: '#000000',
+    baseWidth: opts.baseWidth ?? 10,
+    opacity: 1,
+    capStyle: 'round',
+    joinStyle: 'miter',
+    knots,
+    transform: [1, 0, 0, 1, 0, 0],
+    bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 },
+    rev: 0,
+    ...(opts.bakedWidths === undefined ? {} : { bakedWidths: opts.bakedWidths }),
+    ...(opts.brushOverrides ? { brushOverrides: opts.brushOverrides } : {}),
+  };
+}
+
+describe('evaluateStrokeWidths — baked legacy parity', () => {
+  it('matches resolveKnotWidth per knot for legacy (baked) strokes', () => {
+    const stroke = makeStroke(
+      [
+        { x: 0, y: 0, pressure: 0.2, width: 6 },
+        { x: 10, y: 0, pressure: 0.5, width: 0 },
+        { x: 20, y: 0, pressure: 1, width: -1 },
+        { x: 30, y: 0, pressure: NaN },
+      ],
+      { baseWidth: 10, bakedWidths: true }
+    );
+    expect(evaluateStrokeWidths(stroke)).toEqual(
+      stroke.knots.map((k) => resolveKnotWidth(k, 10))
+    );
+    expect(evaluateStrokeWidths(stroke)).toEqual([6, 5, 10, 10]);
+  });
+
+  it('treats missing bakedWidths as baked (legacy default true)', () => {
+    const stroke = makeStroke([{ x: 0, y: 0, pressure: 0.2, width: 7 }], { baseWidth: 10 });
+    expect(evaluateStrokeWidths(stroke)).toEqual([7]);
+  });
+
+  it('ignores derived brushOverrides taper on baked strokes', () => {
+    const stroke = makeStroke([{ x: 0, y: 0, pressure: 0.2, width: 8 }], {
+      baseWidth: 10,
+      bakedWidths: true,
+      brushOverrides: { taper: taper({ useIn: true, inLength: 10, inRatio: 0.1 }) },
+    });
+    expect(evaluateStrokeWidths(stroke)).toEqual([8]);
+  });
+
+  it('returns [] for an empty knot list', () => {
+    expect(evaluateStrokeWidths(makeStroke([]))).toEqual([]);
+  });
+});
+
+describe('evaluatePressureWidth — mirrors Rust calculate_stroke_width', () => {
+  it('returns base when usePressure is false', () => {
+    expect(evaluatePressureWidth(0.3, 20, false, 0.1)).toBe(20);
+  });
+
+  it('gamma=1 linear: minF + (1-minF) * p', () => {
+    // base 10, minF 0.2, p 0.5 -> factor 0.2 + 0.8*0.5 = 0.6 -> width 6
+    expect(evaluatePressureWidth(0.5, 10, true, 0.2)).toBeCloseTo(6, 6);
+  });
+
+  it('applies the brush pressure curve LUT after gamma', () => {
+    const curve: [number, number][] = [
+      [0, 0],
+      [0.5, 0.8],
+      [1, 1],
+    ];
+    const linear = evaluatePressureWidth(0.5, 10, true, 0, 1.0);
+    const curved = evaluatePressureWidth(0.5, 10, true, 0, 1.0, curve);
+    expect(linear).toBeCloseTo(5, 6); // (0.5)*10
+    expect(curved).toBeGreaterThan(linear); // curve pushes 0.5 -> 0.8
+    expect(curved).toBeCloseTo(8, 1);
+  });
+
+  it('forces the 0.25px light-pressure contact floor when p > 0.005', () => {
+    // Steep curve at p=0.05, minF 0: raw 0.5 already above floor 0.25.
+    expect(evaluatePressureWidth(0.05, 10, true, 0)).toBeCloseTo(0.5, 6);
+    // A curve pushing mapped to 0 at p=0.01: raw 0 -> lifted to 0.25 floor.
+    expect(
+      evaluatePressureWidth(0.01, 10, true, 0, 1.0, [[0, 0], [0.01, 0], [1, 1]])
+    ).toBeCloseTo(0.25, 6);
+  });
+
+  it('caps the floor at base * 2.0 for huge widths', () => {
+    expect(evaluatePressureWidth(0.05, 10, true, 0, 1.0, [[0, 0], [0.05, 0], [1, 1]])).toBeLessThanOrEqual(20);
+    expect(evaluatePressureWidth(1.0, 10, true, 0.5)).toBeCloseTo(10, 6);
+  });
+
+  it('allows p <= 0.005 to taper down to 0.1px', () => {
+    expect(evaluatePressureWidth(0.0, 10, true, 0)).toBeCloseTo(0.1, 6);
+    expect(evaluatePressureWidth(0.005, 10, true, 0)).toBeCloseTo(0.1, 6);
+  });
+
+  it('clamps base to >= 0.1 and caps the contact floor at 2x base', () => {
+    // base=0.1; p=0.5, minF=0 -> raw 0.05 lifted to floor 0.25 -> capped at 0.2.
+    expect(evaluatePressureWidth(0.5, 0, true, 0)).toBeCloseTo(0.2, 6);
+  });
+});
+
+describe('evaluateStrokeWidths — derived (bakedWidths === false)', () => {
+  it('derives pressure widths at gamma 1 with no re-calibration', () => {
+    const stroke = makeStroke(
+      [
+        { x: 0, y: 0, pressure: 0.25 },
+        { x: 10, y: 0, pressure: 0.5 },
+        { x: 20, y: 0, pressure: 1 },
+      ],
+      {
+        baseWidth: 10,
+        bakedWidths: false,
+        brushOverrides: { usePressure: true, minSizeFactor: 0.2 },
+      }
+    );
+    // minF 0.2: p 0.25 -> 0.2+0.8*0.25=0.4 -> 4; p 0.5 -> 6; p 1 -> 10
+    const widths = evaluateStrokeWidths(stroke);
+    expect(widths[0]).toBeCloseTo(4, 6);
+    expect(widths[1]).toBeCloseTo(6, 6);
+    expect(widths[2]).toBeCloseTo(10, 6);
+  });
+
+  it('returns flat baseWidth when usePressure is false, ignoring pressure', () => {
+    const stroke = makeStroke(
+      [
+        { x: 0, y: 0, pressure: 0.05 },
+        { x: 10, y: 0, pressure: 0.9 },
+      ],
+      { baseWidth: 12, bakedWidths: false, brushOverrides: { usePressure: false } }
+    );
+    expect(evaluateStrokeWidths(stroke)).toEqual([12, 12]);
+  });
+
+  it('applies the CSP taper size factor on top of pressure widths', () => {
+    // 20px path along x; inLength 10, inRatio 0.2 -> cum 0 factor 0.2 at start.
+    const stroke = makeStroke(
+      [
+        { x: 0, y: 0, pressure: 1 },
+        { x: 5, y: 0, pressure: 1 },
+        { x: 10, y: 0, pressure: 1 },
+        { x: 20, y: 0, pressure: 1 },
+      ],
+      {
+        baseWidth: 10,
+        bakedWidths: false,
+        brushOverrides: {
+          usePressure: true,
+          minSizeFactor: 0.1,
+          taper: taper({
+            useIn: true,
+            inLength: 10,
+            inRatio: 0.2,
+            inOutType: 2,
+            startingSharpness: 1,
+            affectSize: true,
+            minSizeRatio: 0,
+          }),
+        },
+      }
+    );
+    const widths = evaluateStrokeWidths(stroke);
+    // p=1 -> pressure width 10; start factor = shape_taper_ramp(0, 1) = 0
+    expect(widths[0]).toBeCloseTo(0, 6);
+    expect(widths[3]).toBeCloseTo(10, 6); // past inLength
+  });
+
+  it('uses inOutType 1 (percentage span) and minSizeRatio', () => {
+    const t = taper({
+      useIn: true,
+      inOutType: 1,
+      inRatio: 0.5,
+      startingSharpness: 0.5,
+      minSizeRatio: 0.5,
+      affectSize: true,
+    });
+    // 100px path; inSpan = 100 * 0.5 = 50px. At cum=0: raw 0 -> size 0.5.
+    const factors = evaluateCspTaperSizeFactors(
+      [
+        { x: 0, y: 0 },
+        { x: 50, y: 0 },
+        { x: 100, y: 0 },
+      ],
+      t
+    );
+    expect(factors[0]).toBeCloseTo(0.5, 6);
+    expect(factors[1]).toBeCloseTo(1, 6);
+    expect(factors[2]).toBeCloseTo(1, 6);
+  });
+
+  it('scales the out taper length by exit velocity when inOutBySpeed is on', () => {
+    const knots = [
+      { x: 0, y: 0, velocity: 0 },
+      { x: 50, y: 0, velocity: 0 },
+      { x: 100, y: 0, velocity: 2 },
+    ];
+    const baseTaper = taper({
+      useOut: true,
+      outLength: 20,
+      outRatio: 0,
+      inOutType: 2,
+      endingSharpness: 0.5,
+      inOutBySpeed: true,
+    });
+    const fast = evaluateCspTaperSizeFactors(knots, baseTaper, 2);
+    // speedMult = clamp(0.65 + 2*0.85) = 2.2 -> outSpan 44px.
+    // At last knot dEnd=0 -> factor 0 (raw shape_ramp(0) = 0)
+    expect(fast[2]).toBeCloseTo(0, 6);
+    // At x=50 dEnd=50 > 44 -> factor 1
+    expect(fast[1]).toBeCloseTo(1, 6);
+  });
+
+  it('is inactive when inOutType is 0 or neither useIn/useOut', () => {
+    const knots = [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+    ];
+    expect(evaluateCspTaperSizeFactors(knots, taper({ inOutType: 0, useIn: true, inLength: 10 }))).toEqual([1, 1]);
+    expect(evaluateCspTaperSizeFactors(knots, taper({ inOutType: 2 }))).toEqual([1, 1]);
   });
 });

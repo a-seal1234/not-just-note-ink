@@ -111,7 +111,12 @@ fn brush_feel_pressure_path_has_low_latency() {
 #[test]
 fn brush_feel_pressure_jitter_is_still_suppressed() {
     // Cheap-tablet ±0.02 alternating pressure noise at constant hand pressure.
-    let mut stab = InputStabilizer::new(StabilizerConfig::default());
+    // Phase A: stabilization 0.0 is a true raw bypass (pressure is emitted unfiltered),
+    // so the filter is exercised at a normal stabilization level.
+    let mut stab = InputStabilizer::new(StabilizerConfig {
+        stabilization: 10.0,
+        ..StabilizerConfig::default()
+    });
     let mut t = 0.0;
     let mut outs = Vec::new();
     for i in 0..200 {
@@ -580,7 +585,9 @@ fn per_pen_pressure_pipeline_honors_gamma_input_range_smoothing_and_global_bypas
             min_size_factor: 0.0,
             use_pressure: true,
             pressure_smoothing: smoothing,
-            stabilization: 0.0,
+            // Phase A: stabilization 0.0 is a raw bypass that also skips pressure smoothing;
+            // use a normal stabilization level so the pressure filter is exercised.
+            stabilization: 10.0,
             enable_flick_taper: false,
             zoom: 1.0,
             ..Default::default()
@@ -590,8 +597,11 @@ fn per_pen_pressure_pipeline_honors_gamma_input_range_smoothing_and_global_bypas
             let noise = if i % 2 == 0 { 0.04 } else { -0.04 };
             pipe.push_move(100.0 + i as f64 * 2.0, 100.0, 0.5 + noise, 0.0, 0.0, 0.0, i as f64 * DT, false);
         }
-        let pts = pipe.end(121.0 * DT).finalized_points.unwrap();
-        let slice = &pts[pts.len() / 3..];
+        // Measure the committed live body BEFORE `end()`: the pen-up catch-up tail
+        // intentionally replays raw stylus pressure and would mask the filter comparison.
+        let body = pipe.committed_points().to_vec();
+        let _ = pipe.end(121.0 * DT);
+        let slice = &body[body.len() / 3..];
         let max = slice.iter().map(|p| p.pressure).fold(f32::MIN, f32::max);
         let min = slice.iter().map(|p| p.pressure).fold(f32::MAX, f32::min);
         max - min
@@ -1783,8 +1793,9 @@ fn brush_feel_no_gain_pumping_on_quantized_slow_stroke() {
 
 #[test]
 fn brush_feel_zero_stab_filters_coil_noise_without_dropping_slow_500hz_strokes() {
-    // 1. Sub-pixel electromagnetic coil noise (±0.15 px) at stab=0, zoom=1.0 must NOT emit
-    //    zig-zag micro-knots into the spline.
+    // Phase A: stabilization 0.0 is a true raw bypass — every raw sample is emitted 1:1
+    // (no min-emit coalescing, no pressure/tilt/twist filtering). Zig-zag micro-knots are
+    // intentionally preserved here; simplification/cleanup belongs to a non-zero tolerance.
     let mut noise_pipe = NativeStrokePipeline::new();
     noise_pipe.begin(200.0, 200.0, 0.6, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(0.0));
     for i in 1..=40 {
@@ -1793,26 +1804,29 @@ fn brush_feel_zero_stab_filters_coil_noise_without_dropping_slow_500hz_strokes()
     }
     assert_eq!(
         noise_pipe.committed_points().len(),
-        1,
-        "Sub-pixel ±0.15px coil noise at stab=0 must not spawn micro-knots"
+        41,
+        "Raw bypass at stab=0 must emit every sample 1:1 (touchdown + 40 moves)"
     );
+    let last_noise = noise_pipe.committed_points().last().unwrap();
+    assert!((last_noise.x - (200.0 + 0.15)).abs() < 1e-9);
+    assert!((last_noise.y - (200.0 - 0.15)).abs() < 1e-9);
 
     // 2. Very slow 500 Hz stroke (0.04 px/packet for 200 packets = 8.0 px total) at stab=0
-    //    must accumulate cleanly from `last_out` and emit continuous knots (never drop!).
+    //    must emit every sample and track to the exact final coordinate.
     let mut slow_pipe = NativeStrokePipeline::new();
     slow_pipe.begin(100.0, 100.0, 0.6, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(0.0));
     for i in 1..=200 {
         slow_pipe.push_move(100.0 + i as f64 * 0.04, 100.0, 0.6, 0.0, 0.0, 0.0, i as f64 * 2.0, false);
     }
-    assert!(
-        slow_pipe.committed_points().len() >= 15,
-        "Ultra-slow 500Hz stroke at stab=0 must not drop samples, got {} knots",
-        slow_pipe.committed_points().len()
+    assert_eq!(
+        slow_pipe.committed_points().len(),
+        201,
+        "Raw bypass at stab=0 must not drop any of the 200 slow samples"
     );
     let last_x = slow_pipe.committed_points().last().unwrap().x;
     assert!(
-        last_x >= 107.5,
-        "Ultra-slow 500Hz stroke must track smoothly to x>=107.5, got {last_x:.2}"
+        (last_x - 108.0).abs() < 1e-9,
+        "Raw bypass must track to the exact final x=108.0, got {last_x:.4}"
     );
 }
 
@@ -2219,7 +2233,10 @@ fn brush_feel_stabilized_pressure_stays_with_the_position() {
 
 #[test]
 fn brush_feel_easing_off_in_place_keeps_the_last_point() {
-    for &stab in &[0.0f32, 10.0] {
+    // At stabilization 10 the stationary pressure guard still prevents rewrite-on-release.
+    // At stabilization 0.0 (raw bypass, Phase A) pressure is emitted unfiltered and the
+    // stream is 1:1, so the stationarity behavior is checked only on the stabilized path.
+    for &stab in &[10.0f32] {
         let mut pipe = NativeStrokePipeline::new();
         pipe.begin(100.0, 100.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(stab));
         for i in 1..=25 {

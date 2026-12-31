@@ -7,7 +7,12 @@
 
 use super::input::InFlightVectorStroke;
 use super::layer::VectorLayerState;
-use super::runtime::{compute_world_bounds, parse_css_color_opt};
+use super::cache::CachedStrokeGeometry;
+use super::runtime::{compute_world_bounds, parse_css_color_opt, preview_stroke_from_in_flight};
+use super::widths::{
+    compute_world_bounds_with_widths, evaluate_stroke_widths, stroke_world_bounds,
+    with_evaluated_widths, StrokeDefaultDynamics,
+};
 use super::stroke::{
     BezierHandleType, identity_transform, Bounds, VectorCapStyle, VectorCurveType,
     VectorJoinStyle, VectorKnot, VectorStroke, VectorTool,
@@ -604,8 +609,67 @@ fn build_variable_width_outline(stroke: &VectorStroke) -> Option<BezPath> {
     Some(path)
 }
 
+/// Builds the cache entry for one committed stroke: evaluated widths, world bounds, and the
+/// display geometry (variable-width outline or uniform centerline). Never touches storage.
+pub fn build_stroke_geometry_cache(
+    stroke: &VectorStroke,
+    defaults: &StrokeDefaultDynamics,
+    stroke_rev: u64,
+    layer_brush_rev: u64,
+) -> CachedStrokeGeometry {
+    let widths = evaluate_stroke_widths(stroke, defaults);
+    let bounds = compute_world_bounds_with_widths(
+        &stroke.knots,
+        &stroke.transform,
+        &widths,
+        stroke.base_width,
+    );
+    let effective = if stroke.baked_widths {
+        None
+    } else {
+        Some(with_evaluated_widths(stroke, defaults))
+    };
+    let view = effective.as_ref().unwrap_or(stroke);
+    let variable = if view.knots.len() >= 2 {
+        let w0 = resolve_knot_width(&view.knots[0], view.base_width);
+        view.knots
+            .iter()
+            .skip(1)
+            .any(|k| (resolve_knot_width(k, view.base_width) - w0).abs() > 1e-3)
+    } else {
+        false
+    };
+    let (outline, centerline) = if view.knots.len() >= 2 {
+        if variable {
+            (build_variable_width_outline(view), None)
+        } else {
+            (
+                None,
+                Some(build_centerline_bezpath(
+                    &view.knots,
+                    view.base_width,
+                    view.closed,
+                    view.curve_type,
+                )),
+            )
+        }
+    } else {
+        (None, None)
+    };
+    CachedStrokeGeometry {
+        stroke_rev,
+        layer_brush_rev,
+        widths,
+        bounds,
+        outline,
+        centerline,
+    }
+}
+
 fn emit_single_stroke(
     stroke: &VectorStroke,
+    defaults: &StrokeDefaultDynamics,
+    cached: Option<&CachedStrokeGeometry>,
     camera_affine_f64: Affine,
     viewport_w: f64,
     viewport_h: f64,
@@ -619,14 +683,39 @@ fn emit_single_stroke(
         return;
     }
 
-    let world_bounds = if bounds_are_empty(stroke.bounds) {
-        compute_world_bounds(&stroke.knots, &stroke.transform, stroke.base_width)
+    let world_bounds = if let Some(c) = cached {
+        c.bounds
+    } else if stroke.baked_widths {
+        if bounds_are_empty(stroke.bounds) {
+            compute_world_bounds(&stroke.knots, &stroke.transform, stroke.base_width)
+        } else {
+            stroke.bounds
+        }
     } else {
-        stroke.bounds
+        stroke_world_bounds(stroke, defaults)
     };
     if !bounds_intersect_viewport(world_bounds, camera_affine_f64, viewport_w, viewport_h) {
         return;
     }
+
+    // Non-baked strokes render through evaluated widths (taper/pressure never baked over
+    // `knot.width`); baked strokes use `knot.width` as-is.
+    let effective_storage;
+    let evaluated_widths: Option<Vec<f32>> = if stroke.baked_widths {
+        None
+    } else {
+        Some(evaluate_stroke_widths(stroke, defaults))
+    };
+    let view: &VectorStroke = if let Some(widths) = &evaluated_widths {
+        let mut s = stroke.clone();
+        for (k, w) in s.knots.iter_mut().zip(widths.iter()) {
+            k.width = *w;
+        }
+        effective_storage = s;
+        &effective_storage
+    } else {
+        stroke
+    };
 
     let full_affine = camera_affine_f64 * Affine::new(stroke.transform);
 
@@ -636,8 +725,12 @@ fn emit_single_stroke(
             if let Some(mut fill_rgba) = parse_css_color_opt(fill_str) {
                 fill_rgba[3] *= opacity;
                 if fill_rgba[3] > 0.0005 {
-                    let mut fill_path =
-                        build_centerline_bezpath(&stroke.knots, stroke.base_width, true, stroke.curve_type);
+                    let mut fill_path = build_centerline_bezpath(
+                        &view.knots,
+                        view.base_width,
+                        true,
+                        view.curve_type,
+                    );
                     fill_path.apply_affine(full_affine);
                     sink.fill_path(&fill_path, VectorFillRule::NonZero, fill_rgba);
                 }
@@ -653,20 +746,51 @@ fn emit_single_stroke(
         }
         if stroke.knots.len() == 1 {
             let k = &stroke.knots[0];
-            let r = (resolve_knot_width(k, stroke.base_width) * 0.5).max(0.25);
+            let w = evaluated_widths
+                .as_ref()
+                .and_then(|ws| ws.first().copied())
+                .unwrap_or_else(|| resolve_knot_width(k, stroke.base_width) as f32);
+            let r = (w.max(0.0) as f64 * 0.5).max(0.25);
             let mut dot = Circle::new((k.x, k.y), r).to_path(0.1);
             dot.apply_affine(full_affine);
             sink.fill_path(&dot, VectorFillRule::NonZero, stroke_rgba);
-        } else if knots_have_variable_width(&stroke.knots, stroke.base_width) {
-            if let Some(mut outline) = build_variable_width_outline(stroke) {
+        } else if let Some(c) = cached {
+            if let Some(outline) = &c.outline {
+                let mut p = outline.clone();
+                p.apply_affine(full_affine);
+                sink.fill_path(&p, VectorFillRule::NonZero, stroke_rgba);
+            } else if let Some(center) = &c.centerline {
+                let mut path = center.clone();
+                path.apply_affine(full_affine);
+                let w = c.widths.first().copied().unwrap_or(1.0);
+                let scale = affine_avg_scale(&full_affine);
+                sink.stroke_path(
+                    &path,
+                    &VectorStrokeParams {
+                        width: (w as f64 * scale).max(0.25),
+                        cap: stroke.cap_style,
+                        join: stroke.join_style,
+                        miter_limit: stroke.miter_limit.unwrap_or(4.0).max(1.0) as f64,
+                    },
+                    stroke_rgba,
+                );
+            } else {
+                // Single-knot or degenerate cache: nothing to draw.
+            }
+        } else if knots_have_variable_width(&view.knots, view.base_width) {
+            if let Some(mut outline) = build_variable_width_outline(view) {
                 outline.apply_affine(full_affine);
                 sink.fill_path(&outline, VectorFillRule::NonZero, stroke_rgba);
             }
         } else {
-            let mut path =
-                build_centerline_bezpath(&stroke.knots, stroke.base_width, stroke.closed, stroke.curve_type);
+            let mut path = build_centerline_bezpath(
+                &view.knots,
+                view.base_width,
+                view.closed,
+                view.curve_type,
+            );
             path.apply_affine(full_affine);
-            let w = resolve_knot_width(&stroke.knots[0], stroke.base_width);
+            let w = resolve_knot_width(&view.knots[0], view.base_width);
             let scale = affine_avg_scale(&full_affine);
             sink.stroke_path(
                 &path,
@@ -685,6 +809,9 @@ fn emit_single_stroke(
 /// Emits all visible strokes in `state` (committed `order`, `pending_order`, and optional
 /// active `in_flight` preview stroke) into `sink`, pre-transformed in `f64` and AABB-culled
 /// against `[0..viewport_w] × [0..viewport_h]`.
+///
+/// Committed strokes resolve through the per-stroke geometry cache keyed by
+/// `(stroke.rev, state.layer_brush_rev)`.
 pub fn emit_vector_layer(
     state: &VectorLayerState,
     in_flight: Option<&InFlightVectorStroke>,
@@ -696,50 +823,54 @@ pub fn emit_vector_layer(
     if viewport_w <= 0.0 || viewport_h <= 0.0 {
         return;
     }
+    let defaults = state.brush_defaults();
 
     for &vec_num in &state.order {
         if let Some(stroke) = state.strokes.get(&vec_num) {
-            emit_single_stroke(stroke, camera_affine_f64, viewport_w, viewport_h, sink);
+            let cached = if stroke.baked_widths {
+                state
+                    .geometry_cache
+                    .get(vec_num, stroke.rev, state.layer_brush_rev)
+            } else {
+                state
+                    .geometry_cache
+                    .get(vec_num, stroke.rev, state.layer_brush_rev)
+            };
+            let cached = match cached {
+                Some(c) => Some(c),
+                None => {
+                    let c = std::sync::Arc::new(build_stroke_geometry_cache(
+                        stroke,
+                        &defaults,
+                        stroke.rev,
+                        state.layer_brush_rev,
+                    ));
+                    state.geometry_cache.insert(vec_num, std::sync::Arc::clone(&c));
+                    Some(c)
+                }
+            };
+            emit_single_stroke(
+                stroke,
+                &defaults,
+                cached.as_deref(),
+                camera_affine_f64,
+                viewport_w,
+                viewport_h,
+                sink,
+            );
         }
     }
 
     for temp_id in &state.pending_order {
         if let Some(stroke) = state.pending_strokes.get(temp_id) {
-            emit_single_stroke(stroke, camera_affine_f64, viewport_w, viewport_h, sink);
+            emit_single_stroke(stroke, &defaults, None, camera_affine_f64, viewport_w, viewport_h, sink);
         }
     }
 
     if let Some(active) = in_flight {
         if active.style.tool != VectorTool::Eraser && !active.knots.is_empty() {
-            let transform = identity_transform();
-            let bounds =
-                compute_world_bounds(&active.knots, &transform, active.style.base_width);
-            let preview = VectorStroke {
-                vec_num: 0,
-                layer_id: active.layer_id.clone(),
-                parent_id: None,
-                name: None,
-                visible: true,
-                locked: false,
-                tool: active.style.tool,
-                curve_type: active.style.curve_type,
-                closed: false,
-                color: active.style.color.clone(),
-                fill_color: active.style.fill_color.clone(),
-                base_width: active.style.base_width,
-                opacity: active.style.opacity,
-                cap_style: active.style.cap_style,
-                join_style: active.style.join_style,
-                miter_limit: active.style.miter_limit,
-                brush_id: active.style.brush_id.clone(),
-                brush_overrides: active.style.brush_overrides.clone(),
-                seed: active.style.seed,
-                knots: active.knots.clone(),
-                transform,
-                bounds,
-                rev: 0,
-            };
-            emit_single_stroke(&preview, camera_affine_f64, viewport_w, viewport_h, sink);
+            let preview = preview_stroke_from_in_flight(active);
+            emit_single_stroke(&preview, &defaults, None, camera_affine_f64, viewport_w, viewport_h, sink);
         }
     }
 }
@@ -872,6 +1003,7 @@ mod tests {
             tilt_x: None,
             tilt_y: None,
             twist: None,
+            velocity: None,
         }
     }
 
@@ -909,6 +1041,8 @@ mod tests {
             transform,
             bounds,
             rev: 0,
+            draw_zoom: None,
+            baked_widths: true,
         }
     }
 

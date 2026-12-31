@@ -304,10 +304,11 @@ export function useBrushStrokeSession(
         sharpCorners: bs.sharpCorners,
         postCorrection: bs.postCorrection,
         taper: bs.taper,
-        simplifyTolerance: 0.5,
+        simplifyTolerance: bs.simplifyTolerance ?? 0.35,
+        zoom: zoomRef.current,
       };
     },
-    []
+    [zoomRef]
   );
 
   const getTool = useCallback(

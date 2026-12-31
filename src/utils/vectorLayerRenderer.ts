@@ -16,7 +16,7 @@ import {
 import {
   buildStrokeOutline,
   catmullRomResample,
-  resolveKnotWidth,
+  evaluateStrokeWidths,
   resolveStrokeCapStyle,
   resolveStrokeJoinStyle,
   sanitizeStrokePoints,
@@ -395,13 +395,15 @@ function strokePixelBounds(s: VectorStroke): {
   let maxX = -Infinity;
   let maxY = -Infinity;
   let maxHalf = 0;
-  for (const k of s.knots) {
+  const widths = evaluateStrokeWidths(s);
+  for (let i = 0; i < s.knots.length; i++) {
+    const k = s.knots[i];
     if (!k || !Number.isFinite(k.x) || !Number.isFinite(k.y)) continue;
     if (k.x < minX) minX = k.x;
     if (k.y < minY) minY = k.y;
     if (k.x > maxX) maxX = k.x;
     if (k.y > maxY) maxY = k.y;
-    const w = resolveKnotWidth(k, s.baseWidth);
+    const w = widths[i];
     if (w / 2 > maxHalf) maxHalf = w / 2;
   }
   if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
@@ -443,11 +445,12 @@ function drawStrokeSharedOutline(
     return;
   }
   // Open stroke: shared variable-width outline (same math as Hybrid PDF).
+  const widths = evaluateStrokeWidths(s);
   const pts = sanitizeStrokePoints(
-    s.knots.map((k) => ({
+    s.knots.map((k, i) => ({
       x: k.x,
       y: k.y,
-      width: resolveKnotWidth(k, s.baseWidth),
+      width: widths[i],
     }))
   );
   if (pts.length === 0) return;

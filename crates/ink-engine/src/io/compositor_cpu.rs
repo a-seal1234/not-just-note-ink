@@ -1211,7 +1211,8 @@ mod thumbnail_tests {
                 tilt_x: None,
                 tilt_y: None,
                 twist: None,
-            },
+            
+                velocity: None,},
             VectorKnot {
                 x: 108.0,
                 y: 64.0,
@@ -1225,7 +1226,8 @@ mod thumbnail_tests {
                 tilt_x: None,
                 tilt_y: None,
                 twist: None,
-            },
+            
+                velocity: None,},
         ];
         let transform = identity_transform();
         let bounds = compute_world_bounds(&knots, &transform, 16.0);
@@ -1254,7 +1256,10 @@ mod thumbnail_tests {
             transform,
             bounds,
             rev: 0,
-        });
+        
+            draw_zoom: None,
+        
+            baked_widths: true,});
         vec_meta.vector_strokes = Some(vstate);
         doc.add_layer(vec_meta, None, false, false);
 
