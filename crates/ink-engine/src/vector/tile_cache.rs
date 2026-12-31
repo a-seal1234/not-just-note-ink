@@ -84,10 +84,8 @@ impl CommittingStrokeGuard {
     }
 
     /// Returns true when all pending tiles have been re-baked (the guard can be released).
-    pub fn is_complete(&self, cache: &BakedVectorTileCache) -> bool {
-        self.pending_tiles
-            .iter()
-            .all(|coord| !cache.dirty_tiles.contains(coord))
+    pub fn is_complete(&self, _cache: &BakedVectorTileCache) -> bool {
+        self.pending_tiles.is_empty()
     }
 
     /// Removes a tile from the pending set (called when a tile is successfully baked).

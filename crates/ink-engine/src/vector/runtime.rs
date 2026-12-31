@@ -914,6 +914,8 @@ mod tests {
             taper: None,
             simplify_tolerance: None,
             zoom: None,
+            brush_size_specified_by_screen: None,
+            raw_screen_size: None,
         }
     }
 

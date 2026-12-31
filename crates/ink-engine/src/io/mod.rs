@@ -11,6 +11,7 @@ pub mod image_codec;
 pub mod ink_format;
 pub mod moments;
 pub mod png_codec;
+pub mod reconstructor;
 pub mod wal;
 
 pub use image_codec::encode_rgba8_to_webp;
