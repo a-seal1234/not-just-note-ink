@@ -8,6 +8,7 @@ import {
   RetouchSettings,
   ToolType,
   hasPdfLinkedLayers,
+  usesFillBrush,
 } from '../../types/editor';
 import {
   ModifierAction,
@@ -28,7 +29,10 @@ import {
 } from '../../hooks/drawing/useShapeAndFillTools';
 import { screenToCanvas } from '../../utils/canvasUtils';
 import { getEffectivePhysicalDpr } from '../../utils/interfaceScale';
-import { resolvePointerModifierAction } from '../../utils/shortcutManager';
+import {
+  getEffectiveModifierKeysForTool,
+  resolvePointerModifierAction,
+} from '../../utils/shortcutManager';
 import {
   EYEDROPPER_OPTIONS_CHANGE_EVENT,
   NativeWebviewPenSample,
@@ -76,11 +80,21 @@ import {
 } from '../../utils/notebookHandoff';
 import type { LayoutSlot } from '../../utils/notebookContracts';
 import type { WorldPoint, WorldRect } from '../../utils/notebookLayout';
+import {
+  TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS,
+  type PenActivitySource,
+  getPenActivity,
+  notePenActivity,
+  clearPenContact,
+  resetPenActivity,
+  subscribePenContactStart,
+} from '../../utils/penActivity';
+
+export { TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS };
 
 export type PalmRejectionMode = 'smart' | 'pen-only' | 'off';
 
 export const PEN_PROXIMITY_PALM_GUARD_MS = 2500;
-export const TOUCH_NAV_PEN_LIFT_DEBOUNCE_MS = 120;
 export const PALM_CONTACT_THRESHOLD_PX = 42;
 export const TOUCH_LONG_PRESS_EYEDROPPER_MS = 450;
 export const TOUCH_LONG_PRESS_MAX_MOVE_PX = 10;
@@ -167,6 +181,7 @@ export function shouldRejectTouchDrawingStroke(params: {
   penProximityGuardMs?: number;
   nowMs: number;
   lastPenActivityMs: number;
+  isPenInContact?: boolean;
   contactWidth?: number;
   contactHeight?: number;
   isMultiTouchActive?: boolean;
@@ -182,6 +197,7 @@ export function shouldRejectTouchDrawingStroke(params: {
   const mode = params.mode ?? getPalmRejectionMode();
   if (mode === 'off') return false;
   if (mode === 'pen-only') return true;
+  if (params.isPenInContact) return true;
   const guardMs =
     typeof params.penProximityGuardMs === 'number' && Number.isFinite(params.penProximityGuardMs)
       ? Math.max(0, params.penProximityGuardMs)
@@ -289,6 +305,8 @@ export interface UseCanvasPointerHandlersParams {
   onPointerUp: (e: React.PointerEvent<HTMLElement>) => void;
   nativeCanvasActive?: boolean;
   nativeStrokeOwned?: boolean;
+  /** A brush or eraser stroke starts that the native engine draws by itself. */
+  onNativeStrokeStart?: () => void;
   activeLayer?: LayerItem;
   isMaskMode?: boolean;
 }
@@ -325,6 +343,7 @@ export function useCanvasPointerHandlers({
   onPointerUp,
   nativeCanvasActive = false,
   nativeStrokeOwned,
+  onNativeStrokeStart,
   activeLayer,
   isMaskMode = false,
 }: UseCanvasPointerHandlersParams) {
@@ -353,9 +372,7 @@ export function useCanvasPointerHandlers({
   const penBridgeDisposedRef = useRef<boolean>(false);
   const pendingNativePenHoverSampleRef = useRef<NativeWebviewPenSample | null>(null);
   const pendingNativePenHoverRafRef = useRef<number | null>(null);
-  const lastPenActivityMsRef = useRef<number>(-Infinity);
-  const isPenInContactRef = useRef<boolean>(false);
-  const lastPenContactEndMsRef = useRef<number>(-Infinity);
+  const yieldTouchToPenRef = useRef<(source: PenActivitySource) => void>(() => {});
   const activeTouchIdsRef = useRef<Set<number>>(new Set());
   const touchLongPressCleanupRef = useRef<(() => void) | null>(null);
   // Continuous Scroll Phase 3 — cross-page continuous stroke handoff state
@@ -500,7 +517,10 @@ export function useCanvasPointerHandlers({
     forwardNativeWebviewTouchSamples(batch);
   };
 
-  const cancelActiveNativeTouchStroke = (e?: { currentTarget?: EventTarget | null }) => {
+  const cancelActiveNativeTouchStroke = (
+    e?: { currentTarget?: EventTarget | null },
+    discardEngineStroke: boolean = true
+  ) => {
     if (activeNativeTouchDisambigTimerRef.current !== null) {
       clearTimeout(activeNativeTouchDisambigTimerRef.current);
       activeNativeTouchDisambigTimerRef.current = null;
@@ -523,7 +543,7 @@ export function useCanvasPointerHandlers({
       } catch {
         // Ignore synthetic capture release errors
       }
-      if (hadSentToRust) {
+      if (hadSentToRust && discardEngineStroke) {
         void flushNativeActiveStroke(false);
       }
       recoveryService.notifyNativeStrokeEnd();
@@ -617,7 +637,7 @@ export function useCanvasPointerHandlers({
           modalOpen: false,
           textInputFocused: false,
           workspaceInteracting: false,
-          modifierKeys: uiState.appSettings.modifierKeys,
+          modifierKeys: getEffectiveModifierKeysForTool(uiState.appSettings.modifierKeys, liveTool),
         }),
         syncNativeFullBrushConfig(
           liveTool,
@@ -1301,25 +1321,18 @@ export function useCanvasPointerHandlers({
     if (typeof window === 'undefined') return;
     const recordPen = (ev: PointerEvent) => {
       if (ev.pointerType !== 'pen') return;
-      const ts = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      lastPenActivityMsRef.current = ts;
       if (ev.type === 'pointerdown') {
-        isPenInContactRef.current = true;
+        notePenActivity('down');
       } else if (ev.type === 'pointerup' || ev.type === 'pointercancel') {
-        if (isPenInContactRef.current) {
-          lastPenContactEndMsRef.current = ts;
-        }
-        isPenInContactRef.current = false;
+        notePenActivity('up');
       } else if (ev.type === 'pointermove') {
-        const inContact = isPenEventInContact(ev);
-        if (inContact) {
-          isPenInContactRef.current = true;
-        } else if (isPenInContactRef.current) {
-          isPenInContactRef.current = false;
-          lastPenContactEndMsRef.current = ts;
-        }
+        notePenActivity(isPenEventInContact(ev) ? 'down' : 'hover');
       }
     };
+    resetPenActivity();
+    const unsubscribePenContact = subscribePenContactStart((source) =>
+      yieldTouchToPenRef.current(source)
+    );
     const trackNonCanvasPenDown = (ev: PointerEvent) => {
       if (ev.pointerType !== 'pen') return;
       const targetEl = ev.target instanceof Element ? ev.target : null;
@@ -1350,7 +1363,7 @@ export function useCanvasPointerHandlers({
       nativeHwTabletUntilMsRef.current = 0;
       activeNativePenAcceptedRef.current = false;
       ignoredPenPointerIdsRef.current.clear();
-      isPenInContactRef.current = false;
+      clearPenContact();
       activeTouchIdsRef.current.clear();
       touchLongPressCleanupRef.current?.();
       touchLongPressCleanupRef.current = null;
@@ -1402,6 +1415,8 @@ export function useCanvasPointerHandlers({
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
     return () => {
+      unsubscribePenContact();
+      resetPenActivity();
       penBridgeDisposedRef.current = true;
       penBridgeQueueRef.current = [];
       touchBridgeQueueRef.current = [];
@@ -1434,7 +1449,13 @@ export function useCanvasPointerHandlers({
     if (!active || active === document.body) return;
     if (viewportRef.current?.contains(active)) return;
     const tag = active.tagName;
-    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') {
+    if (
+      tag === 'INPUT' ||
+      tag === 'SELECT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'BUTTON' ||
+      active.closest?.('[data-page-index]')
+    ) {
       active.blur();
     }
   };
@@ -1451,8 +1472,8 @@ export function useCanvasPointerHandlers({
           ? liquifySettings.size
           : tool === 'retouch' && retouchSettings
             ? retouchSettings.size
-            : tool === 'fill' && fillSettings?.method === 'paint-unfilled'
-              ? Math.max(2, Math.min(300, fillSettings.brushSize ?? 24))
+            : usesFillBrush(tool, fillSettings)
+              ? Math.max(2, Math.min(300, fillSettings?.brushSize ?? 24))
               : brushSettings.size,
       hardness:
         tool === 'retouch' && retouchSettings
@@ -1531,6 +1552,25 @@ export function useCanvasPointerHandlers({
       stopPropagation: () => {},
     } as unknown as React.PointerEvent<HTMLElement>;
     onPointerUp(cancelEv);
+  };
+
+  // The pen touched down: whatever a finger or a resting palm had started on the canvas stops.
+  yieldTouchToPenRef.current = (source) => {
+    if (activeTouchIdsRef.current.size === 0) return;
+    if (getPalmRejectionMode() === 'off') return;
+    touchLongPressCleanupRef.current?.();
+    touchLongPressCleanupRef.current = null;
+    navigation?.cancelActiveNavDrag?.();
+    if (source === 'native') {
+      // The engine already ended the finger stroke when the pen stroke began, and the stroke it
+      // runs now is the pen's: only drop the session on this side.
+      cancelActiveNativeTouchStroke(undefined, false);
+    }
+    const domPointerId = activeDomPointerIdRef.current;
+    if (domPointerId !== null && activeTouchIdsRef.current.has(domPointerId)) {
+      cancelActiveDomStroke();
+    }
+    activeTouchIdsRef.current.clear();
   };
 
   useEffect(() => {
@@ -1911,7 +1951,8 @@ export function useCanvasPointerHandlers({
     if (
       resolved.slot !== 'space' &&
       resolved.slot !== 'shiftSpace' &&
-      resolved.slot !== 'ctrlSpace'
+      resolved.slot !== 'ctrlSpace' &&
+      resolved.slot !== 'altSpace'
     ) {
       return false;
     }
@@ -1952,8 +1993,8 @@ export function useCanvasPointerHandlers({
           pointerType: e.pointerType,
           mode: touchGestures.palmRejection,
           nowMs: touchNowMs,
-          isPenInContact: isPenInContactRef.current,
-          lastPenContactEndMs: lastPenContactEndMsRef.current,
+          isPenInContact: getPenActivity().inContact,
+          lastPenContactEndMs: getPenActivity().lastContactEndMs,
           contactWidth: e.width,
           contactHeight: e.height,
           isMultiTouchActive: multiTouchActive,
@@ -1967,7 +2008,9 @@ export function useCanvasPointerHandlers({
       }
     }
 
-    const modSettings = useUiStore.getState().appSettings.modifierKeys;
+    const uiState = useUiStore.getState();
+    const modSettings = uiState.appSettings.modifierKeys;
+    const activeModTool = uiState.isResizeCanvasModalOpen ? undefined : tool;
     const resolved = resolvePointerModifierAction(
       {
         button: e.button,
@@ -1978,7 +2021,8 @@ export function useCanvasPointerHandlers({
         altKey: e.altKey,
         isSpaceDown,
       },
-      modSettings
+      modSettings,
+      activeModTool
     );
     if (resolved) {
       if (useUiStore.getState().isResizeCanvasModalOpen) {
@@ -2012,7 +2056,9 @@ export function useCanvasPointerHandlers({
     releaseExternalFocus();
     if (quickPalettePos) setQuickPalettePos(null);
 
-    const modSettings = useUiStore.getState().appSettings.modifierKeys;
+    const uiState = useUiStore.getState();
+    const modSettings = uiState.appSettings.modifierKeys;
+    const activeModTool = uiState.isResizeCanvasModalOpen ? undefined : tool;
     const resolved = resolvePointerModifierAction(
       {
         button: e.button,
@@ -2023,7 +2069,8 @@ export function useCanvasPointerHandlers({
         altKey: e.altKey,
         isSpaceDown,
       },
-      modSettings
+      modSettings,
+      activeModTool
     );
 
     if (resolved) {
@@ -2076,14 +2123,16 @@ export function useCanvasPointerHandlers({
     }
 
     if (e.pointerType === 'pen') {
-      lastPenActivityMsRef.current =
-        typeof performance !== 'undefined' ? performance.now() : Date.now();
-      isPenInContactRef.current = true;
-      // Palm / pen priority: if a pen lands while a 1-finger touch pan is active,
+      const hadActiveTouch = activeTouchIdsRef.current.size > 0;
+      notePenActivity('down');
+      // Palm / pen priority: if a pen lands while a 1-finger touch pan is active
+      // (and `yieldTouchToPenRef` didn't already cancel it, e.g. palmRejection === 'off'),
       // cancel the touch pan cleanly so the pen draws immediately.
-      touchLongPressCleanupRef.current?.();
-      touchLongPressCleanupRef.current = null;
-      navigation?.cancelActiveNavDrag?.();
+      if (hadActiveTouch && activeTouchIdsRef.current.size > 0) {
+        touchLongPressCleanupRef.current?.();
+        touchLongPressCleanupRef.current = null;
+        navigation?.cancelActiveNavDrag?.();
+      }
       restoreTouchSwappedTool();
     } else if (e.pointerType === 'touch') {
       // Per W3C Pointer Events, `isPrimary === true` on touch pointerdown starts a fresh contact
@@ -2139,8 +2188,8 @@ export function useCanvasPointerHandlers({
             pointerType: e.pointerType,
             mode: touchGestures.palmRejection,
             nowMs: touchNowMs,
-            isPenInContact: isPenInContactRef.current,
-            lastPenContactEndMs: lastPenContactEndMsRef.current,
+            isPenInContact: getPenActivity().inContact,
+            lastPenContactEndMs: getPenActivity().lastContactEndMs,
             contactWidth: e.width,
             contactHeight: e.height,
             isMultiTouchActive: multiTouchActive,
@@ -2187,7 +2236,8 @@ export function useCanvasPointerHandlers({
           mode: touchGestures.palmRejection,
           penProximityGuardMs: touchGestures.penProximityGuardMs,
           nowMs: touchNowMs,
-          lastPenActivityMs: lastPenActivityMsRef.current,
+          lastPenActivityMs: getPenActivity().lastActivityMs,
+          isPenInContact: getPenActivity().inContact,
           contactWidth: e.width,
           contactHeight: e.height,
           isMultiTouchActive: multiTouchActive,
@@ -2250,6 +2300,7 @@ export function useCanvasPointerHandlers({
     // uiStoreActions.setIsDrawing so checkpoints pause AND Focus Mode fades immediately (#5.9).
     if (isNativeOwned) {
       recoveryService.notifyNativeStrokeStart();
+      if (!isSelectionNativeTool) onNativeStrokeStart?.();
       if (!useUiStore.getState().isDrawing) {
         uiStoreActions.setIsDrawing(true);
       }
@@ -2424,7 +2475,8 @@ export function useCanvasPointerHandlers({
           // If WebView2 swallowed `pointerdown` during window activation / focus handoff,
           // seamlessly adopt the first in-contact `pointermove` as a fresh native pen stroke
           // instead of silently dropping the stroke until a mouse click occurs.
-          const modSettings = useUiStore.getState().appSettings.modifierKeys;
+          const uiState = useUiStore.getState();
+          const modSettings = uiState.appSettings.modifierKeys;
           const syntheticButton = (e.buttons & 32) !== 0 ? 5 : 0;
           const resolved = resolvePointerModifierAction(
             {
@@ -2436,7 +2488,8 @@ export function useCanvasPointerHandlers({
               altKey: e.altKey,
               isSpaceDown,
             },
-            modSettings
+            modSettings,
+            uiState.isResizeCanvasModalOpen ? undefined : tool
           );
           const isSpaceNav = resolved ? isNativeOwnedSpaceNav(resolved, e) : false;
           const isBlockingModifier =
@@ -2448,7 +2501,7 @@ export function useCanvasPointerHandlers({
           if (!isBlockingModifier) {
             e.preventDefault();
             releaseExternalFocus();
-            lastPenActivityMsRef.current = nowPerfMs();
+            notePenActivity('down');
             if (isSpaceNav) {
               beginNativeWebviewPenBridge(e, true);
             } else {

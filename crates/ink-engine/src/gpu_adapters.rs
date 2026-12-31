@@ -1,9 +1,16 @@
-//! Lightweight GPU adapter listing for hardware info on Linux (settings, diagnostics).
+//! Lightweight GPU adapter listing for hardware info on Linux and macOS (settings,
+//! diagnostics).
 //!
-//! Creates a bare Vulkan instance, lists its physical devices and drops the instance again: no
-//! window, surface or logical device is created, so it is safe to call while the engine runs.
+//! Creates a bare Vulkan (macOS: Metal) instance, lists its physical devices and drops the
+//! instance again: no window, surface or logical device is created, so it is safe to call while
+//! the engine runs.
 
-/// What kind of device an adapter is, as Vulkan reports it.
+#[cfg(target_os = "linux")]
+const BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN;
+#[cfg(target_os = "macos")]
+const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
+
+/// What kind of device an adapter is, as the driver reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuAdapterKind {
     Discrete,
@@ -15,7 +22,7 @@ pub enum GpuAdapterKind {
     Other,
 }
 
-/// One Vulkan physical device.
+/// One physical device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuAdapterSummary {
     pub name: String,
@@ -27,7 +34,8 @@ pub struct GpuAdapterSummary {
     /// Driver name and version as the driver reports them (may be empty).
     pub driver: String,
     /// Size of the largest `DEVICE_LOCAL` memory heap. For a discrete GPU this is its VRAM;
-    /// for integrated and software adapters it is a share of system RAM.
+    /// for integrated and software adapters it is a share of system RAM. On macOS with an
+    /// integrated (Apple Silicon) GPU it is the whole unified memory.
     pub device_local_bytes: u64,
 }
 
@@ -41,6 +49,7 @@ fn kind_of(device_type: wgpu::DeviceType) -> GpuAdapterKind {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn largest_device_local_heap(adapter: &wgpu::Adapter) -> u64 {
     // SAFETY: the HAL adapter is only borrowed for this read-only query while `adapter`
     // (and with it the Vulkan instance) is alive; no handles escape this function.
@@ -60,14 +69,40 @@ fn largest_device_local_heap(adapter: &wgpu::Adapter) -> u64 {
     }
 }
 
-/// Lists the Vulkan adapters of this machine. Returns an empty list when no Vulkan loader or
-/// driver is installed.
+/// Apple Silicon has one memory pool for CPU and GPU, so the integrated adapter's "video
+/// memory" is the installed RAM (`hw.memsize`). Discrete and virtual GPUs report 0 (unknown).
+#[cfg(target_os = "macos")]
+fn largest_device_local_heap(adapter: &wgpu::Adapter) -> u64 {
+    if adapter.get_info().device_type != wgpu::DeviceType::IntegratedGpu {
+        return 0;
+    }
+    let mut bytes = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `hw.memsize` is a 64-bit integer; `bytes` and `len` describe exactly that buffer.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == 0 {
+        bytes
+    } else {
+        0
+    }
+}
+
+/// Lists the adapters of this machine. Returns an empty list when no loader or driver is
+/// installed.
 pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterSummary> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::VULKAN;
+    desc.backends = BACKENDS;
     desc.flags = wgpu::InstanceFlags::empty();
     let instance = wgpu::Instance::new(desc);
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+    let adapters = pollster::block_on(instance.enumerate_adapters(BACKENDS));
     adapters
         .iter()
         .map(|adapter| {
@@ -102,7 +137,8 @@ mod tests {
             eprintln!("[gpu_adapters] {a:?}");
         }
         // The CI image installs Mesa's lavapipe, so at least the software adapter is there.
-        if std::env::var_os("CI").is_some() {
+        // Hosted macOS runners may or may not expose a paravirtual Metal device.
+        if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
             assert!(!adapters.is_empty(), "no Vulkan adapter found on CI (lavapipe expected)");
         }
     }

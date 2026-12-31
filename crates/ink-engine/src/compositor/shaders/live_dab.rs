@@ -12,6 +12,7 @@
 //!    so live strokes are 100% WYSIWYG beneath upper layers & blend modes!
 
 use super::blend_modes::BLEND_MODES_WGSL;
+use crate::natural_paint::{PIGMENT_STROKE_WGSL, PIGMENT_WGSL};
 use super::screentone::SCREENTONE_WGSL;
 
 /// Instanced projector drawing sparse `256×256` `R8Unorm` layer mask tiles from
@@ -593,7 +594,7 @@ struct LiveStrokeMergeUniforms {{
     expr_flags: vec4<u32>,
     // tone_flags = [tone_enabled, tone_dot_shape, tone_density_type, is_bg_eraser]
     tone_flags: vec4<u32>,
-    // tone_params = [tone_frequency, tone_angle_rad, tone_dpi, tone_density]
+    // tone_params = [cell_side_x, cell_side_y, tone_angle_rad, tone_density]
     tone_params: vec4<f32>,
     layer_color_and_mono: vec4<f32>,
     layer_sub_color: vec4<f32>,
@@ -601,8 +602,12 @@ struct LiveStrokeMergeUniforms {{
     brush_params: vec4<f32>,
     // tone_ext = [offset_x, offset_y, texel_px, texture_mix]
     tone_ext: vec4<f32>,
-    // tone_ext_flags = [map_mode, invert_texture, reflect_opacity, _]
+    // tone_ext_flags = [map_mode, invert_texture, reflect_opacity, white_between_dots]
     tone_ext_flags: vec4<u32>,
+    // pigment = [strength, _, _, _]
+    pigment: vec4<f32>,
+    // Posterization steps, see `tone_maps::pack_posterize`
+    tone_post: mat4x4<f32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: LiveStrokeMergeUniforms;
@@ -647,6 +652,9 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {{
 {BLEND_MODES_WGSL}
 
 {SCREENTONE_WGSL}
+
+{PIGMENT_WGSL}
+{PIGMENT_STROKE_WGSL}
 
 // Fused live-stroke composite (`fs_fused`): BelowCache + merged active layer + AboveCache
 // written straight into FinalScene in one pass. Group 1 is only bound by that pipeline.
@@ -784,6 +792,10 @@ fn merge_live_premul(in: VsOut) -> vec4<f32> {{
                 let keep = clamp(1.0 - stroke_a, 0.0, 1.0);
                 merged_premul = base_premul * keep;
             }}
+        }} else if (merges_as_pigment(combine_mode, dst_a, u.pigment.x)) {{
+            let mixed = merge_pigment_stroke(
+                dst_rgb, dst_a, src_rgb, stroke_a, combine_mode, alpha_locked, u.pigment.x);
+            merged_premul = vec4<f32>(mixed.rgb * mixed.a, mixed.a);
         }} else if (combine_mode == 29u) {{
             // Behind (destination-over)
             if (!alpha_locked) {{
@@ -900,15 +912,13 @@ fn merge_live_premul(in: VsOut) -> vec4<f32> {{
             in.doc_coord,
             d_doc_x,
             d_doc_y,
-            u.tone_params.x,
-            u.tone_params.y,
-            u.tone_params.z,
+            u.tone_params,
             u.tone_flags.y,
-            u.tone_params.w,
             u.tone_flags.z,
             u.zoom,
             u.tone_ext,
             u.tone_ext_flags,
+            u.tone_post,
             tone_cell_map,
             tone_tex_map,
         );

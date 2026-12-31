@@ -47,6 +47,9 @@ struct RecoveryManifest {
     color_mode: CanvasColorMode,
     #[serde(default)]
     layers: Vec<LayerNodeMeta>,
+    /// Same as in the `.ink` manifest
+    #[serde(default)]
+    tone_rules: u32,
     #[serde(default)]
     active_layer_id: Option<String>,
     #[serde(default)]
@@ -63,6 +66,20 @@ struct RecoveryManifest {
     timelapse: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     canvas_texture: Option<CanvasTextureConfig>,
+    /// Phase C: content-addressed brushes table (same `brushes.json` schema as `.ink`,
+    /// embedded in recovery manifest so a recovered session can render decoupled strokes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brushes_json: Option<String>,
+    /// Phase C: asset hashes whose binaries live as sibling files in the recovery session
+    /// directory (`assets/<hash>.bin`); listed here so recovery knows what to rehydrate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asset_hashes: Vec<String>,
+    /// Phase C: mask-snapshot hashes (`masks/<hash>.bin` siblings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mask_hashes: Vec<String>,
+    /// Phase D: document-scoped command log for replay/reconstruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command_log_json: Option<String>,
 }
 
 fn default_dpi() -> u32 {
@@ -93,6 +110,15 @@ fn deflate_fast(raw: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("WAL deflate error: {e}"))?;
     enc.finish()
         .map_err(|e| format!("WAL deflate finish error: {e}"))
+}
+
+/// WAL payload with the current stroke list of a vector layer.
+pub fn encode_vector_strokes_to_wal_payload(
+    layer_id: &str,
+    strokes: &serde_json::Value,
+) -> Result<Vec<u8>, String> {
+    let json = serde_json::json!({ "layerId": layer_id, "strokes": strokes });
+    deflate_fast(&serde_json::to_vec(&json).map_err(|e| e.to_string())?)
 }
 
 fn inflate_or_raw(bytes: &[u8], expected_magic: &[u8]) -> Result<Vec<u8>, String> {
@@ -322,7 +348,15 @@ pub fn encode_document_checkpoint(
         .finish()
         .map_err(|e| format!("WAL checkpoint deflate finish error: {e}"))?;
 
-    let manifest = RecoveryManifest {
+    let content_store = super::content_store::build_content_store_for_doc(doc)?;
+    let brushes_json = if content_store.brushes.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8(content_store.brushes_json()?).map_err(|e| e.to_string())?)
+    };
+    let asset_hashes: Vec<String> = content_store.assets.keys().cloned().collect();
+    let mask_hashes: Vec<String> = content_store.masks.keys().cloned().collect();
+    let mut manifest = RecoveryManifest {
         session_id: doc.id.clone(),
         document_name: doc.name.clone(),
         width: doc.dimensions.width,
@@ -339,6 +373,7 @@ pub fn encode_document_checkpoint(
                 m
             })
             .collect(),
+        tone_rules: super::ink_format::TONE_RULES,
         active_layer_id: doc.active_layer_id.clone(),
         timestamp: crate::history::unix_now_ms(),
         work_time_ms: doc.work_time_ms,
@@ -347,6 +382,14 @@ pub fn encode_document_checkpoint(
         animation_timeline: doc.animation_timeline.clone(),
         timelapse: doc.timelapse.clone(),
         canvas_texture: doc.canvas_texture.clone(),
+        brushes_json,
+        asset_hashes,
+        mask_hashes,
+        command_log_json: if doc.command_log.entries.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8(doc.command_log.to_bytes()?).map_err(|e| e.to_string())?)
+        },
     };
     let manifest_json = serde_json::to_string(&manifest)
         .map_err(|e| format!("Failed to serialize recovery manifest: {e}"))?;
@@ -368,8 +411,9 @@ pub fn replay_recovery_into_document(
     wal_entries: &[WalRawEntry],
     max_history_steps: usize,
 ) -> Result<(Document, usize, usize), String> {
-    let manifest: RecoveryManifest = serde_json::from_str(manifest_json)
+    let mut manifest: RecoveryManifest = serde_json::from_str(manifest_json)
         .map_err(|e| format!("Failed to parse recovery manifest: {e}"))?;
+    super::ink_format::convert_old_tones(manifest.tone_rules, &mut manifest.layers);
 
     let dims = CanvasDimensions {
         width: manifest.width.max(1),
@@ -449,6 +493,7 @@ pub fn replay_recovery_into_document(
                                     })
                                     .collect();
                             let mut next_layers = mut_payload.layers;
+                            super::ink_format::convert_old_tones(manifest.tone_rules, &mut next_layers);
                             for l in &mut next_layers {
                                 if l.vector_strokes.is_none() {
                                     if let Some(vs) = prev_vectors.get(&l.id) {
@@ -478,7 +523,9 @@ pub fn replay_recovery_into_document(
             if meta.has_mask && !grid.has_mask {
                 grid.init_mask(255);
             }
-            LayerNode { meta, grid }
+            let mut node = LayerNode { meta, grid };
+            node.restore_stroke_list();
+            node
         })
         .collect();
 
@@ -497,6 +544,39 @@ pub fn replay_recovery_into_document(
     doc.animation_timeline = manifest.animation_timeline;
     doc.timelapse = manifest.timelapse;
     doc.canvas_texture = manifest.canvas_texture.and_then(|c| c.sanitized());
+    // Phase C: rehydrate content store from the recovery manifest (if present). Asset/mask
+    // binaries are looked up in memory via their hashes when re-embedded; old manifests
+    // have no content tables and load unchanged.
+    if let Some(brushes_json) = manifest.brushes_json.as_deref() {
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_slice::<serde_json::Value>(brushes_json.as_bytes())
+        {
+            for (hash, val) in map {
+                let obj = val.as_object();
+                let config = obj
+                    .and_then(|o| o.get("config"))
+                    .cloned()
+                    .unwrap_or_else(|| val.clone());
+                let preset_key = obj
+                    .and_then(|o| o.get("presetKey"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                doc.content_store.insert(
+                    hash,
+                    crate::io::content_store::StoredContent::Brush {
+                        config,
+                        preset_key,
+                    },
+                );
+            }
+        }
+    }
+    // Phase D: rehydrate command log from the recovery manifest (if present).
+    if let Some(command_log_json) = manifest.command_log_json.as_deref() {
+        if let Some(cmd_log) = crate::io::command_log::CommandLog::from_bytes(command_log_json.as_bytes()) {
+            doc.command_log = cmd_log;
+        }
+    }
     Ok((doc, strokes_replayed, mutations_replayed))
 }
 

@@ -12,6 +12,7 @@
 //! - On stroke finish (`commit_to_layer`), writes updated tiles straight into `GpuTilePool`
 //!   and produces `(color_tiles, impasto_height_tiles)` for CoW `SparseLayerGrid` + Undo/Redo.
 
+use crate::gpu_texture::EngineTextures;
 use crate::compositor::layer_tree::{
     build_layer_tree, folder_is_true_pass_through, group_tree_nodes_for_compositing,
     layer_has_active_mask, LayerTreeNode,
@@ -28,6 +29,12 @@ use std::sync::{Arc, OnceLock};
 #[cfg(target_arch = "wasm32")]
 use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 
+
+// [NJN] Seam #5: WASM staging pool extracted to `impasto_wasm_njn.rs`.
+#[path = "impasto_wasm_njn.rs"]
+mod impasto_wasm_njn;
+#[cfg(target_arch = "wasm32")]
+use impasto_wasm_njn::NpStagingPool;
 const NP_UNIFORM_STRIDE: u64 = 256;
 
 /// Fullscreen 1-triangle hardware blit converting `R32Float` compute scratch -> `R16Float` height slice.
@@ -272,56 +279,6 @@ pub struct CommittedNaturalPaintBatch {
     pub impasto_tiles: Vec<(TileCoord, Vec<u8>, u64)>,
 }
 
-/// WASM (TASK-214 perf): bounded free-list pool of reusable `MAP_READ` staging
-/// buffers for the NaturalPaint async commit path. Mirrors the sparse-stroke
-/// `WasmStagingPool`: acquire/release by size bucket, bounded per bucket, with
-/// `created`/`reused` instrumentation counters.
-#[cfg(target_arch = "wasm32")]
-struct NpStagingPool {
-    free: Vec<Vec<wgpu::Buffer>>,
-    created: u64,
-    reused: u64,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl NpStagingPool {
-    const MAX_PER_BUCKET: usize = 4;
-    const NUM_BUCKETS: usize = crate::brush::sparse_stroke::STAGING_BUCKET_MAX + 1;
-
-    fn new() -> Self {
-        Self {
-            free: vec![Vec::new(); Self::NUM_BUCKETS],
-            created: 0,
-            reused: 0,
-        }
-    }
-
-    /// Acquire a staging buffer of at least `size` bytes (recycled or fresh).
-    fn acquire(&mut self, device: &wgpu::Device, size: u64, label: &str) -> (wgpu::Buffer, usize) {
-        let bucket = crate::brush::sparse_stroke::staging_bucket_for_size(size);
-        if let Some(buf) = self.free[bucket].pop() {
-            self.reused += 1;
-            return (buf, bucket);
-        }
-        self.created += 1;
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: 1u64 << bucket,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        (buf, bucket)
-    }
-
-    /// Return a staging buffer to the pool after `unmap()` (destroys on overflow).
-    fn release(&mut self, buf: wgpu::Buffer, bucket: usize) {
-        if self.free[bucket].len() < Self::MAX_PER_BUCKET {
-            self.free[bucket].push(buf);
-        } else {
-            buf.destroy();
-        }
-    }
-}
 
 /// WASM (TASK-208 follow-up): one submitted NaturalPaint commit chunk awaiting its
 /// non-blocking `map_async` readback — mirrors the sparse-stroke `PendingWasmChunk`:
@@ -491,7 +448,7 @@ impl NaturalPaintTilePools {
             Self::create_rgba16f_scratch_sized(device, "ink-np-cmix-cov-scratch-dummy", 1);
         let (dummy_rgba16f_array_tex, dummy_rgba16f_array_view) =
             Self::create_dummy_rgba16f_array(device, "ink-np-dummy-rgba16f-array");
-        let dummy_rgba16f_2d_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let dummy_rgba16f_2d_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-dummy-rgba16f-2d"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -508,7 +465,7 @@ impl NaturalPaintTilePools {
         let dummy_rgba16f_2d_view =
             dummy_rgba16f_2d_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let height_scratch_r32f_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let height_scratch_r32f_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-height-scratch-r32f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -743,7 +700,7 @@ impl NaturalPaintTilePools {
         label: &str,
         dim: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let t = device.create_texture(&wgpu::TextureDescriptor {
+        let t = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: dim,
@@ -768,7 +725,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         label: &str,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: 1,
@@ -864,7 +821,7 @@ impl NaturalPaintTilePools {
         label: &str,
         dim: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let t = device.create_texture(&wgpu::TextureDescriptor {
+        let t = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: dim,
@@ -991,7 +948,7 @@ impl NaturalPaintTilePools {
         label: &str,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView, Vec<wgpu::TextureView>) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1030,7 +987,7 @@ impl NaturalPaintTilePools {
         label: &str,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView, Vec<wgpu::TextureView>) {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1133,6 +1090,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         r32_to_r16_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::RenderPipeline {
+        let _stall = crate::shader_stall::compiling("r32_to_r16_pipe");
         let r32_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-r32-to-r16-wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(R32F_TO_R16F_BLIT_WGSL)),
@@ -1173,6 +1131,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         ground_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("ground_pipe");
         let ground_wgsl = build_ground_composite_wgsl();
         let ground_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-ground-wgsl"),
@@ -1197,6 +1156,7 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         pack_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("pack_pipe");
         let pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-pack-rgba8-wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(NP_PACK_RGBA8_WGSL)),

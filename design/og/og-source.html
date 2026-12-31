@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- Source for site/assets/og-preview.jpg, the picture shown when someone shares a link to the site.
+     Run render-og.ps1 after editing. -->
+<style>
+  @font-face {
+    font-family: "Schibsted Grotesk";
+    src: url("../../site/assets/fonts/schibsted-grotesk.woff2") format("woff2");
+    font-weight: 400 900;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1200px; height: 630px; overflow: hidden; background: #060802; }
+  .art {
+    position: absolute; left: 262px; top: -34px; width: 1040px;
+    filter: brightness(1.14);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 260px);
+  }
+  .name {
+    position: absolute; left: 64px; bottom: 58px;
+    font: 800 116px/0.86 "Schibsted Grotesk", sans-serif;
+    letter-spacing: -0.04em; color: #f3f1e8;
+  }
+</style>
+</head>
+<body>
+  <img class="art" src="../splash/art.jpg">
+  <div class="name">Ink<br>Studio</div>
+</body>
+</html>

@@ -8,3 +8,4 @@ export { useGradientTool } from './useGradientTool';
 export { useRetouchTool } from './useRetouchTool';
 export type { CloneSourceIndicator } from './useRetouchTool';
 export { usePenTool } from './usePenTool';
+export { useFrameEditTool } from './useFrameEditTool';

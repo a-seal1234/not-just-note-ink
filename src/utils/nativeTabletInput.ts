@@ -12,7 +12,7 @@ export type TabletInputMode = 'auto' | 'wintab' | 'windows-ink' | 'off';
 
 export interface NativeTabletStatus {
   active: boolean;
-  backend: 'wintab' | 'windows-ink' | 'wayland-tablet' | 'xinput2' | 'none';
+  backend: 'wintab' | 'windows-ink' | 'wayland-tablet' | 'xinput2' | 'cocoa-tablet' | 'none';
   wintabAvailable: boolean;
   windowsInkAvailable: boolean;
   deviceName: string | null;

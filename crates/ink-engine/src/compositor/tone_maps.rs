@@ -22,7 +22,7 @@
 //! ([`sum_uniform_cdf`]), so roughening never changes the tone's density.
 
 use crate::brush::procedural_tips::{cached_builtin_paper_mip_pyramid_r8, canonical_paper_id};
-use crate::document::{LayerNodeMeta, ToneDotShape};
+use crate::document::{LayerNodeMeta, ToneDensityType, ToneDotShape};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -44,6 +44,20 @@ const MAX_USER_TEXTURES_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_MAPS: usize = 48;
 /// Total byte budget across all cached generated threshold maps (32 MiB).
 const MAX_CACHED_MAP_BYTES: usize = 32 * 1024 * 1024;
+
+/// Closed-form spot functions (`ToneDotShape::analytic_code`, `tone_flags.y` in the shader).
+const ANALYTIC_EUCLIDEAN: u32 = 1;
+const ANALYTIC_LINE: u32 = 2;
+const ANALYTIC_LOZENGE: u32 = 3;
+/// CSP draws "Circle" with the density of the image as circles up to half, then as round holes.
+/// With a specified density the circles simply go on growing (code 0).
+pub const ANALYTIC_ROUND: u32 = 4;
+const ANALYTIC_SQUARE: u32 = 5;
+/// Cell map of [`ANALYTIC_ROUND`], for dots roughened by a texture.
+const CELL_KEY_ROUND: &str = "cell:round";
+
+/// Posterization steps a layer can have (`tone_posterize`).
+pub const MAX_POSTERIZE_STEPS: usize = 8;
 
 /// Shader map mode (`tone_flags2.x`).
 pub const TONE_MODE_ANALYTIC: u32 = 0;
@@ -353,7 +367,8 @@ fn closed_form_spot(shape: ToneDotShape, u: f32, v: f32) -> Option<f32> {
     Some(match shape {
         ToneDotShape::Circle => (u * u + v * v).sqrt(),
         ToneDotShape::Euclidean => -((TAU * u).cos() + (TAU * v).cos()),
-        ToneDotShape::Line => u.abs(),
+        // Lines run along the screen angle and thicken across it.
+        ToneDotShape::Line => v.abs(),
         ToneDotShape::Diamond => u.abs() + v.abs(),
         ToneDotShape::Square => u.abs().max(v.abs()),
         // CSP "Cross": crossed lines (grid) that thicken with density.
@@ -1031,6 +1046,18 @@ fn shape_from_slug(slug: &str) -> Option<ToneDotShape> {
 }
 
 fn generate_map_for_key(key: &str) -> Option<ToneMap> {
+    if key == CELL_KEY_ROUND {
+        let n = CELL_MAP_SIZE;
+        let at = |i: usize| ((i as f32 + 0.5) / n as f32 * 2.0 - 1.0).abs();
+        let raw: Vec<f32> = (0..n * n)
+            .map(|i| analytic_threshold(ANALYTIC_ROUND, at(i % n), at(i / n)))
+            .collect();
+        return Some(ToneMap {
+            width: n as u32,
+            height: n as u32,
+            data: equalize(&raw, 0xC311),
+        });
+    }
     if let Some(slug) = key.strip_prefix("cell:") {
         let shape = shape_from_slug(slug)?;
         if matches!(shape, ToneDotShape::Noise | ToneDotShape::Texture) {
@@ -1108,6 +1135,8 @@ pub struct ResolvedTone {
     pub invert: bool,
     pub offset: [f32; 2],
     pub reflect_opacity: bool,
+    /// Light parts of the layer are white between the dots instead of transparent.
+    pub white: bool,
 }
 
 /// Quantized noise factor key (`noise:<0..=100 step 5>`).
@@ -1142,6 +1171,9 @@ pub struct ToneParams {
     pub texture_mix: Option<f32>,
     #[serde(default)]
     pub texture_invert: Option<bool>,
+    /// Where the density comes from. Without it the density counts as specified.
+    #[serde(default)]
+    pub density_type: Option<ToneDensityType>,
 }
 
 fn default_frequency() -> f32 {
@@ -1165,6 +1197,7 @@ impl ToneParams {
             texture_scale: m.tone_texture_scale,
             texture_mix: m.tone_texture_mix,
             texture_invert: m.tone_texture_invert,
+            density_type: Some(m.tone_density_type.unwrap_or_default()),
         }
     }
 
@@ -1192,6 +1225,7 @@ impl ToneParams {
             invert,
             offset,
             reflect_opacity: true,
+            white: false,
         };
         match shape {
             ToneDotShape::Noise => {
@@ -1209,20 +1243,29 @@ impl ToneParams {
                 out.texel_px = tex_scale;
             }
             _ => {
+                let is_round =
+                    shape == ToneDotShape::Circle && self.density_type == Some(ToneDensityType::Image);
+                let cell_key = || {
+                    if is_round {
+                        CELL_KEY_ROUND.to_string()
+                    } else {
+                        format!("cell:{}", shape_slug(shape))
+                    }
+                };
                 let mix = (self.texture_mix.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
                 let tex_key = tex_id.filter(|k| texture_key_available(k));
                 if mix > 0.001 && tex_key.is_some() {
                     out.mode = TONE_MODE_CELL_TEXTURE;
-                    out.cell_key = Some(format!("cell:{}", shape_slug(shape)));
+                    out.cell_key = Some(cell_key());
                     out.texture_key = tex_key;
                     out.texel_px = tex_scale;
                     out.mix = mix;
                 } else if let Some(code) = shape.analytic_code() {
                     out.mode = TONE_MODE_ANALYTIC;
-                    out.analytic_code = code;
+                    out.analytic_code = if is_round { ANALYTIC_ROUND } else { code };
                 } else {
                     out.mode = TONE_MODE_CELL;
-                    out.cell_key = Some(format!("cell:{}", shape_slug(shape)));
+                    out.cell_key = Some(cell_key());
                 }
             }
         }
@@ -1245,6 +1288,10 @@ pub fn hash_tone_extras<H: std::hash::Hasher>(m: &LayerNodeMeta, h: &mut H) {
     r.offset[0].to_bits().hash(h);
     r.offset[1].to_bits().hash(h);
     r.reflect_opacity.hash(h);
+    r.white.hash(h);
+    for v in pack_posterize(m.tone_posterize.as_deref()) {
+        v.to_bits().hash(h);
+    }
     if let Some(k) = r.texture_key.as_deref() {
         texture_key_available(k).hash(h);
     }
@@ -1254,6 +1301,7 @@ pub fn hash_tone_extras<H: std::hash::Hasher>(m: &LayerNodeMeta, h: &mut H) {
 pub fn resolve_layer_tone(meta: &LayerNodeMeta) -> ResolvedTone {
     let mut r = ToneParams::from_meta(meta).resolve();
     r.reflect_opacity = meta.tone_reflect_opacity.unwrap_or(true);
+    r.white = meta.tone_white.unwrap_or(false);
     r
 }
 
@@ -1261,36 +1309,73 @@ pub fn resolve_layer_tone(meta: &LayerNodeMeta) -> ResolvedTone {
 // CPU reference evaluator (swatch previews & tests). Mirrors `SCREENTONE_WGSL`.
 // =============================================================================
 
-/// Rational-lattice basis `(a, b, denom)` identical to the shader / TS engine.
-pub fn rational_basis(cell_size: f32, angle_rad: f32) -> (f32, f32, f32) {
-    let (sin_a, cos_a) = angle_rad.sin_cos();
-    let safe = cell_size.max(2.0);
-    let mut a = (safe * cos_a + 0.5).floor();
-    let mut b = (safe * sin_a + 0.5).floor();
-    if a * a + b * b < 4.0 {
-        let fb = (safe + 0.5).floor().max(2.0);
-        if cos_a.abs() >= sin_a.abs() {
-            a = if cos_a >= 0.0 { fb } else { -fb };
-            b = 0.0;
-        } else {
-            a = 0.0;
-            b = if sin_a >= 0.0 { fb } else { -fb };
-        }
-    }
-    (a, b, a * a + b * b)
+/// First side `(a, b)` of a halftone cell in whole pixels, y pointing down; the other side is
+/// `(-b, a)`. Clip Studio Paint takes the period (resolution / lines) along the screen angle and
+/// rounds both coordinates, so every dot on the canvas has the same pixels. Measured against its
+/// exports: 30 px at 45° gives (21, 21), at 30° (26, 15).
+pub fn rational_basis(dpi: f32, frequency: f32, angle_deg: f32) -> (i32, i32) {
+    // Finer cells than this are noise and not dots
+    let period = (f64::from(dpi.max(1.0)) / f64::from(frequency.max(1.0))).max(3.5);
+    let (sin_a, cos_a) = f64::from(angle_deg).to_radians().sin_cos();
+    // Whole and half pixels must not depend on the last digit of a sine
+    let side = |v: f64| ((v * 1e6).round() / 1e6).round() as i32;
+    (side(period * cos_a), side(period * sin_a))
 }
 
-#[inline]
-fn glsl_mod(x: f32, y: f32) -> f32 {
-    x - y * (x / y).floor()
+/// Posterization steps as the shader takes them: pairs of (density from which the step applies,
+/// density it is drawn with), the lowest first. Unused steps start at a density nothing reaches,
+/// so all of them unused means no posterization.
+pub fn pack_posterize(steps: Option<&[[f32; 2]]>) -> [f32; MAX_POSTERIZE_STEPS * 2] {
+    let mut out = [2.0; MAX_POSTERIZE_STEPS * 2];
+    let mut steps: Vec<[f32; 2]> = steps
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| s.iter().all(|v| v.is_finite()))
+        .take(MAX_POSTERIZE_STEPS)
+        .map(|s| s.map(|v| (v / 100.0).clamp(0.0, 1.0)))
+        .collect();
+    steps.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    for (slot, step) in out.as_chunks_mut::<2>().0.iter_mut().zip(steps) {
+        *slot = step;
+    }
+    out
+}
+
+/// Darkness of a colour for the density of the dots. These are the weights of BT.601 on other
+/// channels than usual, as measured on flat red, green, blue and yellow in Clip Studio Paint.
+pub const DARKNESS_WEIGHTS: [f32; 3] = [0.114, 0.299, 0.587];
+
+/// Tones of files from before the screens of Clip Studio Paint were measured: the angle turned the
+/// other way and lines ran across it. Turns the angle so that the dots stay where they were.
+pub fn migrate_legacy_tone(m: &mut LayerNodeMeta) {
+    if m.tone_enabled != Some(true) && m.tone_angle.is_none() {
+        return;
+    }
+    let old = m.tone_angle.unwrap_or(45.0);
+    let angle = match m.tone_dot_shape.unwrap_or_default() {
+        ToneDotShape::Noise | ToneDotShape::Texture => old,
+        ToneDotShape::Line => (90.0 - old).rem_euclid(180.0),
+        ToneDotShape::Ellipse => (-old).rem_euclid(180.0),
+        // The same after a quarter turn
+        ToneDotShape::Circle
+        | ToneDotShape::Euclidean
+        | ToneDotShape::Diamond
+        | ToneDotShape::Square
+        | ToneDotShape::Cross => (-old).rem_euclid(90.0),
+        _ => (-old).rem_euclid(360.0),
+    };
+    m.tone_angle = Some(angle);
+    if m.tone_enabled == Some(true) {
+        // Only the dots were drawn unless the layer said otherwise
+        m.tone_white.get_or_insert(false);
+    }
 }
 
 /// CPU screentone evaluator with resolved maps.
 pub struct ToneEvaluator {
     pub resolved: ResolvedTone,
-    a: f32,
-    b: f32,
-    denom: f32,
+    a: i64,
+    b: i64,
     angle_rad: f32,
     cell: Option<Arc<ToneMap>>,
     texture: Option<Arc<ToneMap>>,
@@ -1299,16 +1384,14 @@ pub struct ToneEvaluator {
 impl ToneEvaluator {
     pub fn new(params: &ToneParams, dpi: f32) -> Self {
         let resolved = params.resolve();
-        let cell_size = (dpi.max(1.0) / params.frequency.max(1.0)).max(3.5);
         let angle_rad = params.angle.to_radians();
-        let (a, b, denom) = rational_basis(cell_size, angle_rad);
+        let (a, b) = rational_basis(dpi, params.frequency, params.angle);
         let cell = resolved.cell_key.as_deref().and_then(tone_map);
         let texture = resolved.texture_key.as_deref().and_then(tone_map);
         Self {
             resolved,
-            a,
-            b,
-            denom,
+            a: i64::from(a),
+            b: i64::from(b),
             angle_rad,
             cell,
             texture,
@@ -1323,17 +1406,19 @@ impl ToneEvaluator {
         if density >= 0.999 {
             return true;
         }
+        self.threshold(x, y) + TONE_TIE < density
+    }
+
+    /// Share of the ink that is on the paper before pixel `(x, y)` gets some.
+    pub fn threshold(&self, x: i64, y: i64) -> f32 {
         let r = &self.resolved;
-        let px = (x as f32 + r.offset[0].floor()) as f32;
-        let py = (y as f32 + r.offset[1].floor()) as f32;
-        let cell_uv = || {
-            let xr = px * self.a - py * self.b;
-            let yr = px * self.b + py * self.a;
-            (
-                glsl_mod(xr, self.denom) / self.denom - 0.5,
-                glsl_mod(yr, self.denom) / self.denom - 0.5,
-            )
-        };
+        let ix = x + r.offset[0].floor() as i64;
+        let iy = y + r.offset[1].floor() as i64;
+        let (px, py) = (ix as f32, iy as f32);
+        let denom = self.a * self.a + self.b * self.b;
+        // Place of the top-left corner of the pixel in its cell, in whole `1 / denom`
+        let along = (ix * self.a + iy * self.b).rem_euclid(denom);
+        let across = (iy * self.a - ix * self.b).rem_euclid(denom);
         let tex_threshold = || -> f32 {
             let Some(tex) = &self.texture else {
                 return 0.5;
@@ -1350,72 +1435,88 @@ impl ToneEvaluator {
                 t
             }
         };
-        let cell_threshold = |u: f32, v: f32| -> f32 {
+        let cell_threshold = || -> f32 {
             match &self.cell {
                 Some(m) => raw_to_threshold(m.sample_bilinear(
-                    (u + 0.5) * m.width as f32,
-                    (v + 0.5) * m.height as f32,
+                    along as f32 / denom as f32 * m.width as f32,
+                    across as f32 / denom as f32 * m.height as f32,
                 )),
                 None => 0.5,
             }
         };
         match r.mode {
-            TONE_MODE_TEXTURE => tex_threshold() < density,
-            TONE_MODE_CELL => {
-                let (u, v) = cell_uv();
-                cell_threshold(u, v) < density
-            }
+            TONE_MODE_TEXTURE => tex_threshold(),
+            TONE_MODE_CELL => cell_threshold(),
             TONE_MODE_CELL_TEXTURE => {
-                let (u, v) = cell_uv();
-                let td = cell_threshold(u, v);
-                let tt = tex_threshold();
-                let a = 1.0 - r.mix;
-                let b = r.mix;
-                sum_uniform_cdf(a * td + b * tt, a, b) < density
+                let (a, b) = (1.0 - r.mix, r.mix);
+                sum_uniform_cdf(a * cell_threshold() + b * tex_threshold(), a, b)
             }
             _ => {
-                let (u, v) = cell_uv();
-                analytic_ink(r.analytic_code, u, v, density)
+                let from_centre = |v: i64| (2 * v - denom).abs() as f32 / denom as f32;
+                analytic_threshold(r.analytic_code, from_centre(along), from_centre(across))
             }
         }
     }
 }
 
-fn analytic_ink(code: u32, u: f32, v: f32, density: f32) -> bool {
+/// Share of the square `[-1, 1]²` inside a circle around its middle, by squared radius.
+fn circle_share(r2: f32) -> f32 {
+    use std::f32::consts::FRAC_PI_4;
+    if r2 <= 1.0 {
+        return FRAC_PI_4 * r2;
+    }
+    let r2 = r2.min(2.0);
+    let x = (r2 - 1.0).sqrt();
+    (FRAC_PI_4 - atan_unit(x)) * r2 + x
+}
+
+/// Arc tangent from 0 to 1, off by less than 1e-7 (Abramowitz and Stegun, 4.4.49).
+fn atan_unit(x: f32) -> f32 {
+    const TERMS: [f32; 9] = [
+        0.002_866_225_7, -0.016_165_737, 0.042_909_614, -0.075_289_64, 0.106_562_64, -0.142_088_99,
+        0.199_935_51, -0.333_331_45, 1.0,
+    ];
+    x * TERMS.iter().fold(0.0, |sum, term| sum * x * x + term)
+}
+
+/// Pixels exactly on the edge of a dot are common at 50 %. Rounding must not decide about them, or
+/// the GPU and the CPU would draw different dots.
+pub const TONE_TIE: f32 = 1e-5;
+
+/// Exact share of the cell that is inked before the place `(u, v)`, both `0` in the middle of the
+/// dot and `1` at the edge of the cell. Mirrors `tone_analytic_threshold` in the WGSL.
+pub fn analytic_threshold(code: u32, u: f32, v: f32) -> f32 {
     match code {
-        2 => (1.0 - 2.0 * u.abs()) >= (1.0 - density),
-        3 => {
-            let t = if density <= 0.5 {
-                1.0 - (0.5 * density).sqrt()
+        ANALYTIC_LINE => v,
+        ANALYTIC_LOZENGE => {
+            let d = u + v;
+            if d <= 1.0 {
+                0.5 * d * d
             } else {
-                (0.5 * (1.0 - density)).sqrt()
-            };
-            (1.0 - (u.abs() + v.abs())) >= t
+                1.0 - 0.5 * (2.0 - d) * (2.0 - d)
+            }
         }
-        1 => {
-            let spot = 0.5 + 0.25 * ((TAU * u).cos() + (TAU * v).cos());
-            let eu = if density <= 0.5 {
-                2.0 * density
+        ANALYTIC_SQUARE => u.max(v) * u.max(v),
+        ANALYTIC_ROUND => {
+            // Circles inside the lozenge that halves the cell, round holes outside of it
+            if u + v <= 1.0 + TONE_TIE {
+                0.5 * circle_share(2.0 * (u * u + v * v))
             } else {
-                2.0 * (1.0 - density)
-            };
-            let off = std::f32::consts::FRAC_PI_4 * eu
-                - (std::f32::consts::FRAC_PI_4 - 0.5) * eu * eu;
-            let t = if density <= 0.5 { 1.0 - off } else { off };
-            spot >= t
+                let (u, v) = (1.0 - u, 1.0 - v);
+                1.0 - 0.5 * circle_share(2.0 * (u * u + v * v))
+            }
         }
-        _ => {
-            let r = if density <= std::f32::consts::FRAC_PI_4 {
-                (density * std::f32::consts::FRAC_1_PI).sqrt()
+        ANALYTIC_EUCLIDEAN => {
+            let spot = 0.5 + 0.25 * ((PI * u).cos() + (PI * v).cos());
+            let off = spot.min(1.0 - spot);
+            let e = (0.785_398_16 - (0.616_850_3 - 1.141_592_6 * off).max(0.0).sqrt()) / 0.570_796_3;
+            if spot >= 0.5 {
+                0.5 * e
             } else {
-                std::f32::consts::FRAC_1_SQRT_2
-                    - (std::f32::consts::FRAC_1_SQRT_2 - 0.5)
-                        * ((1.0 - density) / (1.0 - std::f32::consts::FRAC_PI_4))
-                            .max(0.0)
-                            .powf(0.43)
-            };
-            u * u + v * v <= r * r + 1e-6
+                1.0 - 0.5 * e
+            }
         }
+        _ => circle_share(u * u + v * v),
     }
 }
 
@@ -1430,6 +1531,9 @@ pub struct ToneSwatchRequest {
     /// Flat density in `[0, 1]`; ignored when `gradient` is set.
     #[serde(default = "default_swatch_density")]
     pub density: f32,
+    /// Same as `LayerNodeMeta::tone_posterize`
+    #[serde(default)]
+    pub posterize: Option<Vec<[f32; 2]>>,
     /// Render a left-to-right 0% → 100% density ramp instead of a flat density.
     #[serde(default)]
     pub gradient: bool,
@@ -1450,12 +1554,22 @@ fn default_swatch_zoom() -> f32 {
     1.0
 }
 
+/// Density a shade is drawn with, for steps from [`pack_posterize`].
+fn posterize(density: f32, steps: &[f32; MAX_POSTERIZE_STEPS * 2]) -> f32 {
+    if steps[0] > 1.0 {
+        return density;
+    }
+    let steps = steps.as_chunks::<2>().0.iter();
+    steps.take_while(|s| density >= s[0]).last().map_or(0.0, |s| s[1])
+}
+
 /// Renders a straight-alpha RGBA8 swatch (black ink on transparent) for UI previews.
 pub fn render_tone_swatch_rgba8(req: &ToneSwatchRequest) -> Vec<u8> {
     let w = req.width.clamp(1, 1024);
     let h = req.height.clamp(1, 1024);
     let eval = ToneEvaluator::new(&req.params, req.dpi);
     let zoom = req.zoom.clamp(0.05, 16.0);
+    let post = pack_posterize(req.posterize.as_deref());
     let mut out = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
@@ -1466,7 +1580,7 @@ pub fn render_tone_swatch_rgba8(req: &ToneSwatchRequest) -> Vec<u8> {
             };
             let dx = ((x as f32 + 0.5) / zoom).floor() as i64;
             let dy = ((y as f32 + 0.5) / zoom).floor() as i64;
-            if eval.ink(dx, dy, density.clamp(0.0, 1.0)) {
+            if eval.ink(dx, dy, posterize(density.clamp(0.0, 1.0), &post)) {
                 out[((y * w + x) * 4 + 3) as usize] = 255;
             }
         }
@@ -1522,6 +1636,153 @@ mod tests {
         ink as f32 / (n * n) as f32
     }
 
+    fn dots(shape: ToneDotShape, density_type: ToneDensityType, lines: f32, angle: f32) -> ToneEvaluator {
+        let mut meta = LayerNodeMeta::new_raster("tone", "Tone");
+        meta.tone_dot_shape = Some(shape);
+        meta.tone_density_type = Some(density_type);
+        meta.tone_frequency = Some(lines);
+        meta.tone_angle = Some(angle);
+        ToneEvaluator::new(&ToneParams::from_meta(&meta), 600.0)
+    }
+
+    /// The rules csp-format measured in exports of Clip Studio Paint (docs/validation/V6), worked
+    /// out here its way: a table of ranks over the cell, looked up at the corner of each pixel.
+    #[test]
+    fn dots_match_the_screens_measured_in_clip_studio() {
+        const GRID: usize = 256;
+        type Spot = fn(f64, f64) -> f64;
+        let round: Spot = |u, v| {
+            if u + v <= 1.0 {
+                1.0 - (u * u + v * v) / 2.0
+            } else {
+                ((u - 1.0).powi(2) + (v - 1.0).powi(2)) / 2.0
+            }
+        };
+        let circle: Spot = |u, v| -(u * u + v * v);
+        let square: Spot = |u, v| -u.max(v);
+        let line: Spot = |_, v| -v;
+        for (shape, density_type, spot) in [
+            (ToneDotShape::Circle, ToneDensityType::Image, round),
+            (ToneDotShape::Circle, ToneDensityType::Specified, circle),
+            (ToneDotShape::Square, ToneDensityType::Image, square),
+            (ToneDotShape::Line, ToneDensityType::Image, line),
+        ] {
+            let at = |i: usize| ((i as f64 + 0.5) / GRID as f64 * 2.0 - 1.0).abs();
+            let spots: Vec<f64> = (0..GRID * GRID).map(|i| spot(at(i % GRID), at(i / GRID))).collect();
+            let mut sorted = spots.clone();
+            sorted.sort_by(|a, b| b.total_cmp(a));
+            let ranks: Vec<f64> = spots
+                .iter()
+                .map(|v| sorted.partition_point(|o| o > v) as f64 / spots.len() as f64)
+                .collect();
+            for (lines, angle, side) in
+                [(20.0, 45.0, (21, 21)), (20.0, 30.0, (26, 15)), (60.0, 45.0, (7, 7)), (10.0, 0.0, (60, 0))]
+            {
+                assert_eq!(rational_basis(600.0, lines, angle), side);
+                let tone = dots(shape, density_type, lines, angle);
+                let (a, b) = (f64::from(side.0), f64::from(side.1));
+                let denom = a * a + b * b;
+                for density in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                    let (mut differ, mut unclear) = (0, 0);
+                    for y in 0..200i64 {
+                        for x in 0..200i64 {
+                            let (cx, cy) = (x as f64, y as f64);
+                            let cell = |v: f64| ((v / denom).rem_euclid(1.0) * GRID as f64) as usize % GRID;
+                            let (row, column) = (cell(a * cy - b * cx), cell(a * cx + b * cy));
+                            let ink = |row: usize, column: usize, density: f64| {
+                                density > ranks[row % GRID * GRID + column % GRID]
+                            };
+                            let expected = ink(row, column, density);
+                            // The table cannot tell on which side of an edge a pixel is when the
+                            // edge is within one of its steps, in place or in density
+                            let step = 1.0 / GRID as f64;
+                            let is_clear = (0..9).all(|i| {
+                                let (row, column) = (row + GRID - 1 + i / 3, column + GRID - 1 + i % 3);
+                                [density - step, density + step].iter().all(|d| ink(row, column, *d) == expected)
+                            });
+                            unclear += u32::from(!is_clear);
+                            differ += u32::from(is_clear && tone.ink(x, y, density as f32) != expected);
+                        }
+                    }
+                    assert_eq!(differ, 0, "{shape:?} {density_type:?} {lines}L {angle}° {density}");
+                    assert!(unclear < 10_000, "{shape:?} {lines}L {angle}° {density}: {unclear} unclear");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thresholds_are_the_share_of_the_cell_inked_before() {
+        for code in 0..=ANALYTIC_SQUARE {
+            let n = 400;
+            let at = |i: usize| (i as f32 + 0.5) / n as f32;
+            for density in [0.05f32, 0.25, 0.5, 0.75, 0.95] {
+                let inked = (0..n * n)
+                    .filter(|i| analytic_threshold(code, at(i % n), at(i / n)) < density)
+                    .count() as f32
+                    / (n * n) as f32;
+                assert!((inked - density).abs() < 0.012, "shape {code} at {density}: {inked}");
+            }
+        }
+    }
+
+    #[test]
+    fn lines_run_along_the_angle() {
+        let tone = dots(ToneDotShape::Line, ToneDensityType::Image, 20.0, 0.0);
+        // 30 px cells: the line is in the middle of the cell, across the page
+        assert!((0..90).all(|x| tone.ink(x, 15, 0.2) && !tone.ink(x, 0, 0.2)));
+    }
+
+    #[test]
+    fn migrated_tones_keep_their_dots() {
+        // How the dots were placed before: u and v from the middle of the cell
+        let old = |lines: f64, angle: f64, x: i64, y: i64| {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let a = (600.0 / lines * cos + 0.5).floor() as i64;
+            let b = (600.0 / lines * sin + 0.5).floor() as i64;
+            let denom = a * a + b * b;
+            let place = |v: i64| (2 * v.rem_euclid(denom) - denom).abs() as f32 / denom as f32;
+            (place(x * a - y * b), place(x * b + y * a))
+        };
+        for angle in [0.0f32, 20.0, 45.0, 75.0, 90.0, 120.0] {
+            for shape in [ToneDotShape::Circle, ToneDotShape::Line, ToneDotShape::Square] {
+                let mut meta = LayerNodeMeta::new_raster("tone", "Tone");
+                meta.tone_enabled = Some(true);
+                meta.tone_dot_shape = Some(shape);
+                meta.tone_density_type = Some(ToneDensityType::Specified);
+                meta.tone_frequency = Some(33.0);
+                meta.tone_angle = Some(angle);
+                migrate_legacy_tone(&mut meta);
+                assert_eq!(meta.tone_white, Some(false));
+                let tone = ToneEvaluator::new(&ToneParams::from_meta(&meta), 600.0);
+                for (x, y) in (0..60).flat_map(|y| (0..60).map(move |x| (x, y))) {
+                    let (u, v) = old(33.0, f64::from(angle), x, y);
+                    let (u, v) = if shape == ToneDotShape::Line { (v, u) } else { (u, v) };
+                    let want = analytic_threshold(shape.analytic_code().unwrap(), u, v);
+                    let got = tone.threshold(x, y);
+                    assert!((want - got).abs() < 1e-3, "{shape:?} {angle}° at {x},{y}: {want} {got}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shades_are_drawn_with_the_density_of_their_band() {
+        let steps = pack_posterize(Some(&[[77.0, 50.0], [54.0, 30.0]]));
+        let drawn = [0.2, 0.53, 0.54, 0.76, 0.77, 1.0].map(|d| posterize(d, &steps));
+        assert_eq!(drawn, [0.0, 0.0, 0.3, 0.3, 0.5, 0.5]);
+        assert_eq!(posterize(0.2, &pack_posterize(Some(&[]))), 0.2);
+    }
+
+    #[test]
+    fn posterize_steps_are_sorted_and_bounded() {
+        assert!(pack_posterize(None).iter().all(|v| *v == 2.0));
+        let steps = [[77.0, 50.0], [54.0, 300.0], [f32::NAN, 1.0]];
+        let packed = pack_posterize(Some(&steps));
+        assert_eq!(packed[..5], [0.54, 1.0, 0.77, 0.5, 2.0]);
+        assert_eq!(pack_posterize(Some(&[[10.0, 10.0]; 20])), [0.1; 16]);
+    }
+
     /// Writes a contact sheet of 0→100 % gradients for visual review:
     /// `TONE_SHEET_OUT=path.png cargo test -p ink-engine --lib tone_contact_sheet -- --ignored`
     #[test]
@@ -1542,6 +1803,7 @@ mod tests {
             texture_scale: None,
             texture_mix: None,
             texture_invert: None,
+            density_type: None,
         };
         let mut rows: Vec<ToneParams> = ALL_TONE_SHAPES
             .iter()
@@ -1591,6 +1853,7 @@ mod tests {
                 width: w,
                 height: h,
                 density: 0.0,
+                posterize: None,
                 gradient: true,
                 dpi: 600.0,
                 zoom: 1.0,
@@ -1625,6 +1888,7 @@ mod tests {
                 texture_scale: None,
                 texture_mix: None,
                 texture_invert: None,
+                density_type: None,
             };
             for &d in &[0.1f32, 0.4, 0.75] {
                 let c = coverage(&params, d);
@@ -1650,6 +1914,7 @@ mod tests {
             texture_scale: Some(100.0),
             texture_mix: Some(35.0),
             texture_invert: None,
+            density_type: None,
         };
         assert_eq!(params.resolve().mode, TONE_MODE_CELL_TEXTURE);
         for &d in &[0.2f32, 0.5] {

@@ -499,11 +499,9 @@ export function parseSvgToVectorStrokes(svgText: string, opts: ParseSvgOptions =
         continue;
       }
 
-      // Sampling step is a ROOT-space target (user units); convert it to the
-      // local step by dividing by the transform scale so post-transform
-      // spacing stays ~sampleStep regardless of zoom.
-      const localStep = Math.max(sampleStep / avgScale, total / maxKnotsPerStroke);
-      const steps = Math.max(1, Math.ceil(total / localStep));
+      // Sampling step is a LOCAL-space target (user units); the post-transform
+      // spacing scales with the transform but the knot density stays uniform.
+      const steps = Math.max(1, Math.ceil(total / Math.max(sampleStep, total / maxKnotsPerStroke)));
       const localPoints: SvgPoint[] = [];
       for (let i = 0; i <= steps; i++) {
         const d = (total * i) / steps;

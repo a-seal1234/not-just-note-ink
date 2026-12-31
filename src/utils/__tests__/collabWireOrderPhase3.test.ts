@@ -25,6 +25,7 @@ import {
 } from '../../hooks/useMultiplayer';
 import { TILE_CODEC_EMPTY } from '../collabTileCodec';
 import type { TileStreamMessage } from '../../types/multiplayer';
+import { ANSWER_FP_LINE, OFFER_FP_LINE, TEST_ROOM_AUTH_KEY, sendTestP2pAuth } from './p2pAuthTestUtils';
 
 const MAGIC_0 = 0x49;
 const MAGIC_1 = 0x4e;
@@ -245,7 +246,7 @@ describe('WebRtcHostHub parity with the relay server', () => {
     }
     async setRemoteDescription() {}
     async createAnswer() {
-      return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' };
+      return { type: 'answer', sdp: 'v=0\r\nanswer\r\n' + ANSWER_FP_LINE };
     }
     async setLocalDescription() {}
     async addIceCandidate() {}
@@ -269,7 +270,12 @@ describe('WebRtcHostHub parity with the relay server', () => {
       close: vi.fn(),
     };
     (globalThis as Record<string, unknown>).RTCPeerConnection = FakePeerConnection;
-    const hub = new WebRtcHostHub({ roomHash, hostPeerId: 'host-1', signalingClient: signaling });
+    const hub = new WebRtcHostHub({
+      roomHash,
+      roomAuthKey: TEST_ROOM_AUTH_KEY,
+      hostPeerId: 'host-1',
+      signalingClient: signaling,
+    });
     const hostBinaries: ArrayBuffer[] = [];
     const hostTexts: string[] = [];
     hub.onBinaryMessage((b) => hostBinaries.push(b));
@@ -283,7 +289,7 @@ describe('WebRtcHostHub parity with the relay server', () => {
           roomHash,
           type: 'offer',
           fromPeerId: gid,
-          sdp: 'v=0\r\noffer\r\n',
+          sdp: 'v=0\r\noffer\r\n' + OFFER_FP_LINE,
           ts: Date.now(),
         });
       }
@@ -293,6 +299,8 @@ describe('WebRtcHostHub parity with the relay server', () => {
     const dcB = createdPcs[1].dc;
     createdPcs[0].ondatachannel?.({ channel: dcA });
     createdPcs[1].ondatachannel?.({ channel: dcB });
+    sendTestP2pAuth(dcA);
+    sendTestP2pAuth(dcB);
     let frameId = 1;
     const sendText = (dc: FakeDataChannel, payload: object) => {
       for (const f of encodeTransportFrames('text', JSON.stringify(payload), frameId++)) {

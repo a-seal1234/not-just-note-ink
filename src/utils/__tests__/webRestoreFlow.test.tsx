@@ -288,7 +288,7 @@ describe('Web startup session restore (existing native flow) + ink-wasm preload'
       resetHistory,
       pushHistoryStep: vi.fn(),
       showToast,
-    });
+    } as unknown as Parameters<typeof useDocumentLifecycle>[0]);
 
     lifecycleApi = docLifecycle;
 

@@ -7,9 +7,11 @@
 //!   entire multi-tip stroke binds ONE `texture_2d_array<f32>` with zero draw-call breaks.
 //! - Manages seamless 512×512 surface heightfields & custom paper grain textures with repeat sampling.
 
+use super::mipmap::halve_mip;
 use super::procedural_tips::{
     cached_builtin_paper_mip_pyramid_r8, cached_builtin_tip_r8, canonical_paper_id,
 };
+use crate::gpu_texture::EngineTextures;
 use crate::io::png_codec::decode_png_rgba8;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1068,7 +1070,7 @@ impl TipTextureCache {
     ) -> GpuTipArray {
         let layer_count = alpha_layers.len().max(1) as u32;
         let mip_level_count = compute_mip_levels(width, height);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-brush-tip-array-r8"),
             size: wgpu::Extent3d {
                 width,
@@ -1112,8 +1114,7 @@ impl TipTextureCache {
                     },
                 );
                 if mip + 1 < mip_level_count {
-                    let (nw, nh, next_pixels) =
-                        downsample_2x2_r8(&cur_pixels, cur_w, cur_h, false);
+                    let (nw, nh, next_pixels) = halve_mip(&cur_pixels, cur_w, cur_h, 1);
                     cur_w = nw;
                     cur_h = nh;
                     cur_pixels = next_pixels;
@@ -1152,7 +1153,7 @@ impl TipTextureCache {
     ) -> GpuTipArray {
         let layer_count = premul_layers.len().max(1) as u32;
         let mip_level_count = compute_mip_levels(width, height);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-brush-tip-array"),
             size: wgpu::Extent3d {
                 width,
@@ -1196,8 +1197,7 @@ impl TipTextureCache {
                     },
                 );
                 if mip + 1 < mip_level_count {
-                    let (nw, nh, next_pixels) =
-                        downsample_2x2_rgba8(&cur_pixels, cur_w, cur_h, false);
+                    let (nw, nh, next_pixels) = halve_mip(&cur_pixels, cur_w, cur_h, 4);
                     cur_w = nw;
                     cur_h = nh;
                     cur_pixels = next_pixels;
@@ -1234,7 +1234,7 @@ impl TipTextureCache {
     ) -> GpuPaperTexture {
         let (width, height, _) = mips[0];
         let mip_level_count = mips.len() as u32;
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-paper-grain-tex-r8"),
             size: wgpu::Extent3d {
                 width,
@@ -1290,7 +1290,7 @@ impl TipTextureCache {
         r8: &[u8],
     ) -> GpuPaperTexture {
         let mip_level_count = compute_mip_levels(width, height);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-paper-grain-tex-r8"),
             size: wgpu::Extent3d {
                 width,
@@ -1329,7 +1329,7 @@ impl TipTextureCache {
                 },
             );
             if mip + 1 < mip_level_count {
-                let (nw, nh, next_pixels) = downsample_2x2_r8(&cur_pixels, cur_w, cur_h, true);
+                let (nw, nh, next_pixels) = halve_mip(&cur_pixels, cur_w, cur_h, 1);
                 cur_w = nw;
                 cur_h = nh;
                 cur_pixels = next_pixels;
@@ -1376,16 +1376,19 @@ fn classify_tip_rgba8(rgba8: Vec<u8>) -> CpuTipPixels {
     }
 }
 
+/// Paper brightness over white: Clip Studio stores many papers as black ink on transparency, and
+/// reading only their color would turn the whole paper into one flat value.
 fn rgba8_to_paper_luma_r8(rgba8: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba8.len() / 4);
     for px in rgba8.chunks_exact(4) {
-        if px[0] == px[1] && px[1] == px[2] {
-            out.push(px[0]);
+        let luma = if px[0] == px[1] && px[1] == px[2] {
+            px[0]
         } else {
-            let luma = (px[0] as f32 * 0.299 + px[1] as f32 * 0.587 + px[2] as f32 * 0.114 + 0.5)
-                .clamp(0.0, 255.0) as u8;
-            out.push(luma);
-        }
+            (px[0] as f32 * 0.299 + px[1] as f32 * 0.587 + px[2] as f32 * 0.114 + 0.5)
+                .clamp(0.0, 255.0) as u8
+        };
+        let alpha = px[3] as u32;
+        out.push(((luma as u32 * alpha + 255 * (255 - alpha) + 127) / 255) as u8);
     }
     out
 }
@@ -1407,37 +1410,6 @@ fn expand_r8_alpha_to_premul_rgba8(r8: &[u8]) -> Vec<u8> {
         d[3] = a;
     }
     dst
-}
-
-fn downsample_2x2_r8(src: &[u8], sw: u32, sh: u32, wrap: bool) -> (u32, u32, Vec<u8>) {
-    let dw = (sw / 2).max(1);
-    let dh = (sh / 2).max(1);
-    let mut dst = vec![0u8; (dw as usize) * (dh as usize)];
-    for y in 0..dh {
-        let sy0 = (y * 2).min(sh - 1);
-        let sy1 = if wrap {
-            (y * 2 + 1) % sh
-        } else {
-            (y * 2 + 1).min(sh - 1)
-        };
-        let r0 = (sy0 * sw) as usize;
-        let r1 = (sy1 * sw) as usize;
-        let dr = (y * dw) as usize;
-        for x in 0..dw {
-            let sx0 = (x * 2).min(sw - 1) as usize;
-            let sx1 = if wrap {
-                ((x * 2 + 1) % sw) as usize
-            } else {
-                (x * 2 + 1).min(sw - 1) as usize
-            };
-            let sum = src[r0 + sx0] as u32
-                + src[r0 + sx1] as u32
-                + src[r1 + sx0] as u32
-                + src[r1 + sx1] as u32;
-            dst[dr + x as usize] = ((sum + 2) >> 2) as u8;
-        }
-    }
-    (dw, dh, dst)
 }
 
 fn resize_r8_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
@@ -1549,41 +1521,6 @@ fn premultiply_rgba8(src: &[u8]) -> Vec<u8> {
         }
     }
     dst
-}
-
-fn downsample_2x2_rgba8(src: &[u8], sw: u32, sh: u32, wrap: bool) -> (u32, u32, Vec<u8>) {
-    let dw = (sw / 2).max(1);
-    let dh = (sh / 2).max(1);
-    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
-    for y in 0..dh {
-        let sy0 = (y * 2).min(sh - 1);
-        let sy1 = if wrap {
-            (y * 2 + 1) % sh
-        } else {
-            (y * 2 + 1).min(sh - 1)
-        };
-        for x in 0..dw {
-            let sx0 = (x * 2).min(sw - 1);
-            let sx1 = if wrap {
-                (x * 2 + 1) % sw
-            } else {
-                (x * 2 + 1).min(sw - 1)
-            };
-            let i00 = ((sy0 * sw + sx0) * 4) as usize;
-            let i10 = ((sy0 * sw + sx1) * 4) as usize;
-            let i01 = ((sy1 * sw + sx0) * 4) as usize;
-            let i11 = ((sy1 * sw + sx1) * 4) as usize;
-            let di = ((y * dw + x) * 4) as usize;
-            for c in 0..4 {
-                let sum = src[i00 + c] as u32
-                    + src[i10 + c] as u32
-                    + src[i01 + c] as u32
-                    + src[i11 + c] as u32;
-                dst[di + c] = ((sum + 2) >> 2) as u8;
-            }
-        }
-    }
-    (dw, dh, dst)
 }
 
 fn resize_rgba8_bilinear(
@@ -1915,5 +1852,14 @@ mod tests {
         rebuilt.restore_cpu_cache(&device, &queue, snap);
         assert!(rebuilt.contains("active-stroke-tip", BrushTextureKind::Tip));
         assert!(rebuilt.contains("custom-paper-hash", BrushTextureKind::Paper));
+    }
+
+    #[test]
+    fn paper_drawn_as_ink_on_transparency_keeps_its_pattern() {
+        // Clip Studio papers: black everywhere, the pattern is only in the alpha.
+        let px = [0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 128, 90, 90, 90, 255];
+        let luma = rgba8_to_paper_luma_r8(&px);
+        assert_eq!((luma[0], luma[1], luma[3]), (0, 255, 90));
+        assert!((126..=128).contains(&luma[2]), "{}", luma[2]);
     }
 }

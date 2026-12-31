@@ -10,6 +10,7 @@
 //! the same `CommandEncoder`. Static layers whose `(vp_w, vp_h, camera_sig, layer_version,
 //! in_flight_sig)` signature is unchanged skip re-rendering entirely (0 GPU work per frame).
 
+use crate::gpu_texture::EngineTextures;
 use crate::types::CameraState;
 use crate::vector::{
     doc_to_phys_affine, emit_vector_layer, to_kurbo_fill, to_kurbo_stroke, InFlightVectorStroke,
@@ -71,7 +72,7 @@ impl VectorTextureCache {
 
         let key = (doc_id.to_string(), layer_id.to_string());
         self.textures.entry(key).or_insert_with(|| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
+            let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
                 label: Some("ink-vector-layer-texture"),
                 size: wgpu::Extent3d {
                     width: w,

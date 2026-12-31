@@ -507,6 +507,21 @@ describe('External Persistent Time-lapse Storage & Restart Resume (Zero .ink Blo
     expect(slimMeta?.frames).toBeUndefined();
   });
 
+  it('keeps recording off after a reload when it was turned off before the first frame', async () => {
+    const meta = { recordingId: 'tl-copy', enabled: true, frameCount: 0 };
+    const mgr = new TimelapseRecorderManager({ minIntervalMs: 0 });
+    await mgr.attachOrRestoreSession('copy', { documentName: 'Page', metadata: meta });
+    expect(mgr.getRecordingId('copy')).toBe('tl-copy');
+    mgr.setRecording('copy', false);
+    const saved = mgr.getRecoveryMetadata('copy');
+    expect(saved).toMatchObject({ enabled: false, frameCount: 0 });
+
+    const reopened = new TimelapseRecorderManager({ minIntervalMs: 0 });
+    await expect(
+      reopened.attachOrRestoreSession('copy-2', { documentName: 'Page', metadata: saved })
+    ).resolves.toEqual({ enabled: false, frameCount: 0 });
+  });
+
   it('recovers persisted frames after a crash and supports listing stored recordings', async () => {
     const f0 = makeFakeWebpBytes(21, 44);
     const f1 = makeFakeWebpBytes(22, 46);
@@ -681,6 +696,8 @@ describe('DocumentLifecycleManager External Time-lapse Reconnect & Preserve on C
       loadDocument: vi.fn(),
       switchDocumentSession: vi.fn(),
       resizeCanvas: vi.fn(),
+      moveLayerContents: vi.fn(() => []),
+      runAfterHistory: (task) => task(),
       copyLayer: vi.fn(() => null),
       pasteLayer: vi.fn(async () => ({ success: false })),
       deleteLayer: vi.fn(),

@@ -33,9 +33,11 @@ import {
   isBuiltinBrushDeleted,
   subscribeDeletedBuiltinBrushesChanged,
 } from '../utils/brushStorage';
-import { ERASER_PRESET_ID, migrateLegacyPresetId } from '../utils/brushPresetManager';
+import { getFallbackEraserPresetId, migrateLegacyPresetId } from '../utils/brushPresetManager';
+import { resolveSubToolDisplayName } from '../utils/subToolNavigation';
 import {
   uiStoreActions,
+  selectActiveSubToolPresetId,
   useToolStore,
   useUiStore,
   useWorkspaceStore,
@@ -61,8 +63,7 @@ export const QuickBrushPanelSettings: React.FC<QuickBrushPanelSettingsProps> = R
     const { t, td } = useI18n();
     const config = useWorkspaceStore((s) => s.quickBrushPanel);
     const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
-    const activePresetId = useToolStore((s) => s.activePresetId);
-    const activeTool = useToolStore((s) => s.tool);
+    const activePresetId = useToolStore(selectActiveSubToolPresetId);
     const appearance = useUiStore((s) => s.appSettings.appearance);
     const isLightScheme = useMemo(
       () => resolveAppearanceTokens(appearance).colorScheme === 'light',
@@ -147,8 +148,8 @@ export const QuickBrushPanelSettings: React.FC<QuickBrushPanelSettingsProps> = R
       [config.brushIds]
     );
 
-    const currentActiveId: BrushPresetId =
-      activeTool === 'eraser' ? ERASER_PRESET_ID : migrateLegacyPresetId(activePresetId);
+    const currentActiveId: BrushPresetId = migrateLegacyPresetId(activePresetId);
+    const defaultEraserId: BrushPresetId = getFallbackEraserPresetId(customBrushes);
     const isCurrentPinned = pinnedSet.has(currentActiveId);
 
     const [deletedBuiltinRevision, setDeletedBuiltinRevision] = useState(0);
@@ -574,15 +575,15 @@ export const QuickBrushPanelSettings: React.FC<QuickBrushPanelSettingsProps> = R
 
               <button
                 type="button"
-                onClick={() => handleToggleBrush(ERASER_PRESET_ID, 'Eraser')}
+                onClick={() => handleToggleBrush(defaultEraserId, resolveSubToolDisplayName(defaultEraserId, customBrushes))}
                 className={`h-6 px-1.5 rounded-ui-sm text-[10px] flex items-center justify-center gap-1 cursor-pointer border ${
-                  pinnedSet.has(ERASER_PRESET_ID)
+                  pinnedSet.has(defaultEraserId)
                     ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent-border'
                     : 'bg-ui-input hover:bg-ui-control-hover border-ui-subtle text-ui-secondary hover:text-ui-primary'
                 }`}
               >
                 <Eraser className="w-3 h-3" />
-                <span>{pinnedSet.has(ERASER_PRESET_ID) ? t('Eraser Pinned') : t('+ Pin Eraser')}</span>
+                <span>{pinnedSet.has(defaultEraserId) ? t('Eraser Pinned') : t('+ Pin Eraser')}</span>
               </button>
             </div>
 

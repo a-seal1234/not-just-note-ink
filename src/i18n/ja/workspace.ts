@@ -43,6 +43,12 @@ export const JA_WORKSPACE: TranslationDictionary = {
   // =========================================================================
   'Default Illustration': 'イラスト（標準）',
   'Photoshop Studio': 'Photoshop 風',
+  'Animate Studio': 'Animate 風',
+  'Toonz Studio': 'Toonz 風',
+  'Everything on the right like in Adobe Animate: tools at the edge, properties next to them':
+    'Adobe Animate のように右側へ集約：端にツール、その隣にプロパティ',
+  'Like OpenToonz: tools left, options on top, color and palette right':
+    'OpenToonz 風：左にツール、上にオプション、右にカラーとパレット',
   'Clip Studio': 'CLIP STUDIO 風',
   'Manga Studio': '漫画制作',
   'Minimalist Tablet': 'ミニマル（液タブ向け）',
@@ -50,8 +56,8 @@ export const JA_WORKSPACE: TranslationDictionary = {
     '左にブラシ、右にカラー・レイヤーを配置したバランスの良い標準レイアウト',
   'Slim left tool rail, right Color/Brushes/Layers stack & top Options Bar':
     '左にスリムなツールバー、右にカラー・ブラシ・レイヤー、上部にオプションバーを配置',
-  'Classic CSP SubTool / Property / Size left + Navigator / Color / Layers right':
-    '左にサブツール・プロパティ・サイズ、右にナビゲーター・カラー・レイヤーを配置した定番構成',
+  'Classic CSP SubTool / Property / Color left + Navigator / Layers right':
+    '左にサブツール・プロパティ・カラー、右にナビゲーター・レイヤーを配置した定番構成',
   'Inking-first panels with dedicated Quick Access & Brush Size stack':
     'クイックアクセスとブラシサイズを常設したペン入れ重視の漫画向けレイアウト',
   'Collapsed icon rails for maximum pen-display canvas space':
@@ -458,6 +464,8 @@ export const JA_WORKSPACE: TranslationDictionary = {
   'Desktop': 'デスクトップ',
   'Web': 'Web',
   'License': 'ライセンス',
+  '3D Skeleton': '3D骨格モデル',
+  'modified': '改変あり',
   'Stack': '技術構成',
   "What's New in v{version}": 'v{version} の新機能',
   'Updates': 'アップデート',
@@ -597,6 +605,7 @@ export const JA_WORKSPACE: TranslationDictionary = {
   'Active ({count})': '表示中 ({count})',
   'Move left': '左へ移動',
   'Move right': '右へ移動',
+  'Right Side Buttons': '右側のボタン',
   'Available Commands': '追加可能なコマンド',
 
   // Focus Floating Color Card
@@ -842,4 +851,22 @@ export const JA_WORKSPACE: TranslationDictionary = {
   // 'Rename' + 'Delete' live in common.ts (名前を変更 / 削除) — not redefined
   // here to avoid cross-domain value conflicts.
   'Backup': 'バックアップ',
+  'Menus': 'メニュー',
+  'Cmds': 'コマンド',
+  'Command': 'コマンド',
+  'No shortcuts. Click Edit to add menus, panels, tools, commands, brushes, or colors.': 'ショートカットがありません。「編集」をクリックして、メニュー、パレット、ツール、コマンド、ブラシ、色を追加してください。',
+  'Search menus, panels, tools...': 'メニュー、パレット、ツールを検索...',
+  'Clear Search': '検索をクリア',
+  'No matching items': '一致する項目はありません',
+  'No menu commands available': '利用できるメニューコマンドはありません',
+  'Retouch / Blend': '修正・混色',
+  'Pen / Vector': 'ペン・ベクター',
+  'Symm': '対称',
+  'View Mirror is active — click to reset view flip': '表示の反転が有効です。クリックで反転を解除',
+  'Flip H+V': '左右・上下反転',
+  'Live Value Check (B/W) is active — click or press Shift+Y to return to Color': '明度チェック（白黒表示）が有効です。クリックまたは Shift+Y でカラー表示に戻ります',
+  'Toggle Symmetry Ruler': '対称定規のオン/オフ',
+  'Symmetry Ruler: ON ({mode}) — Click to disable': '対称定規: オン（{mode}）。クリックで無効化',
+  'Quadrant': '4分割',
+  'Kaleidoscope': '万華鏡',
 };

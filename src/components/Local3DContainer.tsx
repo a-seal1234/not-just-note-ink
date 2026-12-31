@@ -23,16 +23,59 @@ import {
   solveTwoBoneIK,
   createIKHandles,
   syncIKHandlesToBones,
-  applyPosePreset,
   HumanoidBones,
-  PosePresetName,
 } from '../utils/mannequin3D';
+import {
+  addSkeleton,
+  applyBodyShape,
+  applyFigureView,
+  applyGaze,
+  applyHandCurls,
+  createDefaultMannequinState,
+  MannequinBody,
+  mannequinHandleBones,
+  mannequinJointBones,
+  MannequinState,
+  resetMannequinPose,
+  setupMannequinBody,
+} from '../utils/mannequinBody';
+import { loadSkeleton, skeletonFile } from '../utils/figureSkeleton';
+import { modelAssetUrl } from '../utils/materials3D';
+import {
+  createJointHandles,
+  JOINT_HANDLE_PREFIX,
+  JointHandles,
+  rememberRestPose,
+  resetJoint,
+} from '../utils/jointHandles3D';
+import {
+  applyStageObjectSnapshot,
+  boundsOf,
+  captureStageObject,
+  floorPointAt,
+  placeBeside,
+  StageObject,
+} from '../utils/stageObjects3D';
+import { jointBend, limitJoint, startLimbDrag, type LimbDrag } from '../utils/jointLimits';
+import { faceGroupAt } from '../utils/faceShape';
+import { presetThumbnail } from '../services/preset3DLibrary';
+import {
+  applyPreset,
+  canApplyPreset,
+  capturePreset,
+  mirrorPose,
+  handAt,
+  Preset3DChoice,
+  Preset3DData,
+  presetRig,
+  sideOfHandle,
+} from '../utils/presets3D';
+import { addModel3D, isLibraryFile, markLibraryFile } from '../services/model3DLibrary';
 import {
   createPrimitive3DObject,
   Primitive3DType,
 } from '../utils/primitives3D';
 import {
-  BonePoseSnapshot,
   Camera3DPreset,
   mapScreenDeltaToCanvasDelta,
   resolve3DPointerAction,
@@ -48,6 +91,7 @@ import {
   Tool3DMode,
 } from '../utils/tool3DRules';
 import {
+  Load3DModelOptions,
   Model3DTransformState,
   scene3DBridge,
   store3DActions,
@@ -108,6 +152,31 @@ function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }
 
+function attachStageObject(scene: THREE.Scene, obj: StageObject): void {
+  scene.add(obj.root);
+  if (obj.ikContainer) scene.add(obj.ikContainer);
+  if (obj.joints) scene.add(obj.joints.points);
+}
+
+function detachStageObject(obj: StageObject): void {
+  obj.root.removeFromParent();
+  obj.ikContainer?.removeFromParent();
+  obj.joints?.points.removeFromParent();
+}
+
+function readRootTransform(root: THREE.Object3D): Pick<Model3DTransformState, 'position' | 'rotation' | 'scale'> {
+  const euler = new THREE.Euler().setFromQuaternion(root.quaternion, 'YXZ');
+  return {
+    position: [round2(root.position.x), round2(root.position.y), round2(root.position.z)],
+    rotation: [
+      round1(THREE.MathUtils.radToDeg(euler.x)),
+      round1(THREE.MathUtils.radToDeg(euler.y)),
+      round1(THREE.MathUtils.radToDeg(euler.z)),
+    ],
+    scale: [round2(root.scale.x), round2(root.scale.y), round2(root.scale.z)],
+  };
+}
+
 export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   dimensions,
   viewportRef,
@@ -133,7 +202,6 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const loadedFileKeyRef = useRef<string | null>(null);
-  const loadRequestIdRef = useRef<number>(0);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [sceneReadyVersion, setSceneReadyVersion] = useState<number>(0);
   const [isLTModalOpen, setIsLTModalOpen] = useState<boolean>(false);
@@ -147,6 +215,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   const loadedModelName = use3DStore((s) => s.loadedModelName);
   const isBaking = use3DStore((s) => s.isBaking);
   const showIKHandles = use3DStore((s) => s.showIKHandles);
+  const poseMode = use3DStore((s) => s.poseMode);
   const lighting = use3DStore((s) => s.lighting);
   const shadingMode = use3DStore((s) => s.shadingMode);
   const materialRoughness = use3DStore((s) => s.materialRoughness);
@@ -156,6 +225,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   const syncCameraPerspective = use3DStore((s) => s.syncCameraPerspective);
 
   // Live refs for zero-stale closures inside native listeners and rAF loops
+  const objectsRef = useRef<StageObject[]>([]);
+  const activeObjectRef = useRef<StageObject | null>(null);
+  // Also holds removed models for as long as undo or redo can bring them back
+  const objectPoolRef = useRef<Map<string, StageObject>>(new Map());
   const activeToolRef = useRef<ToolType>(activeTool);
   activeToolRef.current = activeTool;
   const isSpaceDownRef = useRef<boolean>(isSpaceDown);
@@ -186,6 +259,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   const shadowPlaneRef = useRef<THREE.Mesh | null>(null);
   const toonGradientTexRef = useRef<THREE.DataTexture | null>(null);
   const mannequinBonesRef = useRef<HumanoidBones | null>(null);
+  const mannequinBodyRef = useRef<MannequinBody | null>(null);
+  const applyShadingRef = useRef<(mode: Shading3DMode, roughness: number, outline: boolean) => void>(() => {});
+  const jointHandlesRef = useRef<JointHandles | null>(null);
   const ikHandlesRef = useRef<Record<string, THREE.Mesh> | null>(null);
   const ikHandlesContainerRef = useRef<THREE.Group | null>(null);
   const raycasterRef = useRef<THREE.Raycaster>(new THREE.Raycaster());
@@ -197,6 +273,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   const isRestoringHistoryRef = useRef<boolean>(false);
 
   // Active canvas drag state
+  /** Where the head was pressed, to open the sliders of that part if it was only a click */
+  const facePressRef = useRef<{ part: string; x: number; y: number } | null>(null);
   const canvasDragRef = useRef<{
     action: Resolved3DPointerAction;
     startX: number;
@@ -269,16 +347,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       transformSyncRafRef.current = null;
       const model = modelRootRef.current;
       if (!model) return;
-      const euler = new THREE.Euler().setFromQuaternion(model.quaternion, 'YXZ');
-      store3DActions.setModelTransform({
-        position: [round2(model.position.x), round2(model.position.y), round2(model.position.z)],
-        rotation: [
-          round1(THREE.MathUtils.radToDeg(euler.x)),
-          round1(THREE.MathUtils.radToDeg(euler.y)),
-          round1(THREE.MathUtils.radToDeg(euler.z)),
-        ],
-        scale: [round2(model.scale.x), round2(model.scale.y), round2(model.scale.z)],
-      });
+      store3DActions.setModelTransform(readRootTransform(model));
     });
   }, []);
 
@@ -322,201 +391,26 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         return;
       }
       renderDirtyRef.current = false;
+      const joints = jointHandlesRef.current;
+      if (joints?.points.visible) {
+        scene.updateMatrixWorld();
+        const { dimensions: dims, zoom: propZoom } = viewportMetaRef.current;
+        const shownZoom = navigation ? navigation.getCameraState().zoom : propZoom;
+        joints.update(
+          camera,
+          dims.width * shownZoom,
+          dims.height * shownZoom,
+          renderer.domElement.width,
+          use3DStore.getState().activeIKHandle
+        );
+      }
       try {
         renderer.render(scene, camera);
       } catch (err) {
         console.warn('[3D Render Loop Error]:', err);
       }
     });
-  }, []);
-
-  // --- 3D Undo / Redo Snapshot Helpers (Ctrl+Z / Ctrl+Y) ---
-  const syncHistoryFlagsToStore = useCallback(() => {
-    const stack = historyStackRef.current;
-    store3DActions.setHistoryFlags(stack.canUndo(), stack.canRedo());
-  }, []);
-
-  const captureSceneSnapshot = useCallback((): Scene3DSnapshot | null => {
-    const camera = cameraRef.current;
-    if (!camera) return null;
-    const model = modelRootRef.current;
-    const target = cameraTargetRef.current;
-    const s = use3DStore.getState();
-
-    let bonesSnap: Record<string, BonePoseSnapshot> | undefined;
-    if (mannequinBonesRef.current) {
-      bonesSnap = {};
-      for (const [key, bone] of Object.entries(mannequinBonesRef.current)) {
-        if (!bone) continue;
-        bonesSnap[key] = {
-          q: [bone.quaternion.x, bone.quaternion.y, bone.quaternion.z, bone.quaternion.w],
-          ...(key === 'hips'
-            ? { p: [bone.position.x, bone.position.y, bone.position.z] as [number, number, number] }
-            : {}),
-        };
-      }
-    }
-
-    return {
-      modelPosition: model ? [model.position.x, model.position.y, model.position.z] : [0, 0, 0],
-      modelQuaternion: model
-        ? [model.quaternion.x, model.quaternion.y, model.quaternion.z, model.quaternion.w]
-        : [0, 0, 0, 1],
-      modelScale: model ? [model.scale.x, model.scale.y, model.scale.z] : [1, 1, 1],
-      cameraPosition: [camera.position.x, camera.position.y, camera.position.z],
-      cameraTarget: [target.x, target.y, target.z],
-      cameraFov: camera.fov,
-      perspective: s.perspective,
-      lighting: {
-        keyLight: { ...s.lighting.keyLight },
-        rimLight: { ...s.lighting.rimLight },
-        ambientIntensity: s.lighting.ambientIntensity,
-        ambientColor: s.lighting.ambientColor,
-        castGroundShadow: s.lighting.castGroundShadow,
-        shadowOpacity: s.lighting.shadowOpacity,
-      },
-      shadingMode: s.shadingMode,
-      materialRoughness: s.materialRoughness,
-      toonOutline: s.toonOutline,
-      opacity: s.opacity,
-      showGrid: s.showGrid,
-      ...(bonesSnap ? { bones: bonesSnap } : {}),
-    };
-  }, []);
-
-  const commitHistoryNow = useCallback(() => {
-    if (isRestoringHistoryRef.current) return;
-    if (historyDebounceTimerRef.current) {
-      clearTimeout(historyDebounceTimerRef.current);
-      historyDebounceTimerRef.current = null;
-    }
-    const snap = captureSceneSnapshot();
-    if (!snap) return;
-    if (historyStackRef.current.length === 0) {
-      historyStackRef.current.reset(snap);
-    } else {
-      historyStackRef.current.push(snap);
-    }
-    syncHistoryFlagsToStore();
-  }, [captureSceneSnapshot, syncHistoryFlagsToStore]);
-
-  const scheduleDebouncedHistoryCommit = useCallback(() => {
-    if (isRestoringHistoryRef.current || historyStackRef.current.length === 0) return;
-    if (historyDebounceTimerRef.current) {
-      clearTimeout(historyDebounceTimerRef.current);
-    }
-    historyDebounceTimerRef.current = setTimeout(() => {
-      historyDebounceTimerRef.current = null;
-      commitHistoryNow();
-    }, 260);
-  }, [commitHistoryNow]);
-
-  const restoreSceneSnapshot = useCallback(
-    (snap: Scene3DSnapshot) => {
-      isRestoringHistoryRef.current = true;
-      try {
-        if (modelRootRef.current) {
-          modelRootRef.current.position.set(...snap.modelPosition);
-          modelRootRef.current.quaternion.set(...snap.modelQuaternion).normalize();
-          modelRootRef.current.scale.set(...snap.modelScale);
-          modelRootRef.current.updateMatrixWorld(true);
-          const euler = new THREE.Euler().setFromQuaternion(modelRootRef.current.quaternion, 'YXZ');
-          store3DActions.setModelTransform({
-            position: [
-              round2(snap.modelPosition[0]),
-              round2(snap.modelPosition[1]),
-              round2(snap.modelPosition[2]),
-            ],
-            rotation: [
-              round1(THREE.MathUtils.radToDeg(euler.x)),
-              round1(THREE.MathUtils.radToDeg(euler.y)),
-              round1(THREE.MathUtils.radToDeg(euler.z)),
-            ],
-            scale: [
-              round2(snap.modelScale[0]),
-              round2(snap.modelScale[1]),
-              round2(snap.modelScale[2]),
-            ],
-          });
-        }
-
-        if (cameraRef.current) {
-          cameraTargetRef.current.set(...snap.cameraTarget);
-          cameraRef.current.position.set(...snap.cameraPosition);
-          cameraRef.current.fov = snap.cameraFov;
-          cameraRef.current.updateProjectionMatrix();
-          cameraRef.current.lookAt(cameraTargetRef.current);
-          schedulePerspectiveRulerSync();
-        }
-
-        if (snap.bones && mannequinBonesRef.current) {
-          for (const [key, pose] of Object.entries(snap.bones)) {
-            const bone = mannequinBonesRef.current[key];
-            if (!bone) continue;
-            bone.quaternion.set(...pose.q).normalize();
-            if (pose.p) {
-              bone.position.set(...pose.p);
-            }
-            bone.updateMatrixWorld(true);
-          }
-          syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
-        } else if (mannequinBonesRef.current) {
-          syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
-        }
-
-        store3DActions.setPerspective(snap.perspective, Math.round(snap.cameraFov));
-        store3DActions.updateLighting({
-          keyLight: { ...snap.lighting.keyLight },
-          rimLight: { ...snap.lighting.rimLight },
-          ambientIntensity: snap.lighting.ambientIntensity,
-          ambientColor: snap.lighting.ambientColor,
-          castGroundShadow: snap.lighting.castGroundShadow,
-          shadowOpacity: snap.lighting.shadowOpacity,
-        });
-        store3DActions.setShadingMode(snap.shadingMode);
-        store3DActions.setMaterialRoughness(snap.materialRoughness);
-        store3DActions.setToonOutline(snap.toonOutline);
-        store3DActions.setOpacity(snap.opacity);
-        store3DActions.setShowGrid(snap.showGrid);
-      } finally {
-        // Release restoration guard after React effects for the restored store values flush
-        queueMicrotask(() => {
-          isRestoringHistoryRef.current = false;
-        });
-      }
-      syncHistoryFlagsToStore();
-      requestRender();
-    },
-    [requestRender, schedulePerspectiveRulerSync, syncHistoryFlagsToStore]
-  );
-
-  const handleUndo3D = useCallback((): boolean => {
-    // Flush any pending debounced slider/wheel edit before stepping back
-    if (historyDebounceTimerRef.current) {
-      commitHistoryNow();
-    }
-    const prev = historyStackRef.current.undo();
-    if (!prev) {
-      syncHistoryFlagsToStore();
-      return false;
-    }
-    restoreSceneSnapshot(prev);
-    return true;
-  }, [commitHistoryNow, restoreSceneSnapshot, syncHistoryFlagsToStore]);
-
-  const handleRedo3D = useCallback((): boolean => {
-    if (historyDebounceTimerRef.current) {
-      clearTimeout(historyDebounceTimerRef.current);
-      historyDebounceTimerRef.current = null;
-    }
-    const next = historyStackRef.current.redo();
-    if (!next) {
-      syncHistoryFlagsToStore();
-      return false;
-    }
-    restoreSceneSnapshot(next);
-    return true;
-  }, [restoreSceneSnapshot, syncHistoryFlagsToStore]);
+  }, [navigation]);
 
   // Dispose cached procedural materials, smoothed geometries, and outline meshes
   const disposeMeshUserData = useCallback((obj: THREE.Object3D) => {
@@ -557,19 +451,339 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     }
   }, []);
 
+  const disposeStageObject = useCallback(
+    (obj: StageObject) => {
+      detachStageObject(obj);
+      disposeMeshUserData(obj.root);
+      disposeThreeResources(obj.root, null);
+      if (obj.ikContainer) disposeThreeResources(obj.ikContainer, null);
+      obj.joints?.dispose();
+    },
+    [disposeMeshUserData]
+  );
+
+  // --- 3D Undo / Redo Snapshot Helpers (Ctrl+Z / Ctrl+Y) ---
+  const syncHistoryFlagsToStore = useCallback(() => {
+    const stack = historyStackRef.current;
+    store3DActions.setHistoryFlags(stack.canUndo(), stack.canRedo());
+  }, []);
+
+  // Sync gizmo attachment to model root (unless an IK handle is currently selected)
+  const syncGizmoAttachment = useCallback(() => {
+    const tc = transformControlsRef.current;
+    const helper = transformHelperRef.current;
+    if (!tc || !helper) return;
+
+    const state = use3DStore.getState();
+    const canShow =
+      activeToolRef.current === '3d' &&
+      state.isReferenceVisible &&
+      !isSpaceDownRef.current &&
+      activeObjectRef.current?.visible === true;
+
+    const joint = state.activeIKHandle?.startsWith(JOINT_HANDLE_PREFIX)
+      ? mannequinBonesRef.current?.[state.activeIKHandle.slice(JOINT_HANDLE_PREFIX.length)]
+      : undefined;
+    tc.size = joint ? 0.55 : 0.85;
+    if (joint) {
+      tc.setMode('rotate');
+      tc.setSpace('local');
+      tc.attach(joint);
+      helper.visible = canShow;
+      tc.enabled = canShow;
+      requestRender();
+      return;
+    }
+
+    if (state.activeIKHandle && ikHandlesRef.current?.[state.activeIKHandle]) {
+      tc.setMode('translate');
+      tc.setSpace('world');
+      tc.attach(ikHandlesRef.current[state.activeIKHandle]);
+      helper.visible = canShow;
+      tc.enabled = canShow;
+      requestRender();
+      return;
+    }
+
+    if (state.gizmoMode === 'none' || !modelRootRef.current) {
+      tc.detach();
+      helper.visible = false;
+      tc.enabled = false;
+    } else {
+      tc.setMode(state.gizmoMode);
+      tc.setSpace(state.gizmoSpace);
+      tc.attach(modelRootRef.current);
+      helper.visible = canShow;
+      tc.enabled = canShow;
+    }
+    requestRender();
+  }, [requestRender]);
+
+  // Only the selected model shows its limb and joint handles
+  const syncHandleVisibility = useCallback((allowed = true) => {
+    const s = use3DStore.getState();
+    const on = allowed && s.showIKHandles && activeToolRef.current === '3d';
+    for (const obj of objectsRef.current) {
+      const own = on && obj.visible && obj === activeObjectRef.current;
+      if (obj.ikContainer) obj.ikContainer.visible = own && s.poseMode === 'limbs';
+      if (obj.joints) obj.joints.points.visible = own && s.poseMode === 'joints';
+    }
+  }, []);
+
+  const publishObjects = useCallback(() => {
+    store3DActions.setObjects(
+      objectsRef.current.map((o) => ({
+        id: o.id,
+        name: o.name,
+        visible: o.visible,
+        posable: Boolean(o.bones),
+        primitiveType: o.primitiveType,
+      })),
+      activeObjectRef.current?.id ?? null
+    );
+  }, []);
+
+  // Shows the skin or bones each model is set to. A skeleton file is loaded on first use.
+  const syncFigureViews = useCallback(() => {
+    for (const obj of objectsRef.current) {
+      const { body, mannequin } = obj;
+      if (!body || !mannequin) continue;
+      applyFigureView(body, mannequin);
+      if (mannequin.view === 'skin' || body.skeleton) continue;
+      const file = skeletonFile(body);
+      loadSkeleton(modelAssetUrl(file))
+        .then((model) => {
+          // It may have been removed for good, or loaded by an earlier call
+          if (body.skeleton || objectPoolRef.current.get(obj.id) !== obj) return;
+          addSkeleton(body, model);
+          applyFigureView(body, obj.mannequin ?? mannequin);
+          const s = use3DStore.getState();
+          applyShadingRef.current(s.shadingMode, s.materialRoughness, s.toonOutline);
+        })
+        .catch((err) => {
+          console.error('[3D] Skeleton load error:', err);
+          uiStoreActions.showToast(t('Failed to load 3D model "{name}".', { name: file }));
+        });
+    }
+  }, [t]);
+
+  // Points every "current model" ref and store field at one model
+  const setActiveObject = useCallback(
+    (obj: StageObject | null) => {
+      activeObjectRef.current = obj;
+      modelRootRef.current = obj?.root ?? null;
+      mannequinBonesRef.current = obj?.bones ?? null;
+      mannequinBodyRef.current = obj?.body ?? null;
+      jointHandlesRef.current = obj?.joints ?? null;
+      ikHandlesRef.current = obj?.ikHandles ?? null;
+      ikHandlesContainerRef.current = obj?.ikContainer ?? null;
+      store3DActions.setLoadedModel(
+        obj?.name ?? null,
+        obj?.kind ?? 'none',
+        Boolean(obj?.bones),
+        obj?.primitiveType ?? null
+      );
+      store3DActions.setMannequin(obj?.mannequin ?? null, {
+        hands: obj?.body?.hands ?? [],
+        hasFace: obj?.body?.hasFace ?? false,
+      });
+      if (obj?.bones) store3DActions.setLimbHandles(Boolean(obj.ikHandles));
+      if (obj) store3DActions.setModelTransform(readRootTransform(obj.root));
+      publishObjects();
+      syncHandleVisibility();
+      syncGizmoAttachment();
+      syncFigureViews();
+    },
+    [publishObjects, syncFigureViews, syncGizmoAttachment, syncHandleVisibility]
+  );
+
+  const setActiveMannequin = useCallback((next: MannequinState) => {
+    if (activeObjectRef.current) activeObjectRef.current.mannequin = next;
+    store3DActions.setMannequin(next);
+  }, []);
+
+  const captureSceneSnapshot = useCallback((): Scene3DSnapshot | null => {
+    const camera = cameraRef.current;
+    if (!camera) return null;
+    const target = cameraTargetRef.current;
+    const s = use3DStore.getState();
+
+    return {
+      objects: objectsRef.current.map(captureStageObject),
+      activeObjectId: activeObjectRef.current?.id ?? null,
+      cameraPosition: [camera.position.x, camera.position.y, camera.position.z],
+      cameraTarget: [target.x, target.y, target.z],
+      cameraFov: camera.fov,
+      perspective: s.perspective,
+      lighting: {
+        keyLight: { ...s.lighting.keyLight },
+        rimLight: { ...s.lighting.rimLight },
+        ambientIntensity: s.lighting.ambientIntensity,
+        ambientColor: s.lighting.ambientColor,
+        castGroundShadow: s.lighting.castGroundShadow,
+        shadowOpacity: s.lighting.shadowOpacity,
+      },
+      shadingMode: s.shadingMode,
+      materialRoughness: s.materialRoughness,
+      toonOutline: s.toonOutline,
+      opacity: s.opacity,
+      showGrid: s.showGrid,
+    };
+  }, []);
+
+  const commitHistoryNow = useCallback(() => {
+    if (isRestoringHistoryRef.current) return;
+    if (historyDebounceTimerRef.current) {
+      clearTimeout(historyDebounceTimerRef.current);
+      historyDebounceTimerRef.current = null;
+    }
+    const snap = captureSceneSnapshot();
+    if (!snap) return;
+    if (historyStackRef.current.length === 0) {
+      historyStackRef.current.reset(snap);
+    } else {
+      historyStackRef.current.push(snap);
+    }
+    // Free removed models that no undo or redo step can bring back
+    const reachable = historyStackRef.current.objectIds();
+    for (const [id, obj] of objectPoolRef.current) {
+      if (reachable.has(id) || objectsRef.current.includes(obj)) continue;
+      disposeStageObject(obj);
+      objectPoolRef.current.delete(id);
+    }
+    syncHistoryFlagsToStore();
+  }, [captureSceneSnapshot, disposeStageObject, syncHistoryFlagsToStore]);
+
+  const scheduleDebouncedHistoryCommit = useCallback(() => {
+    if (isRestoringHistoryRef.current || historyStackRef.current.length === 0) return;
+    if (historyDebounceTimerRef.current) {
+      clearTimeout(historyDebounceTimerRef.current);
+    }
+    historyDebounceTimerRef.current = setTimeout(() => {
+      historyDebounceTimerRef.current = null;
+      commitHistoryNow();
+    }, 260);
+  }, [commitHistoryNow]);
+
+  const restoreSceneSnapshot = useCallback(
+    (snap: Scene3DSnapshot) => {
+      isRestoringHistoryRef.current = true;
+      try {
+        const scene = sceneRef.current;
+        const wanted = snap.objects.flatMap((s) => {
+          const obj = objectPoolRef.current.get(s.id);
+          return obj ? [{ obj, s }] : [];
+        });
+        for (const obj of objectsRef.current) {
+          if (!wanted.some((w) => w.obj === obj)) detachStageObject(obj);
+        }
+        for (const { obj, s } of wanted) {
+          applyStageObjectSnapshot(obj, s);
+          if (scene && !obj.root.parent) attachStageObject(scene, obj);
+          syncIKHandlesToBones(obj.bones, obj.ikHandles);
+        }
+        objectsRef.current = wanted.map((w) => w.obj);
+
+        // Stay on the selected model unless this step removes it
+        const active = activeObjectRef.current;
+        if (active && objectsRef.current.includes(active)) {
+          store3DActions.setModelTransform(readRootTransform(active.root));
+          if (active.mannequin) store3DActions.setMannequin(active.mannequin);
+          publishObjects();
+          syncHandleVisibility();
+          syncGizmoAttachment();
+          syncFigureViews();
+        } else {
+          setActiveObject(
+            objectsRef.current.find((o) => o.id === snap.activeObjectId) ?? objectsRef.current[objectsRef.current.length - 1] ?? null
+          );
+        }
+
+        if (cameraRef.current) {
+          cameraTargetRef.current.set(...snap.cameraTarget);
+          cameraRef.current.position.set(...snap.cameraPosition);
+          cameraRef.current.fov = snap.cameraFov;
+          cameraRef.current.updateProjectionMatrix();
+          cameraRef.current.lookAt(cameraTargetRef.current);
+          schedulePerspectiveRulerSync();
+        }
+
+        store3DActions.setPerspective(snap.perspective, Math.round(snap.cameraFov));
+        store3DActions.updateLighting({
+          keyLight: { ...snap.lighting.keyLight },
+          rimLight: { ...snap.lighting.rimLight },
+          ambientIntensity: snap.lighting.ambientIntensity,
+          ambientColor: snap.lighting.ambientColor,
+          castGroundShadow: snap.lighting.castGroundShadow,
+          shadowOpacity: snap.lighting.shadowOpacity,
+        });
+        store3DActions.setShadingMode(snap.shadingMode);
+        store3DActions.setMaterialRoughness(snap.materialRoughness);
+        store3DActions.setToonOutline(snap.toonOutline);
+        store3DActions.setOpacity(snap.opacity);
+        store3DActions.setShowGrid(snap.showGrid);
+      } finally {
+        // Release restoration guard after React effects for the restored store values flush
+        queueMicrotask(() => {
+          isRestoringHistoryRef.current = false;
+        });
+      }
+      syncHistoryFlagsToStore();
+      requestRender();
+    },
+    [
+      publishObjects,
+      requestRender,
+      schedulePerspectiveRulerSync,
+      setActiveObject,
+      syncFigureViews,
+      syncGizmoAttachment,
+      syncHandleVisibility,
+      syncHistoryFlagsToStore,
+    ]
+  );
+
+  const handleUndo3D = useCallback((): boolean => {
+    // Flush any pending debounced slider/wheel edit before stepping back
+    if (historyDebounceTimerRef.current) {
+      commitHistoryNow();
+    }
+    const prev = historyStackRef.current.undo();
+    if (!prev) {
+      syncHistoryFlagsToStore();
+      return false;
+    }
+    restoreSceneSnapshot(prev);
+    return true;
+  }, [commitHistoryNow, restoreSceneSnapshot, syncHistoryFlagsToStore]);
+
+  const handleRedo3D = useCallback((): boolean => {
+    if (historyDebounceTimerRef.current) {
+      clearTimeout(historyDebounceTimerRef.current);
+      historyDebounceTimerRef.current = null;
+    }
+    const next = historyStackRef.current.redo();
+    if (!next) {
+      syncHistoryFlagsToStore();
+      return false;
+    }
+    restoreSceneSnapshot(next);
+    return true;
+  }, [restoreSceneSnapshot, syncHistoryFlagsToStore]);
+
   // Apply shading mode, material roughness, and optional inverted-hull manga outline
   const applyShadingAndStyle = useCallback(
     (mode: Shading3DMode, roughness: number, enableOutline: boolean) => {
-      if (!modelRootRef.current) return;
+      const roots = [...objectPoolRef.current.values()].map((o) => o.root);
       const gradTex = toonGradientTexRef.current;
 
       // Remove existing outline children before rebuilding if needed
       const existingOutlines: THREE.Object3D[] = [];
-      modelRootRef.current.traverse((child) => {
-        if (child.userData?.is3DOutline) {
-          existingOutlines.push(child);
-        }
-      });
+      for (const root of roots) {
+        root.traverse((child) => {
+          if (child.userData?.is3DOutline) existingOutlines.push(child);
+        });
+      }
       for (const o of existingOutlines) {
         const m = o as THREE.Mesh;
         if (m.material && !Array.isArray(m.material)) m.material.dispose();
@@ -577,12 +791,14 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       }
 
       const meshesToProcess: THREE.Mesh[] = [];
-      modelRootRef.current.traverse((child) => {
-        const mesh = child as THREE.Mesh;
-        if (mesh.isMesh && !mesh.userData?.is3DHelper && !mesh.userData?.is3DOutline) {
-          meshesToProcess.push(mesh);
-        }
-      });
+      for (const root of roots) {
+        root.traverse((child) => {
+          const mesh = child as THREE.Mesh;
+          if (mesh.isMesh && !mesh.userData?.is3DHelper && !mesh.userData?.is3DOutline) {
+            meshesToProcess.push(mesh);
+          }
+        });
+      }
 
       for (const mesh of meshesToProcess) {
         const isSkinned = Boolean((mesh as THREE.SkinnedMesh).isSkinnedMesh);
@@ -748,38 +964,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     [requestRender]
   );
 
-  // Sync gizmo attachment to model root (unless an IK handle is currently selected)
-  const syncGizmoAttachment = useCallback(() => {
-    const tc = transformControlsRef.current;
-    const helper = transformHelperRef.current;
-    if (!tc || !helper) return;
-
-    const state = use3DStore.getState();
-    const canShow = activeToolRef.current === '3d' && state.isReferenceVisible && !isSpaceDownRef.current;
-
-    if (state.activeIKHandle && ikHandlesRef.current?.[state.activeIKHandle]) {
-      tc.setMode('translate');
-      tc.setSpace('world');
-      tc.attach(ikHandlesRef.current[state.activeIKHandle]);
-      helper.visible = canShow;
-      tc.enabled = canShow;
-      requestRender();
-      return;
-    }
-
-    if (state.gizmoMode === 'none' || !modelRootRef.current) {
-      tc.detach();
-      helper.visible = false;
-      tc.enabled = false;
-    } else {
-      tc.setMode(state.gizmoMode);
-      tc.setSpace(state.gizmoSpace);
-      tc.attach(modelRootRef.current);
-      helper.visible = canShow;
-      tc.enabled = canShow;
-    }
-    requestRender();
-  }, [requestRender]);
+  applyShadingRef.current = applyShadingAndStyle;
 
   // Initialize Three.js scene strictly locally on a fresh canvas per lifecycle
   useEffect(() => {
@@ -895,6 +1080,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     keyLight.shadow.camera.top = 4;
     keyLight.shadow.camera.bottom = -4;
     keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.normalBias = 0.02; // stops striped self-shadows on smooth curved bodies
     scene.add(keyLight);
     keyLightRef.current = keyLight;
 
@@ -925,8 +1111,21 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
 
     transformControls.addEventListener('change', requestRender);
 
+    // What the built-in figure's elbows and knees looked like when the current drag began
+    let limbDrag: LimbDrag | null = null;
+    let lastBend: number | null = null;
+
     transformControls.addEventListener('dragging-changed', (event: any) => {
+      const dragged = transformControls.object;
+      const body = mannequinBodyRef.current;
+      limbDrag =
+        event.value && body && dragged?.name.startsWith('IKHandle_')
+          ? startLimbDrag(body, dragged.name.replace('IKHandle_', ''))
+          : null;
+      lastBend = event.value && body && dragged ? jointBend(body, dragged.name) : null;
       if (!event.value) {
+        // A handle pulled out of reach goes back to its limb
+        syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
         commitHistoryNow();
       }
       requestRender();
@@ -943,7 +1142,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         const toWorldPole = (localPole: THREE.Vector3) =>
           modelRootRef.current ? modelRootRef.current.localToWorld(localPole.clone()) : localPole;
 
-        if (handleName === 'leftHand' && bones.leftUpperArm && bones.leftLowerArm && bones.leftHand) {
+        if (limbDrag) {
+          limbDrag.reach(targetPos);
+        } else if (handleName === 'leftHand' && bones.leftUpperArm && bones.leftLowerArm && bones.leftHand) {
           solveTwoBoneIK(
             bones.leftUpperArm,
             bones.leftLowerArm,
@@ -997,6 +1198,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         targetObj.updateMatrixWorld(true);
         syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
         scheduleTransformSyncToStore();
+      } else if ((targetObj as THREE.Bone).isBone) {
+        if (mannequinBodyRef.current) lastBend = limitJoint(mannequinBodyRef.current, targetObj.name, lastBend);
+        targetObj.updateMatrixWorld(true);
+        syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
       }
       requestRender();
     });
@@ -1032,6 +1237,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
+    setActiveObject(null);
     const initSnap = captureSceneSnapshot();
     if (initSnap) {
       historyStackRef.current.reset(initSnap);
@@ -1065,9 +1271,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         cancelAnimationFrame(perspectiveSyncRafRef.current);
         perspectiveSyncRafRef.current = null;
       }
-      if (modelRootRef.current) {
-        disposeMeshUserData(modelRootRef.current);
-      }
+      objectPoolRef.current.forEach(disposeStageObject);
+      objectPoolRef.current.clear();
+      objectsRef.current = [];
+      activeObjectRef.current = null;
       if (toonGradientTexRef.current) {
         toonGradientTexRef.current.dispose();
         toonGradientTexRef.current = null;
@@ -1085,6 +1292,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       transformHelperRef.current = null;
       modelRootRef.current = null;
       mannequinBonesRef.current = null;
+      mannequinBodyRef.current = null;
+      jointHandlesRef.current = null;
       ikHandlesRef.current = null;
       ikHandlesContainerRef.current = null;
       loadedFileKeyRef.current = null;
@@ -1094,7 +1303,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     dimensions.width,
     dimensions.height,
     clientToNDC,
-    disposeMeshUserData,
+    disposeStageObject,
+    setActiveObject,
     requestRender,
     scheduleTransformSyncToStore,
     commitHistoryNow,
@@ -1120,11 +1330,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     if (gridHelperRef.current) {
       gridHelperRef.current.visible = showGrid && is3DToolActive;
     }
-    if (ikHandlesContainerRef.current) {
-      ikHandlesContainerRef.current.visible = showIKHandles && is3DToolActive;
-    }
+    syncHandleVisibility();
+    syncGizmoAttachment();
     requestRender();
-  }, [showGrid, showIKHandles, is3DToolActive, sceneReadyVersion, requestRender]);
+  }, [showGrid, showIKHandles, poseMode, syncGizmoAttachment, syncHandleVisibility, is3DToolActive, sceneReadyVersion, requestRender]);
 
   // Sync Dual Lighting & Ground Shadow
   useEffect(() => {
@@ -1471,20 +1680,34 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     [requestRender, scheduleDebouncedHistoryCommit, schedulePerspectiveRulerSync]
   );
 
+  // Front view of everything on the stage
+  const frameAllObjects = useCallback(() => {
+    const camera = cameraRef.current;
+    if (!camera) return;
+    const box = boundsOf(objectsRef.current.filter((o) => o.visible));
+    const center = DEFAULT_CAMERA_TARGET.clone();
+    const size = new THREE.Vector3();
+    if (!box.isEmpty()) {
+      box.getCenter(center);
+      box.getSize(size);
+    }
+    const extent = Math.max(size.y, size.x / Math.max(0.2, camera.aspect), 2);
+    cameraTargetRef.current.copy(center);
+    camera.position.set(center.x, center.y + 0.35, center.z + size.z / 2 + extent * 1.65);
+    camera.fov = 45;
+    camera.updateProjectionMatrix();
+    camera.lookAt(center);
+    store3DActions.setPerspective(1.0, 45);
+  }, []);
+
   const handleResetCamera = useCallback(() => {
     const camera = cameraRef.current;
     if (!camera) return;
-    const isMannequin = use3DStore.getState().isMannequinActive;
-    cameraTargetRef.current.set(0, isMannequin ? 0.92 : 0.8, 0);
-    camera.position.set(0, isMannequin ? 1.25 : 1.35, isMannequin ? 3.4 : 3.8);
-    camera.fov = 45;
-    camera.updateProjectionMatrix();
-    camera.lookAt(cameraTargetRef.current);
-    store3DActions.setPerspective(1.0, 45);
+    frameAllObjects();
     requestRender();
     schedulePerspectiveRulerSync();
     commitHistoryNow();
-  }, [commitHistoryNow, requestRender, schedulePerspectiveRulerSync]);
+  }, [commitHistoryNow, frameAllObjects, requestRender, schedulePerspectiveRulerSync]);
 
   const setCameraPreset = useCallback(
     (presetName: Camera3DPreset) => {
@@ -1521,126 +1744,106 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     [commitHistoryNow, requestRender, schedulePerspectiveRulerSync]
   );
 
-  // Clean helper to clear previous model & IK handles before attaching a new object
-  const clearCurrentModel = useCallback(() => {
-    const scene = sceneRef.current;
-    if (!scene) return;
-    if (transformControlsRef.current) {
-      transformControlsRef.current.detach();
-    }
-    if (modelRootRef.current) {
-      disposeMeshUserData(modelRootRef.current);
-      disposeThreeResources(modelRootRef.current, null);
-      scene.remove(modelRootRef.current);
-      modelRootRef.current = null;
-    }
-    if (ikHandlesContainerRef.current) {
-      disposeThreeResources(ikHandlesContainerRef.current, null);
-      scene.remove(ikHandlesContainerRef.current);
-      ikHandlesContainerRef.current = null;
-      ikHandlesRef.current = null;
-    }
-    mannequinBonesRef.current = null;
-    requestRender();
-  }, [disposeMeshUserData, requestRender]);
-
-  // Attach any normalized model into a clean user-transform root group (scale 1 = 100%)
-  const attachNormalizedObject = useCallback(
+  // Put a prepared model on the stage and select it (scale 1 = 100% of the normalized size)
+  const addStageObject = useCallback(
     (
       innerContent: THREE.Object3D,
-      displayName: string,
-      kind: 'imported' | 'primitive',
+      init: Pick<StageObject, 'name' | 'kind' | 'primitiveType' | 'file' | 'body' | 'mannequin'>,
       detectedBones: HumanoidBones | null,
-      primitiveType: Primitive3DType | null = null
+      { dropAt, copyOf, preset }: Load3DModelOptions
     ) => {
       const scene = sceneRef.current;
-      if (!scene) return;
+      const camera = cameraRef.current;
+      if (!scene || !camera) return;
 
-      const userRoot = new THREE.Group();
-      userRoot.name = 'UserModelRoot';
-      userRoot.position.set(0, 0, 0);
-      userRoot.quaternion.identity();
-      userRoot.scale.set(1, 1, 1);
-      userRoot.add(innerContent);
-
-      modelRootRef.current = userRoot;
-      scene.add(userRoot);
-      userRoot.updateMatrixWorld(true);
-
-      const hasBones = Boolean(
+      const root = new THREE.Group();
+      root.name = 'UserModelRoot';
+      root.add(innerContent);
+      const { body } = init;
+      const posable = Boolean(
         detectedBones &&
-          (detectedBones.hips || detectedBones.leftHand || detectedBones.rightHand || detectedBones.head)
+          (body || detectedBones.hips || detectedBones.leftHand || detectedBones.rightHand || detectedBones.head)
       );
-
-      if (hasBones && detectedBones) {
-        mannequinBonesRef.current = detectedBones;
-        const { container, handles } = createIKHandles();
-        ikHandlesRef.current = handles;
-        ikHandlesContainerRef.current = container;
-        syncIKHandlesToBones(detectedBones, handles);
-        container.visible = use3DStore.getState().showIKHandles && activeToolRef.current === '3d';
-        scene.add(container);
-      } else {
-        mannequinBonesRef.current = null;
+      const obj: StageObject = {
+        ...init,
+        id: crypto.randomUUID(),
+        visible: true,
+        root,
+        bones: posable ? detectedBones : null,
+        joints: null,
+        ikHandles: null,
+        ikContainer: null,
+      };
+      if (obj.bones) {
+        rememberRestPose(obj.bones);
+        if (!body || body.isFullFigure) {
+          const { container, handles } = createIKHandles();
+          obj.ikHandles = handles;
+          obj.ikContainer = container;
+        }
+        obj.joints = createJointHandles(body ? mannequinHandleBones(body) : obj.bones);
       }
 
-      store3DActions.setLoadedModel(displayName, kind, hasBones, primitiveType);
-      store3DActions.setModelTransform({
-        position: [0, 0, 0],
-        rotation: [0, 0, 0],
-        scale: [1, 1, 1],
-      });
+      const others = objectsRef.current.filter((o) => o.visible);
+      if (copyOf) applyStageObjectSnapshot(obj, { ...copyOf, visible: true });
+      if (preset) applyPreset(obj, preset);
+      root.updateMatrixWorld(true);
+      if (dropAt) {
+        root.position.copy(
+          floorPointAt(camera, cameraTargetRef.current, clientToNDC(dropAt.clientX, dropAt.clientY))
+        );
+        root.updateMatrixWorld(true);
+      } else {
+        placeBeside(obj, others);
+      }
 
+      objectPoolRef.current.set(obj.id, obj);
+      objectsRef.current = [...objectsRef.current, obj];
+      attachStageObject(scene, obj);
+      syncIKHandlesToBones(obj.bones, obj.ikHandles);
       const s = use3DStore.getState();
       applyShadingAndStyle(s.shadingMode, s.materialRoughness, s.toonOutline);
-      syncGizmoAttachment();
+      setActiveObject(obj);
 
-      // Frame camera cleanly around the loaded object
-      if (cameraRef.current) {
-        const box = new THREE.Box3().setFromObject(userRoot);
-        const center = new THREE.Vector3(0, 0.85, 0);
-        if (!box.isEmpty()) box.getCenter(center);
-        cameraTargetRef.current.copy(center);
-        cameraRef.current.position.set(center.x, center.y + 0.35, center.z + 3.5);
-        cameraRef.current.lookAt(cameraTargetRef.current);
+      // Leave the user's camera alone unless the new model would be out of sight
+      if (!dropAt) {
+        const seen = boundsOf([obj]).getCenter(new THREE.Vector3()).project(camera);
+        const outOfSight = Math.abs(seen.x) > 0.85 || Math.abs(seen.y) > 0.85 || seen.z > 1;
+        if (others.length === 0 || outOfSight) frameAllObjects();
       }
-
-      // Reset 3D undo history baseline to this newly loaded model state
-      const baseSnap = captureSceneSnapshot();
-      if (baseSnap) {
-        historyStackRef.current.reset(baseSnap);
-        syncHistoryFlagsToStore();
-      }
+      commitHistoryNow();
       requestRender();
     },
-    [applyShadingAndStyle, captureSceneSnapshot, requestRender, syncGizmoAttachment, syncHistoryFlagsToStore]
+    [applyShadingAndStyle, clientToNDC, commitHistoryNow, frameAllObjects, requestRender, setActiveObject]
   );
 
   // Create a built-in 3D primitive (cube, sphere, capsule, cylinder, pyramid)
   const createPrimitive = useCallback(
-    (type: Primitive3DType) => {
-      if (!sceneRef.current) return;
-      loadRequestIdRef.current += 1;
-      clearCurrentModel();
+    (type: Primitive3DType, options: Load3DModelOptions = {}) => {
       const { group, displayName } = createPrimitive3DObject(type);
-      attachNormalizedObject(group, displayName, 'primitive', null, type);
+      addStageObject(
+        group,
+        { name: displayName, kind: 'primitive', primitiveType: type, file: null, body: null, mannequin: null },
+        null,
+        options
+      );
     },
-    [attachNormalizedObject, clearCurrentModel]
+    [addStageObject]
   );
 
   // Load 3D model from file (.glb, .gltf, .obj) via direct buffer/text parsing (CSP-safe in Tauri & Web)
   const loadFromFile = useCallback(
-    (file: File) => {
-      if (!sceneRef.current) return;
+    (file: File, options: Load3DModelOptions = {}) => {
+      // Several models can load at once, but never into a stage that was closed or rebuilt meanwhile
+      const scene = sceneRef.current;
+      if (!scene) return;
       const fileName = file.name.toLowerCase();
-      const requestId = ++loadRequestIdRef.current;
 
       const fitAndAttach = (model: THREE.Group | THREE.Object3D) => {
-        if (!sceneRef.current || loadRequestIdRef.current !== requestId) {
+        if (sceneRef.current !== scene) {
           disposeThreeResources(model, null);
           return;
         }
-        clearCurrentModel();
 
         const toRemove: THREE.Object3D[] = [];
         model.traverse((child) => {
@@ -1692,13 +1895,38 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         normalizedWrapper.scale.setScalar(normScale);
         normalizedWrapper.add(model);
 
+        const body = setupMannequinBody(model);
         const detectedBones = findHumanoidBones(model);
-        attachNormalizedObject(normalizedWrapper, file.name, 'imported', detectedBones, null);
+        let start: MannequinState | null = null;
+        if (body) {
+          Object.assign(detectedBones, mannequinJointBones(body));
+          start = createDefaultMannequinState();
+          Object.assign(start.shape, options.shape);
+          applyBodyShape(body, start.shape);
+        }
+        // Models brought in from outside stay available in the 3D Materials panel
+        if (!isLibraryFile(file)) {
+          markLibraryFile(file);
+          addModel3D(file).catch((err) => console.warn('[3D] Model was not added to the library:', err));
+        }
+        addStageObject(
+          normalizedWrapper,
+          {
+            name: options.displayName ?? file.name.replace(/\.[^/.]+$/, ''),
+            kind: 'imported',
+            primitiveType: null,
+            file,
+            body,
+            mannequin: start,
+          },
+          detectedBones,
+          options
+        );
       };
 
       const reportLoadError = (kindLabel: string, err: unknown) => {
         console.error(`[3D] ${kindLabel} load error:`, err);
-        if (loadRequestIdRef.current === requestId) {
+        if (sceneRef.current === scene) {
           uiStoreActions.showToast(t('Failed to load 3D model "{name}".', { name: file.name }));
         }
       };
@@ -1710,7 +1938,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           : file.arrayBuffer();
         void readPromise
           .then((data) => {
-            if (!sceneRef.current || loadRequestIdRef.current !== requestId) return;
+            if (sceneRef.current !== scene) return;
             loader.parse(
               data,
               '',
@@ -1730,7 +1958,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         void file
           .text()
           .then((text) => {
-            if (!sceneRef.current || loadRequestIdRef.current !== requestId) return;
+            if (sceneRef.current !== scene) return;
             const obj = loader.parse(text);
             fitAndAttach(obj);
           })
@@ -1739,7 +1967,114 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           });
       }
     },
-    [attachNormalizedObject, clearCurrentModel, t]
+    [addStageObject, t]
+  );
+
+  const selectObject = useCallback(
+    (id: string) => {
+      const obj = objectsRef.current.find((o) => o.id === id);
+      if (obj && obj !== activeObjectRef.current) setActiveObject(obj);
+    },
+    [setActiveObject]
+  );
+
+  const updateObject = useCallback(
+    (id: string, patch: { name?: string; visible?: boolean }) => {
+      const obj = objectsRef.current.find((o) => o.id === id);
+      if (!obj) return;
+      Object.assign(obj, patch);
+      obj.root.visible = obj.visible;
+      if (obj === activeObjectRef.current) setActiveObject(obj);
+      else publishObjects();
+      requestRender();
+      commitHistoryNow();
+    },
+    [commitHistoryNow, publishObjects, requestRender, setActiveObject]
+  );
+
+  const duplicateObject = useCallback(
+    (id: string) => {
+      const obj = objectsRef.current.find((o) => o.id === id);
+      if (!obj) return;
+      const options = { displayName: obj.name, copyOf: captureStageObject(obj) };
+      if (obj.primitiveType) createPrimitive(obj.primitiveType, options);
+      else if (obj.file) loadFromFile(obj.file, options);
+    },
+    [createPrimitive, loadFromFile]
+  );
+
+  const removeObject = useCallback(
+    (id: string) => {
+      const obj = objectsRef.current.find((o) => o.id === id);
+      if (!obj) return;
+      // Detached, not freed: undo can bring it back
+      detachStageObject(obj);
+      objectsRef.current = objectsRef.current.filter((o) => o !== obj);
+      if (obj === activeObjectRef.current) setActiveObject(objectsRef.current[objectsRef.current.length - 1] ?? null);
+      else publishObjects();
+      requestRender();
+      commitHistoryNow();
+    },
+    [commitHistoryNow, publishObjects, requestRender, setActiveObject]
+  );
+
+  // Body, face, and finger sliders. History is committed by the panel when a slider is released.
+  const updateMannequin = useCallback(
+    (next: MannequinState) => {
+      const body = mannequinBodyRef.current;
+      const prev = use3DStore.getState().mannequin;
+      if (!body || !prev) return;
+      if (JSON.stringify([prev.shape, prev.face]) !== JSON.stringify([next.shape, next.face])) {
+        applyBodyShape(body, next.shape, next.face);
+        applyGaze(body, next.face);
+      }
+      applyHandCurls(body, 'left', next.hands.left, prev.hands.left);
+      applyHandCurls(body, 'right', next.hands.right, prev.hands.right);
+      setActiveMannequin(next);
+      const look = ({ view, shape, face }: MannequinState) => JSON.stringify([view, shape, face]);
+      if (look(prev) !== look(next)) syncFigureViews();
+      syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
+      requestRender();
+    },
+    [requestRender, setActiveMannequin, syncFigureViews]
+  );
+
+  const captureActivePreset = useCallback((choice: Preset3DChoice) => {
+    const obj = activeObjectRef.current;
+    const data = obj && capturePreset(obj, choice);
+    return data ? { data, thumbnail: presetThumbnail(obj, choice) } : null;
+  }, []);
+
+  const applyPresetToStage = useCallback(
+    (data: Preset3DData, dropAt?: Load3DModelOptions['dropAt']): boolean => {
+      let target: StageObject | null | undefined = activeObjectRef.current;
+      let side = sideOfHandle(use3DStore.getState().activeIKHandle);
+      if (dropAt) {
+        const camera = cameraRef.current;
+        if (!camera) return false;
+        const ndc = clientToNDC(dropAt.clientX, dropAt.clientY);
+        const ray = new THREE.Raycaster();
+        ray.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), camera);
+        for (const { body } of objectsRef.current) {
+          // Measured for an earlier pose
+          if (body) Object.assign(body.mesh, { boundingBox: null, boundingSphere: null });
+        }
+        const hits = objectsRef.current
+          .filter((o) => o.visible)
+          .flatMap((o) => ray.intersectObject(o.root, true).slice(0, 1).map((hit) => ({ o, hit })))
+          .sort((a, b) => a.hit.distance - b.hit.distance);
+        target = hits[0]?.o;
+        side = target && handAt(target, hits[0].hit.point);
+      }
+      if (!target || !canApplyPreset(data, presetRig(target))) return false;
+      applyPreset(target, data, side);
+      setActiveObject(target);
+      syncIKHandlesToBones(target.bones, target.ikHandles);
+      requestRender();
+      commitHistoryNow();
+      return true;
+    },
+    [clientToNDC, commitHistoryNow, requestRender, setActiveObject]
   );
 
   // Select IK target limb (either from clicking sphere on canvas or clicking button in inspector)
@@ -1751,17 +2086,43 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     [syncGizmoAttachment]
   );
 
-  // Apply Pose Preset & keep IK handles glued to updated bone positions
-  const handleApplyPreset = useCallback(
-    (preset: PosePresetName) => {
-      if (!mannequinBonesRef.current) return;
-      applyPosePreset(mannequinBonesRef.current, preset);
-      syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
+  // Put one joint or the whole figure back the way the model came in
+  const handleResetPose = useCallback(
+    (scope: 'joint' | 'all') => {
+      const bones = mannequinBonesRef.current;
+      if (!bones) return;
+      if (scope === 'joint') {
+        const key = use3DStore.getState().activeIKHandle?.replace(JOINT_HANDLE_PREFIX, '');
+        const bone = key ? bones[key] : undefined;
+        if (!bone) return;
+        resetJoint(bone);
+      } else {
+        const body = mannequinBodyRef.current;
+        const mannequin = use3DStore.getState().mannequin;
+        if (body && mannequin) {
+          resetMannequinPose(body);
+          applyGaze(body, mannequin.face); // part of the face, not of the pose
+          setActiveMannequin({ ...mannequin, hands: createDefaultMannequinState().hands });
+        } else {
+          Object.values(bones).forEach((bone) => bone && resetJoint(bone));
+        }
+      }
+      syncIKHandlesToBones(bones, ikHandlesRef.current);
       requestRender();
       commitHistoryNow();
     },
-    [commitHistoryNow, requestRender]
+    [commitHistoryNow, requestRender, setActiveMannequin]
   );
+
+  const handleMirrorPose = useCallback(() => {
+    const target = activeObjectRef.current;
+    if (!target?.body) return;
+    mirrorPose(target);
+    setActiveMannequin(target.mannequin!);
+    syncIKHandlesToBones(target.bones, target.ikHandles);
+    requestRender();
+    commitHistoryNow();
+  }, [commitHistoryNow, requestRender, setActiveMannequin]);
 
   // Load initialFile if supplied when opening 3D stage
   useEffect(() => {
@@ -1775,34 +2136,24 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   }, [initialFile, isOpen, loadFromFile, sceneReadyVersion]);
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      const fileKey = `${file.name}-${file.size}-${file.lastModified}`;
-      loadedFileKeyRef.current = fileKey;
-      loadFromFile(file);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
-      }
-    }
+    const files = [...(e.target.files ?? [])];
+    e.target.value = '';
+    files.forEach((file) => loadFromFile(file));
   };
 
   // Helper to toggle scene helper objects around baking
   const setHelpersVisible = useCallback((visible: boolean) => {
     const s = use3DStore.getState();
-    if (transformHelperRef.current) {
-      transformHelperRef.current.visible =
-        visible && activeToolRef.current === '3d' && (s.gizmoMode !== 'none' || Boolean(s.activeIKHandle));
-    }
+    if (visible) syncGizmoAttachment();
+    else if (transformHelperRef.current) transformHelperRef.current.visible = false;
     if (gridHelperRef.current) {
       gridHelperRef.current.visible = visible && s.showGrid && activeToolRef.current === '3d';
     }
-    if (ikHandlesContainerRef.current) {
-      ikHandlesContainerRef.current.visible = visible && s.showIKHandles && activeToolRef.current === '3d';
-    }
+    syncHandleVisibility(visible);
     if (visible) {
       requestRender();
     }
-  }, [requestRender]);
+  }, [requestRender, syncGizmoAttachment, syncHandleVisibility]);
 
   // Live preview render for the standalone LT Extraction Modal (fast capped resolution, non-destructive)
   const handleRenderLTPreview = useCallback(
@@ -1976,6 +2327,13 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     scene3DBridge.triggerFilePicker = () => fileInputRef.current?.click();
     scene3DBridge.loadFile = loadFromFile;
     scene3DBridge.createPrimitive = createPrimitive;
+    scene3DBridge.selectObject = selectObject;
+    scene3DBridge.updateObject = updateObject;
+    scene3DBridge.duplicateObject = duplicateObject;
+    scene3DBridge.removeObject = removeObject;
+    scene3DBridge.updateMannequin = updateMannequin;
+    scene3DBridge.capturePreset = captureActivePreset;
+    scene3DBridge.applyPreset = applyPresetToStage;
     scene3DBridge.applyNumericTransform = applyNumericTransform;
     scene3DBridge.applyTransformDelta = applyTransformDelta;
     scene3DBridge.rotateModelYaw = rotateModelYaw;
@@ -1984,7 +2342,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     scene3DBridge.resetCamera = handleResetCamera;
     scene3DBridge.setCameraPreset = setCameraPreset;
     scene3DBridge.applyPerspectiveDollyZoom = applyPerspectiveDollyZoom;
-    scene3DBridge.applyPosePreset = handleApplyPreset;
+    scene3DBridge.resetPose = handleResetPose;
+    scene3DBridge.mirrorPose = handleMirrorPose;
     scene3DBridge.selectIKTarget = selectIKTarget;
     scene3DBridge.syncPerspectiveRulerNow = () => schedulePerspectiveRulerSync(true);
     scene3DBridge.bakeTo2D = handleBakeTo2D;
@@ -1995,11 +2354,25 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     scene3DBridge.canUndo = () =>
       historyStackRef.current.canUndo() || historyDebounceTimerRef.current !== null;
     scene3DBridge.canRedo = () => historyStackRef.current.canRedo();
+    // After this commit's effects, so a stage that is still being set up doesn't swallow the model
+    const readyTimer = setTimeout(() => {
+      const { onReady } = scene3DBridge;
+      scene3DBridge.onReady = undefined;
+      onReady?.forEach((place) => place());
+    });
 
     return () => {
+      clearTimeout(readyTimer);
       scene3DBridge.triggerFilePicker = undefined;
       scene3DBridge.loadFile = undefined;
       scene3DBridge.createPrimitive = undefined;
+      scene3DBridge.selectObject = undefined;
+      scene3DBridge.updateObject = undefined;
+      scene3DBridge.duplicateObject = undefined;
+      scene3DBridge.removeObject = undefined;
+      scene3DBridge.updateMannequin = undefined;
+      scene3DBridge.capturePreset = undefined;
+      scene3DBridge.applyPreset = undefined;
       scene3DBridge.applyNumericTransform = undefined;
       scene3DBridge.applyTransformDelta = undefined;
       scene3DBridge.rotateModelYaw = undefined;
@@ -2008,7 +2381,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       scene3DBridge.resetCamera = undefined;
       scene3DBridge.setCameraPreset = undefined;
       scene3DBridge.applyPerspectiveDollyZoom = undefined;
-      scene3DBridge.applyPosePreset = undefined;
+      scene3DBridge.resetPose = undefined;
+      scene3DBridge.mirrorPose = undefined;
       scene3DBridge.selectIKTarget = undefined;
       scene3DBridge.syncPerspectiveRulerNow = undefined;
       scene3DBridge.bakeTo2D = undefined;
@@ -2023,6 +2397,13 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     isOpen,
     loadFromFile,
     createPrimitive,
+    selectObject,
+    updateObject,
+    duplicateObject,
+    removeObject,
+    updateMannequin,
+    captureActivePreset,
+    applyPresetToStage,
     applyNumericTransform,
     applyTransformDelta,
     rotateModelYaw,
@@ -2031,7 +2412,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     handleResetCamera,
     setCameraPreset,
     applyPerspectiveDollyZoom,
-    handleApplyPreset,
+    handleResetPose,
+    handleMirrorPose,
     selectIKTarget,
     schedulePerspectiveRulerSync,
     handleBakeTo2D,
@@ -2089,6 +2471,16 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         return;
       }
 
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        const active = activeObjectRef.current;
+        if (!active || !use3DStore.getState().isReferenceVisible || e.ctrlKey || e.metaKey || e.altKey) return;
+        e.preventDefault();
+        // Otherwise the same key goes on to clear the 2D layer
+        e.stopImmediatePropagation();
+        removeObject(active.id);
+        return;
+      }
+
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
         e.preventDefault();
         const model = modelRootRef.current;
@@ -2119,9 +2511,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, requestRender, selectIKTarget, scheduleTransformSyncToStore, scheduleDebouncedHistoryCommit]);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [isOpen, removeObject, requestRender, selectIKTarget, scheduleTransformSyncToStore, scheduleDebouncedHistoryCommit]);
 
   // Capture-phase guard: Alt+Left, Middle-click, or Right-click ALWAYS suppress TransformControls so camera control never gets blocked by gizmo rings
   const handleHostPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2143,12 +2535,13 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
 
     // Raycast IK handles & model meshes in exact canvas NDC space
     let hitIKName: string | null = null;
-    let isModelHit = false;
-    if (cameraRef.current && !isGizmoHit && e.button === 0 && !e.altKey) {
+    let hitObject: StageObject | undefined;
+    let hitFace: THREE.Face | null | undefined;
+    if (cameraRef.current && e.button === 0 && !e.altKey) {
       const ndc = clientToNDC(e.clientX, e.clientY);
       raycasterRef.current.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), cameraRef.current);
 
-      if (ikHandlesContainerRef.current && ikHandlesContainerRef.current.visible) {
+      if (!isGizmoHit && ikHandlesContainerRef.current && ikHandlesContainerRef.current.visible) {
         const ikHits = raycasterRef.current.intersectObjects(ikHandlesContainerRef.current.children, true);
         if (ikHits.length > 0) {
           const found = ikHits[0].object;
@@ -2157,9 +2550,20 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         }
       }
 
-      if (!hitIKName && modelRootRef.current) {
-        const modelHits = raycasterRef.current.intersectObject(modelRootRef.current, true);
-        isModelHit = modelHits.some((h) => !h.object.userData?.is3DHelper);
+      if (!isGizmoHit && jointHandlesRef.current?.points.visible) {
+        const joint = jointHandlesRef.current.pick(ndc.x, ndc.y);
+        if (joint) hitIKName = JOINT_HANDLE_PREFIX + joint;
+      }
+
+      if (!hitIKName) {
+        const shown = objectsRef.current.filter((o) => o.visible);
+        const hit = raycasterRef.current
+          .intersectObjects(shown.map((o) => o.root), true)
+          .find((h) => !h.object.userData?.is3DHelper);
+        for (let node = hit?.object ?? null; node && !hitObject; node = node.parent) {
+          hitObject = shown.find((o) => o.root === node);
+        }
+        if (hitObject?.body?.hasFace) hitFace = hit?.face;
       }
     }
 
@@ -2176,7 +2580,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       gizmoMode: state.gizmoMode,
       isGizmoHit,
       isIKHandleHit: Boolean(hitIKName),
-      isModelHit,
+      isModelHit: Boolean(hitObject),
       hasModel: Boolean(modelRootRef.current),
     });
 
@@ -2185,6 +2589,16 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     }
 
     e.stopPropagation();
+
+    // The gizmo covers part of a head, so a click that lands on it counts too
+    facePressRef.current =
+      hitFace && hitObject?.body && (action === 'gizmo-drag' || action.startsWith('model-'))
+        ? {
+            part: faceGroupAt(hitObject.body.shapeDeltas, [hitFace.a, hitFace.b, hitFace.c]),
+            x: e.clientX,
+            y: e.clientY,
+          }
+        : null;
 
     if (action === 'gizmo-drag') {
       // TransformControls owns this drag cleanly
@@ -2205,6 +2619,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       // ignore
     }
 
+    if (hitObject && hitObject !== activeObjectRef.current && action.startsWith('model-')) {
+      setActiveObject(hitObject);
+    }
     const model = modelRootRef.current;
     canvasDragRef.current = {
       action,
@@ -2309,6 +2726,13 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       syncGizmoAttachment();
     }
 
+    const press = facePressRef.current;
+    facePressRef.current = null;
+    if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) < 4) {
+      store3DActions.setFaceGroup(press.part);
+      store3DActions.setFigureTab('face');
+    }
+
     const drag = canvasDragRef.current;
     if (!drag) return;
 
@@ -2397,6 +2821,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           <input
             ref={fileInputRef}
             type="file"
+            multiple
             accept=".glb,.gltf,.obj"
             className="hidden"
             onChange={handleFileUpload}

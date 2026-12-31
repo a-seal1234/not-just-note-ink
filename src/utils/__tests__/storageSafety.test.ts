@@ -1,15 +1,18 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { CspBrush } from '../../types/editor';
 import {
   BRUSH_INDEX_LS_KEY,
   MAX_HYDRATED_CUSTOM_BRUSHES,
   deleteCustomBrush,
+  deleteCustomBrushes,
   getCachedCustomBrushes,
   hydrateCustomBrush,
   loadCustomBrushes,
   prepareBrushSettingsForCsp,
   resetBrushStorageCache,
   saveCustomBrush,
+  saveCustomBrushDebounced,
+  saveCustomBrushes,
 } from '../brushStorage';
 import {
   RECENT_DOCS_LS_KEY,
@@ -356,6 +359,45 @@ describe('Storage Safety, IndexedDB Migration & QuotaExceededError Handling', ()
     expect(getCachedCustomBrushes().find((b) => b.id === 'csp-bulk-3')?.tipDataUrl).toBeDefined();
   });
 
+  it('saves a pack with one update of the brush list, without a brush deleted meanwhile', async () => {
+    await saveCustomBrush(makeHeavyBrush('csp-old', 'O'));
+    let listWrites = 0;
+    const setItem = localStorage.setItem.bind(localStorage);
+    localStorage.setItem = (key: string, value: string) => {
+      if (key === BRUSH_INDEX_LS_KEY) listWrites += 1;
+      setItem(key, value);
+    };
+    const pack = Array.from({ length: 20 }, (_, i) => makeHeavyBrush(`csp-pack-${i}`, 'P'));
+    const saving = saveCustomBrushes(pack);
+    await deleteCustomBrush('csp-pack-0');
+    listWrites = 0;
+    await saving;
+    expect(listWrites).toBe(1);
+
+    const listed = (JSON.parse(localStorage.getItem(BRUSH_INDEX_LS_KEY)!) as CspBrush[]).map((b) => b.id);
+    const expected = ['csp-old', ...pack.slice(1).map((b) => b.id)];
+    expect(listed).toEqual(expected);
+    resetBrushStorageCache();
+    expect((await loadCustomBrushes()).map((b) => b.id).sort()).toEqual([...expected].sort());
+    expect((await hydrateCustomBrush('csp-pack-19'))?.tipDataUrl).toContain('PPP');
+  });
+
+  it('deletes several brushes with one update of the brush list, also after a restart', async () => {
+    const pack = Array.from({ length: 20 }, (_, i) => makeHeavyBrush(`csp-gone-${i}`, 'G'));
+    await saveCustomBrushes([makeHeavyBrush('csp-kept', 'K'), ...pack]);
+    let listWrites = 0;
+    const setItem = localStorage.setItem.bind(localStorage);
+    localStorage.setItem = (key: string, value: string) => {
+      if (key === BRUSH_INDEX_LS_KEY) listWrites += 1;
+      setItem(key, value);
+    };
+    await deleteCustomBrushes(pack.map((b) => b.id));
+    expect(listWrites).toBe(1);
+    expect(getCachedCustomBrushes().map((b) => b.id)).toEqual(['csp-kept']);
+    resetBrushStorageCache();
+    expect((await loadCustomBrushes()).map((b) => b.id)).toEqual(['csp-kept']);
+  });
+
   it('never drops stored tips when a lightweight brush entry (or a copy of it) is saved', async () => {
     await saveCustomBrush(makeHeavyBrush('csp-light-1', 'Q'));
     resetBrushStorageCache();
@@ -375,6 +417,91 @@ describe('Storage Safety, IndexedDB Migration & QuotaExceededError Handling', ()
     expect(copy?.name).toBe('Copy');
     expect(copy?.paperTexture).toBe('data:image/png;base64,' + 'Q'.repeat(9_000));
     expect(copy?.deferredAssetsId).toBeUndefined();
+  });
+
+  describe('a brush that is saved again while its preview is built', () => {
+    const tip = (letter: string) => 'data:image/png;base64,' + letter.repeat(20_000);
+    const previewOf = (letter: string) => 'data:image/png;base64,preview-' + letter;
+    const pen = (letter: string, size: number) =>
+      ({ id: 'pen', name: 'Pen', tipDataUrl: tip(letter), size }) as CspBrush;
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+    let decoding: Array<{ src: string; onload: (() => void) | null }>;
+    const finishDecoding = () => decoding.splice(0).forEach((img) => img.onload?.());
+
+    const stored = async () => {
+      resetBrushStorageCache();
+      await loadCustomBrushes();
+      return hydrateCustomBrush('pen');
+    };
+
+    beforeEach(() => {
+      decoding = [];
+      vi.stubGlobal(
+        'Image',
+        class {
+          onload: (() => void) | null = null;
+          naturalWidth = 200;
+          naturalHeight = 200;
+          private url = '';
+          get src() {
+            return this.url;
+          }
+          set src(url: string) {
+            this.url = url;
+            decoding.push(this);
+          }
+          removeAttribute() {}
+        }
+      );
+      vi.stubGlobal('document', {
+        createElement: () => {
+          let drawn = '';
+          return {
+            getContext: () => ({ drawImage: (img: { src: string }) => (drawn = img.src.slice(-1)) }),
+            toDataURL: () => previewOf(drawn),
+          };
+        },
+      });
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it.each(['during', 'after'])('keeps the new tip and gives it a preview (%s the save)', async (when) => {
+      await saveCustomBrush(pen('A', 10));
+      await settle();
+      expect(decoding.map((img) => img.src)).toEqual([tip('A')]);
+      const saving = saveCustomBrush(pen('B', 30));
+      if (when === 'after') await saving;
+      finishDecoding();
+      await saving;
+      await settle();
+      expect(getCachedCustomBrushes()[0].previewTipDataUrl).toBeUndefined();
+      expect(decoding.map((img) => img.src)).toEqual([tip('B')]);
+      finishDecoding();
+      await settle();
+      const expected = { ...pen('B', 30), previewTipDataUrl: previewOf('B') };
+      expect(getCachedCustomBrushes()).toMatchObject([expected]);
+      expect(await stored()).toMatchObject(expected);
+    });
+
+    it('shows no preview of the old tip while the new one waits to be saved', async () => {
+      await saveCustomBrush(pen('A', 10));
+      await settle();
+      saveCustomBrushDebounced(pen('B', 30), 60_000);
+      finishDecoding();
+      await settle();
+      expect(getCachedCustomBrushes()).toEqual([pen('B', 30)]);
+    });
+
+    it('keeps other changes when the tip is the same', async () => {
+      await saveCustomBrush(pen('A', 10));
+      await settle();
+      await saveCustomBrush(pen('A', 30));
+      finishDecoding();
+      await settle();
+      const expected = { ...pen('A', 30), previewTipDataUrl: previewOf('A') };
+      expect(getCachedCustomBrushes()).toMatchObject([expected]);
+      expect(await stored()).toMatchObject(expected);
+    });
   });
 
   it('stores SubView reference images in IndexedDB, keeping only lightweight metadata in localStorage', async () => {

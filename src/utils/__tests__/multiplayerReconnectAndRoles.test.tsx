@@ -434,6 +434,47 @@ describe('useMultiplayer Auto-Reconnect, Seq Catch-Up & Moderation', () => {
     expect(layerActions.some((m) => m.type === 'LAYER_RENAME' && (m as any).newName === 'Caught Up')).toBe(true);
   });
 
+  it('keeps reconnecting for as long as the room is away and rejoins when it is back', async () => {
+    const toasts: string[] = [];
+    let api!: ReturnType<typeof useMultiplayer>;
+    function Harness() {
+      api = useMultiplayer({
+        dimensions: { width: 512, height: 512 },
+        colorMode: 'color',
+        layers: [makeLayer({ id: 'l1' })],
+        showToast: (m) => toasts.push(m),
+      });
+      return null;
+    }
+    root = createRoot(container);
+    act(() => {
+      root!.render(React.createElement(Harness));
+    });
+    await act(async () => {
+      await api.joinRoom('127.0.0.1', 30303, 'Studio', 'Bob', 'secret');
+    });
+    await act(async () => {
+      MockWebSocket.instances[0].simulateDrop();
+    });
+    // The mock fails one attempt at a time, and attempts are at least 750 ms apart.
+    for (let i = 0; i < 1000; i++) {
+      MockWebSocket.nextFail = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+    }
+    expect(api.connectionStatus).toBe('reconnecting');
+    expect(api.reconnectAttempt).toBeGreaterThan(14);
+    expect(toasts.filter((m) => m.startsWith('Still no connection'))).toHaveLength(1);
+
+    MockWebSocket.nextFail = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(40_000);
+    });
+    expect(api.isConnected).toBe(true);
+    expect(api.reconnectAttempt).toBe(0);
+  });
+
   it('halts auto-reconnect immediately when kicked or banned via ACCESS_DENIED', async () => {
     const toasts: string[] = [];
     let api!: ReturnType<typeof useMultiplayer>;
@@ -478,6 +519,33 @@ describe('useMultiplayer Auto-Reconnect, Seq Catch-Up & Moderation', () => {
       await vi.advanceTimersByTimeAsync(10000);
     });
     expect(MockWebSocket.instances.length).toBe(countAfterBan);
+  });
+
+  it('does not look for a P2P room without its passcode', async () => {
+    const toasts: string[] = [];
+    let api!: ReturnType<typeof useMultiplayer>;
+    function Harness() {
+      api = useMultiplayer({
+        dimensions: { width: 512, height: 512 },
+        colorMode: 'color',
+        layers: [makeLayer({ id: 'l1' })],
+        showToast: (m) => toasts.push(m),
+      });
+      return null;
+    }
+    root = createRoot(container);
+    act(() => {
+      root!.render(React.createElement(Harness));
+    });
+
+    for (const secret of ['', '  ']) {
+      await act(async () => {
+        expect(await api.joinWebRtcRoom('INK-7429', secret)).toBe(false);
+      });
+    }
+    expect(toasts).toEqual(Array(2).fill('Enter the Room Passcode to join this room'));
+    expect(MockWebSocket.instances).toHaveLength(0);
+    expect(api.connectionStatus).toBe('disconnected');
   });
 
   it('updates local role to viewer on PEER_ROLE_UPDATE and blocks outgoing mutations', async () => {

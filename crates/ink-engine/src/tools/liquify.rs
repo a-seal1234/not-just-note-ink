@@ -11,6 +11,7 @@
 //!    into sparse live preview `Rgba16Float` tiles composited in-stack at 120+ FPS, plus
 //!    single-submit GPU-to-GPU CoW tile commit across single or multiple layers!
 
+use crate::gpu_texture::EngineTextures;
 use crate::document::{Document, LayerId};
 use crate::memory::{GpuTileKey, GpuTilePool, ScratchBackend};
 use crate::selection::GpuSelectionOverlay;
@@ -528,7 +529,7 @@ impl LayerWarpState {
 
     fn alloc_rgba16f_array(device: &wgpu::Device, cap: u32) -> (wgpu::Texture, wgpu::TextureView) {
         let layers = cap.clamp(4, device.limits().max_texture_array_layers.max(4));
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-warped-rgba16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -654,6 +655,8 @@ pub struct GpuLiquifyEngine {
 
     // Active session state
     active: bool,
+    /// Peers' tiles of these layers wait until the session ends.
+    hold: Option<crate::collab::LayerHold>,
     doc_id: String,
     doc_width: u32,
     doc_height: u32,
@@ -669,6 +672,7 @@ impl GpuLiquifyEngine {
             disp_coord_to_slot: HashMap::new(),
             disp_next_slot: 0,
             active: false,
+            hold: None,
             doc_id: String::new(),
             doc_width: 1,
             doc_height: 1,
@@ -778,7 +782,7 @@ impl GpuLiquifyEngine {
         let (disp_scratch_tex, disp_scratch_slice_views) =
             Self::alloc_disp_scratch_array(device, disp_scratch_cap);
 
-        let dummy_sel_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let dummy_sel_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-dummy-sel"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -897,7 +901,7 @@ impl GpuLiquifyEngine {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let warp_scratch_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let warp_scratch_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-warp-scratch-16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -967,7 +971,7 @@ impl GpuLiquifyEngine {
         cap: u32,
     ) -> (wgpu::Texture, Vec<wgpu::TextureView>) {
         let layers = cap.clamp(4, device.limits().max_texture_array_layers.max(4));
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-disp-scratch-array"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1041,7 +1045,7 @@ impl GpuLiquifyEngine {
 
     fn alloc_disp_atlas(device: &wgpu::Device, cap: u32) -> (wgpu::Texture, wgpu::TextureView) {
         let layers = cap.clamp(4, device.limits().max_texture_array_layers.max(4));
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-disp-atlas-rg16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1221,6 +1225,7 @@ impl GpuLiquifyEngine {
             .map(|id| LayerWarpState::new(device, id.clone()))
             .collect();
         self.last_step_instant = None;
+        self.hold = Some(crate::collab::LayerHold::new(&doc.id, target_ids.clone()));
         self.active = true;
         Ok(target_ids)
     }
@@ -1744,6 +1749,8 @@ impl GpuLiquifyEngine {
         let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
 
         self.active = false;
+        self.hold = None;
+        self.hold = None;
         let layers_taken = std::mem::take(&mut self.layers);
         let Some(ref mut gpu) = self.gpu else {
             self.cancel_session();
@@ -2004,6 +2011,8 @@ impl GpuLiquifyEngine {
 
     pub fn cancel_session(&mut self) {
         self.active = false;
+        self.hold = None;
+        self.hold = None;
         self.doc_id.clear();
         self.layers.clear();
         self.disp_coord_to_slot.clear();

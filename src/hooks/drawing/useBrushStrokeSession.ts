@@ -9,6 +9,7 @@ import {
   DirtyRect,
   LayerItem,
   VectorStroke,
+  isPixelOnlyVectorLayer,
 } from '../../types/editor';
 import { PerspectiveRuler, StraightRuler, ConstraintAxis } from '../../types/perspective';
 import { QuickShapePreviewState } from '../../utils/quickShapeEngine';
@@ -303,10 +304,11 @@ export function useBrushStrokeSession(
         sharpCorners: bs.sharpCorners,
         postCorrection: bs.postCorrection,
         taper: bs.taper,
-        simplifyTolerance: 0.5,
+        simplifyTolerance: bs.simplifyTolerance ?? 0.35,
+        zoom: zoomRef.current,
       };
     },
-    []
+    [zoomRef]
   );
 
   const getTool = useCallback(
@@ -604,7 +606,7 @@ export function useBrushStrokeSession(
       const activeLayer = p.layersRef.current?.find((l) => l.id === p.activeLayerIdRef.current);
       // Raster & mask-mode strokes are owned 100% by native Rust DX12 `ink-engine`.
       // DOM pointer capture here handles ONLY vector layers.
-      if (!activeLayer || activeLayer.type !== 'vector') return;
+      if (!activeLayer || activeLayer.type !== 'vector' || isPixelOnlyVectorLayer(activeLayer)) return;
 
       e.preventDefault();
       const s = vectorStateRef.current;

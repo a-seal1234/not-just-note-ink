@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { X, Trash2 } from 'lucide-react';
 import {
   AdjustmentLayerData,
+  AdjustmentType,
+  SliderAdjustmentData,
   CurvesAdjustmentData,
   GradientMapAdjustmentData,
   LevelsAdjustmentData,
@@ -14,15 +16,29 @@ import {
   buildGradientMapLut,
 } from '../utils/toolConfigs';
 import { nativeLayerHistogram, type NativeLayerHistogram } from '../utils/nativeEngineBridge';
+import {
+  ADJUSTMENT_LABELS,
+  ADJUSTMENT_SLIDERS,
+  ADJUSTMENT_TYPES,
+  sliderAdjustment,
+  type SliderAdjustmentType,
+  isSliderAdjustmentType,
+} from '../utils/adjustmentTypes';
+import { useDraggableDialog } from '../hooks/useDraggableDialog';
 import { isImeComposing, useI18n } from '../i18n';
 
 export interface AdjustmentModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onApply: (type: 'curves' | 'gradient-map' | 'levels' | 'color-balance', data: AdjustmentLayerData) => void;
-  initialType?: 'curves' | 'gradient-map' | 'levels' | 'color-balance';
+  onApply: (type: AdjustmentType, data: AdjustmentLayerData) => void;
+  initialType?: AdjustmentType;
   initialData?: AdjustmentLayerData;
   editingLayerId?: string | null;
+  /**
+   * `layer` creates or edits an adjustment layer. `filter` changes the pixels of the active layer:
+   * only `initialType` is offered and the artwork stays visible for the live preview.
+   */
+  mode?: 'layer' | 'filter';
   onPreviewChange?: (data: AdjustmentLayerData | null, enabled: boolean) => void;
   histogramImageData?: ImageData | null;
 }
@@ -106,12 +122,15 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
   initialType = 'curves',
   initialData,
   editingLayerId,
+  mode = 'layer',
   onPreviewChange,
   histogramImageData: _histogramImageData,
 }) => {
   const { t, tc, td } = useI18n();
-  const [activeTab, setActiveTab] = useState<'curves' | 'gradient-map' | 'levels' | 'color-balance'>(initialType);
+  const [activeTab, setActiveTab] = useState<AdjustmentType>(initialType);
   const [previewEnabled, setPreviewEnabled] = useState(true);
+  const isFilter = mode === 'filter';
+  const { handleProps, dialogStyle } = useDraggableDialog(isFilter);
 
   // Curves State
   const [curves, setCurves] = useState<ToneCurvePoints>(DEFAULT_CURVES);
@@ -152,6 +171,11 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
     highlights: [0, 0, 0],
     preserveLuminosity: true,
   });
+  // Settings of the kinds with plain sliders
+  const [sliderData, setSliderData] = useState<
+    Partial<Record<SliderAdjustmentType, SliderAdjustmentData>>
+  >({});
+
   const [cbRange, setCbRange] = useState<'shadows' | 'midtones' | 'highlights'>('midtones');
 
   // Load initial data
@@ -181,6 +205,8 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
           highlights: [...initialData.highlights],
           preserveLuminosity: initialData.preserveLuminosity ?? true,
         });
+      } else if (isSliderAdjustmentType(initialData.type)) {
+        setSliderData({ [initialData.type]: sliderAdjustment(initialData.type, initialData) });
       }
     }
   }, [initialType, initialData, isOpen]);
@@ -206,8 +232,10 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
           type: 'color-balance',
           ...colorBalance,
         } as ColorBalanceAdjustmentData;
+      default:
+        return sliderData[activeTab] ?? sliderAdjustment(activeTab);
     }
-  }, [activeTab, curves, gradientStops, gradientInterpolation, levels, colorBalance]);
+  }, [activeTab, curves, gradientStops, gradientInterpolation, levels, colorBalance, sliderData]);
 
   // Notify preview changes
   useEffect(() => {
@@ -466,6 +494,8 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
         highlights: [0, 0, 0],
         preserveLuminosity: true,
       });
+    } else {
+      setSliderData((prev) => ({ ...prev, [activeTab]: sliderAdjustment(activeTab) }));
     }
   };
 
@@ -482,11 +512,20 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
         e.preventDefault();
         e.stopPropagation();
         onClose();
+      } else if (
+        isFilter &&
+        e.key === 'Enter' &&
+        !(e.target as Element | null)?.closest?.('button')
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        onApply(activeTab, currentAdjustmentData);
+        onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isOpen, onClose]);
+  }, [isOpen, isFilter, activeTab, currentAdjustmentData, onApply, onClose]);
 
   if (!isOpen) return null;
 
@@ -498,17 +537,29 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="adjustment-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ui-overlay p-4 select-none"
-      onClick={onClose}
+      className={`fixed inset-0 z-50 flex items-center justify-center p-4 select-none ${
+        isFilter ? '' : 'bg-ui-overlay'
+      }`}
+      onClick={isFilter ? undefined : onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover w-[480px] max-w-[95vw] overflow-hidden flex flex-col text-ui-primary text-xs"
+        style={dialogStyle}
+        className="bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover w-[480px] max-w-[95vw] max-h-full overflow-hidden flex flex-col text-ui-primary text-xs"
       >
         {/* Header */}
-        <div className="h-10 flex items-center justify-between px-4 border-b border-ui-subtle bg-ui-header">
+        <div
+          {...handleProps}
+          className={`h-10 shrink-0 flex items-center justify-between px-4 border-b border-ui-subtle bg-ui-header ${
+            isFilter ? 'cursor-move' : ''
+          }`}
+        >
           <span id="adjustment-modal-title" className="font-medium text-ui-primary text-xs">
-            {editingLayerId ? t('Edit Adjustment Layer') : t('New Adjustment Layer')}
+            {isFilter
+              ? td(ADJUSTMENT_LABELS[activeTab])
+              : editingLayerId
+                ? t('Edit Adjustment Layer')
+                : t('New Adjustment Layer')}
           </span>
           <button
             type="button"
@@ -522,55 +573,28 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
         </div>
 
         {/* Tab Selector */}
-        <div className="flex border-b border-ui-subtle bg-ui-header p-1.5 gap-1">
-          <button
-            type="button"
-            onClick={() => setActiveTab('curves')}
-            className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
-              activeTab === 'curves'
-                ? 'bg-ui-control text-ui-primary border-ui-default'
-                : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
-            }`}
-          >
-            {t('Tone Curves')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('gradient-map')}
-            className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
-              activeTab === 'gradient-map'
-                ? 'bg-ui-control text-ui-primary border-ui-default'
-                : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
-            }`}
-          >
-            {t('Gradient Map')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('levels')}
-            className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
-              activeTab === 'levels'
-                ? 'bg-ui-control text-ui-primary border-ui-default'
-                : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
-            }`}
-          >
-            {t('Levels')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('color-balance')}
-            className={`flex-1 py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
-              activeTab === 'color-balance'
-                ? 'bg-ui-control text-ui-primary border-ui-default'
-                : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
-            }`}
-          >
-            {t('Color Balance')}
-          </button>
-        </div>
+        {!isFilter && (
+          <div className="shrink-0 grid grid-cols-3 border-b border-ui-subtle bg-ui-header p-1.5 gap-1">
+            {ADJUSTMENT_TYPES.map((type) => (
+              <button
+                key={type}
+                type="button"
+                aria-pressed={activeTab === type}
+                onClick={() => setActiveTab(type)}
+                className={`py-1.5 px-2 rounded-ui-sm font-medium transition-colors cursor-pointer border ${
+                  activeTab === type
+                    ? 'bg-ui-control text-ui-primary border-ui-default'
+                    : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
+                }`}
+              >
+                {td(ADJUSTMENT_LABELS[type])}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Body Content */}
-        <div className="p-4 space-y-4 max-h-[75vh] overflow-y-auto">
+        <div className="p-4 space-y-4 min-h-0 max-h-[75vh] overflow-y-auto">
           {/* TAB 1: TONE CURVES */}
           {activeTab === 'curves' && (
             <div className="space-y-3">
@@ -1069,10 +1093,43 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               </label>
             </div>
           )}
+
+          {/* Kinds with plain sliders */}
+          {isSliderAdjustmentType(activeTab) && (
+            <div className="space-y-4">
+              {ADJUSTMENT_SLIDERS[activeTab].map((s) => {
+                const value = (currentAdjustmentData as unknown as Record<string, number>)[s.key];
+                return (
+                  <label key={s.key} className="block space-y-1">
+                    <span className="flex justify-between text-xs">
+                      <span className="text-ui-secondary">{td(s.label)}</span>
+                      <span className="font-ui-mono tabular-nums text-ui-primary">{value}</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={s.min}
+                      max={s.max}
+                      value={value}
+                      onChange={(e) =>
+                        setSliderData((prev) => ({
+                          ...prev,
+                          [activeTab]: { ...currentAdjustmentData, [s.key]: Number(e.target.value) },
+                        }))
+                      }
+                      className="w-full"
+                    />
+                  </label>
+                );
+              })}
+              {ADJUSTMENT_SLIDERS[activeTab].length === 0 && (
+                <p className="text-ui-muted">{t('This correction has no settings.')}</p>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between px-4 py-2.5 border-t border-ui-subtle bg-ui-header">
+        <div className="shrink-0 flex items-center justify-between px-4 py-2.5 border-t border-ui-subtle bg-ui-header">
           <div className="flex items-center space-x-3">
             <button
               type="button"
@@ -1104,7 +1161,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               onClick={handleApply}
               className="px-4 py-1.5 text-xs bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium rounded-ui-sm transition-opacity cursor-pointer"
             >
-              {editingLayerId ? t('Update') : t('Create Layer')}
+              {isFilter ? t('Apply') : editingLayerId ? t('Update') : t('Create Layer')}
             </button>
           </div>
         </div>

@@ -23,6 +23,7 @@ import {
   subscribeNativeStrokeCommitted,
 } from '../utils/nativeEngineBridge';
 import { recoveryService } from '../services/recoveryService';
+import { performanceManager } from '../utils/performanceManager';
 import { formatRotationDegrees } from '../utils/canvasUtils';
 import type { PageWorldRect, WorldPoint } from '../utils/notebookLayout';
 import type { NotebookSlotLayout } from '../utils/notebookContracts';
@@ -551,8 +552,6 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         ctx.lineTo(pts[3].x, pts[3].y);
         ctx.closePath();
 
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.08)';
-        ctx.fill();
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 1.5;
         ctx.stroke();
@@ -898,7 +897,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
               `:${l.toneDotShape ?? ''}:${l.toneDensity ?? ''}:${l.toneDensityType ?? ''}` +
               `:${l.toneNoiseSize ?? ''}:${l.toneNoiseFactor ?? ''}:${l.toneOffsetX ?? ''}:${l.toneOffsetY ?? ''}` +
               `:${l.toneTextureId ?? ''}:${l.toneTextureScale ?? ''}:${l.toneTextureMix ?? ''}` +
-              `:${l.toneTextureInvert ? 1 : 0}:${l.toneReflectOpacity === false ? 0 : 1}` +
+              `:${l.toneTextureInvert ? 1 : 0}:${l.toneReflectOpacity === false ? 0 : 1}:${l.toneWhite ? 1 : 0}:${l.tonePosterize ?? ''}` +
               `:${l.layerColorEnabled ? 1 : 0}:${l.layerColor ?? ''}:${l.layerSubColor ?? ''}` +
               `:${l.expressionColor ?? ''}:${l.monoThreshold ?? ''}` +
               `:${l.monoExpressBlack === false ? 0 : 1}:${l.monoExpressWhite === false ? 0 : 1}` +
@@ -1026,6 +1025,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           triggerRefresh();
         }
       });
+      const unsubPurge = performanceManager.subscribePurge(triggerRefresh);
       // Flush right at pen-up, not after the recovery service's ~1.5 s post-stroke grace window.
       const unsubDrawing = recoveryService.subscribeStrokeInProgress((inProgress) => {
         if (!inProgress && pendingRefreshRef.current) {
@@ -1049,6 +1049,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         unsubStroke();
         unsubHistory();
         unsubPixels();
+        unsubPurge();
         unsubDrawing();
         unsubNativeActive();
         if (typeof document !== 'undefined') {
@@ -1669,7 +1670,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         </div>
 
         {/* Compact Control Bar */}
-        <div className="shrink-0 px-1.5 py-1 flex flex-col gap-1 border-t bg-ui-header border-ui-subtle">
+        <div className="shrink-0 px-2 py-1 flex flex-col gap-1 border-t bg-ui-header border-ui-subtle">
           {/* Row 1: Zoom Controls */}
           <div className="flex items-center gap-1">
             <IconButton
@@ -1784,7 +1785,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           </div>
 
           {/* Row 3: Navigator Tone Preview Mode (Color / Split / B/W) + 1-Click Main Canvas Value Check */}
-          <div className="flex items-center justify-between gap-1 pt-0.5 border-t border-ui-subtle">
+          <div className="flex items-center justify-between gap-1 pt-0.5">
             <SegmentedControl<NavigatorPreviewMode>
               size="xs"
               selectionRole="button"

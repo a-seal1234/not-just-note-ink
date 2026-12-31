@@ -17,7 +17,8 @@ use crate::io::image_codec::encode_rgba8_to_webp;
 use crate::memory::{InMemoryScratchBackend, MemoryBudgetConfig};
 use crate::selection::ops::{
     clear_outside_selection, clear_selection_pixels, commit_floating_selection, copy_selection,
-    cut_selection, fill_selection_color, lift_floating_selection, move_floating_selection,
+    cut_selection, fill_selection_color, fill_selection_mask, lift_floating_selection,
+    move_floating_selection, MaskFillRegion,
     move_selection_to_new_layer, paste_selection, select_lasso, select_layer_alpha, select_magic_wand,
     select_rect,
 };
@@ -25,14 +26,14 @@ use crate::selection::{SelectionCombineMode, WandReferMode};
 use crate::stroke::{centripetal_catmull_rom_to_bezier, StrokePoint};
 use crate::tiles::{RectI32, TileCoord, TILE_SIZE};
 use crate::tools::{
-    apply_image_op_to_document, commit_gradient_to_document, commit_shape_to_document,
+    apply_image_op_to_document, apply_tonal_rgba8, commit_gradient_to_document, commit_shape_to_document,
     compute_layer_histogram, enclose_and_fill_document, flood_fill_document, lasso_fill_document,
     paint_unfilled_document, pick_color_document, rasterize_bezier_path, rasterize_vector_layer,
-    recognize_quick_shape, render_image_op_preview_rgba, AffineState, BezierAnchor,
+    recognize_quick_shape, render_image_op_layer_preview_rgba, render_image_op_preview_rgba, AffineState, BezierAnchor,
     BezierPathParams, CageState, CurvePoint, EncloseFillParams, EncloseTarget, FillReferMode,
     FilterSpec, FloodFillParams, GradientBlendMode, GradientMapStop, GradientMeshNode,
     GradientMeshParams, GradientParams, GradientRepeatMode, GradientStop, GradientType,
-    ImageOpSpec, LassoFillParams, LiquifyMode, LiquifySettings, LiquifyStepParams,
+    ImageOpSpec, LassoFillParams, LevelChannel, LiquifyMode, LiquifySettings, LiquifyStepParams,
     PaintUnfilledParams, Point2D, PuppetPin, QuickShapeKind, RetouchKind, RetouchSession,
     RetouchSettings, RetouchStepParams, ShapeKind, ShapeMode, ShapeParams, SpongeMode, TonalRange,
     TonalSpec, TransformMode, TransformUpdatePayload, VectorStrokePath, VectorStrokePoint,
@@ -652,6 +653,27 @@ fn test_phase6_flood_fill_smart_line_fill_and_eyedropper() {
     assert!(lf.modified);
     assert_eq!(read_pixel(&doc, &color_layer, 200, 200), [0x22, 0xcc, 0xdd, 255]);
 
+    // Lasso Erase: clears pixels inside the enclosed polygon while preserving pixels outside
+    let le = lasso_fill_document(
+        &mut doc,
+        &LassoFillParams {
+            points: vec![[190.0, 190.0], [210.0, 190.0], [210.0, 210.0], [190.0, 210.0]],
+            color: "#00000000".to_string(),
+            opacity: 1.0,
+            anti_alias: true,
+            layer_id: Some(color_layer.clone()),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(le.modified);
+    assert_eq!(read_pixel(&doc, &color_layer, 200, 200)[3], 0);
+    assert_eq!(read_pixel(&doc, &color_layer, 185, 185), [0x22, 0xcc, 0xdd, 255]);
+    assert_eq!(doc.history.entries().last().map(|e| e.meta.label.as_str()), Some("Lasso Erase"));
+    // Restore (200, 200) via undo so downstream eyedropper check still reads #22ccdd
+    let _ = doc.undo();
+    assert_eq!(read_pixel(&doc, &color_layer, 200, 200), [0x22, 0xcc, 0xdd, 255]);
+
     // 3. Instant native Eyedropper (< 0.1 ms)
     let t0 = Instant::now();
     let iters = 200;
@@ -1090,6 +1112,7 @@ fn test_phase6_gradients_shapes_quickshape_and_vector_raster() {
             hardness: 0.95,
             closed: false,
         }],
+        None,
         true,
         None,
     )
@@ -1171,6 +1194,7 @@ fn test_phase6_filters_tonal_corrections_and_histogram() {
                 gamma: 1.1,
                 out_black: 0,
                 out_white: 255,
+                channel: LevelChannel::Rgb,
             },
         },
         ImageOpSpec::Tonal {
@@ -1199,6 +1223,7 @@ fn test_phase6_filters_tonal_corrections_and_histogram() {
                     GradientMapStop { position: 0.0, color: "#112244".into() },
                     GradientMapStop { position: 1.0, color: "#ffeecc".into() },
                 ],
+                smooth: false,
             },
         },
         ImageOpSpec::Tonal {
@@ -1221,6 +1246,84 @@ fn test_phase6_filters_tonal_corrections_and_histogram() {
     let hist = compute_layer_histogram(&doc, Some(&lid), None).unwrap();
     assert_eq!(hist.rgb.len(), 256);
     assert_eq!(hist.total_opaque_pixels, (96 * 96) as u64);
+}
+
+/// Every filter the UI can send, in the exact JSON it sends, applies and undoes cleanly.
+#[test]
+fn test_color_artistic_and_edge_filters_apply_and_undo() {
+    let mut doc = make_doc("fx-doc", 128, 128);
+    let lid = active_id(&doc);
+    fill_layer_rect(&mut doc, &lid, 16, 16, 48, 96, [200, 80, 40, 255]);
+    fill_layer_rect(&mut doc, &lid, 64, 16, 48, 96, [40, 120, 220, 255]);
+    let probes = [(63, 60), (64, 60), (32, 32), (90, 90), (15, 60)];
+    let read_all = |doc: &Document| probes.map(|(x, y)| read_pixel(doc, &lid, x, y));
+    let original = read_all(&doc);
+
+    for json in [
+        r#"{"kind":"sharpen","strength":60}"#,
+        r#"{"kind":"hsl-adjust","model":"hsv","colorize":false,
+            "master":{"hue":20,"saturation":0,"lightness":0},
+            "ranges":[{"hue":0,"saturation":-40,"lightness":10}]}"#,
+        r#"{"kind":"desaturate","method":"luminosity"}"#,
+        r#"{"kind":"auto-contrast","clip":0.5,"perChannel":true}"#,
+        r##"{"kind":"color-to-alpha","color":"#ffffff","tolerance":0}"##,
+        r##"{"kind":"halftone","mode":"mono","pattern":"dot","size":8,"angle":45,
+            "inkColor":"#000000","transparent":false}"##,
+        r#"{"kind":"oil-paint","radius":4,"detail":16}"#,
+        r#"{"kind":"pixelize","size":9}"#,
+        r#"{"kind":"reduce-colors","colors":2,"dither":true}"#,
+        r#"{"kind":"edge-detect","strength":100,"output":"transparent-lines"}"#,
+        r#"{"kind":"emboss","angle":135,"height":2,"amount":100,"keepColor":false}"#,
+    ] {
+        let filter: FilterSpec = serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+        let op = ImageOpSpec::Filter { filter };
+        let res = apply_image_op_to_document(&mut doc, Some(&lid), &op, None).unwrap();
+        assert!(res.modified, "{json} should modify the layer");
+        doc.undo();
+        assert_eq!(read_all(&doc), original, "{json} must undo cleanly");
+    }
+}
+
+/// The preview overlay replaces the layer, so it must still show what lies outside the selection.
+#[test]
+fn test_image_op_preview_with_selection_keeps_the_rest_of_the_layer() {
+    let mut doc = make_doc("fx-preview", 128, 128);
+    let lid = active_id(&doc);
+    fill_layer_rect(&mut doc, &lid, 0, 0, 128, 128, [200, 80, 40, 255]);
+    let _ = select_rect(&mut doc, RectI32::new(32, 32, 16, 16), SelectionCombineMode::Replace);
+    let op = ImageOpSpec::Tonal { tonal: TonalSpec::ReverseGradient };
+    let (_, rect, rgba) =
+        render_image_op_layer_preview_rgba(&doc, Some(&lid), &op, None).unwrap();
+    assert_eq!(rect, RectI32::new(0, 0, 128, 128));
+    let at = |x: usize, y: usize| &rgba[(y * 128 + x) * 4..][..4];
+    assert_eq!(at(4, 4), [200, 80, 40, 255]);
+    assert_eq!(at(40, 40), [55, 175, 215, 255]);
+    assert_eq!(at(48, 40), [200, 80, 40, 255]);
+}
+
+#[test]
+fn test_levels_channel_gray_saturation_and_smooth_gradient_map() {
+    let gray = [128u8, 128, 128, 255];
+    let levels: TonalSpec = serde_json::from_str(
+        r#"{"kind":"level-correction","inBlack":0,"inWhite":255,"gamma":1,"outBlack":0,
+            "outWhite":100,"channel":"g"}"#,
+    )
+    .unwrap();
+    assert_eq!(apply_tonal_rgba8(&gray, 1, 1, &levels), [128, 50, 128, 255]);
+
+    let saturate = TonalSpec::HueSaturation { hue: 0.0, saturation: 80.0, luminosity: 0.0 };
+    assert_eq!(apply_tonal_rgba8(&gray, 1, 1, &saturate), gray);
+
+    let map = |smooth| TonalSpec::GradientMap {
+        stops: vec![
+            GradientMapStop { position: 0.0, color: "#000000".into() },
+            GradientMapStop { position: 1.0, color: "#ffffff".into() },
+        ],
+        smooth,
+    };
+    let dark = [64u8, 64, 64, 255];
+    assert_eq!(apply_tonal_rgba8(&dark, 1, 1, &map(false))[0], 64);
+    assert_eq!(apply_tonal_rgba8(&dark, 1, 1, &map(true))[0], 40);
 }
 
 // ============================================================================
@@ -1661,4 +1764,160 @@ fn test_vector_layer_type_and_mesh_storage() {
     assert_eq!(mesh.vertices.len(), vertices.len());
     assert_eq!(mesh.indices.len(), indices.len());
     assert_eq!(mesh.color, color);
+}
+
+/// A red square painted at (40,40)..(80,80) as a normal undoable step, selected and lifted.
+fn doc_with_lifted_square() -> (Document, String) {
+    let mut doc = make_doc("float-undo", 512, 512);
+    let l1 = "ink".to_string();
+    doc.add_layer(make_raster_meta(&l1, "Ink", None), None, true, false);
+    let _ = select_rect(&mut doc, RectI32::new(40, 40, 40, 40), SelectionCombineMode::Replace);
+    assert!(fill_selection_color(&mut doc, &l1, [200, 10, 10, 255], 1.0, None).unwrap().modified);
+    assert!(lift_floating_selection(&mut doc, &l1, None).unwrap().has_floating);
+    assert_eq!(read_pixel(&doc, &l1, 50, 50)[3], 0, "the lift leaves a hole");
+    (doc, l1)
+}
+
+fn has_floating(doc: &Document) -> bool {
+    doc.selection.as_ref().is_some_and(|s| s.floating.is_some())
+}
+
+/// Issue #26: the lift is not a history step, so undo used to revert the step BEFORE the move
+/// and leave the lifted copy floating on top (a clone).
+#[test]
+fn undo_puts_a_moved_floating_selection_back_and_redo_moves_it_again() {
+    let (mut doc, l1) = doc_with_lifted_square();
+    let _ = move_floating_selection(&mut doc, 300, 200);
+
+    let change = doc.undo();
+    assert!(!has_floating(&doc), "no copy keeps floating");
+    assert_eq!(read_pixel(&doc, &l1, 50, 50), [200, 10, 10, 255], "pixels are back");
+    assert_eq!(read_pixel(&doc, &l1, 310, 210)[3], 0, "nothing stays at the target");
+    assert_eq!(doc.selection.as_ref().unwrap().bounds, RectI32::new(40, 40, 40, 40));
+    assert!(change.selection_changed && change.changed_layer_ids.contains(&l1));
+
+    let change = doc.redo();
+    assert!(change.selection_changed);
+    assert_eq!(read_pixel(&doc, &l1, 50, 50)[3], 0);
+    assert_eq!(read_pixel(&doc, &l1, 310, 210), [200, 10, 10, 255]);
+    assert_eq!(doc.selection.as_ref().unwrap().bounds, RectI32::new(300, 200, 40, 40));
+
+    // Back again, then the step before the move.
+    doc.undo();
+    doc.undo();
+    assert_eq!(read_pixel(&doc, &l1, 50, 50)[3], 0, "the fill itself is undone");
+}
+
+#[test]
+fn undo_returns_the_selection_through_several_committed_moves() {
+    let (mut doc, l1) = doc_with_lifted_square();
+    let _ = move_floating_selection(&mut doc, 140, 40);
+    let _ = commit_floating_selection(&mut doc, None).unwrap();
+    let _ = lift_floating_selection(&mut doc, &l1, None).unwrap();
+    let _ = move_floating_selection(&mut doc, 240, 40);
+    let _ = commit_floating_selection(&mut doc, None).unwrap();
+    for x in [140, 40] {
+        doc.undo();
+        assert_eq!(doc.selection.as_ref().unwrap().bounds, RectI32::new(x, 40, 40, 40));
+        assert_eq!(read_pixel(&doc, &l1, x + 10, 50), [200, 10, 10, 255]);
+    }
+
+    // A selection made after the move is the user's own: undo must not replace it.
+    doc.redo();
+    let _ = select_rect(&mut doc, RectI32::new(5, 5, 20, 20), SelectionCombineMode::Replace);
+    assert!(!doc.undo().selection_changed);
+    assert_eq!(doc.selection.as_ref().unwrap().bounds, RectI32::new(5, 5, 20, 20));
+}
+
+/// A click inside the selection lifts it without moving: nothing to undo there, so undo goes on
+/// to the previous step, and a pending redo survives.
+#[test]
+fn an_unmoved_floating_selection_is_dropped_silently_by_undo_and_redo() {
+    let (mut doc, l1) = doc_with_lifted_square();
+    let steps = doc.history.len();
+    doc.undo();
+    assert!(!has_floating(&doc));
+    assert_eq!(doc.history.len(), steps, "no extra step");
+    assert_eq!(read_pixel(&doc, &l1, 50, 50)[3], 0, "the fill is undone in one press");
+    doc.redo();
+    assert_eq!(read_pixel(&doc, &l1, 50, 50), [200, 10, 10, 255]);
+
+    let _ = select_rect(&mut doc, RectI32::new(60, 60, 60, 60), SelectionCombineMode::Replace);
+    assert!(fill_selection_color(&mut doc, &l1, [10, 10, 200, 255], 1.0, None).unwrap().modified);
+    doc.undo();
+    let _ = lift_floating_selection(&mut doc, &l1, None).unwrap();
+    assert!(has_floating(&doc));
+    doc.redo();
+    assert!(!has_floating(&doc));
+    assert_eq!(read_pixel(&doc, &l1, 100, 100), [10, 10, 200, 255], "redo still works");
+}
+
+#[test]
+fn history_jump_and_selective_undo_settle_a_floating_selection_first() {
+    let (mut doc, l1) = doc_with_lifted_square();
+    let cur = doc.history.index() as usize;
+    let _ = move_floating_selection(&mut doc, 300, 200);
+    doc.jump_to_history(cur);
+    assert!(!has_floating(&doc));
+    assert_eq!(read_pixel(&doc, &l1, 50, 50), [200, 10, 10, 255]);
+
+    let _ = lift_floating_selection(&mut doc, &l1, None).unwrap();
+    let _ = move_floating_selection(&mut doc, 300, 200);
+    let out = doc.selective_undo(Some("local"), None);
+    assert!(out.applied && !has_floating(&doc));
+    assert_eq!(read_pixel(&doc, &l1, 50, 50), [200, 10, 10, 255]);
+    assert_eq!(read_pixel(&doc, &l1, 310, 210)[3], 0);
+}
+
+#[test]
+fn layer_mask_is_built_from_selection_and_edited_through_it() {
+    let mut doc = make_doc("mask-sel", 600, 600);
+    let lid = active_id(&doc);
+    fill_layer_rect(&mut doc, &lid, 0, 0, 600, 600, [220, 40, 40, 255]);
+    let alpha = |doc: &Document, x: i32, y: i32| {
+        doc.layer(&lid).unwrap().grid.get_mask_alpha(x, y, None)
+    };
+
+    // No selection: reveal all, or hide all when inverted.
+    doc.add_layer_mask_from_selection(&lid, false, false, None).unwrap();
+    assert_eq!(alpha(&doc, 10, 10), 255);
+    doc.add_layer_mask_from_selection(&lid, true, false, None).unwrap();
+    assert_eq!(alpha(&doc, 10, 10), 0);
+
+    // Selection: visible inside, hidden outside (swapped when inverted), across tile borders.
+    select_rect(&mut doc, RectI32::new(200, 200, 200, 200), SelectionCombineMode::Replace);
+    doc.add_layer_mask_from_selection(&lid, true, false, None).unwrap();
+    assert_eq!((alpha(&doc, 300, 300), alpha(&doc, 10, 10)), (0, 255));
+    doc.remove_layer_mask(&lid, false, false, None).unwrap();
+    doc.add_layer_mask_from_selection(&lid, false, true, None).unwrap();
+    assert_eq!((alpha(&doc, 300, 300), alpha(&doc, 10, 10)), (255, 0));
+    doc.undo();
+    assert!(!doc.layer(&lid).unwrap().grid.has_mask);
+    doc.redo();
+    assert_eq!((alpha(&doc, 300, 300), alpha(&doc, 10, 10)), (255, 0));
+
+    // Deleting the selected part hides it in the mask only, and is undoable.
+    select_rect(&mut doc, RectI32::new(250, 250, 20, 20), SelectionCombineMode::Replace);
+    let r = fill_selection_mask(
+        &mut doc, &lid, 0, 1.0, MaskFillRegion::Inside, "Clear Selection", None,
+    )
+    .unwrap();
+    assert!(r.modified);
+    assert_eq!((alpha(&doc, 260, 260), alpha(&doc, 300, 300)), (0, 255));
+    let px = doc
+        .layer(&lid)
+        .unwrap()
+        .grid
+        .read_rgba8_rect(RectI32::new(260, 260, 1, 1), false, None)
+        .unwrap();
+    assert_eq!(px, vec![220, 40, 40, 255]);
+    doc.undo();
+    assert_eq!(alpha(&doc, 260, 260), 255);
+
+    // Delete Outside keeps only the selected part.
+    fill_selection_mask(
+        &mut doc, &lid, 0, 1.0, MaskFillRegion::Outside, "Delete Outside Selection", None,
+    )
+    .unwrap();
+    assert_eq!((alpha(&doc, 260, 260), alpha(&doc, 300, 300)), (255, 0));
 }

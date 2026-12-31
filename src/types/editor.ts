@@ -36,6 +36,7 @@ export type ToolType =
   | 'select-pen'
   | 'select-eraser'
   | 'fill'
+  | 'easy-fill'
   | 'gradient'
   | 'retouch'
   | 'shape'
@@ -45,6 +46,13 @@ export type ToolType =
   | 'object'
   | 'liquify'
   | '3d';
+
+/** Tools behind the one Selection button; which of them is active is chosen in Tool Property. */
+export type SelectionToolType = Extract<ToolType, `select-${string}`>;
+
+export function isSelectionTool(tool: ToolType): tool is SelectionToolType {
+  return tool.startsWith('select-');
+}
 
 export function isPaintTool(tool: ToolType): boolean {
   return tool === 'brush' || tool === 'decoration';
@@ -74,6 +82,7 @@ export type BrushCategory =
   | 'brush'
   | 'blend'
   | 'natural-paint'
+  | 'eraser'
   | DecorationCategory;
 
 export type BrushRenderMode = 'stamp' | 'bristle-ribbon' | 'bristle-hybrid';
@@ -194,6 +203,9 @@ export interface NaturalPaintSettings {
   granulation?: number; // 0.0 to 1.0 (watercolor pigment settling into paper valleys)
   penetrationCurve?: [number, number][]; // Pressure-to-canvas-valley penetration curve
 }
+
+/** Pigment Strength of a brush without natural paint settings (as in `effective_pigment_strength`). */
+export const DEFAULT_PIGMENT_STRENGTH = 0.85;
 
 export const DEFAULT_NATURAL_PAINT_SETTINGS: NaturalPaintSettings = {
   enabled: false,
@@ -318,7 +330,10 @@ export type CspPaperTextureMode =
   | 'color-burn'
   | 'linear-burn'
   | 'height'
-  | 'outline';
+  | 'outline'
+  | 'color-dodge'
+  | 'hard-mix'
+  | 'height-linear';
 
 export type CspBlendTipsMode = 'normal' | 'darken' | 'compare';
 
@@ -360,7 +375,10 @@ export type DualBrushCompositeMode =
   | 'screen'
   | 'lighten'
   | 'hard-mix'
-  | 'normal';
+  | 'normal'
+  | 'add-glow'
+  | 'color-dodge'
+  | 'height-linear';
 
 export interface CspDualBrushConfig {
   enabled: boolean;
@@ -377,6 +395,12 @@ export interface CspDualBrushConfig {
   angle?: number;
   angleDynamics?: CspAngleDynamicsMode;
   angleSensor?: CspSensorConfig;
+  rotationRandomScale?: number;
+  adjustDensityByGap?: boolean;
+  sizeSensor?: CspSensorConfig;
+  densitySensor?: CspSensorConfig;
+  thicknessSensor?: CspSensorConfig;
+  intervalSensor?: CspSensorConfig;
   flipH?: CspTipFlipMode;
   flipV?: CspTipFlipMode;
   spray?: CspSpraySettings;
@@ -387,6 +411,32 @@ export interface CspDualBrushConfig {
   subTipOrder?: CspSubTipOrder;
   isRibbon?: boolean;
   ribbonRepeatMode?: 'repeat' | 'reverse' | 'once';
+  /** CSP "Apply RGB value": the second brush blends its color into the stroke, not its opacity. */
+  blendColor?: boolean;
+  /** Anti-aliasing of the second brush (default: same as the main brush). */
+  antiAlias?: number;
+  blendTipsMode?: CspBlendTipsMode;
+  isColorTip?: boolean;
+  isDualToneTip?: boolean;
+  /** Paper image of the second brush; `paper` holds its settings. */
+  paperTexture?: string;
+  paperTextureImage?: HTMLImageElement;
+  paper?: CspDualBrushPaper;
+}
+
+/** Paper texture settings of the second brush, same meaning as the main brush's `paperTexture*`. */
+export interface CspDualBrushPaper {
+  density: number; // 0.0 to 1.0
+  densitySensor?: CspSensorConfig;
+  mode?: CspPaperTextureMode;
+  mappingMode?: GrainMappingMode;
+  scale?: number;
+  rotate?: number;
+  brightness?: number; // -100 to 100
+  contrast?: number; // -100 to 100
+  inverted?: boolean;
+  applyEachPlot?: boolean;
+  emphasizeDensity?: boolean;
 }
 
 export interface CspSensorConfig {
@@ -432,6 +482,20 @@ export interface BrushDynamics {
   hueJitterSensor?: CspSensorConfig;
   saturationJitterSensor?: CspSensorConfig;
   luminanceJitterSensor?: CspSensorConfig;
+  /**
+   * CSP "Change brush tip color" without "Random": a fixed shift from -1 to 1 instead of a random
+   * range (hue: 1 = 360°). The channel's *JitterSensor scales it.
+   */
+  hueShift?: number;
+  saturationShift?: number;
+  brightnessShift?: number;
+  /** Which color changes; the sub color only shows in two-color tips (default: main). */
+  colorChangeTarget?: 'both' | 'main' | 'sub';
+  /** CSP "Randomize per stroke" ranges used together with the per-dab change. */
+  strokeHueJitter?: number;
+  strokeSaturationJitter?: number;
+  strokeBrightnessJitter?: number;
+  strokeSubColorJitter?: number;
 }
 
 export const DEFAULT_BRUSH_DYNAMICS: BrushDynamics = {
@@ -497,11 +561,17 @@ export interface CspBrush {
   stabilization: number;
   postCorrection?: number; // 0 to 5 (CSP Post-correction)
   sharpCorners?: boolean; // CSP Sharp angles
+  simplifyTolerance?: number; // Vector stroke simplification tolerance (default 0.35; 0.0 = bypass)
   pressureCurve?: [number, number][]; // Exact CSP cubic spline control points
   velocityCurve?: [number, number][];
   // CSP Ink & Density Controls
   brushDensity?: number; // 0.0 to 1.0 (CSP Brush Density)
   adjustDensityByGap?: boolean; // CSP Adjust brush density by gap
+  /**
+   * Imported from Clip Studio Paint: strokes start without the pointed tip that InkStudio adds,
+   * opacity only limits the stroke, and textured tips keep their grays at every anti-aliasing level.
+   */
+  cspRules?: boolean;
   blendTipsMode?: CspBlendTipsMode; // normal | darken | compare
   brushCombineMode?: CspBrushCombineMode;
   sizeSensor?: CspSensorConfig;
@@ -588,6 +658,7 @@ export interface CspBrush {
   impasto?: ImpastoSettings;
   importWarnings?: string[]; // Non-fatal diagnostics (e.g., missing external CSP CatalogPath materials)
   importedAt: number;
+  importSource?: string; // Which Clip Studio tool this brush was imported from (see `importSourceOf`)
 }
 
 export interface BrushSettings {
@@ -601,6 +672,11 @@ export interface BrushSettings {
   flow: number; // Ink flow rate / CSP Brush Density (0.0 to 1.0)
   brushDensity?: number; // Explicit CSP Brush Density alias (0.0 to 1.0)
   adjustDensityByGap?: boolean; // CSP Adjust brush density by gap
+  /**
+   * Imported from Clip Studio Paint: strokes start without the pointed tip that InkStudio adds,
+   * opacity only limits the stroke, and textured tips keep their grays at every anti-aliasing level.
+   */
+  cspRules?: boolean;
   blendTipsMode?: CspBlendTipsMode; // CSP Blend brush tips with darken / compare
   brushCombineMode?: CspBrushCombineMode;
   spacing: number; // Spacing between stamps (0.01 to 1.0)
@@ -612,6 +688,7 @@ export interface BrushSettings {
   stabilization: number; // Stroke stabilization slider (0 to 50)
   postCorrection?: number; // 0 to 5 (CSP Post-correction spline refinement)
   sharpCorners?: boolean; // CSP Sharp angles corner-snapping toggle
+  simplifyTolerance?: number; // Vector stroke simplification tolerance (default 0.35; 0.0 = bypass)
   hardness: number; // Brush hardness (0.0 to 1.0)
   thickness?: number; // Elliptical thickness ratio (0.05 to 20.0)
   thicknessVertical?: boolean;
@@ -739,17 +816,121 @@ export interface OnionSkinSettings {
   opacity: number;
 }
 
+/** A sound on the animation timeline. The file itself is kept by `services/animationAudio`. */
+export interface AnimationAudioClip {
+  id: string;
+  /** `audio:<hash>` of the original file, embedded into the `.ink` project */
+  sourceId: string;
+  name: string;
+  startFrame: number;
+  /** Seconds skipped at the beginning of the file */
+  trimStart: number;
+  /** Seconds played */
+  duration: number;
+  /** 1 is the original loudness, up to 2 */
+  volume: number;
+  muted?: boolean;
+}
+
+/** Movement from a key to the next one. `hold` stays and then jumps. */
+export type AnimationEasing = 'linear' | 'ease' | 'ease-in' | 'ease-out' | 'hold';
+
+export interface CameraPose {
+  /** Center of the picture in canvas px */
+  x: number;
+  y: number;
+  /** Picture pixels per canvas pixel */
+  zoom: number;
+  /** Degrees clockwise, not wrapped: 360 is a full turn */
+  rotation: number;
+}
+
+export interface AnimationCameraKey extends CameraPose {
+  frame: number;
+  /** Movement towards the next key */
+  easing: AnimationEasing;
+}
+
+/** Where a layer is shown, relative to where it was drawn. */
+export interface LayerMotionPose {
+  /** Offset in canvas px */
+  x: number;
+  y: number;
+  scale: number;
+  /** Degrees clockwise, not wrapped: 360 is a full turn */
+  rotation: number;
+}
+
+export interface LayerMotionKey extends LayerMotionPose {
+  frame: number;
+  /** Movement towards the next key */
+  easing: AnimationEasing;
+}
+
+/** Movement of a layer, or of a folder with everything in it. */
+export interface LayerMotion {
+  layerId: string;
+  /** Canvas point that the layer turns and grows around, before it is moved */
+  pivotX: number;
+  pivotY: number;
+  /** At least one, sorted by frame */
+  keys: LayerMotionKey[];
+}
+
+export interface LayerSymbolKey {
+  frame: number;
+  /** Layer or folder directly in the symbol that is shown from here on, `null` for nothing */
+  drawing: string | null;
+  /** A drawing stays until the next key */
+  easing: 'hold';
+}
+
+/** A folder that shows one of the drawings in it at a time, like the shapes of a mouth. */
+export interface LayerSymbol {
+  /** The folder */
+  layerId: string;
+  /** At least one, sorted by frame */
+  keys: LayerSymbolKey[];
+}
+
+/** What the exported picture shows of the canvas, frame by frame. */
+export interface AnimationCamera {
+  /** Turning the camera off keeps its keys */
+  enabled: boolean;
+  /** Size of the exported picture in px */
+  width: number;
+  height: number;
+  /** At least one, sorted by frame */
+  keys: AnimationCameraKey[];
+}
+
+/** A row of cels of the timeline. `id` is its folder in the Layers panel. */
+export interface AnimationCelTrack {
+  id: string;
+  cels: Record<number, string>;
+}
+
 export interface AnimationTimeline {
   fps: number;
   totalFrames: number;
   currentFrame: number;
   cels: Record<number, string>; // Mapping frame index to layer ID
+  /** With several rows of cels: the folder of the selected row, whose cels are `cels` */
+  trackId?: string;
+  /** The rows of cels that aren't selected */
+  otherTracks?: AnimationCelTrack[];
+  audioClips?: AnimationAudioClip[];
+  camera?: AnimationCamera;
+  /** One per layer at most */
+  motions?: LayerMotion[];
+  /** One per folder at most */
+  symbols?: LayerSymbol[];
   onionSkin: OnionSkinSettings;
   isPlaying?: boolean;
   loop?: boolean;
 }
 
-export type AnimationExportFormat = 'gif' | 'apng' | 'webm' | 'mp4' | 'png-zip';
+export type AnimationExportFormat = 'gif' | 'apng' | 'webm' | 'mp4' | 'mov' | 'png-zip';
 
 export interface DocumentTab {
   id: string;
@@ -856,6 +1037,7 @@ export type FillMethod =
   | 'refer-active'
   | 'refer-reference'
   | 'lasso'
+  | 'lasso-erase'
   | 'enclose-and-fill'
   | 'paint-unfilled';
 
@@ -877,9 +1059,21 @@ export interface FillSettings {
   smartCloseGap?: number;
   /** Area Scaling in px for Smart Line Fill (-20 to +20, defaults to +1px) */
   smartAreaScale?: number;
-  /** Brush diameter in px for Paint Unfilled Area (2 - 300) */
+  /** Brush diameter in px for Paint Unfilled Area and the Easy Fill Brush (2 - 300) */
   brushSize?: number;
+  /** Easy Fill Brush: hatching up to this many px wide does not stop the fill (0 - 40, 0 = off) */
+  easyFillDetail?: number;
 }
+
+export const EASY_FILL_DETAIL_HINT =
+  'Hatching and texture lines up to this wide do not stop the fill. 0 turns it off';
+
+/** Fill tools that are dragged like a brush, sized by `FillSettings.brushSize`. */
+export function usesFillBrush(tool: ToolType, fillSettings?: Pick<FillSettings, 'method'>): boolean {
+  return tool === 'easy-fill' || (tool === 'fill' && fillSettings?.method === 'paint-unfilled');
+}
+
+export type TateChuYokoMax = 0 | 2 | 3 | 4;
 
 export interface TextSettings {
   text: string;
@@ -896,8 +1090,19 @@ export interface TextSettings {
   outlineWidth: number;
   color: string;
   writingMode?: 'horizontal-tb' | 'vertical-rl';
+  /**
+   * Tate-chu-yoko (縦中横): the longest run of half-width letters, digits or "!?" that vertical
+   * text sets side by side in one character cell. 0 turns it off. Layers saved before this
+   * setting existed have no value and keep their stacked look.
+   */
+  tateChuYoko?: TateChuYokoMax;
   opacity?: number; // 0.05..1, default 1
   maxWidth?: number | null; // optional word-wrap box width in canvas px
+  // Shape of this one text, around its top-left corner (see utils/textTransform)
+  rotation?: number; // degrees, clockwise
+  scaleX?: number; // stretch of the width, default 1
+  scaleY?: number; // stretch of the height, default 1
+  skewX?: number; // slant in degrees
 }
 
 export interface TextLayerData extends TextSettings {
@@ -905,7 +1110,7 @@ export interface TextLayerData extends TextSettings {
   y: number;
 }
 
-export type FrameToolMode = 'create' | 'divide';
+export type FrameToolMode = 'create' | 'divide' | 'edit';
 export type FrameDivideMode = 'same-folder' | 'split-folders';
 
 export interface FrameSettings {
@@ -918,6 +1123,8 @@ export interface FrameSettings {
   gutterVerticalMm?: number;
   gutterHorizontalMm?: number;
 }
+
+export type SelectionCombineMode = 'replace' | 'add' | 'subtract' | 'intersect';
 
 export interface WandSettings {
   tolerance: number; // 0 - 255
@@ -1158,14 +1365,32 @@ export interface BrushOverrides {
   pressureMin?: number;
   pressureMax?: number;
   stabilization?: number;
+  // --- Phase B: width dynamics captured on the stroke (used when `bakedWidths === false`) ---
+  /** CSP Starting/Ending taper settings applied to width at evaluation time. */
+  taper?: CspTaperSettings;
+  /** Whether raw (already calibrated) knot pressure modulates width (default true). */
+  usePressure?: boolean;
+  /** Minimum size factor at zero pressure (0..1). */
+  minSizeFactor?: number;
+  /** Pressure gamma sensitivity (provenance; already applied before pressure is stored). */
+  pressureCurveGamma?: number;
+  /** Per-pen light-pressure activation threshold / deadzone (0..0.95). */
+  pressureInputMin?: number;
+  /** Per-pen full-pressure saturation ceiling (0.05..1). */
+  pressureInputMax?: number;
+  /** Per-pen pressure curve control points `[[x, y], ...]`. */
+  pressureCurve?: [number, number][];
+  /** Bypass the global pressure curve and use the pen's own sensitivity. */
+  ignoreGlobalPressureCurve?: boolean;
   extra?: unknown;
 }
 
-/** Single control/sample point along a vector stroke (`velocity` intentionally omitted). */
+/** Single control/sample point along a vector stroke. */
 export interface VectorKnot {
   x: number;
   y: number;
   pressure?: number;
+  velocity?: number;
   width?: number;
   timestamp?: number;
   angle?: number;
@@ -1195,9 +1420,24 @@ export interface VectorStroke {
   capStyle: VectorCapStyle;
   joinStyle: VectorJoinStyle;
   miterLimit?: number;
+  /** Canvas zoom at draw time (used to scale simplification tolerance). */
+  drawZoom?: number;
   brushId?: string;
+  /** Phase C: content hash of the brush snapshot in `.ink` `brushes.json` (canonical SHA-256). */
+  brushHash?: string;
+  /** Phase C: content hash of a binary asset in `assets/<sha256>.bin` (tip/paper/image). */
+  assetHash?: string;
+  /** Phase C: content hash of a write-time selection mask in `masks/<sha256>.bin`. */
+  activeMaskHash?: string;
   brushOverrides?: BrushOverrides;
   seed?: number;
+  /**
+   * Width storage mode. `true` (or missing) = legacy/Pen/SVG strokes whose
+   * `knot.width` is authoritative. `false` = new stylus strokes whose width is
+   * derived non-destructively from raw calibrated `knot.pressure` + `brushOverrides`
+   * pressure/taper settings (see `evaluateStrokeWidths`).
+   */
+  bakedWidths?: boolean;
   knots: VectorKnot[];
   transform: VectorTransform;
   bounds: VectorBounds;
@@ -1246,6 +1486,18 @@ export type VectorOp =
       prevRev: number;
       nextRev: number;
     }
+  | {
+      op: 'geometry';
+      vecNum: VecNum;
+      beforeKnots: VectorKnot[];
+      afterKnots: VectorKnot[];
+      beforeClosed: boolean;
+      afterClosed: boolean;
+      beforeBounds: VectorBounds;
+      afterBounds: VectorBounds;
+      prevRev: number;
+      nextRev: number;
+    }
   | { op: 'reorder'; moves: VectorOrderMove[] }
   | { op: 'delete'; vecNum: VecNum; orderIndex: number; snapshot: VectorStroke };
 
@@ -1255,6 +1507,8 @@ export interface VectorLayerState {
   strokes: Record<string, VectorStroke>;
   order: VecNum[];
   history: VectorOp[];
+  /** Phase C: content hash of the layer-level active brush snapshot (persists across save/reload). */
+  layerBrushHash?: string;
 }
 
 export type PenToolMode = 'draw' | 'edit';
@@ -1362,7 +1616,25 @@ export interface HistoryItem extends HistoryItemMeta {
 
 export type ExpressionColor = 'color' | 'gray' | 'monochrome';
 
-export type FilterType = 'gaussian-blur' | 'motion-blur' | 'unsharp-mask' | 'film-grain';
+export type FilterType =
+  | 'gaussian-blur'
+  | 'motion-blur'
+  | 'unsharp-mask'
+  | 'film-grain'
+  | 'sharpen'
+  | 'hsl-adjust'
+  | 'desaturate'
+  | 'auto-contrast'
+  | 'color-to-alpha'
+  | 'halftone'
+  | 'oil-paint'
+  | 'pixelize'
+  | 'reduce-colors'
+  | 'edge-detect'
+  | 'emboss'
+  | 'tone-curve'
+  | 'gradient-map'
+  | 'color-balance';
 
 export interface ToneCurvePoints {
   rgb: [number, number][];
@@ -1405,11 +1677,49 @@ export interface ColorBalanceAdjustmentData {
   preserveLuminosity?: boolean;
 }
 
+export interface BrightnessContrastAdjustmentData {
+  type: 'brightness-contrast';
+  brightness: number; // -100 to 100
+  contrast: number;   // -100 to 100
+}
+
+export interface HueSaturationAdjustmentData {
+  type: 'hue-saturation';
+  hue: number;        // -180 to 180
+  saturation: number; // -100 to 100
+  luminosity: number; // -100 to 100
+}
+
+export interface PosterizationAdjustmentData {
+  type: 'posterization';
+  levels: number; // 2 to 32
+}
+
+export interface BinarizationAdjustmentData {
+  type: 'binarization';
+  threshold: number; // 0 to 255
+}
+
+export interface ReverseGradientAdjustmentData {
+  type: 'reverse-gradient';
+}
+
+/** Corrections that are set with plain sliders, or have no settings at all. */
+export type SliderAdjustmentData =
+  | BrightnessContrastAdjustmentData
+  | HueSaturationAdjustmentData
+  | PosterizationAdjustmentData
+  | BinarizationAdjustmentData
+  | ReverseGradientAdjustmentData;
+
 export type AdjustmentLayerData =
   | CurvesAdjustmentData
   | GradientMapAdjustmentData
   | LevelsAdjustmentData
-  | ColorBalanceAdjustmentData;
+  | ColorBalanceAdjustmentData
+  | SliderAdjustmentData;
+
+export type AdjustmentType = AdjustmentLayerData['type'];
 
 export interface LayerStyleStroke {
   enabled: boolean;
@@ -1472,6 +1782,9 @@ export type ToneDotShape =
   | 'spades'
   | 'texture';
 
+/** Where the density of a tone comes from: a fixed number or the paint of the layer. */
+export type ToneDensityType = 'specified' | 'image';
+
 /** Editable screentone parameters of a layer beyond on/off (used by the tone settings UI). */
 export type ToneLayerSettings = Pick<
   LayerItem,
@@ -1479,6 +1792,7 @@ export type ToneLayerSettings = Pick<
   | 'toneAngle'
   | 'toneDotShape'
   | 'toneDensity'
+  | 'toneDensityType'
   | 'toneNoiseSize'
   | 'toneNoiseFactor'
   | 'toneOffsetX'
@@ -1488,7 +1802,12 @@ export type ToneLayerSettings = Pick<
   | 'toneTextureMix'
   | 'toneTextureInvert'
   | 'toneReflectOpacity'
+  | 'toneWhite'
+  | 'tonePosterize'
 >;
+
+/** `[from, drawn]` in percent: paint at least `from` dark is drawn with a density of `drawn`. */
+export type TonePosterizeStep = [from: number, drawn: number];
 
 export type LayerColorLabel =
   | 'none'
@@ -1632,11 +1951,11 @@ export interface LayerItem {
   // Screentone (CSP Tone Effect)
   isToneLayer?: boolean; // True for dedicated screentone fill layers with flat editable density; false/undefined for regular layers whose tone adapts to image tones
   toneEnabled?: boolean;
-  toneFrequency?: number; // Lines / LPI (20 to 85, default: 60)
-  toneAngle?: number; // Angle in degrees (0 to 90, default: 45)
+  toneFrequency?: number; // Lines / LPI (5 to 85 in the panel, default: 60)
+  toneAngle?: number; // Clockwise angle in degrees (0 to 359, default: 45)
   toneDotShape?: ToneDotShape; // Default: circle
   toneDensity?: number; // Density percentage (1 to 100, default: 40; editable on dedicated tone layers)
-  toneDensityType?: 'specified' | 'image'; // 'specified' (dedicated tone layer) or 'image' (existing layer tones)
+  toneDensityType?: ToneDensityType; // 'specified' (dedicated tone layer) or 'image' (existing layer tones)
   /** Noise shape: grain size in document pixels (0.5 to 32, default 2). */
   toneNoiseSize?: number;
   /** Noise shape: clumping factor 0 (fine) to 100 (blotchy), default 30. */
@@ -1656,6 +1975,10 @@ export interface LayerItem {
   toneTextureInvert?: boolean;
   /** CSP "Reflect layer opacity" (default true). */
   toneReflectOpacity?: boolean;
+  /** White between the dots where the layer has light paint (default false). */
+  toneWhite?: boolean;
+  /** CSP "Posterization", empty or missing for off. Only for the density of the image. */
+  tonePosterize?: TonePosterizeStep[];
   // Clip Studio Paint Style Layer Color (Tint Effect)
   layerColorEnabled?: boolean;
   layerColor?: string; // Primary tint color (default: '#1c73c2')
@@ -1719,7 +2042,7 @@ export function isDedicatedToneLayer(
  */
 export function resolveToneDensityType(
   layer: Pick<LayerItem, 'isToneLayer' | 'toneDensityType'> | null | undefined
-): 'specified' | 'image' {
+): ToneDensityType {
   return isDedicatedToneLayer(layer) ? 'specified' : 'image';
 }
 
@@ -1760,6 +2083,16 @@ export function hasPdfLinkedLayers(layers: ReadonlyArray<Pick<LayerItem, 'type'>
 export function getPdfLinkedMeta(layer: Pick<LayerItem, 'type' | 'pdfLinked'> | null | undefined): PdfLinkedMeta | null {
   if (!layer || layer.type !== 'pdf-linked' || !layer.pdfLinked) return null;
   return layer.pdfLinked;
+}
+
+/**
+ * Vector layer that has pixels but no strokes, such as a speech balloon from a Clip Studio file.
+ * Drawing strokes on it would replace its pixels.
+ */
+export function isPixelOnlyVectorLayer(
+  layer: Pick<LayerItem, 'type' | 'vectorStrokes'> | null | undefined
+): boolean {
+  return layer?.type === 'vector' && layer.vectorStrokes == null;
 }
 
 export type Layer = LayerItem;
@@ -1889,6 +2222,8 @@ export interface LoadedDocument {
   workTimeMs?: number;
   /** TASK-214 — notebook model restored from a `.noteink` (noteink-v1) document. */
   notebook?: NotebookDocumentMeta | null;
+  /** Visible Clip Studio correction layers that the import left out. */
+  skippedCorrectionLayers?: number;
 }
 
 export type CmykStandard = 'japan-color-2001' | 'us-web-coated-swop' | 'iso-coated-v2';

@@ -6,8 +6,6 @@ import {
   isDecorationPresetId,
 } from './presetBrushes';
 import {
-  DEFAULT_ERASER_SETTINGS,
-  ERASER_PRESET_ID,
   NEUTRAL_BRUSH_DEFAULTS,
   getEffectiveBrushSettings,
   getSavedBrushSettings,
@@ -21,12 +19,13 @@ import {
   isBuiltinBrushDeleted,
   prepareBrushSettingsForCsp,
 } from './brushStorage';
-import { toolStoreActions } from '../stores';
+import { isEraserSubTool } from './subToolGroups';
+import { toolStoreActions, useSubToolGroupStore } from '../stores';
 
 export const DND_BRUSH_MIME = 'application/x-inkstudio-brush';
 export const DND_QUICK_BRUSH_REORDER_MIME = 'application/x-inkstudio-quick-brush-reorder';
 
-export type QuickBrushCategory = BrushCategory | 'custom' | 'eraser';
+export type QuickBrushCategory = BrushCategory | 'custom';
 
 export interface ResolvedQuickBrush {
   id: BrushPresetId;
@@ -123,20 +122,8 @@ export function resolveQuickBrush(
 ): ResolvedQuickBrush | null {
   const resolvedId = migrateLegacyPresetId(presetId);
 
-  if (resolvedId === ERASER_PRESET_ID || resolvedId === 'eraser') {
-    return {
-      id: ERASER_PRESET_ID,
-      name: 'Eraser',
-      category: 'eraser',
-      desc: 'Standard Eraser Tool',
-      hardness: DEFAULT_ERASER_SETTINGS.hardness ?? 0.9,
-      thickness: 1.0,
-      thicknessVertical: false,
-      angle: 0,
-      isEraser: true,
-      previewSettings: DEFAULT_ERASER_SETTINGS,
-    };
-  }
+  const { groups, brushGroupOverrides } = useSubToolGroupStore.getState();
+  const isEraser = isEraserSubTool(resolvedId, groups, brushGroupOverrides, customBrushes);
 
   const builtin = ALL_BUILTIN_BRUSHES.find((b) => b.id === resolvedId);
   if (builtin) {
@@ -164,6 +151,7 @@ export function resolveQuickBrush(
       thickness: builtin.settings.thickness ?? 1.0,
       thicknessVertical: Boolean(builtin.settings.thicknessVertical),
       angle: staticAngle,
+      isEraser,
       previewSettings: cfg ?? builtin.settings,
     };
   }
@@ -187,6 +175,7 @@ export function resolveQuickBrush(
       thickness: custom.thickness ?? 1.0,
       thicknessVertical: Boolean(custom.thicknessVertical),
       angle: staticAngle,
+      isEraser,
       isCustom: true,
       customBrush: custom,
       previewSettings: {
@@ -239,7 +228,7 @@ export async function activateQuickBrush(
   customBrushes: CspBrush[]
 ): Promise<void> {
   if (resolved.isEraser) {
-    toolStoreActions.selectTool('eraser');
+    toolStoreActions.selectEraserPreset(resolved.id);
     return;
   }
 

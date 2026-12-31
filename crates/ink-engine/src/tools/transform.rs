@@ -15,6 +15,7 @@
 //! Live preview renders directly on DX12 via `TRANSFORM_MESH_WGSL` at 120+ FPS (zero `<canvas>`
 //! in WebView2!), while React `TransformOverlay.tsx` renders only lightweight SVG control handles!
 
+use crate::gpu_texture::EngineTextures;
 use crate::document::{Document, LayerId};
 use crate::memory::ScratchBackend;
 use crate::tiles::{CowTileDelta, RectI32, TILE_SIZE, TILE_SIZE_I32, TileCoord, TileData, TileKind};
@@ -980,6 +981,8 @@ pub struct GpuTransformEngine {
     gpu: Option<TransformGpu>,
 
     active: bool,
+    /// Peers' tiles of these layers wait until the session ends.
+    hold: Option<crate::collab::LayerHold>,
     doc_id: String,
     doc_width: u32,
     doc_height: u32,
@@ -1004,6 +1007,7 @@ impl GpuTransformEngine {
             surface_format,
             gpu: None,
             active: false,
+            hold: None,
             doc_id: String::new(),
             doc_width: 1,
             doc_height: 1,
@@ -1194,6 +1198,11 @@ impl GpuTransformEngine {
         bytes
     }
 
+    /// Layers of the active session, including selection transforms.
+    pub(crate) fn session_layer_ids(&self) -> impl Iterator<Item = &str> {
+        self.layers.iter().filter(|_| self.active).map(|l| l.layer_id.as_str())
+    }
+
     /// Set of layer IDs currently hidden from the base compositor because their transformed
     /// pixels are rendered live by `GpuTransformEngine`!
     pub fn hidden_layer_ids(&self) -> HashSet<String> {
@@ -1218,7 +1227,7 @@ impl GpuTransformEngine {
             (w, h, std::borrow::Cow::Borrowed(rgba))
         };
         let rgba: &[u8] = &rgba;
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-transform-src-rgba8"),
             size: wgpu::Extent3d {
                 width: w.max(1),
@@ -1523,6 +1532,7 @@ impl GpuTransformEngine {
         }
 
         self.active = true;
+        self.hold = Some(crate::collab::LayerHold::new(&doc.id, target_ids.clone()));
         self.doc_id = doc.id.clone();
         self.doc_width = doc.dimensions.width.max(1);
         self.doc_height = doc.dimensions.height.max(1);
@@ -1770,6 +1780,26 @@ impl GpuTransformEngine {
         dpr: f32,
         target_view: &wgpu::TextureView,
     ) {
+        self.encode_preview_layers(device, queue, encoder, camera, vp_w, vp_h, dpr, target_view, None);
+    }
+
+    /// Like [`Self::encode_preview`], but `only` draws one layer's raw pixels at full opacity, for
+    /// the compositor to apply that layer's tone, colours, mask and opacity on top. Within one
+    /// submit every call must pass the same kind of `only` (all `Some` or all `None`): they share
+    /// one uniform upload.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_preview_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &CameraState,
+        vp_w: u32,
+        vp_h: u32,
+        dpr: f32,
+        target_view: &wgpu::TextureView,
+        only: Option<&str>,
+    ) {
         if !self.active || self.cached_gpu_verts.is_empty() || self.layers.is_empty() || vp_w == 0 || vp_h == 0 {
             return;
         }
@@ -1818,7 +1848,7 @@ impl GpuTransformEngine {
                     if camera.flip_y { -1.0 } else { 1.0 },
                 ],
                 dpr: dpr.max(0.05),
-                opacity: ls.opacity,
+                opacity: if only.is_some() { 1.0 } else { ls.opacity },
             };
             let dst = idx * stride;
             uniform_staging[dst..dst + u_size].copy_from_slice(bytemuck::bytes_of(&u));
@@ -1870,6 +1900,9 @@ impl GpuTransformEngine {
         pass.set_pipeline(&gpu.pipeline);
         pass.set_vertex_buffer(0, gpu.vert_buf.slice(..));
         for (idx, ls) in self.layers.iter().rev().enumerate() {
+            if only.is_some_and(|id| id != ls.layer_id) {
+                continue;
+            }
             let dyn_off = (idx as u32) * gpu.uniform_slot_align;
             if let Some(ref bg) = ls.gpu_bg {
                 pass.set_bind_group(0, bg, &[dyn_off]);
@@ -2045,6 +2078,8 @@ impl GpuTransformEngine {
     ) -> Result<TransformCommitResult, String> {
         if !self.active || self.doc_id != doc.id {
             self.active = false;
+            self.hold = None;
+            self.hold = None;
             self.layers.clear();
             return Ok(TransformCommitResult {
                 modified: false,
@@ -2144,6 +2179,8 @@ impl GpuTransformEngine {
         }
 
         self.active = false;
+        self.hold = None;
+        self.hold = None;
         self.cached_gpu_verts.clear();
         Ok(TransformCommitResult {
             modified: !modified_ids.is_empty(),
@@ -2167,6 +2204,8 @@ impl GpuTransformEngine {
             }
         }
         self.active = false;
+        self.hold = None;
+        self.hold = None;
         self.doc_id.clear();
         self.layers.clear();
         self.cached_gpu_verts.clear();

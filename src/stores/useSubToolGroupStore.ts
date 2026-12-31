@@ -17,6 +17,7 @@ import {
   normalizeBrushIdForGroup,
   saveSubToolGroupsState,
 } from '../utils/subToolGroups';
+import { t } from '../i18n';
 
 export interface SubToolGroupStoreState {
   groups: CustomSubToolGroup[];
@@ -123,7 +124,7 @@ export const subToolGroupStoreActions = {
     const cleanName =
       options.name && options.name.trim().length > 0
         ? options.name.trim().slice(0, 32)
-        : `Custom Group ${sameScopeCount + 1}`;
+        : t('Custom Group {n}', { n: sameScopeCount + 1 });
 
     const initialClean: BrushPresetId[] = [];
     const initialSet = new Set<string>();

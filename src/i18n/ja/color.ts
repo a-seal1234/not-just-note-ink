@@ -475,4 +475,5 @@ export const JA_COLOR: TranslationDictionary = {
   // Contextual homonym disambiguations
   'subView::Reference': '資料',
   'subView::Full': '全体',
+  'Transparent Color (C)': '透明色 (C)',
 };

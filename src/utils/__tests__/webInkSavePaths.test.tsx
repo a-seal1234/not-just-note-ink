@@ -312,7 +312,7 @@ describe('Web .ink save paths never hit the native Rust save stubs', () => {
       resetHistory,
       pushHistoryStep: vi.fn(),
       showToast,
-    });
+    } as unknown as Parameters<typeof useDocumentLifecycle>[0]);
 
     lifecycleApi = docLifecycle;
 

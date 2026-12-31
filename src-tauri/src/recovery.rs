@@ -121,7 +121,24 @@ fn parse_proc_stat_state(stat: &str) -> Option<char> {
     after_comm.split_whitespace().next()?.chars().next()
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+/// `kill(pid, 0)`; `EPERM` means the process exists but belongs to someone else.
+#[cfg(target_os = "macos")]
+pub fn is_process_running(pid: u32) -> bool {
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_t <= 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    let found = unsafe { libc::kill(pid_t, 0) } == 0;
+    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux"), not(target_os = "macos")))]
 pub fn is_process_running(pid: u32) -> bool {
     if pid == 0 {
         return false;

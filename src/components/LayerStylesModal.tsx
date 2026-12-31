@@ -7,6 +7,7 @@ import {
   LayerStyleOuterGlow,
 } from '../types/editor';
 import { isImeComposing, useI18n } from '../i18n';
+import { useDraggableDialog } from '../hooks/useDraggableDialog';
 
 export interface LayerStylesModalProps {
   isOpen: boolean;
@@ -14,6 +15,8 @@ export interface LayerStylesModalProps {
   layerName?: string;
   onClose: () => void;
   onApply: (styles: LayerStyles) => void;
+  /** Shows the styles on the canvas; `null` brings back what the layer had before. */
+  onPreview?: (styles: LayerStyles | null) => void;
 }
 
 export const DEFAULT_STROKE: LayerStyleStroke = {
@@ -50,6 +53,7 @@ export const LayerStylesModal: React.FC<LayerStylesModalProps> = ({
   layerName,
   onClose,
   onApply,
+  onPreview,
 }) => {
   const { t, tc, td } = useI18n();
   const resolvedLayerName = layerName ? td(layerName) : t('Layer');
@@ -70,37 +74,27 @@ export const LayerStylesModal: React.FC<LayerStylesModalProps> = ({
     ...(initialStyles?.outerGlow || {}),
   }));
 
-  // Modal dragging support
-  const [pos, setPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const isDraggingRef = useRef(false);
-  const dragStartRef = useRef<{ startX: number; startY: number; initX: number; initY: number }>({
-    startX: 0,
-    startY: 0,
-    initX: 0,
-    initY: 0,
-  });
+  const { handleProps, dialogStyle } = useDraggableDialog();
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Sync state when opening modal
+  // Show every change on the canvas, except for the untouched styles the dialog opens with
+  const isUntouchedRef = useRef(true);
+  const onPreviewRef = useRef(onPreview);
+  onPreviewRef.current = onPreview;
   useEffect(() => {
-    if (isOpen) {
-      setStroke({
-        ...DEFAULT_STROKE,
-        ...(initialStyles?.stroke || {}),
-      });
-      setDropShadow({
-        ...DEFAULT_DROP_SHADOW,
-        ...(initialStyles?.dropShadow || {}),
-      });
-      setOuterGlow({
-        ...DEFAULT_OUTER_GLOW,
-        ...(initialStyles?.outerGlow || {}),
-      });
-      // Center modal dialog
-      setPos({ x: 0, y: 0 });
+    if (isUntouchedRef.current) {
+      isUntouchedRef.current = false;
+      return;
     }
-  }, [isOpen, initialStyles]);
+    const frame = requestAnimationFrame(() =>
+      onPreviewRef.current?.({ stroke, dropShadow, outerGlow })
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [stroke, dropShadow, outerGlow]);
+
+  // Closing without OK brings the layer back; after OK there is nothing left to bring back
+  useEffect(() => () => onPreviewRef.current?.(null), []);
 
   // Live Swatch Preview Renderer
   useEffect(() => {
@@ -241,41 +235,6 @@ export const LayerStylesModal: React.FC<LayerStylesModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, stroke, dropShadow, outerGlow, onApply, onClose]);
 
-  const handlePointerDown = (e: React.PointerEvent) => {
-    if ((e.target as HTMLElement | null)?.closest('button, input, select, textarea')) return;
-    isDraggingRef.current = true;
-    dragStartRef.current = {
-      startX: e.clientX,
-      startY: e.clientY,
-      initX: pos.x,
-      initY: pos.y,
-    };
-    try {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore synthetic/unsupported pointer capture
-    }
-  };
-
-  const handlePointerMove = (e: React.PointerEvent) => {
-    if (!isDraggingRef.current) return;
-    const dx = e.clientX - dragStartRef.current.startX;
-    const dy = e.clientY - dragStartRef.current.startY;
-    setPos({
-      x: dragStartRef.current.initX + dx,
-      y: dragStartRef.current.initY + dy,
-    });
-  };
-
-  const handlePointerUp = (e: React.PointerEvent) => {
-    isDraggingRef.current = false;
-    try {
-      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-    } catch {
-      // Ignore pointer release failure
-    }
-  };
-
   const handleResetDefaults = () => {
     if (activeTab === 'stroke') setStroke(DEFAULT_STROKE);
     else if (activeTab === 'dropShadow') setDropShadow(DEFAULT_DROP_SHADOW);
@@ -298,22 +257,15 @@ export const LayerStylesModal: React.FC<LayerStylesModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="layer-styles-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ui-overlay p-4 select-none"
-      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 select-none"
     >
       <div
-        onClick={(e) => e.stopPropagation()}
         className="w-[640px] max-w-[95vw] bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover flex flex-col text-ui-primary overflow-hidden"
-        style={{
-          transform: `translate(${pos.x}px, ${pos.y}px)`,
-        }}
+        style={dialogStyle}
       >
         {/* Header / Title Bar */}
         <div
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
+          {...handleProps}
           className="h-10 flex items-center justify-between px-4 bg-ui-header border-b border-ui-subtle cursor-move text-xs font-medium"
         >
           <span id="layer-styles-modal-title" className="text-ui-primary">

@@ -19,6 +19,7 @@ import {
   generateChiselMarkerTip,
   generateRoughInkNibTip,
   generateCleanLinerDropTip,
+  generateFudeBristleTip,
   generateAcademicCharcoalStickTip,
   generateDryChalkWedgeTip,
   generateClayStripPlanarTip,
@@ -59,6 +60,9 @@ export {
   resolveStaticBrushAssetUrl,
 };
 
+/** Built-in eraser used until another one is picked. */
+export const DEFAULT_ERASER_PRESET_ID = 'tool-eraser';
+
 export interface StaticBrushTip {
   assetPath: string;
   width: number;
@@ -76,7 +80,7 @@ export interface BuiltinBrushDefinition {
   badgeText?: string;
   badgeBorder?: string;
   desc: string;
-  icon: 'pen' | 'pencil' | 'paintbrush' | 'droplets' | 'palette' | 'sparkles';
+  icon: 'pen' | 'pencil' | 'paintbrush' | 'droplets' | 'palette' | 'sparkles' | 'eraser';
   settings: Partial<BrushSettings>;
   tipGenerator?: () => string; // Returns Base64 PNG data URL
   subTipGenerators?: Array<() => string>; // Multi-tip procedural generators (e.g., Rough Pen ribbon)
@@ -97,6 +101,7 @@ export const BUILTIN_BRUSH_SECTIONS: BuiltinBrushSection[] = [
   { id: 'brush', label: 'Brush' },
   { id: 'blend', label: 'Blend' },
   { id: 'natural-paint', label: 'Natural Paint' },
+  { id: 'eraser', label: 'Eraser' },
 ];
 
 export const ALL_BUILTIN_BRUSH_SECTIONS: BuiltinBrushSection[] = [
@@ -614,6 +619,126 @@ export const BUILTIN_BRUSHES: BuiltinBrushDefinition[] = [
       paperTextureMode: 'height',
       paperTextureEmphasizeDensity: true,
       paperTextureScale: 0.85,
+      useGpu: true,
+    },
+  },
+  {
+    id: 'maru-pen',
+    category: 'pen',
+    name: 'Maru Pen',
+    badge: 'Pen',
+    badgeBg: 'bg-indigo-500/15',
+    badgeText: 'text-indigo-300',
+    badgeBorder: 'border-indigo-500/30',
+    desc: 'Extra-Fine Round Nib — Hairline Strokes for Hair, Eyelashes & Hatching',
+    icon: 'pen',
+    settings: {
+      size: 4,
+      minSizeFactor: 0.08,
+      opacity: 1.0,
+      flow: 1.0,
+      hardness: 1.0,
+      antiAlias: 2,
+      spacing: 0.05,
+      stabilization: 8,
+      sharpCorners: true,
+      usePressure: true,
+      smoothing: true,
+      // A stiff nib: stays hairline-thin until pressed firmly.
+      pressureCurve: [
+        [0, 0],
+        [0.5, 0.32],
+        [1, 1],
+      ],
+      useGpu: true,
+    },
+  },
+  {
+    id: 'monoline-fineliner',
+    category: 'pen',
+    name: 'Monoline Fineliner',
+    badge: 'Lineart',
+    badgeBg: 'bg-indigo-500/15',
+    badgeText: 'text-indigo-300',
+    badgeBorder: 'border-indigo-500/30',
+    desc: 'Constant-Width Technical Liner — Panel Frames, Backgrounds & Mechanical Drawing',
+    icon: 'pen',
+    settings: {
+      size: 6,
+      minSizeFactor: 1.0,
+      opacity: 1.0,
+      flow: 1.0,
+      hardness: 1.0,
+      antiAlias: 2,
+      spacing: 0.05,
+      stabilization: 20,
+      sharpCorners: true,
+      usePressure: false,
+      smoothing: true,
+      useGpu: true,
+    },
+  },
+  {
+    id: 'fude-brush-pen',
+    category: 'pen',
+    name: 'Fude Brush Pen',
+    badge: 'Pen',
+    badgeBg: 'bg-amber-500/15',
+    badgeText: 'text-amber-300',
+    badgeBorder: 'border-amber-500/30',
+    desc: 'Flexible Japanese Brush Pen — Dramatic Thick-to-Thin Lines With a Dry, Streaky Tail',
+    icon: 'paintbrush',
+    tipGenerator: generateFudeBristleTip,
+    paperTextureGenerator: () => getSurfaceTextureDataUrl('sketch-tooth'),
+    settings: {
+      size: 34,
+      minSizeFactor: 0.04,
+      opacity: 1.0,
+      flow: 1.0,
+      hardness: 1.0,
+      antiAlias: 2,
+      spacing: 0.03,
+      stabilization: 10,
+      sharpCorners: true,
+      usePressure: true,
+      smoothing: true,
+      pressureCurve: [
+        [0, 0],
+        [0.4, 0.26],
+        [0.75, 0.72],
+        [1, 1],
+      ],
+      customTipAngleDynamics: 'direction',
+      // Solid ink under pressure; separate bristles, then the paper, show through as it lifts.
+      densitySensor: {
+        usePressure: true,
+        pressureMin: 0.12,
+        pressureCurve: [
+          [0, 0],
+          [0.3, 0.12],
+          [0.6, 0.5],
+          [0.85, 1],
+          [1, 1],
+        ],
+      },
+      surfaceTextureId: 'sketch-tooth',
+      grainMappingMode: 'canvas-locked',
+      grain: 0.6,
+      textureDensity: 0.6,
+      paperTextureMode: 'height',
+      paperTextureEmphasizeDensity: true,
+      paperTextureScale: 0.5,
+      paperTextureContrast: 10,
+      textureDensitySensor: {
+        usePressure: true,
+        pressureMin: 0,
+        pressureCurve: [
+          [0, 1],
+          [0.4, 0.7],
+          [0.75, 0.1],
+          [1, 0],
+        ],
+      },
       useGpu: true,
     },
   },
@@ -1362,6 +1487,119 @@ export const BUILTIN_BRUSHES: BuiltinBrushDefinition[] = [
   // BRUSH SECTION (Old Master Portrait Oil, Linen Scumble, Gouache & Studio Essentials)
   // =========================================================================
   {
+    id: 'soft-airbrush',
+    category: 'brush',
+    name: 'Soft Airbrush',
+    badge: 'Basic',
+    badgeBg: 'bg-sky-500/15',
+    badgeText: 'text-sky-300',
+    badgeBorder: 'border-sky-500/30',
+    desc: 'Smooth Airbrush — Gradual Buildup for Shadows, Glow & Gradients',
+    icon: 'sparkles',
+    settings: {
+      size: 160,
+      minSizeFactor: 0.9,
+      opacity: 1.0,
+      flow: 0.12,
+      hardness: 0,
+      antiAlias: 2,
+      spacing: 0.06,
+      stabilization: 4,
+      sharpCorners: false,
+      usePressure: true,
+      smoothing: true,
+      densitySensor: {
+        usePressure: true,
+        pressureMin: 0.04,
+      },
+      useGpu: true,
+    },
+  },
+  {
+    id: 'hard-round',
+    category: 'brush',
+    name: 'Hard Round',
+    badge: 'Basic',
+    badgeBg: 'bg-sky-500/15',
+    badgeText: 'text-sky-300',
+    badgeBorder: 'border-sky-500/30',
+    desc: 'Crisp Round Brush — Pressure Controls Size',
+    icon: 'paintbrush',
+    settings: {
+      size: 30,
+      minSizeFactor: 0.05,
+      opacity: 1.0,
+      flow: 1.0,
+      hardness: 1.0,
+      antiAlias: 2,
+      spacing: 0.04,
+      stabilization: 6,
+      sharpCorners: true,
+      usePressure: true,
+      smoothing: true,
+      useGpu: true,
+    },
+  },
+  {
+    id: 'soft-round-brush',
+    category: 'brush',
+    name: 'Soft Round',
+    badge: 'Basic',
+    badgeBg: 'bg-sky-500/15',
+    badgeText: 'text-sky-300',
+    badgeBorder: 'border-sky-500/30',
+    desc: 'Soft-Edged Round Brush — Pressure Controls Opacity',
+    icon: 'paintbrush',
+    settings: {
+      size: 60,
+      minSizeFactor: 1.0,
+      opacity: 1.0,
+      flow: 0.25,
+      hardness: 0.1,
+      antiAlias: 2,
+      spacing: 0.04,
+      stabilization: 6,
+      sharpCorners: false,
+      usePressure: true,
+      smoothing: true,
+      opacitySensor: {
+        usePressure: true,
+        pressureMin: 0,
+      },
+      // Lighter dabs at low pressure keep the edge soft under the opacity ceiling.
+      densitySensor: {
+        usePressure: true,
+        pressureMin: 0.02,
+      },
+      useGpu: true,
+    },
+  },
+  {
+    id: 'flat-cel-color',
+    category: 'brush',
+    name: 'Flat Color / Cel Shading',
+    badge: 'Basic',
+    badgeBg: 'bg-sky-500/15',
+    badgeText: 'text-sky-300',
+    badgeBorder: 'border-sky-500/30',
+    desc: 'Even, Fully Opaque Color — Base Fills & Crisp Anime Shadows',
+    icon: 'paintbrush',
+    settings: {
+      size: 50,
+      minSizeFactor: 1.0,
+      opacity: 1.0,
+      flow: 1.0,
+      hardness: 1.0,
+      antiAlias: 1,
+      spacing: 0.04,
+      stabilization: 8,
+      sharpCorners: true,
+      usePressure: false,
+      smoothing: true,
+      useGpu: true,
+    },
+  },
+  {
     id: 'alla-prima-portrait-flat',
     category: 'brush',
     name: 'Alla-Prima Portrait Hog Flat',
@@ -1823,6 +2061,43 @@ export const BUILTIN_BRUSHES: BuiltinBrushDefinition[] = [
   // =========================================================================
   // BLEND SECTION (Tooth-Preserving Chalk Blenders, Sfumato Mop, Oil & Hair Smudge)
   // =========================================================================
+  {
+    id: 'simple-blender',
+    category: 'blend',
+    name: 'Simple Blender',
+    badge: 'Blend',
+    badgeBg: 'bg-sky-500/15',
+    badgeText: 'text-sky-300',
+    badgeBorder: 'border-sky-500/30',
+    desc: 'Clean Round Blender — Smooths Colors Together With No Texture & No Added Paint',
+    icon: 'droplets',
+    settings: {
+      size: 70,
+      minSizeFactor: 0.8,
+      opacity: 1.0,
+      flow: 0.7,
+      hardness: 0,
+      antiAlias: 2,
+      spacing: 0.06,
+      stabilization: 6,
+      usePressure: true,
+      smoothing: true,
+      colorMixing: true,
+      perceptualMixing: true,
+      mixingMode: 'smear',
+      amountOfPaint: 0.0,
+      densityOfPaint: 0.8,
+      colorStretch: 0.2,
+      useBlur: true,
+      blurStrength: 1.0,
+      mixGroundColor: false,
+      opacitySensor: {
+        usePressure: true,
+        pressureMin: 0.15,
+      },
+      useGpu: true,
+    },
+  },
   {
     id: 'chalk-grain-blender',
     category: 'blend',
@@ -3182,6 +3457,107 @@ export const BUILTIN_BRUSHES: BuiltinBrushDefinition[] = [
       useGpu: true,
     },
   },
+
+  // =========================================================================
+  // ERASER SECTION (selecting one of these switches to the Eraser tool)
+  // =========================================================================
+  {
+    // The original single eraser: keeps its id so saved eraser settings still apply.
+    id: DEFAULT_ERASER_PRESET_ID,
+    category: 'eraser',
+    name: 'Hard Eraser',
+    badge: 'Eraser',
+    badgeBg: 'bg-rose-500/15',
+    badgeText: 'text-rose-300',
+    badgeBorder: 'border-rose-500/30',
+    desc: 'Crisp-Edged Eraser — Clean, Complete Removal',
+    icon: 'eraser',
+    settings: {
+      size: 30,
+      minSizeFactor: 0.5,
+      opacity: 1.0,
+      flow: 1.0,
+      hardness: 1.0,
+      antiAlias: 2,
+      spacing: 0.05,
+      stabilization: 4,
+      sharpCorners: true,
+      usePressure: true,
+      useTilt: false,
+      smoothing: true,
+      useGpu: true,
+    },
+  },
+  {
+    id: 'soft-eraser',
+    category: 'eraser',
+    name: 'Soft Eraser',
+    badge: 'Eraser',
+    badgeBg: 'bg-rose-500/15',
+    badgeText: 'text-rose-300',
+    badgeBorder: 'border-rose-500/30',
+    desc: 'Feathered Eraser — Fades Edges & Shading, Pressure Controls Strength',
+    icon: 'eraser',
+    settings: {
+      size: 80,
+      minSizeFactor: 1.0,
+      opacity: 1.0,
+      flow: 0.3,
+      hardness: 0,
+      antiAlias: 2,
+      spacing: 0.04,
+      stabilization: 4,
+      sharpCorners: false,
+      usePressure: true,
+      smoothing: true,
+      opacitySensor: {
+        usePressure: true,
+        pressureMin: 0.02,
+      },
+      densitySensor: {
+        usePressure: true,
+        pressureMin: 0.02,
+      },
+      useGpu: true,
+    },
+  },
+  {
+    id: 'kneaded-eraser',
+    category: 'eraser',
+    name: 'Kneaded Eraser',
+    badge: 'Eraser',
+    badgeBg: 'bg-rose-500/15',
+    badgeText: 'text-rose-300',
+    badgeBorder: 'border-rose-500/30',
+    desc: 'Putty Eraser — Lifts Pencil Little by Little, Lighter With Every Pass',
+    icon: 'eraser',
+    paperTextureGenerator: () => getSurfaceTextureDataUrl('sketch-tooth'),
+    settings: {
+      size: 46,
+      minSizeFactor: 0.6,
+      opacity: 0.3,
+      flow: 0.25,
+      hardness: 0.1,
+      antiAlias: 2,
+      spacing: 0.07,
+      stabilization: 2,
+      sharpCorners: false,
+      usePressure: true,
+      smoothing: true,
+      opacitySensor: {
+        usePressure: true,
+        pressureMin: 0.2,
+      },
+      surfaceTextureId: 'sketch-tooth',
+      grainMappingMode: 'canvas-locked',
+      grain: 0.2,
+      textureDensity: 0.2,
+      paperTextureMode: 'height',
+      paperTextureEmphasizeDensity: true,
+      paperTextureScale: 0.9,
+      useGpu: true,
+    },
+  },
 ];
 
 export const ALL_BUILTIN_BRUSHES: BuiltinBrushDefinition[] = [
@@ -3195,6 +3571,10 @@ const ALL_BUILTIN_BRUSH_MAP = new Map<string, BuiltinBrushDefinition>(
 
 export function findBuiltinBrush(presetId: BrushPresetId): BuiltinBrushDefinition | undefined {
   return ALL_BUILTIN_BRUSH_MAP.get(presetId);
+}
+
+export function isBuiltinEraserPresetId(presetId: string): boolean {
+  return ALL_BUILTIN_BRUSH_MAP.get(presetId)?.category === 'eraser';
 }
 
 const MAX_RESOLVED_BUILTIN_CONFIGS = 24;

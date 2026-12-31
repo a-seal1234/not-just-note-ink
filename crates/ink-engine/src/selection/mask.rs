@@ -7,7 +7,7 @@
 
 use crate::memory::ScratchBackend;
 use crate::tiles::{
-    allocate_tile_version, pixel_to_tile_coord, RectI32, TileCoord, TileData, TileFormat,
+    allocate_tile_version, pixel_to_tile_coord, CowTileDelta, RectI32, TileCoord, TileData, TileFormat,
     TileKind, TileStorage, BYTES_8BIT, TILE_SIZE, TILE_SIZE_I32,
 };
 use rayon::prelude::*;
@@ -87,6 +87,11 @@ pub struct FloatingSelection {
     pub rgba: Arc<[u8]>,
     /// CoW snapshot of the source layer's tiles captured BEFORE lifting pixels.
     pub before_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
+    /// What the lift itself changed on the layer, so an unmoved selection can be put back.
+    pub lift_deltas: Vec<CowTileDelta>,
+    /// Version of the selection mask before the lift bumped it (the mask itself is unchanged
+    /// until the commit), so history can tell that it is still the same selection.
+    pub mask_version: u64,
     pub version: u64,
 }
 

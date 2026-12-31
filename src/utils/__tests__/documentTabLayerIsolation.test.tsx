@@ -12,7 +12,8 @@ import {
   useDocumentStore,
   useUiStore,
 } from '../../stores';
-import { LayerItem, LoadedDocument } from '../../types/editor';
+import { isPixelOnlyVectorLayer, LayerItem, LoadedDocument } from '../../types/editor';
+import { createRectFrame } from '../frameEngine';
 import { createDefaultStraightRuler } from '../straightRulerMath';
 import { globalTimelapseManager } from '../timelapseEngine';
 
@@ -215,6 +216,8 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
         loadDocument: layerMgr.loadDocument,
         switchDocumentSession: layerMgr.switchDocumentSession,
         resizeCanvas: layerMgr.resizeCanvas,
+        moveLayerContents: layerMgr.moveLayerContents,
+        runAfterHistory: (task) => task(),
         copyLayer: layerMgr.copyLayer,
         pasteLayer: layerMgr.pasteLayer,
         deleteLayer: layerMgr.deleteLayer,
@@ -306,6 +309,30 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
     (globalThis as Record<string, unknown>).document = prevDoc;
     (globalThis as Record<string, unknown>).window = prevWin;
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevAct;
+  });
+
+  it('keeps solo mode when undo changes no visibility and ends it otherwise', () => {
+    mountAppHarness();
+    createDefaultCanvas();
+    act(() => {
+      layerMgrApi!.addLayer('raster');
+    });
+    const soloId = layerMgrApi!.layers[0].id;
+    act(() => layerMgrApi!.toggleSoloLayer(soloId));
+    expect(layerMgrApi!.soloLayerId).toBe(soloId);
+
+    const undoTo = (change: (l: LayerItem) => LayerItem) => {
+      const beforeLayers = layerMgrApi!.layers;
+      const afterLayers = beforeLayers.map(change);
+      act(() => {
+        layerMgrApi!.applyLayerTreeDelta({ beforeLayers, afterLayers }, 'redo');
+      });
+    };
+    undoTo((l) => (l.id === soloId ? { ...l, name: 'old text' } : l));
+    expect(layerMgrApi!.layers[0].name).toBe('old text');
+    expect(layerMgrApi!.soloLayerId).toBe(soloId);
+    undoTo((l) => ({ ...l, visible: true }));
+    expect(layerMgrApi!.soloLayerId).toBeNull();
   });
 
   it('starts on Home with no documents, opens a PSD as the only tab and clears layers completely on close', async () => {
@@ -560,6 +587,19 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
     expect(mockCloseNativeDocument).toHaveBeenCalledTimes(1);
   });
 
+  it('creates vector layers with a stroke list, so they do not count as pixel-only', () => {
+    mountAppHarness();
+    createDefaultCanvas();
+    act(() => {
+      layerMgrApi!.addLayer('vector');
+      layerMgrApi!.addLayer('raster');
+    });
+    const [raster, vector] = layerMgrApi!.layers;
+    expect([vector.type, vector.vectorStrokes, isPixelOnlyVectorLayer(vector)]).toEqual(['vector', [], false]);
+    expect([raster.type, 'vectorStrokes' in raster]).toEqual(['raster', false]);
+    expect(isPixelOnlyVectorLayer({ type: 'vector' })).toBe(true);
+  });
+
   it('isolates layers on the Windows Desktop native zero-copy PSD/CLIP path and orders native switch before close', async () => {
     mockIsNativeCanvasActive.mockReturnValue(true);
     vi.spyOn(globalTimelapseManager, 'attachOrRestoreSession').mockImplementation(async () => {
@@ -665,5 +705,70 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
     });
     expect(useDocumentStore.getState().documents).toHaveLength(0);
     expect(useDocumentStore.getState().activeDocumentId).toBeNull();
+  });
+
+  it('copies nested layers into the new frame folder when a frame is divided', () => {
+    mountAppHarness();
+    createDefaultCanvas();
+
+    const base = { visible: true, opacity: 1, blendMode: 'normal' as const, locked: false };
+    let folderId = '';
+    act(() => {
+      const created = layerMgrApi!.createFrameFolder(
+        [createRectFrame('', 100, 100, 800, 800, { dpi: 300 })],
+        undefined,
+        false
+      );
+      folderId = created.folder.id;
+    });
+    const withNested: LayerItem[] = layerMgrApi!.layers.flatMap((l) =>
+      l.id === folderId
+        ? [
+            l,
+            { ...base, id: 'group', name: 'Group', type: 'folder' as const, parentId: folderId },
+            { ...base, id: 'ink', name: 'Ink', type: 'raster' as const, parentId: 'group' },
+          ]
+        : [l]
+    );
+    act(() => {
+      layerMgrApi!.loadDocument({
+        name: 'Nested',
+        dimensions: { width: 1920, height: 1080, dpi: 300 },
+        colorMode: 'color',
+        layers: withNested,
+      });
+    });
+
+    let result: ReturnType<ReturnType<typeof useLayerManager>['divideFrameFolder']> | null = null;
+    act(() => {
+      result = layerMgrApi!.divideFrameFolder(
+        folderId,
+        { x: 50, y: 500 },
+        { x: 950, y: 500 },
+        300,
+        'split-folders'
+      );
+    });
+    expect(result!.divided).toBe(true);
+
+    const after = layerMgrApi!.layers;
+    const frameFolders = after.filter((l) => l.type === 'frame-folder');
+    expect(frameFolders).toHaveLength(2);
+    expect(new Set(after.map((l) => l.id)).size).toBe(after.length);
+    for (const folder of frameFolders) {
+      expect(folder.comicFrames).toHaveLength(1);
+      const groups = after.filter((l) => l.parentId === folder.id);
+      expect(groups.map((l) => l.name)).toEqual(['Group']);
+      expect(after.filter((l) => l.parentId === groups[0].id).map((l) => l.name)).toEqual(['Ink']);
+    }
+
+    act(() => {
+      layerMgrApi!.applyLayerTreeDelta(result!.layerTreeDelta!, 'undo');
+    });
+    expect(layerMgrApi!.layers.map((l) => l.id)).toEqual(withNested.map((l) => l.id));
+    act(() => {
+      layerMgrApi!.applyLayerTreeDelta(result!.layerTreeDelta!, 'redo');
+    });
+    expect(layerMgrApi!.layers.map((l) => l.id)).toEqual(after.map((l) => l.id));
   });
 });

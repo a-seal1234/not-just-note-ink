@@ -3,10 +3,18 @@ name: Deploy Web App to GitHub Pages
 # Builds the Ink Studio web/WASM app and deploys it to GitHub Pages under the
 # project subpath /<repo>/ (here /not-just-note-ink/).
 #
+# DUAL-PATH DEPLOY (2026-12-19): one combined artifact serves two builds
+# side-by-side on the same origin — they intentionally share OPFS storage:
+#   - Stable: /not-just-note-ink/       <- stable_ref (default: main)
+#   - Beta:   /not-just-note-ink/beta/  <- beta_ref   (default: stage1/collab-android-rawbody)
+# Both refs are built in the same run (stable at the workspace root, beta in
+# beta-src/) and assembled into pages-dist/ before a single upload-pages-artifact.
+#
 # No coi-serviceworker: GitHub Pages ignores public/_headers, but the engine is
 # single-threaded and does NOT require SharedArrayBuffer / crossOriginIsolated
 # (see public/_headers "SharedArrayBuffer / cross-origin isolation (INTENTIONALLY
-# DISABLED)"). WebGPU works on Pages' real HTTPS without COOP/COEP.
+# DISABLED)"). WebGPU works on Pages' real HTTPS without COOP/COEP. There is no
+# service worker anywhere in src/, so nothing intercepts /beta/ requests.
 #
 # simd128 comes from the committed .cargo/config.toml
 # ([target.wasm32-unknown-unknown] rustflags = [... "-C" "target-feature=+simd128" ...]),
@@ -14,7 +22,7 @@ name: Deploy Web App to GitHub Pages
 #
 # INK_WEB_BASE defaults to "/" in vite.config.ts, so the Cloudflare Pages build
 # (scripts/build-cloudflare.sh -> npm run build:web) is 100% unchanged; only this
-# workflow sets the subpath base.
+# workflow sets the subpath bases.
 #
 # NOTE: the legacy landing-page workflow (.github/workflows/pages.yml, ./site)
 # was deleted in the 2026-12-18 repo reorg so this workflow solely owns the
@@ -23,6 +31,17 @@ name: Deploy Web App to GitHub Pages
 
 on:
   workflow_dispatch:
+    inputs:
+      stable_ref:
+        description: 'Git ref to build for the Stable path (/not-just-note-ink/)'
+        required: false
+        default: 'main'
+        type: string
+      beta_ref:
+        description: 'Git ref to build for the Beta path (/not-just-note-ink/beta/)'
+        required: false
+        default: 'stage1/collab-android-rawbody'
+        type: string
 
 permissions:
   contents: read
@@ -40,8 +59,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout stable_ref
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.stable_ref || 'main' }}
 
       - name: Setup Rust (wasm32 target)
         uses: dtolnay/rust-toolchain@stable
@@ -59,23 +80,46 @@ jobs:
           node-version: 20
           cache: npm
 
-      - name: Install dependencies
+      - name: Install dependencies (stable)
         run: npm ci
 
       - name: Build WASM engine (ink-wasm, simd128)
         run: npm run build:wasm:web
 
-      - name: Build web app (stable — /not-just-note-ink/)
+      - name: Build Stable web app (base /not-just-note-ink/)
         env:
           INK_WEB_TARGET: "1"
           INK_WEB_BASE: /not-just-note-ink/
         run: npx vite build
 
-      - name: Build web app (beta — /not-just-note-ink/beta/)
+      - name: Checkout beta_ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.beta_ref || 'stage1/collab-android-rawbody' }}
+          path: beta-src
+
+      - name: Install dependencies (beta)
+        working-directory: beta-src
+        run: npm ci
+
+      - name: Build beta WASM engine (ink-wasm, simd128)
+        working-directory: beta-src
+        run: npm run build:wasm:web
+
+      - name: Build Beta web app (base /not-just-note-ink/beta/)
+        working-directory: beta-src
         env:
           INK_WEB_TARGET: "1"
           INK_WEB_BASE: /not-just-note-ink/beta/
-        run: npx vite build --outDir dist/beta
+        run: npx vite build
+
+      - name: Assemble combined Pages artifact (stable at root, beta under /beta/)
+        run: |
+          mkdir -p pages-dist/beta
+          cp -a dist/. pages-dist/
+          cp -a beta-src/dist/. pages-dist/beta/
+          test -f pages-dist/index.html
+          test -f pages-dist/beta/index.html
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -83,7 +127,7 @@ jobs:
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: ./dist
+          path: ./pages-dist
 
       - name: Deploy to GitHub Pages
         id: deployment

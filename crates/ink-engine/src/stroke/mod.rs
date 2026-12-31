@@ -272,6 +272,12 @@ impl NativeStrokePipeline {
         &self.spline
     }
 
+    /// The knots the live stroke has drawn so far (tests: what the user is looking at).
+    #[cfg(test)]
+    pub(crate) fn live_points(&self) -> &[StrokePoint] {
+        &self.committed_points
+    }
+
     pub fn reset(&mut self) {
         self.active = false;
         self.stabilizer.reset();
@@ -657,6 +663,8 @@ impl NativeStrokePipeline {
 
         // Snapshot true pre-catch-up raw stylus motion & dwell BEFORE flush_catch_up mutates state
         let raw_exit_motion = self.stabilizer.raw_exit_motion(lift_timestamp_ms);
+        // Last knot the live stroke had reached when the pen lifted.
+        let live_drawn = self.committed_points.len().saturating_sub(1);
 
         // 1. Flush full stabilizer catch-up tail to exact lift coordinate
         let catchup = self.stabilizer.flush_catch_up(lift_timestamp_ms);
@@ -680,7 +688,11 @@ impl NativeStrokePipeline {
         }
 
         // 2. Ballistic flick taper (when enabled and not ruler-constrained)
-        if self.config.enable_flick_taper && !self.ruler.is_active() {
+        // Raw bypass (stabilization <= 0.001): never extrapolate/tail past the raw lift point.
+        if self.config.enable_flick_taper
+            && self.config.stabilization > 0.001
+            && !self.ruler.is_active()
+        {
             let flick_pts = TaperEngine::compute_flick_taper_with_raw_motion(
                 &self.committed_points,
                 lift_timestamp_ms,
@@ -699,7 +711,11 @@ impl NativeStrokePipeline {
         sealed_segments.extend(self.spline.finish());
 
         // 4. CSP Post-Correction + exact width recomputation from post-corrected pressure
-        let finalized = if self.config.post_correction > 0 && self.committed_points.len() >= 4 {
+        // Raw bypass (stabilization <= 0.001): post-correction would alter raw geometry, so skip.
+        let finalized = if self.config.post_correction > 0
+            && self.config.stabilization > 0.001
+            && self.committed_points.len() >= 4
+        {
             let mut corrected =
                 apply_csp_post_correction(&self.committed_points, self.config.post_correction);
             for p in &mut corrected {
@@ -719,16 +735,25 @@ impl NativeStrokePipeline {
         let mut finalized = finalized;
         if self.config.natural_pressure_tips && self.config.use_pressure {
             let cfg = &self.config;
-            shape_release_tip(&mut finalized, self.tips.peak_pressure, self.tips.d_ref, |p| {
-                calculate_stroke_width(
-                    p,
-                    cfg.base_size,
-                    cfg.use_pressure,
-                    cfg.min_size_factor,
-                    1.0,
-                    cfg.brush_pressure_lut.as_ref(),
-                )
-            });
+            shape_release_tip(
+                &mut finalized,
+                live_drawn,
+                raw_exit_motion,
+                lift_timestamp_ms,
+                self.tips.peak_pressure,
+                self.tips.d_ref,
+                self.config.zoom,
+                |p| {
+                    calculate_stroke_width(
+                        p,
+                        cfg.base_size,
+                        cfg.use_pressure,
+                        cfg.min_size_factor,
+                        1.0,
+                        cfg.brush_pressure_lut.as_ref(),
+                    )
+                },
+            );
         }
 
         pen_trace::sample(
@@ -778,6 +803,20 @@ const TIP_MAX_STROKE_SHARE: f32 = 0.45;
 const TIP_CURL_ZONE_WIDTHS: f32 = 5.0;
 /// Most the continued tip may keep turning (radians, ~11 deg).
 const TIP_CURL_MAX_TURN_RAD: f64 = 0.2;
+/// The heading and curvature a tip continues are read from at least this much of the line (screen
+/// px). On a thin line a few widths are only a few pixels, where the rounding of the pen position
+/// looks like a real bend and the tip of a straight hatch swerved off by several pixels.
+const TIP_HEADING_BASELINE_PX: f64 = 48.0;
+/// That longer stretch ends where the line turned more than this (radians) from its final heading,
+/// so a corner or a tight curve before the tip never steers it.
+const TIP_HEADING_MAX_TURN_RAD: f64 = 0.6;
+/// A line that bows less than this (screen px) over that stretch counts as straight.
+const TIP_STRAIGHT_BOW_PX: f64 = 0.5;
+/// Line drawn this recently before the lift (a frame or two) may still become part of the release
+/// point; anything shown longer than that stays exactly as the user saw it.
+const TIP_OUT_VISIBLE_MS: f64 = 30.0;
+/// A pen that rested this long before lifting has no lifting motion: its end stays as drawn.
+const TIP_OUT_DWELL_MS: f64 = 24.0;
 
 /// Ease-out ramp `0 -> 1` with a sharp (linear) start and a seamless (zero-slope) join.
 #[inline]
@@ -839,13 +878,20 @@ impl TipShaping {
 
 /// Reshapes the end of a finished stroke so the release ends in a point instead of the blunt
 /// cap left by the last contact sample (tablets stop reporting at ~20% of working pressure).
+/// Only the end that was not drawn yet when the pen lifted (after knot `drawn`) or was drawn in
+/// the last [`TIP_OUT_VISIBLE_MS`] before `lift_timestamp_ms` is reshaped, and nothing at all
+/// after the pen rested before lifting (`exit` dwell), so nothing visibly snaps at pen-up.
 /// The last `TIP_OUT_WIDTHS` line widths follow the held pressure times an ease-out ramp that
 /// reaches zero exactly at the lift point; a stroke shorter than half a width is a tap and is
 /// restored to a full dot instead.
 fn shape_release_tip(
     points: &mut [StrokePoint],
+    drawn: usize,
+    exit: Option<(f64, f64, f64, f64)>,
+    lift_timestamp_ms: f64,
     peak_pressure: f32,
     d_ref: f32,
+    zoom: f64,
     width_of: impl Fn(f32) -> f32,
 ) {
     let n = points.len();
@@ -883,12 +929,37 @@ fn shape_release_tip(
             .filter(|(_, &a)| s - a <= zone)
             .fold(0.0f32, |m, (p, _)| m.max(p.width));
     }
+    // When the hand eases off gradually, the end zone above is already thinner than the line,
+    // which would make the tip (and the curl zone) too short: measure the width where the final
+    // pressure decline starts instead (within the part of the stroke a tip may take).
+    let mut k = n - 1;
+    while k > 0
+        && points[k - 1].pressure + 0.002 >= points[k].pressure
+        && ((s - arc[k - 1]) as f32) <= TIP_MAX_STROKE_SHARE * total
+    {
+        k -= 1;
+    }
+    w_end = w_end.max(points[k].width);
     let span = (TIP_OUT_WIDTHS * w_end).min(TIP_MAX_STROKE_SHARE * total);
+    // Nothing the user has already been looking at may change at pen-up: only the part not drawn
+    // yet when the pen lifted (after knot `drawn`) and what was drawn in the last
+    // [`TIP_OUT_VISIBLE_MS`] (one or two frames, too short to notice) becomes the point. A quick
+    // flick therefore still gets its full point; a slow ending keeps what it showed and gets a
+    // shorter point; a pen that rested before lifting keeps its end exactly as drawn.
+    if matches!(exit, Some((_, _, _, dwell)) if dwell > TIP_OUT_DWELL_MS) {
+        return;
+    }
+    let cutoff = lift_timestamp_ms - TIP_OUT_VISIBLE_MS;
+    let frozen = (0..=drawn.min(n - 1))
+        .rev()
+        .find(|&i| points[i].timestamp_ms < cutoff)
+        .unwrap_or(0);
+    let span = span.min((s - arc[frozen]) as f32);
     if span <= 1e-3 {
         return;
     }
 
-    if straighten_release_curl(points, &arc, w_end) {
+    if straighten_release_curl(points, &arc, w_end, frozen, zoom) {
         s = 0.0;
         for i in 1..n {
             s += (points[i].x - points[i - 1].x).hypot(points[i].y - points[i - 1].y);
@@ -915,7 +986,13 @@ fn shape_release_tip(
 /// tip instead continues the line itself: same heading and same curvature the line had just
 /// before the release, for as far as the pen still travelled forward. A straight line ends in a
 /// straight needle, an arc keeps arcing. Returns `true` if any point moved.
-fn straighten_release_curl(points: &mut [StrokePoint], arc: &[f64], w_end: f32) -> bool {
+fn straighten_release_curl(
+    points: &mut [StrokePoint],
+    arc: &[f64],
+    w_end: f32,
+    first: usize,
+    zoom: f64,
+) -> bool {
     let n = points.len();
     if n < 3 {
         return false;
@@ -923,7 +1000,7 @@ fn straighten_release_curl(points: &mut [StrokePoint], arc: &[f64], w_end: f32) 
     let w = (w_end as f64).max(1e-3);
     let total = arc[n - 1];
     let zone = TIP_CURL_ZONE_WIDTHS as f64 * w;
-    let zone_start = arc.iter().position(|&a| total - a <= zone).unwrap_or(n - 1);
+    let zone_start = arc.iter().position(|&a| total - a <= zone).unwrap_or(n - 1).max(first);
     // Start of the final pressure decline (allowing tiny jitter), but not before the zone.
     let mut r = n - 1;
     while r > zone_start && points[r - 1].pressure + 0.002 >= points[r].pressure {
@@ -933,27 +1010,45 @@ fn straighten_release_curl(points: &mut [StrokePoint], arc: &[f64], w_end: f32) 
         return false; // no real release at the end
     }
 
-    // Heading and curvature of the line over the last ~2 widths before the release.
+    // Heading and curvature of the line over the last ~2 widths before the release, or over
+    // [`TIP_HEADING_BASELINE_PX`] when that is longer and the line runs smoothly that far.
     let at_or_before = |a: f64| arc[..=r].iter().rposition(|&x| x <= a).unwrap_or(0);
-    let i0 = at_or_before(arc[r] - 2.0 * w);
-    let i1 = at_or_before(arc[r] - 1.0 * w).max(i0);
     let dir = |a: usize, b: usize| {
         let (dx, dy) = (points[b].x - points[a].x, points[b].y - points[a].y);
         let len = dx.hypot(dy);
         (len > 1e-6).then(|| (dy.atan2(dx), len))
     };
+    let wrap = |a: f64| {
+        (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+    };
+    let near = at_or_before(arc[r] - 2.0 * w);
+    let far = at_or_before(arc[r] - TIP_HEADING_BASELINE_PX / zoom.clamp(0.05, 64.0));
+    let mut i0 = near;
+    if let Some((th_near, _)) = dir(near, r) {
+        while i0 > far {
+            let turned = dir(i0 - 1, i0)
+                .is_some_and(|(th, _)| wrap(th - th_near).abs() > TIP_HEADING_MAX_TURN_RAD);
+            if turned {
+                break;
+            }
+            i0 -= 1;
+        }
+    }
+    let i1 = at_or_before(0.5 * (arc[i0] + arc[r])).max(i0);
     let Some((th2, len2)) = dir(i1, r).or_else(|| dir(i0, r)) else {
         return false;
     };
     let mut kappa = match (i0 < i1).then(|| dir(i0, i1)).flatten() {
         Some((th1, len1)) => {
-            let turn = (th2 - th1 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
-                - std::f64::consts::PI;
-            turn / (0.5 * (len1 + len2)).max(1e-6)
+            wrap(th2 - th1) / (0.5 * (len1 + len2)).max(1e-6)
         }
         None => 0.0,
     };
-    // Tangent at the release start (the chord direction lags it by half the chord's turn).
+    // A bow no deeper than the rounding of the pen position is a straight line.
+    let chord = arc[r] - arc[i0];
+    let bow_px = kappa.abs() * chord * chord / 8.0 * zoom;
+    kappa *= (1.0 - TIP_STRAIGHT_BOW_PX / bow_px.max(1e-9)).max(0.0);
+    // Heading of the line itself at the release start (its curvature carried to that point).
     let theta0 = th2 + kappa * 0.5 * len2;
 
     // Tip length: how far the pen still went forward along the line.
@@ -1147,5 +1242,46 @@ impl StrokeDabGenerator {
     pub fn end(&mut self) {
         self.active = false;
         self.residual_dist = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod raw_bypass_tests {
+    use super::*;
+
+    /// A stroke with a gentle zig-zag (post-correction would shift its interior points) and a
+    /// flick taper / catch-up tail opportunistically enabled. At stabilization 0.0 the finalized
+    /// geometry must be exactly the committed raw samples.
+    #[test]
+    fn pipeline_raw_zero_stabilization_skips_post_correction_and_taper() {
+        let cfg = StrokePipelineConfig {
+            base_size: 16.0,
+            stabilization: 0.0,
+            sharp_corners: true,
+            post_correction: 2,
+            enable_flick_taper: true,
+            smoothing: false,
+            use_pressure: true,
+            zoom: 1.0,
+            ..Default::default()
+        };
+        let mut pipe = NativeStrokePipeline::new();
+        pipe.begin(100.0, 100.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, cfg);
+        for i in 1..=30 {
+            // gentle 1.5px lateral zig-zag: Laplacian post-correction (post_correction=2) would
+            // visibly flatten it, yet raw bypass must keep every raw point exactly.
+            let y = 100.0 + if i % 2 == 0 { 1.5 } else { -1.5 };
+            pipe.push_move(100.0 + i as f64 * 5.0, y, 0.8, 0.0, 0.0, 0.0, i as f64 * 4.0, false);
+        }
+        let out = pipe.end(31.0 * 4.0).finalized_points.unwrap();
+        // 31 samples => exactly 31 raw points, no catch-up tail, no flick taper tail.
+        assert_eq!(out.len(), 31, "raw bypass must not append catch-up/taper points");
+        assert_eq!(out[0].x, 100.0);
+        assert_eq!(out[0].y, 100.0);
+        for i in 1..=30 {
+            let want_y = 100.0 + if i % 2 == 0 { 1.5 } else { -1.5 };
+            assert_eq!(out[i].x, 100.0 + i as f64 * 5.0, "raw x at {i}");
+            assert_eq!(out[i].y, want_y, "raw y at {i} (post-correction skipped)");
+        }
     }
 }

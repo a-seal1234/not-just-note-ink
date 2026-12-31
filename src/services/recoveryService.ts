@@ -52,6 +52,7 @@ export type { WalFrame } from '../utils/webStorage/walFormat';
 
 export const CHECKPOINT_STROKE_THRESHOLD = 25; // Trigger checkpoint after 25-30 completed strokes
 export const CHECKPOINT_IDLE_TIMEOUT_MS = 30000; // Trigger checkpoint after 30 seconds of idle
+export const CHECKPOINT_AFTER_RESIZE_MS = 500;
 
 export interface DocumentManifest {
   sessionId: string;
@@ -324,8 +325,16 @@ class RecoveryService {
   private idleCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
   private layerMutationDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private isCheckpointing: boolean = false;
+  /** Sessions with a canvas resize that no checkpoint has yet, and the `dirtySeq` it needs. */
+  private resizedSessions = new Map<string, { seq: number }>();
+  /** Sessions saved or closed while a checkpoint was running. */
+  private closedDuringCheckpoint = new Set<string>();
+  /** Open count per session ID — initial checkpoint fires only on first open. */
+  private sessionOpenCounts = new Map<string, number>();
   private walQueue: Promise<void> = Promise.resolve();
   private invokePromise: Promise<typeof import('@tauri-apps/api/core').invoke> | null = null;
+  /** True while a canvas resize is in progress — suppresses stale web checkpoints. */
+  private resizeInProgress: boolean = false;
 
   private getInvoke(): Promise<typeof import('@tauri-apps/api/core').invoke> {
     if (!this.invokePromise) {
@@ -566,6 +575,7 @@ class RecoveryService {
       this.currentSessionId === sessionId && this.sessionInitializedOnDisk;
     this.currentSessionId = sessionId;
     this.manifestProvider = manifestProvider;
+    this.closedDuringCheckpoint.delete(sessionId);
 
     if (isSameActiveSession) {
       return;
@@ -652,13 +662,25 @@ class RecoveryService {
       // so the stroke-threshold/idle checkpoint gates would never fire and the
       // journal would stay manifest-only — restoring it would lose the
       // Background fill (and any raster drawn before the first gated checkpoint).
-      try {
-        await nativeRecoveryCheckpoint(sessionId, sessionId, manifestJson);
-      } catch (err) {
-        console.warn('[RecoveryService] Initial checkpoint failed (non-blocking):', err);
+      // Fire only on the first open of each session ID, and skip when a resize
+      // is pending (stale pre-resize checkpoint would overwrite moved content).
+      const openCount = (this.sessionOpenCounts.get(sessionId) ?? 0);
+      this.sessionOpenCounts.set(sessionId, openCount + 1);
+      if (openCount === 0 && this.resizedSessions.size === 0) {
+        try {
+          await nativeRecoveryCheckpoint(sessionId, sessionId, manifestJson);
+        } catch (err) {
+          console.warn('[RecoveryService] Initial checkpoint failed (non-blocking):', err);
+        }
       }
+
       if (this.currentSessionId === sessionId) {
         this.sessionInitializedOnDisk = true;
+        if (this.resizedSessions.has(sessionId)) {
+          this.dirtySinceCheckpoint = true;
+          this.dirtySeq++;
+          this.resetIdleCheckpointTimer(sessionId);
+        }
       }
     } catch (err) {
       console.warn('[RecoveryService] Failed to init session in Rust backend:', err);
@@ -772,6 +794,29 @@ class RecoveryService {
   }
 
   /**
+   * Asks for a checkpoint after a canvas resize, its undo or its redo, once `change` has reached
+   * the engine. The journal has no entry for these. Layer entries are left out until then: they
+   * would put the moved content over the tiles from before.
+   */
+  public notifyCanvasResized(sessionId: string, change: Promise<unknown>): void {
+    if (!isNativeCanvasActive()) return;
+    const mark = { seq: Infinity };
+    this.resizedSessions.set(sessionId, mark);
+    this.resizeInProgress = true;
+    const onDone = () => {
+      this.resizeInProgress = false;
+      // Saved or closed since, or resized again
+      if (this.resizedSessions.get(sessionId) !== mark) return;
+      mark.seq = ++this.dirtySeq;
+      // Another tab: `initSession` goes on when this one is back
+      if (this.currentSessionId !== sessionId) return;
+      this.dirtySinceCheckpoint = true;
+      this.resetIdleCheckpointTimer(sessionId);
+    };
+    void change.then(onDone, onDone);
+  }
+
+  /**
    * Logs layer structure changes (add, delete, reorder, visibility, opacity, blendMode)
    * with debouncing and off-main-thread compression.
    */
@@ -783,6 +828,13 @@ class RecoveryService {
   ): void {
     const activeId = sessionId || this.currentSessionId;
     if (!activeId || !this.canWriteRecovery()) return;
+
+    if (this.resizedSessions.has(activeId)) {
+      this.dirtySinceCheckpoint = true;
+      this.dirtySeq++;
+      this.resetIdleCheckpointTimer(activeId);
+      return;
+    }
 
     const gen = this.checkpointGeneration;
     const strippedLayers = this.stripLayerTransientFields(layers, true);
@@ -829,7 +881,9 @@ class RecoveryService {
     this.resetIdleCheckpointTimer(activeId);
   }
 
+  /** The timer, the dirty state and the generation belong to the current session only. */
   private resetIdleCheckpointTimer(sessionId: string): void {
+    if (sessionId !== this.currentSessionId) return;
     if (this.idleCheckpointTimer) {
       clearTimeout(this.idleCheckpointTimer);
       this.idleCheckpointTimer = null;
@@ -837,10 +891,11 @@ class RecoveryService {
     if (this.isDrawingActive || !this.canWriteRecovery()) {
       return;
     }
+    const isResized = this.resizedSessions.has(sessionId);
     this.idleCheckpointTimer = setTimeout(() => {
       this.idleCheckpointTimer = null;
       void this.triggerCheckpoint(sessionId);
-    }, CHECKPOINT_IDLE_TIMEOUT_MS);
+    }, isResized ? CHECKPOINT_AFTER_RESIZE_MS : CHECKPOINT_IDLE_TIMEOUT_MS);
   }
 
   /**
@@ -849,13 +904,15 @@ class RecoveryService {
   public async triggerCheckpoint(sessionId: string): Promise<void> {
     if (this.isCheckpointing || !this.canWriteRecovery()) return;
     const activeId = sessionId || this.currentSessionId;
-    if (!activeId || !this.dirtySinceCheckpoint) return;
+    // The manifest is that of the current session
+    if (!activeId || activeId !== this.currentSessionId || !this.dirtySinceCheckpoint) return;
 
     if (this.isDrawingActive) {
       return;
     }
 
     this.isCheckpointing = true;
+    this.closedDuringCheckpoint.delete(activeId);
     const capturedDirtySeq = this.dirtySeq;
     if (this.idleCheckpointTimer) {
       clearTimeout(this.idleCheckpointTimer);
@@ -880,7 +937,7 @@ class RecoveryService {
         } else {
           this.resetIdleCheckpointTimer(activeId);
         }
-      } else if (isNativeCanvasActive()) {
+      } else if (isNativeCanvasActive() && this.currentSessionId === activeId) {
         const rawManifest = this.manifestProvider?.() || null;
         const safeManifest = rawManifest
           ? {
@@ -890,18 +947,35 @@ class RecoveryService {
           : null;
         const manifestJson = safeManifest ? JSON.stringify(safeManifest) : undefined;
         await nativeRecoveryCheckpoint(activeId, activeId, manifestJson);
-        this.checkpointGeneration++;
-        this.sessionInitializedOnDisk = true;
-        if (this.dirtySeq === capturedDirtySeq) {
-          this.dirtySinceCheckpoint = false;
-        } else {
-          this.resetIdleCheckpointTimer(activeId);
+        const hasNewChanges = this.currentSessionId === activeId && this.dirtySinceCheckpoint;
+        if (this.closedDuringCheckpoint.delete(activeId) && !hasNewChanges) {
+          // The checkpoint has created the removed session again
+          const invoke = await this.getInvoke();
+          await invoke('recovery_close_session', { sessionId: activeId });
+          return;
         }
+        if (this.currentSessionId === activeId) {
+          this.checkpointGeneration++;
+          this.sessionInitializedOnDisk = true;
+          if (this.dirtySeq === capturedDirtySeq) {
+            this.dirtySinceCheckpoint = false;
+          } else {
+            this.resetIdleCheckpointTimer(activeId);
+          }
+        }
+        // Last, so that a layer entry left out meanwhile gets its own checkpoint soon
+        const resized = this.resizedSessions.get(activeId);
+        if (resized && resized.seq <= capturedDirtySeq) this.resizedSessions.delete(activeId);
       }
     } catch (err) {
       console.warn('[RecoveryService] Checkpoint failed:', err);
     } finally {
       this.isCheckpointing = false;
+      // The timer of a tab opened meanwhile could not start its checkpoint
+      const currentId = this.currentSessionId;
+      if (currentId && currentId !== activeId && this.dirtySinceCheckpoint) {
+        this.resetIdleCheckpointTimer(currentId);
+      }
     }
   }
 
@@ -914,6 +988,8 @@ class RecoveryService {
    * metadata, and raster recovers up to the last snapshot checkpoint.
    */
   private async triggerWebCheckpoint(sessionId: string): Promise<void> {
+    // Suppress stale pre-resize web checkpoints: only the post-resize checkpoint lands.
+    if (this.resizeInProgress) return;
     const rawManifest = this.manifestProvider?.() || null;
     const safeManifest = rawManifest
       ? {
@@ -1007,18 +1083,20 @@ class RecoveryService {
     const activeId = sessionId || this.currentSessionId;
     if (!activeId) return;
 
-    this.checkpointGeneration++;
-    if (this.idleCheckpointTimer) {
-      clearTimeout(this.idleCheckpointTimer);
-      this.idleCheckpointTimer = null;
-    }
-    if (this.layerMutationDebounceTimer) {
-      clearTimeout(this.layerMutationDebounceTimer);
-      this.layerMutationDebounceTimer = null;
-    }
-    this.dirtySinceCheckpoint = false;
-    this.strokesSinceCheckpoint = 0;
+    this.resizedSessions.delete(activeId);
+    if (this.isCheckpointing) this.closedDuringCheckpoint.add(activeId);
     if (this.currentSessionId === activeId) {
+      this.checkpointGeneration++;
+      if (this.idleCheckpointTimer) {
+        clearTimeout(this.idleCheckpointTimer);
+        this.idleCheckpointTimer = null;
+      }
+      if (this.layerMutationDebounceTimer) {
+        clearTimeout(this.layerMutationDebounceTimer);
+        this.layerMutationDebounceTimer = null;
+      }
+      this.dirtySinceCheckpoint = false;
+      this.strokesSinceCheckpoint = 0;
       this.sessionInitializedOnDisk = false;
     }
 

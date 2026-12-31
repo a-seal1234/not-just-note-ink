@@ -137,7 +137,7 @@ export const SymmetryRulerOverlay: React.FC<SymmetryRulerOverlayProps> = React.m
     viewportRef,
     offsetForStraightRuler = false,
   }) => {
-    const { t } = useI18n();
+    const { t, tc } = useI18n();
     const [config, setConfig] = useState<SymmetryGuideConfig>(readSymmetryRulerState);
     const [optionsOpen, setOptionsOpen] = useState(false);
     const [dragMode, setDragMode] = useState<'move' | 'rotate' | null>(null);
@@ -704,7 +704,7 @@ export const SymmetryRulerOverlay: React.FC<SymmetryRulerOverlayProps> = React.m
                       : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {opt.shortLabel}
+                  {tc('symmetryShort', opt.shortLabel)}
                 </button>
               );
             })}

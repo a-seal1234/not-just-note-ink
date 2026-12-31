@@ -785,6 +785,7 @@ describe('Navigator Live B/W Mode, Interactive Split View & Header/StatusBar 1-C
     const dom = installMiniDom();
     let root: Root | null = null;
     const onToggleValueCheck = vi.fn();
+    workspaceStoreActions.toggleHeaderButton('value-check');
 
     try {
       act(() => {

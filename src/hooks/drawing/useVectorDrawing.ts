@@ -29,7 +29,7 @@ export function toNativeVectorStrokes(strokes: VectorStroke[]): NativeVectorStro
   return strokes
     .filter((s) => s.visible !== false && s.knots.length > 0)
     .map((s) => ({
-      id: String(s.vecNum),
+      id: s.name ?? String(s.vecNum),
       points: s.knots.map((k) => ({
         x: k.x,
         y: k.y,
@@ -111,18 +111,16 @@ export function commitVectorStrokeOrErase({
     const updatedStrokes = eraserResult.updatedStrokes;
     activeLayer.vectorStrokes = updatedStrokes;
 
+    // The stroke-list change reaches Rust through this call on desktop;
+    // web GPU pass renders instead.
     if (isTauriDesktopRuntime()) {
       void nativeRasterizeVectorLayer(
         currentLayerId,
         toNativeVectorStrokes(updatedStrokes),
         true,
-        docId
+        docId,
+        { before: prevStrokes, after: updatedStrokes }
       ).catch(() => {});
-    } else {
-      // Web: Phase 2 GPU vector pass handles rendering — skip raster bake
-      // to avoid ghost pixels from old OPFS documents. The GPU pass renders
-      // committed strokes at viewport resolution (crisp at any zoom).
-      // Desktop path is unchanged; OPFS schema is untouched.
     }
 
     pushHistoryStep(
@@ -160,6 +158,7 @@ export function commitVectorStrokeOrErase({
   const newStroke: VectorStroke = {
     vecNum: 0,
     layerId: currentLayerId,
+    name: strokeId ?? undefined,
     visible: true,
     locked: false,
     tool: isPencil ? 'pencil' : 'brush',
@@ -171,6 +170,10 @@ export function commitVectorStrokeOrErase({
     opacity: bs.opacity ?? 1.0,
     capStyle: bs.vectorCapStyle ?? 'round',
     joinStyle: bs.vectorJoinStyle ?? 'round',
+    // JS fallback commits baked knots (`applyTaperToKnots` above), so the
+    // widths are authoritative; mark explicitly so the derived-width path
+    // (`bakedWidths === false`, Rust stylus strokes) never re-derives them.
+    bakedWidths: true,
     transform: [1, 0, 0, 1, 0, 0],
     bounds,
     rev: 0,
@@ -185,15 +188,17 @@ export function commitVectorStrokeOrErase({
   const vw = Math.max(0, Math.min(dims.width, Math.ceil(bounds.maxX + vPad)) - vx);
   const vh = Math.max(0, Math.min(dims.height, Math.ceil(bounds.maxY + vPad)) - vy);
 
+  // The stroke-list change reaches Rust through this call on desktop;
+  // web GPU pass renders instead.
   if (isTauriDesktopRuntime()) {
     void nativeRasterizeVectorLayer(
       currentLayerId,
       toNativeVectorStrokes(updatedStrokes),
       true,
-      docId
+      docId,
+      { before: prevStrokes, after: updatedStrokes }
     ).catch(() => {});
   }
-  // Web: Phase 2 GPU vector pass handles rendering — skip raster bake.
 
   pushHistoryStep(
     isPencil ? 'pencil' : 'brush',

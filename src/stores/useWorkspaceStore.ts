@@ -4,12 +4,14 @@ import {
   BOTTOM_DOCK_COL_ID,
   BuiltInWorkspacePresetId,
   CommandActionId,
+  HeaderButtonId,
   DEFAULT_STATUS_BAR_MODULES,
   DEFAULT_WORKSPACE_LOCKS,
   DockPanelId,
   FocusHudConfig,
   FocusHudPoint,
   FocusHudWidgetId,
+  LayerActionBarPosition,
   NavigatorPreviewMode,
   PersistedWorkspaceState,
   QuickAccessItem,
@@ -32,6 +34,7 @@ import {
 } from '../utils/valueCheck';
 import {
   DEFAULT_COMMAND_BAR_IDS,
+  DEFAULT_HEADER_BUTTON_IDS,
   DEFAULT_FOCUS_QUICK_ACTION_IDS,
   DEFAULT_QUICK_ACCESS_ITEMS,
   DEFAULT_QUICK_BRUSH_IDS,
@@ -81,6 +84,7 @@ import {
   resolveDockedRestoreTarget,
 } from '../utils/dockPanelToggle';
 import { createStore } from './createStore';
+import { t } from '../i18n';
 import { uiStoreActions, useUiStore } from './useUiStore';
 
 export interface WorkspaceStoreState {
@@ -97,6 +101,7 @@ export interface WorkspaceStoreState {
   quickBrushPanel: QuickBrushPanelState;
   focusHud: FocusHudConfig;
   commandBarIds: CommandActionId[];
+  headerButtonIds: HeaderButtonId[];
   showStatusBar: boolean;
   showDocumentTabs: boolean;
   showCommandBar: boolean;
@@ -105,9 +110,11 @@ export interface WorkspaceStoreState {
   workspaceLocks: WorkspaceLocks;
   navigatorPreviewMode: NavigatorPreviewMode;
   navigatorSplitRatio: number;
+  layerActionBarPosition: LayerActionBarPosition;
   migratedPanels?: DockPanelId[];
   migratedQuickBrushDefaults?: boolean;
   migratedCommandBarSaveIncremental?: boolean;
+  migratedCommandBarFrequentDefaults?: boolean;
 }
 
 const createInitialWorkspaceState = (): WorkspaceStoreState => {
@@ -126,6 +133,7 @@ const createInitialWorkspaceState = (): WorkspaceStoreState => {
     quickBrushPanel: loaded.quickBrushPanel ?? createDefaultQuickBrushPanelState(),
     focusHud: loaded.focusHud ?? createDefaultFocusHudConfig(),
     commandBarIds: loaded.commandBarIds,
+    headerButtonIds: loaded.headerButtonIds ?? [...DEFAULT_HEADER_BUTTON_IDS],
     showStatusBar: loaded.showStatusBar,
     showDocumentTabs: loaded.showDocumentTabs,
     showCommandBar: loaded.showCommandBar,
@@ -134,9 +142,11 @@ const createInitialWorkspaceState = (): WorkspaceStoreState => {
     workspaceLocks: sanitizeWorkspaceLocks(loaded.workspaceLocks),
     navigatorPreviewMode: loaded.navigatorPreviewMode ?? 'color',
     navigatorSplitRatio: loaded.navigatorSplitRatio ?? DEFAULT_NAVIGATOR_SPLIT_RATIO,
+    layerActionBarPosition: loaded.layerActionBarPosition === 'top' ? 'top' : 'bottom',
     migratedPanels: loaded.migratedPanels,
     migratedQuickBrushDefaults: loaded.migratedQuickBrushDefaults ?? true,
     migratedCommandBarSaveIncremental: loaded.migratedCommandBarSaveIncremental ?? true,
+    migratedCommandBarFrequentDefaults: true,
   };
 };
 
@@ -157,6 +167,7 @@ function persistCurrentWorkspace(): void {
     quickBrushPanel: s.quickBrushPanel,
     focusHud: s.focusHud,
     commandBarIds: s.commandBarIds,
+    headerButtonIds: s.headerButtonIds,
     showStatusBar: s.showStatusBar,
     showDocumentTabs: s.showDocumentTabs,
     showCommandBar: s.showCommandBar,
@@ -165,6 +176,7 @@ function persistCurrentWorkspace(): void {
     workspaceLocks: s.workspaceLocks,
     navigatorPreviewMode: s.navigatorPreviewMode,
     navigatorSplitRatio: s.navigatorSplitRatio,
+    layerActionBarPosition: s.layerActionBarPosition,
     migratedPanels: s.migratedPanels,
     migratedQuickBrushDefaults: s.migratedQuickBrushDefaults ?? true,
     migratedCommandBarSaveIncremental: s.migratedCommandBarSaveIncremental ?? true,
@@ -262,7 +274,7 @@ export const workspaceStoreActions = {
     options?: { includeAppearance?: boolean; appearance?: AppearanceConfig }
   ): SavedWorkspaceProfile {
     const prev = useWorkspaceStore.getState();
-    const trimmedName = rawName.trim().slice(0, 48) || `Workspace ${prev.savedWorkspaces.length + 1}`;
+    const trimmedName = rawName.trim().slice(0, 48) || t('Workspace {n}', { n: prev.savedWorkspaces.length + 1 });
     const nowIso = new Date().toISOString();
     const bundledAppearance = options?.includeAppearance
       ? options.appearance ?? useUiStore.getState().appSettings.appearance
@@ -1020,6 +1032,20 @@ export const workspaceStoreActions = {
     persistCurrentWorkspace();
   },
 
+  setLayerActionBarPosition(position: LayerActionBarPosition): void {
+    const next: LayerActionBarPosition = position === 'top' ? 'top' : 'bottom';
+    useWorkspaceStore.setState({ layerActionBarPosition: next });
+    persistCurrentWorkspace();
+  },
+
+  toggleLayerActionBarPosition(): LayerActionBarPosition {
+    const current = useWorkspaceStore.getState().layerActionBarPosition;
+    const next: LayerActionBarPosition = current === 'top' ? 'bottom' : 'top';
+    useWorkspaceStore.setState({ layerActionBarPosition: next });
+    persistCurrentWorkspace();
+    return next;
+  },
+
   // Command Bar customization
   toggleCommandBarItem(commandId: CommandActionId): void {
     useWorkspaceStore.setState((prev) => {
@@ -1046,7 +1072,19 @@ export const workspaceStoreActions = {
   },
 
   resetCommandBar(): void {
-    useWorkspaceStore.setState({ commandBarIds: [...DEFAULT_COMMAND_BAR_IDS] });
+    useWorkspaceStore.setState({
+      commandBarIds: [...DEFAULT_COMMAND_BAR_IDS],
+      headerButtonIds: [...DEFAULT_HEADER_BUTTON_IDS],
+    });
+    persistCurrentWorkspace();
+  },
+
+  toggleHeaderButton(buttonId: HeaderButtonId): void {
+    useWorkspaceStore.setState((prev) => ({
+      headerButtonIds: prev.headerButtonIds.includes(buttonId)
+        ? prev.headerButtonIds.filter((id) => id !== buttonId)
+        : [...prev.headerButtonIds, buttonId],
+    }));
     persistCurrentWorkspace();
   },
 

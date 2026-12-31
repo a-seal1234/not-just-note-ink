@@ -37,6 +37,7 @@ import {
 } from '../../utils/svgVectorImport';
 import { multiplayerService } from '../../services/multiplayerService';
 import { LayerManagerContext } from './types';
+import { useLiveLayers } from './useLiveLayers';
 import { t } from '../../i18n';
 
 export function useLayerClipboard(ctx: LayerManagerContext) {
@@ -50,6 +51,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     dimensionsRef,
     recordLayerHistory,
   } = ctx;
+  const { adoptEngineLayer } = useLiveLayers(ctx);
 
   const layerClipboardRef = useRef<{
     sourceLayerId: string;
@@ -392,11 +394,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
           recordHistory: true,
         });
         if (snap) {
-          const hydrated = snap.layers.map(fromNativeLayerNodeMeta);
-          layersRef.current = hydrated;
-          setLayers(hydrated);
-          setActiveLayerId(newId);
-          void requestNativeThumbnails(docId, [newId]);
+          adoptEngineLayer(snap, newId);
           return { id: newId, name: layerName };
         }
       }
@@ -405,7 +403,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       setActiveLayerId(newId);
       return { id: newId, name: layerName };
     },
-    [activeSessionIdRef, insertNewLayerItem, layersRef, setActiveLayerId, setLayers]
+    [activeSessionIdRef, adoptEngineLayer, insertNewLayerItem, setActiveLayerId]
   );
 
   // Paste from native Rust selection clipboard, layer copy, or system image clipboard
@@ -425,16 +423,10 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       const newId = `raster-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
       const snap = await nativeSelectionPaste(newId, docId);
       if (!snap) return null;
-      const hydrated = snap.layers.map(fromNativeLayerNodeMeta);
-      layersRef.current = hydrated;
-      setLayers(hydrated);
-      const pastedId = snap.activeLayerId || newId;
-      const pastedLayer = hydrated.find((l) => l.id === pastedId);
-      setActiveLayerId(pastedId);
-      void requestNativeThumbnails(docId, [pastedId]);
+      const pastedLayer = adoptEngineLayer(snap, newId);
       return {
         success: true,
-        layerId: pastedId,
+        layerId: newId,
         layerName:
           pastedLayer?.name ||
           (fallbackName ? t('{name} (Selection)', { name: fallbackName }) : t('Pasted Layer')),
@@ -485,7 +477,14 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     }
 
     return { success: false };
-  }, [activeSessionIdRef, importImageBytesAsLayer, insertNewLayerItem, layersRef, setActiveLayerId, setLayers]);
+  }, [
+    activeSessionIdRef,
+    adoptEngineLayer,
+    importImageBytesAsLayer,
+    insertNewLayerItem,
+    layersRef,
+    setActiveLayerId,
+  ]);
 
   const importImageFileAsLayer = useCallback(
     async (file: File, insertTarget?: LayerInsertTarget): Promise<{ id: string; name: string }> => {
@@ -619,6 +618,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     copySelectionToClipboard,
     markSelectionCopied,
     pasteLayer,
+    adoptEngineLayer,
     importImageFileAsLayer,
     importSvgFileAsVectorLayer,
     pasteLayerFromFile,

@@ -5,6 +5,17 @@ import {
   LiquifyTarget,
   isFolderLikeLayer,
 } from '../../types/editor';
+import { t } from '../../i18n';
+
+/**
+ * The engine names the first two layers of a new canvas in English. Shows those two in the UI
+ * language and every other name exactly as the artist typed it.
+ */
+export function displayLayerName(name: string): string {
+  if (name === 'Layer 1') return t('Layer {n}', { n: 1 });
+  if (name === 'Background') return t('Background');
+  return name;
+}
 
 export function isBackgroundLayerId(id: string): boolean {
   return id === 'layer-bg' || id.startsWith('layer-bg');
@@ -96,17 +107,141 @@ export function computeLayerSelection(
   }
 }
 
+export function isLayerEffectivelyLocked(
+  layers: ReadonlyArray<Pick<LayerItem, 'id' | 'parentId' | 'locked'>>,
+  layerId: string | null | undefined
+): boolean {
+  if (!layerId) return false;
+  const byId = new Map(layers.map((l) => [l.id, l] as const));
+  let cur = byId.get(layerId);
+  let depth = 0;
+  while (cur && depth < 64) {
+    if (cur.locked) return true;
+    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    depth++;
+  }
+  return false;
+}
+
+export function hasLockedDescendant(
+  layers: ReadonlyArray<LayerItem>,
+  folderId: string | null | undefined
+): boolean {
+  if (!folderId) return false;
+  const target = layers.find((l) => l.id === folderId);
+  if (!isFolderLikeLayer(target)) return false;
+  const byId = new Map(layers.map((l) => [l.id, l] as const));
+  for (const descId of getFolderDescendantIds(layers as LayerItem[], folderId)) {
+    if (byId.get(descId)?.locked) return true;
+  }
+  return false;
+}
+
+export function isLayerProtectedFromDelete(
+  layers: ReadonlyArray<LayerItem>,
+  layerId: string | null | undefined
+): boolean {
+  if (!layerId) return false;
+  return isLayerEffectivelyLocked(layers, layerId) || hasLockedDescendant(layers, layerId);
+}
+
+export type DeleteLockReason = 'group' | 'layer';
+
+export function hasLockedAncestor(
+  layers: ReadonlyArray<Pick<LayerItem, 'id' | 'parentId' | 'locked'>>,
+  layerId: string | null | undefined
+): boolean {
+  if (!layerId) return false;
+  const byId = new Map(layers.map((l) => [l.id, l] as const));
+  let parentId = byId.get(layerId)?.parentId ?? null;
+  let depth = 0;
+  while (parentId && depth < 64) {
+    const parent = byId.get(parentId);
+    if (!parent) break;
+    if (parent.locked) return true;
+    parentId = parent.parentId ?? null;
+    depth++;
+  }
+  return false;
+}
+
+export function getEffectiveLockReason(
+  layers: ReadonlyArray<Pick<LayerItem, 'id' | 'parentId' | 'locked' | 'type'>>,
+  layerId: string | null | undefined
+): DeleteLockReason | null {
+  if (!layerId) return null;
+  const byId = new Map(layers.map((l) => [l.id, l] as const));
+  const target = byId.get(layerId);
+  if (!target) return null;
+  if (hasLockedAncestor(layers, layerId) || (isFolderLikeLayer(target) && target.locked)) {
+    return 'group';
+  }
+  return target.locked ? 'layer' : null;
+}
+
+export function getDeleteLockReason(
+  layers: ReadonlyArray<LayerItem>,
+  selectedIds: ReadonlyArray<string>,
+  activeId?: string | null
+): DeleteLockReason | null {
+  const targets = selectedIds.length > 0 ? selectedIds : activeId ? [activeId] : [];
+  if (targets.length === 0) return null;
+
+  const byId = new Map(layers.map((l) => [l.id, l] as const));
+  let blockedByLayer = false;
+
+  for (const id of targets) {
+    const target = byId.get(id);
+    if (!target) continue;
+
+    // Inside a locked group, target itself is a locked group, or target is a locked layer
+    const effectiveReason = getEffectiveLockReason(layers, id);
+    if (effectiveReason === 'group') return 'group';
+    if (effectiveReason === 'layer') {
+      blockedByLayer = true;
+      continue;
+    }
+
+    // Unlocked group containing locked descendants
+    if (isFolderLikeLayer(target)) {
+      for (const descId of getFolderDescendantIds(layers as LayerItem[], id)) {
+        const desc = byId.get(descId);
+        if (!desc?.locked) continue;
+        if (isFolderLikeLayer(desc)) return 'group';
+        blockedByLayer = true;
+      }
+    }
+  }
+
+  return blockedByLayer ? 'layer' : null;
+}
+
+export function areDeleteTargetsBlockedByLock(
+  layers: ReadonlyArray<LayerItem>,
+  selectedIds: ReadonlyArray<string>,
+  activeId: string | null | undefined
+): boolean {
+  const targets = selectedIds.length > 0 ? selectedIds : activeId ? [activeId] : [];
+  if (targets.length === 0) return false;
+  return targets.some((id) => isLayerProtectedFromDelete(layers, id));
+}
+
 // Pure batch deletion helper
 export function computeBatchDeleteLayers(
   layers: LayerItem[],
   selectedIds: string[],
-  activeId: string
+  activeId: string,
+  options?: { ignoreLocks?: boolean }
 ): { nextLayers: LayerItem[]; deletedIds: string[]; nextActiveId: string } {
   let targets = [...selectedIds];
   if (targets.length === 0 && activeId) {
     targets = [activeId];
   }
   if (targets.length === 0) {
+    return { nextLayers: layers, deletedIds: [], nextActiveId: activeId };
+  }
+
+  if (!options?.ignoreLocks && targets.some((id) => isLayerProtectedFromDelete(layers, id))) {
     return { nextLayers: layers, deletedIds: [], nextActiveId: activeId };
   }
 
@@ -160,6 +295,315 @@ export function computeBatchDeleteLayers(
     nextLayers,
     deletedIds: Array.from(allToDelete),
     nextActiveId,
+  };
+}
+
+/**
+ * Returns the canonical pre-order DFS flattening of the layer tree so every folder is
+ * immediately followed by all of its recursive descendants in one contiguous slice, preserving
+ * relative sibling order at every level (matching `buildLayerTree` and the Rust compositor).
+ * Returns the original array reference when already in canonical order.
+ */
+export function normalizeLayerTreeOrder(layers: LayerItem[]): LayerItem[] {
+  if (layers.length <= 1) return layers;
+
+  const byId = new Map<string, LayerItem>();
+  for (const layer of layers) {
+    byId.set(layer.id, layer);
+  }
+
+  const childrenByParent = new Map<string, LayerItem[]>();
+  const roots: LayerItem[] = [];
+  for (const layer of layers) {
+    const pid = layer.parentId;
+    if (pid && pid !== layer.id && byId.has(pid)) {
+      let list = childrenByParent.get(pid);
+      if (!list) {
+        list = [];
+        childrenByParent.set(pid, list);
+      }
+      list.push(layer);
+    } else {
+      roots.push(layer);
+    }
+  }
+
+  const ordered: LayerItem[] = [];
+  const visited = new Set<string>();
+  const visit = (node: LayerItem) => {
+    if (visited.has(node.id)) return;
+    visited.add(node.id);
+    ordered.push(node);
+    const children = childrenByParent.get(node.id);
+    if (children) {
+      for (const child of children) {
+        visit(child);
+      }
+    }
+  };
+
+  for (const root of roots) {
+    visit(root);
+  }
+  // Safety fallback for cyclic parentId references (if ever encountered in corrupt data)
+  if (ordered.length < layers.length) {
+    for (const layer of layers) {
+      visit(layer);
+    }
+  }
+
+  let unchanged = ordered.length === layers.length;
+  if (unchanged) {
+    for (let i = 0; i < layers.length; i++) {
+      if (ordered[i] !== layers[i]) {
+        unchanged = false;
+        break;
+      }
+    }
+  }
+  return unchanged ? layers : ordered;
+}
+
+/**
+ * Returns the last index in `layers` occupied by `folderId` or any of its recursive descendants.
+ */
+export function getLastSubtreeIndex(layers: ReadonlyArray<LayerItem>, folderId: string): number {
+  const folderIdx = layers.findIndex((l) => l.id === folderId);
+  if (folderIdx < 0) return -1;
+  const descendants = new Set(getFolderDescendantIds(layers as LayerItem[], folderId));
+  let lastIdx = folderIdx;
+  for (let i = folderIdx + 1; i < layers.length; i++) {
+    if (descendants.has(layers[i].id)) {
+      lastIdx = i;
+    }
+  }
+  return lastIdx;
+}
+
+/**
+ * Pure helper to move a single layer (or folder subtree) into `targetFolderId` (or to root when
+ * `null`), relocating it into a contiguous tree position.
+ */
+export function computeMoveLayerToFolder(
+  layers: LayerItem[],
+  id: string,
+  targetFolderId: string | null
+): LayerItem[] {
+  const item = layers.find((l) => l.id === id);
+  if (!item || item.id === targetFolderId || item.parentId === targetFolderId) {
+    return layers;
+  }
+
+  if (isFolderLikeLayer(item) && targetFolderId) {
+    let curr: LayerItem | undefined = layers.find((l) => l.id === targetFolderId);
+    let depth = 0;
+    while (curr && depth < 64) {
+      if (curr.id === id) return layers;
+      curr = curr.parentId ? layers.find((l) => l.id === curr?.parentId) : undefined;
+      depth++;
+    }
+  }
+
+  // Remember the topmost enclosing ancestor before moving out to root
+  let topOldAncestorId: string | null = null;
+  if (!targetFolderId && item.parentId) {
+    let curr: LayerItem | undefined = layers.find((l) => l.id === item.parentId);
+    let depth = 0;
+    while (curr && depth < 64) {
+      topOldAncestorId = curr.id;
+      curr = curr.parentId ? layers.find((l) => l.id === curr?.parentId) : undefined;
+      depth++;
+    }
+  }
+
+  const movingIds = new Set<string>([id]);
+  if (isFolderLikeLayer(item)) {
+    for (const descId of getFolderDescendantIds(layers, id)) {
+      movingIds.add(descId);
+    }
+  }
+
+  const movingItems = layers
+    .filter((l) => movingIds.has(l.id))
+    .map((l) => (l.id === id ? { ...l, parentId: targetFolderId } : l));
+
+  const remaining = layers.filter((l) => !movingIds.has(l.id));
+  let insertIdx = 0;
+  if (targetFolderId) {
+    const folderIdx = remaining.findIndex((l) => l.id === targetFolderId);
+    if (folderIdx < 0) return layers;
+    insertIdx = folderIdx + 1;
+  } else if (topOldAncestorId) {
+    const lastAncIdx = getLastSubtreeIndex(remaining, topOldAncestorId);
+    insertIdx = lastAncIdx >= 0 ? lastAncIdx + 1 : 0;
+  }
+
+  remaining.splice(insertIdx, 0, ...movingItems);
+  return normalizeLayerTreeOrder(remaining);
+}
+
+export interface ResolvedLayerDropTarget {
+  /** Layer ID passed to `onReorderLayers` (e.g. enclosing folder when exiting a group). */
+  targetId: string;
+  position: 'above' | 'below' | 'inside';
+  /** Row where the drop indicator should be rendered. */
+  visualRowId: string;
+  /** Target nesting depth of the dropped layer (0 = root full-width line, >0 = indented line). */
+  targetDepth: number;
+}
+
+export interface ResolveLayerDropTargetParams {
+  layers: ReadonlyArray<LayerItem>;
+  draggedIds: ReadonlyArray<string>;
+  hoveredLayerId: string;
+  yRatio: number;
+  isLastVisibleRow?: boolean;
+  isPastBottomEdge?: boolean;
+  visibleLayerIds?: ReadonlySet<string> | null;
+}
+
+/**
+ * Resolves the logical drop target, visual indicator row, and target nesting depth when
+ * dragging layers over a row in the Layers panel.
+ */
+export function resolveLayerDropTarget({
+  layers,
+  draggedIds,
+  hoveredLayerId,
+  yRatio,
+  isLastVisibleRow = false,
+  isPastBottomEdge = false,
+  visibleLayerIds = null,
+}: ResolveLayerDropTargetParams): ResolvedLayerDropTarget | null {
+  const byId = new Map(layers.map((l) => [l.id, l] as const));
+  const targetLayer = byId.get(hoveredLayerId);
+  if (!targetLayer) return null;
+
+  const getDepth = (layer: LayerItem): number => {
+    let d = 0;
+    let cur = layer.parentId;
+    const seen = new Set<string>([layer.id]);
+    while (cur && !seen.has(cur) && d < 64) {
+      seen.add(cur);
+      const p = byId.get(cur);
+      if (!p) break;
+      d += 1;
+      cur = p.parentId;
+    }
+    return d;
+  };
+
+  const isRowVisible = (l: LayerItem): boolean =>
+    !visibleLayerIds || visibleLayerIds.has(l.id);
+
+  const targetDepth = getDepth(targetLayer);
+
+  // 1. Dragging into empty space strictly below the bottom-most nested row -> root below topmost ancestor
+  if (isLastVisibleRow && targetLayer.parentId && isPastBottomEdge) {
+    let topAnc: LayerItem = targetLayer;
+    let depth = 0;
+    while (topAnc.parentId && depth < 64) {
+      const parent = byId.get(topAnc.parentId);
+      if (!parent) break;
+      topAnc = parent;
+      depth++;
+    }
+    if (!draggedIds.includes(topAnc.id)) {
+      return {
+        targetId: topAnc.id,
+        position: 'below',
+        visualRowId: hoveredLayerId,
+        targetDepth: getDepth(topAnc),
+      };
+    }
+    return {
+      targetId: hoveredLayerId,
+      position: 'below',
+      visualRowId: hoveredLayerId,
+      targetDepth,
+    };
+  }
+
+  // 2. Folder rows (expanded with visible children vs collapsed/empty)
+  if (isFolderLikeLayer(targetLayer)) {
+    const hasVisibleChildren =
+      !targetLayer.collapsed &&
+      layers.some((l) => l.parentId === targetLayer.id && isRowVisible(l));
+    if (hasVisibleChildren) {
+      if (yRatio <= 0.25) {
+        return {
+          targetId: hoveredLayerId,
+          position: 'above',
+          visualRowId: hoveredLayerId,
+          targetDepth,
+        };
+      }
+      return {
+        targetId: hoveredLayerId,
+        position: 'inside',
+        visualRowId: hoveredLayerId,
+        targetDepth: targetDepth + 1,
+      };
+    }
+    if (yRatio <= 0.25) {
+      return {
+        targetId: hoveredLayerId,
+        position: 'above',
+        visualRowId: hoveredLayerId,
+        targetDepth,
+      };
+    }
+    if (yRatio < 0.75) {
+      return {
+        targetId: hoveredLayerId,
+        position: 'inside',
+        visualRowId: hoveredLayerId,
+        targetDepth: targetDepth + 1,
+      };
+    }
+    return {
+      targetId: hoveredLayerId,
+      position: 'below',
+      visualRowId: hoveredLayerId,
+      targetDepth,
+    };
+  }
+
+  // 3. Non-folder layers: check if this is the last visible child of an enclosing parent folder
+  if (yRatio <= 0.5) {
+    return {
+      targetId: hoveredLayerId,
+      position: 'above',
+      visualRowId: hoveredLayerId,
+      targetDepth,
+    };
+  }
+
+  if (targetLayer.parentId && yRatio >= 0.75) {
+    const parent = byId.get(targetLayer.parentId);
+    if (parent && !draggedIds.includes(parent.id)) {
+      const visibleSiblings = layers.filter(
+        (l) => l.parentId === parent.id && isRowVisible(l)
+      );
+      const isLastVisibleChild =
+        visibleSiblings.length > 0 &&
+        visibleSiblings[visibleSiblings.length - 1].id === targetLayer.id;
+      if (isLastVisibleChild) {
+        return {
+          targetId: parent.id,
+          position: 'below',
+          visualRowId: hoveredLayerId,
+          targetDepth: getDepth(parent),
+        };
+      }
+    }
+  }
+
+  return {
+    targetId: hoveredLayerId,
+    position: 'below',
+    visualRowId: hoveredLayerId,
+    targetDepth,
   };
 }
 
@@ -376,6 +820,25 @@ export function computeMergeFolderLayers(
   };
 }
 
+export function createFolderLayer(
+  id: string,
+  name: string,
+  parentId: string | null = null
+): LayerItem {
+  return {
+    id,
+    name,
+    type: 'folder',
+    visible: true,
+    opacity: 1,
+    blendMode: 'pass-through',
+    locked: false,
+    collapsed: false,
+    parentId,
+    thumbnailUrl: '',
+  };
+}
+
 export function computeGroupLayers(
   layers: LayerItem[],
   selectedIds: string[],
@@ -401,25 +864,16 @@ export function computeGroupLayers(
 
   const folderId = customFolderId || `folder-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
   let count = 1;
+  const prefixes = [t('Folder {n}', { n: '' }), 'Folder '];
   layers.forEach((l) => {
-    if (l.type === 'folder' && l.name.startsWith('Folder ')) {
-      const num = parseInt(l.name.replace('Folder ', ''), 10);
+    const prefix = l.type === 'folder' ? prefixes.find((p) => l.name.startsWith(p)) : undefined;
+    if (prefix !== undefined) {
+      const num = parseInt(l.name.slice(prefix.length), 10);
       if (!isNaN(num) && num >= count) count = num + 1;
     }
   });
 
-  const newFolder: LayerItem = {
-    id: folderId,
-    name: `Folder ${count}`,
-    type: 'folder',
-    visible: true,
-    opacity: 1,
-    blendMode: 'pass-through',
-    locked: false,
-    collapsed: false,
-    parentId: folderParentId,
-    thumbnailUrl: '',
-  };
+  const newFolder = createFolderLayer(folderId, t('Folder {n}', { n: count }), folderParentId);
 
   const movingIds = new Set<string>();
   const getDescendants = (parentId: string) => {
@@ -445,14 +899,29 @@ export function computeGroupLayers(
     });
 
   const remaining = layers.filter((l) => !movingIds.has(l.id));
-  const targetInsertIdx = Math.min(minIdx, remaining.length);
+  let targetInsertIdx = Math.min(minIdx, remaining.length);
+  if (folderParentId === null && targetInsertIdx < remaining.length) {
+    // Avoid splitting an existing folder when grouping mixed-parent layers at root level
+    let enclosing = remaining[targetInsertIdx];
+    let depth = 0;
+    while (enclosing?.parentId && depth < 64) {
+      const parent = remaining.find((l) => l.id === enclosing.parentId);
+      if (!parent) break;
+      enclosing = parent;
+      depth++;
+    }
+    if (enclosing && enclosing !== remaining[targetInsertIdx]) {
+      const topIdx = remaining.findIndex((l) => l.id === enclosing.id);
+      if (topIdx >= 0) targetInsertIdx = topIdx;
+    }
+  }
 
-  const nextLayers = [
+  const nextLayers = normalizeLayerTreeOrder([
     ...remaining.slice(0, targetInsertIdx),
     newFolder,
     ...movingItems,
     ...remaining.slice(targetInsertIdx),
-  ];
+  ]);
 
   return { nextLayers, newFolder };
 }
@@ -522,12 +991,18 @@ export function computeBatchReorderLayers(
   let insertIdx = newTargetIdx;
   if (position === 'above') {
     insertIdx = newTargetIdx;
-  } else if (position === 'below' || position === 'inside') {
+  } else if (position === 'inside') {
     insertIdx = newTargetIdx + 1;
+  } else {
+    // 'below': if target is a folder, skip past all of its descendants so we never split
+    // a folder away from its children in the flat layer array.
+    insertIdx = isFolderLikeLayer(targetItem)
+      ? getLastSubtreeIndex(remaining, targetId) + 1
+      : newTargetIdx + 1;
   }
 
   remaining.splice(insertIdx, 0, ...movingItems);
-  return remaining;
+  return normalizeLayerTreeOrder(remaining);
 }
 
 // Pure batch visibility toggle

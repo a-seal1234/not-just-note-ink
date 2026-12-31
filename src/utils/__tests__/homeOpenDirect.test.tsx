@@ -11,7 +11,10 @@ import {
   useDocumentStore,
   useUiStore,
 } from '../../stores';
+import { projectStoreActions } from '../../stores/useProjectStore';
 import { DocumentTab, LayerItem } from '../../types/editor';
+import type { ComicProject } from '../../types/project';
+import { clearNativeLayer, initNativeEngineBridge } from '../nativeEngineBridge';
 import { RecentDocument } from '../recentDocumentsManager';
 
 const mockOpenFile = vi.fn();
@@ -118,6 +121,8 @@ describe('Home screen direct file opening', () => {
     loadDocument: vi.fn(),
     switchDocumentSession: vi.fn(),
     resizeCanvas: vi.fn(),
+    moveLayerContents: vi.fn(() => []),
+    runAfterHistory: (task) => task(),
     copyLayer: vi.fn(() => null),
     pasteLayer: vi.fn(async () => ({ success: false })),
     deleteLayer: vi.fn(),
@@ -196,6 +201,205 @@ describe('Home screen direct file opening', () => {
     expect(useDocumentStore.getState().activeDocumentId).toBe(
       useDocumentStore.getState().documents[0].id
     );
+  });
+
+  it('saves no incremental copy of a project page', async () => {
+    const params = makeParams();
+    mountLifecycle(params);
+    const tab = { id: 'd', name: 'page_001', sourcePath: '/art/M/pages/page_001.ink', layers: [baseLayer] };
+    documentStoreActions.commitDocumentState({
+      documents: [tab as unknown as DocumentTab],
+      activeDocumentId: 'd',
+    });
+    const page = { id: 'a', path: '/art/M/pages/page_001.ink', missing: false };
+    projectStoreActions.setProject({ path: '/art/M/M.inkproj', pages: [page] } as unknown as ComicProject);
+    await act(async () => hookApi!.handleSaveIncremental());
+    projectStoreActions.setProject(null);
+    expect(params.showToast).toHaveBeenCalledWith(expect.stringContaining('no incremental copies'));
+    expect(mockTauriInvoke).not.toHaveBeenCalledWith(expect.stringContaining('incremental'), expect.anything());
+    expect(useDocumentStore.getState().documents[0].sourcePath).toBe(tab.sourcePath);
+  });
+
+  it('says when correction layers were left out, and only then', async () => {
+    mountLifecycle(makeParams());
+    const open = async (name: string, skippedCorrectionLayers: number) => {
+      mockOpenFile.mockResolvedValue({
+        name,
+        dimensions: { width: 1600, height: 2400, dpi: 600 },
+        colorMode: 'color',
+        layers: [baseLayer],
+        skippedCorrectionLayers,
+      });
+      await act(async () => {
+        await hookApi!.handleProcessFile(new File([new Uint8Array([1])], name));
+      });
+    };
+    const dialog = () => useUiStore.getState().appDialog;
+    const close = () => act(async () => uiStoreActions.resolveAppDialog(true));
+
+    await open('plain.clip', 0);
+    expect(dialog().isOpen).toBe(false);
+    // Files opened together: each message waits for the one before
+    await open('cover.clip', 3);
+    await open('back.clip', 1);
+    expect(dialog().message).toContain('3 correction layer(s) of "cover.clip"');
+    await close();
+    await vi.waitFor(() =>
+      expect(dialog().message).toContain('1 correction layer(s) of "back.clip"')
+    );
+    await close();
+    expect(dialog().isOpen).toBe(false);
+  });
+
+  describe('saving a .clip file', () => {
+    const path = '/home/me/page.clip';
+    const saveCalls = () =>
+      mockTauriInvoke.mock.calls.filter(([cmd]) => /save|write/.test(String(cmd)));
+
+    const openClip = async () => {
+      (globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+      mountLifecycle(makeParams());
+      mockOpenFile.mockResolvedValue({
+        name: 'page',
+        dimensions: { width: 512, height: 512, dpi: 300 },
+        colorMode: 'color',
+        layers: [baseLayer],
+      });
+      await act(async () => {
+        await hookApi!.handleProcessFile(new File([new Uint8Array([1])], 'page.clip'), {
+          sourcePath: path,
+        });
+      });
+      const id = useDocumentStore.getState().activeDocumentId!;
+      documentStoreActions.setDocuments((prev) => prev.map((d) => ({ ...d, isDirty: true })));
+      mockTauriInvoke.mockClear();
+      return id;
+    };
+
+    it('writes into the file it was opened from', async () => {
+      const id = await openClip();
+      mockSaveRecentDocument.mockClear();
+      mockTauriInvoke.mockResolvedValue({ bytesWritten: 4711, previewDataUrl: 'data:page' });
+      await act(async () => {
+        expect(await hookApi!.handleSaveDocumentById(id)).toBe('saved');
+      });
+      expect(saveCalls()).toEqual([['native_engine_save_clip', { docId: id, path }]]);
+      expect(mockSaveRecentDocument).toHaveBeenCalledWith(
+        expect.objectContaining({ coverUrl: 'data:page', size: 4711 })
+      );
+      const doc = useDocumentStore.getState().documents[0];
+      expect(doc.isDirty).toBe(false);
+      expect(doc.savedFileInfo).toMatchObject({ path, extension: '.clip' });
+    });
+
+    it('waits for edits that are still on their way to the engine', async () => {
+      const id = await openClip();
+      let finish = () => {};
+      mockTauriInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === 'native_engine_is_active') return true;
+        if (cmd === 'native_engine_clear_layer') await new Promise<void>((resolve) => (finish = resolve));
+        return { bytesWritten: 1, previewDataUrl: null };
+      });
+      await initNativeEngineBridge();
+      await act(async () => {
+        const edit = clearNativeLayer(id, baseLayer.id);
+        const pending = hookApi!.handleSaveDocumentById(id);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(saveCalls()).toHaveLength(0);
+        finish();
+        await edit;
+        expect(await pending).toBe('saved');
+      });
+      expect(saveCalls()).toHaveLength(1);
+      delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
+      expect(await initNativeEngineBridge()).toBe(false);
+    });
+
+    it('asks once before it saves without the rulers', async () => {
+      const id = await openClip();
+      mockTauriInvoke.mockResolvedValue({ bytesWritten: 1, previewDataUrl: null });
+      documentStoreActions.setPerspectiveRuler({} as never);
+      const save = async (answer?: boolean) => {
+        let result: unknown;
+        await act(async () => {
+          const pending = hookApi!.handleSaveDocumentById(id);
+          if (answer !== undefined) {
+            await vi.waitFor(() => expect(useUiStore.getState().appDialog.isOpen).toBe(true));
+            expect(saveCalls()).toHaveLength(0);
+            uiStoreActions.resolveAppDialog(answer);
+          }
+          result = await pending;
+        });
+        return result;
+      };
+      expect(await save(false)).toBe('canceled');
+      expect(useDocumentStore.getState().documents[0].isDirty).toBe(true);
+      expect(await save(true)).toBe('saved');
+      expect(await save()).toBe('saved');
+      expect(saveCalls()).toHaveLength(2);
+
+      // Another kind of ruler was not part of the answer
+      mockTauriInvoke.mockClear();
+      documentStoreActions.setStraightRuler({} as never);
+      expect(await save(false)).toBe('canceled');
+    });
+
+    it('does not drop an animation timeline that the engine does not know', async () => {
+      const id = await openClip();
+      documentStoreActions.setAnimationTimeline({ fps: 12, cels: {} } as never);
+      await act(async () => {
+        const pending = hookApi!.handleSaveDocumentById(id);
+        await vi.waitFor(() => expect(useUiStore.getState().appDialog.isOpen).toBe(true));
+        expect(useUiStore.getState().appDialog.detail).toContain('timeline');
+        uiStoreActions.resolveAppDialog(false);
+        expect(await pending).toBe('canceled');
+      });
+      expect(saveCalls()).toHaveLength(0);
+    });
+
+    it('offers .ink when the drawing cannot be stored, and keeps the document unsaved if declined', async () => {
+      const id = await openClip();
+      mockTauriInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === 'native_engine_save_clip') throw new Error('cannot store this yet: a mask');
+        return null;
+      });
+      let result: Promise<unknown> = Promise.resolve();
+      await act(async () => {
+        result = hookApi!.handleSaveDocumentById(id);
+        await vi.waitFor(() => expect(useUiStore.getState().appDialog.isOpen).toBe(true));
+      });
+      expect(useUiStore.getState().appDialog).toMatchObject({
+        detail: 'cannot store this yet: a mask',
+        confirmLabel: 'Save As .ink',
+      });
+      await act(async () => {
+        uiStoreActions.resolveAppDialog(false);
+        expect(await result).toBe('canceled');
+      });
+      expect(saveCalls()).toHaveLength(1);
+      expect(useDocumentStore.getState().documents[0].isDirty).toBe(true);
+    });
+
+    it('never writes another format into the .clip file', async () => {
+      const id = await openClip();
+      mockTauriInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === 'native_engine_save_clip') throw new Error('no');
+        return { canceled: true };
+      });
+      await act(async () => {
+        const result = hookApi!.handleSaveDocumentById(id);
+        await vi.waitFor(() => expect(useUiStore.getState().appDialog.isOpen).toBe(true));
+        uiStoreActions.resolveAppDialog(true);
+        await result;
+      });
+      const others = mockTauriInvoke.mock.calls.filter(([c]) => c !== 'native_engine_save_clip');
+      expect(JSON.stringify(others)).not.toContain(path);
+      expect(others).toHaveLength(1);
+      expect(others[0][0]).toBe('native_pick_save_path');
+      expect((others[0][1] as { filters: unknown[] }).filters[0]).toMatchObject({
+        extensions: ['ink'],
+      });
+    });
   });
 
   it('opens a recent document directly in workspace using its persisted FileSystemFileHandle', async () => {

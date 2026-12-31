@@ -1,4 +1,4 @@
-// Checks the `latest.json` that tauri-action left on the (draft) release: both matrix jobs merge
+// Checks the `latest.json` that tauri-action left on the (draft) release: every matrix job merges
 // their platform into the same asset, so a race can drop one of them. Fails with the list of
 // missing platforms and the keys the file has.
 //
@@ -12,7 +12,11 @@ const tagName = (process.env.TAG_NAME || "").trim();
 const expectedVersion = (process.env.EXPECTED_VERSION || "").trim().replace(/^v/i, "");
 const required = (process.env.REQUIRED_PLATFORMS || "").split(",").map((s) => s.trim()).filter(Boolean);
 // Updater bundle each platform key must point at.
-const expectedSuffix = { "linux-x86_64": [".AppImage"], "windows-x86_64": [".exe", ".msi"] };
+const expectedSuffix = {
+  "linux-x86_64": [".AppImage"],
+  "windows-x86_64": [".exe", ".msi"],
+  "darwin-aarch64": [".app.tar.gz"],
+};
 
 const headers = {
   Accept: "application/vnd.github+json",

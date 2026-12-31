@@ -214,10 +214,10 @@ pub fn surface_created(window: usize, width: u32, height: u32) -> i32 {
             return 0;
         }
         let (tx, rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
-        engine.send_command(EngineCommand::AttachSurface {
+        engine.send_command(EngineCommand::Njn(NjnCommand::AttachSurface {
             target: android_target(window),
             done: tx,
-        });
+        }));
         return match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(Ok(())) => {
                 ENGINE_ACTIVE.store(true, Ordering::SeqCst);
@@ -530,7 +530,7 @@ pub fn surface_destroyed() -> i32 {
         return 0;
     };
     let (tx, rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
-    engine.send_command(EngineCommand::DetachSurface { done: tx });
+    engine.send_command(EngineCommand::Njn(NjnCommand::DetachSurface { done: tx }));
     match rx.recv_timeout(std::time::Duration::from_secs(5)) {
         Ok(Ok(())) => {
             ENGINE_ACTIVE.store(false, Ordering::SeqCst);
@@ -1278,13 +1278,13 @@ pub fn vector_stroke_begin(
     style: ink_engine::vector::ActiveVectorToolStyle,
     sample: ink_engine::vector::RawPointerSample,
 ) {
-    send(EngineCommand::VectorStrokeBegin {
+    send(EngineCommand::Njn(NjnCommand::VectorStrokeBegin {
         doc_id,
         layer_id,
         temp_id,
         style,
         sample,
-    });
+    }));
 }
 
 pub fn vector_stroke_push_points(
@@ -1293,12 +1293,12 @@ pub fn vector_stroke_push_points(
     temp_id: String,
     samples: Vec<ink_engine::vector::RawPointerSample>,
 ) {
-    send(EngineCommand::VectorStrokePushPoints {
+    send(EngineCommand::Njn(NjnCommand::VectorStrokePushPoints {
         doc_id,
         layer_id,
         temp_id,
         samples,
-    });
+    }));
 }
 
 pub fn vector_stroke_end(
@@ -1311,24 +1311,24 @@ pub fn vector_stroke_end(
         let guard = RUNTIME.lock().ok()?;
         let rt = guard.as_ref()?;
         let (tx, rx) = crossbeam_channel::bounded(1);
-        rt.engine.send_command(EngineCommand::VectorStrokeEnd {
+        rt.engine.send_command(EngineCommand::Njn(NjnCommand::VectorStrokeEnd {
             doc_id,
             layer_id,
             temp_id,
             defer_to_host,
             reply: Some(tx),
-        });
+        }));
         rx
     };
     rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()
 }
 
 pub fn vector_stroke_cancel(doc_id: String, layer_id: String, temp_id: String) {
-    send(EngineCommand::VectorStrokeCancel {
+    send(EngineCommand::Njn(NjnCommand::VectorStrokeCancel {
         doc_id,
         layer_id,
         temp_id,
-    });
+    }));
 }
 
 // ---------------------------------------------------------------------------------------

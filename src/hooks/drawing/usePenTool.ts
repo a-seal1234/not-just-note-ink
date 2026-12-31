@@ -9,6 +9,7 @@ import type {
   VectorKnot,
   VectorStroke,
 } from '../../types/editor';
+import { isPixelOnlyVectorLayer } from '../../types/editor';
 import {
   computeBezierPathBounds,
   findClosestPointOnBezierPath,
@@ -149,6 +150,7 @@ export function usePenTool({
     if (
       !activeLayer ||
       (activeLayer.type !== 'raster' && activeLayer.type !== 'vector') ||
+      isPixelOnlyVectorLayer(activeLayer) ||
       activeLayer.locked ||
       !isLayerEffectivelyVisible(activeLayer)
     ) {
@@ -223,7 +225,8 @@ export function usePenTool({
           activeLayerId,
           toNativeVectorStrokes(updatedStrokes),
           true,
-          docId
+          docId,
+          { before: prevStrokes, after: updatedStrokes }
         )
           .then(() => updateLayerThumbnail(activeLayerId, true))
           .catch(() => {});
@@ -356,8 +359,9 @@ export function usePenTool({
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+        interactiveToolBridge.cancelTextOpening ||
+        (target &&
+          (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT'))
       ) {
         return;
       }
@@ -386,6 +390,7 @@ export function usePenTool({
       if (
         !activeLayer ||
         (activeLayer.type !== 'raster' && activeLayer.type !== 'vector') ||
+        isPixelOnlyVectorLayer(activeLayer) ||
         activeLayer.locked ||
         !isLayerEffectivelyVisible(activeLayer)
       ) {

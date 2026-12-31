@@ -449,26 +449,7 @@ fn build_seamless_mip_pyramid_r8(w: u32, h: u32, base_r8: Vec<u8>) -> Vec<(u32, 
     mips.push((w, h, base_r8));
     for _ in 1..levels {
         let (sw, sh, ref src) = *mips.last().unwrap();
-        let dw = (sw / 2).max(1);
-        let dh = (sh / 2).max(1);
-        let mut dst = vec![0u8; (dw as usize) * (dh as usize)];
-        for y in 0..dh {
-            let sy0 = (y * 2).min(sh - 1);
-            let sy1 = (y * 2 + 1) % sh;
-            let r0 = (sy0 * sw) as usize;
-            let r1 = (sy1 * sw) as usize;
-            let dr = (y * dw) as usize;
-            for x in 0..dw {
-                let sx0 = (x * 2).min(sw - 1) as usize;
-                let sx1 = ((x * 2 + 1) % sw) as usize;
-                let sum = src[r0 + sx0] as u32
-                    + src[r0 + sx1] as u32
-                    + src[r1 + sx0] as u32
-                    + src[r1 + sx1] as u32;
-                dst[dr + x as usize] = ((sum + 2) >> 2) as u8;
-            }
-        }
-        mips.push((dw, dh, dst));
+        mips.push(super::mipmap::halve_mip(src, sw, sh, 1));
     }
     mips
 }

@@ -131,6 +131,7 @@ export type ModifierKeySlot =
   | 'alt'
   | 'ctrlSpace'
   | 'shiftSpace'
+  | 'altSpace'
   | 'ctrlAlt'
   | 'shiftAlt'
   | 'rightClick'
@@ -160,6 +161,7 @@ export interface ModifierKeySettings {
   alt: ModifierAction;
   ctrlSpace: ModifierAction;
   shiftSpace: ModifierAction;
+  altSpace: ModifierAction;
   ctrlAlt: ModifierAction;
   shiftAlt: ModifierAction;
   rightClick: ModifierAction;
@@ -186,6 +188,7 @@ export const DEFAULT_MODIFIER_KEY_SETTINGS: ModifierKeySettings = {
   alt: 'eyedropper',
   ctrlSpace: 'zoom-drag',
   shiftSpace: 'rotate',
+  altSpace: 'none',
   ctrlAlt: 'brush-size',
   shiftAlt: 'brush-size',
   rightClick: 'eyedropper',
@@ -288,9 +291,11 @@ export interface AppSettings {
   appearance: AppearanceConfig;
   interfaceScale: number;
   showCheckerboard: boolean;
+  showCanvasShadow: boolean;
   showCursorCoordinates: boolean;
   showPressureInStatusBar: boolean;
   confirmBeforeCloseApp: boolean;
+  confirmBrushDeletion: boolean;
   startupMode: StartupMode;
 
   // Canvas Defaults
@@ -307,6 +312,10 @@ export interface AppSettings {
   usePressureByDefault: boolean;
   smoothingEnabled: boolean;
   quickShapeEnabled: boolean;
+  /** Drawing on an empty animation frame adds a cel (a new layer) for it. */
+  autoCreateAnimationCels: boolean;
+  /** New cels go into a folder with the others instead of on top of the layer list. */
+  groupAnimationCels: boolean;
   maxHistorySteps: number;
 
   // Shortcuts, Modifier Keys, Touch Gestures & Pen Pressure Calibration
@@ -388,9 +397,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   appearance: { ...DEFAULT_APPEARANCE_CONFIG },
   interfaceScale: DEFAULT_INTERFACE_SCALE,
   showCheckerboard: true,
+  showCanvasShadow: false,
   showCursorCoordinates: true,
   showPressureInStatusBar: true,
   confirmBeforeCloseApp: true,
+  confirmBrushDeletion: true,
   startupMode: 'home',
 
   defaultWidth: 1920,
@@ -405,6 +416,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   usePressureByDefault: true,
   smoothingEnabled: true,
   quickShapeEnabled: false,
+  autoCreateAnimationCels: true,
+  groupAnimationCels: false,
   maxHistorySteps: 50,
 
   shortcuts: {},
@@ -537,7 +550,7 @@ export function sanitizeQuickPaletteConfig(raw: unknown): QuickPaletteConfig {
   };
 }
 
-function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
+export function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
   const result: ModifierKeySettings = { ...DEFAULT_MODIFIER_KEY_SETTINGS };
   if (!raw || typeof raw !== 'object') return result;
   const obj = raw as Record<string, unknown>;
@@ -548,6 +561,7 @@ function sanitizeModifierKeys(raw: unknown): ModifierKeySettings {
     'alt',
     'ctrlSpace',
     'shiftSpace',
+    'altSpace',
     'ctrlAlt',
     'shiftAlt',
     'rightClick',
@@ -851,6 +865,10 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.confirmBeforeCloseApp === 'boolean'
           ? parsed.confirmBeforeCloseApp
           : DEFAULT_APP_SETTINGS.confirmBeforeCloseApp;
+      const validConfirmBrushDeletion: boolean =
+        typeof parsed.confirmBrushDeletion === 'boolean'
+          ? parsed.confirmBrushDeletion
+          : DEFAULT_APP_SETTINGS.confirmBrushDeletion;
       const validStartupMode: StartupMode = sanitizeStartupMode(parsed.startupMode);
       const validSkippedUpdateVersion: string =
         typeof parsed.skippedUpdateVersion === 'string'
@@ -912,6 +930,8 @@ export function loadAppSettings(): AppSettings {
         defaultColorMode: validDefaultColorMode,
         defaultBgColor: validDefaultBgColor,
         quickShapeEnabled: validQuickShapeEnabled,
+        autoCreateAnimationCels: parsed.autoCreateAnimationCels !== false,
+        groupAnimationCels: parsed.groupAnimationCels === true,
         maxHistorySteps: validMaxHistorySteps,
         collabSignalingUrl: validCollabSignalingUrl,
         collabTurnUrl: validCollabTurnUrl,
@@ -945,6 +965,7 @@ export function loadAppSettings(): AppSettings {
         preview3DAntialias: validPreview3DAntialias,
         autoCheckUpdates: validAutoCheckUpdates,
         confirmBeforeCloseApp: validConfirmBeforeCloseApp,
+        confirmBrushDeletion: validConfirmBrushDeletion,
         startupMode: validStartupMode,
         skippedUpdateVersion: validSkippedUpdateVersion,
         shortcuts: sanitizeShortcuts(parsed.shortcuts),

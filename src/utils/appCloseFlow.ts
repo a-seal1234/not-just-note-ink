@@ -1,5 +1,6 @@
 import { DocumentTab } from '../types/editor';
 import { isTauriEnvironment } from '../hooks/useMultiplayer';
+import { projectManager } from '../services/projectManager';
 import { recoveryService } from '../services/recoveryService';
 import { globalTimelapseManager } from './timelapseEngine';
 import {
@@ -145,7 +146,7 @@ async function destroyNativeWindow(): Promise<void> {
 }
 
 /**
- * Performs clean shutdown: flushes brush settings, closes active recovery sessions
+ * Performs clean shutdown: flushes brush settings, stops a running page export, closes active recovery sessions
  * (so intentionally closed/discarded canvases do not trigger crash recovery next launch),
  * and destroys the window.
  */
@@ -164,6 +165,7 @@ export async function finalizeAppClose(deps: FinalizeAppCloseDeps = {}): Promise
 
   try {
     flushBrush();
+    await Promise.all([projectManager.stopExport(), projectManager.stopImport()]);
 
     const openDocIds = useDocumentStore.getState().documents.map((d) => d.id);
     if (openDocIds.length > 0) {

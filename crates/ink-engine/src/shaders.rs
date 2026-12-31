@@ -1,6 +1,5 @@
 //! WGSL shaders for the Phase 1 wgpu (DX12) engine:
-//! 1. Viewport compositor (canvas matte, artboard 1px border + drop shadow,
-//!    16px document-space checkerboard, document texture composite).
+//! 1. Viewport compositor (canvas matte, 16px document-space checkerboard, document texture composite).
 //! 2. Instanced GPU brush dab rasterizer (soft/hard anti-aliased circular dabs).
 //! 3. Analytic SDF dual-tone GPU brush outline cursor ring.
 
@@ -59,21 +58,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Distance outside [0, doc_size] in document pixels
     let outside_doc = max(vec2<f32>(0.0), max(-doc_coord, doc_coord - u.doc_size));
     if (outside_doc.x > 0.0 || outside_doc.y > 0.0) {
-        let outside_css_px = outside_doc * safe_zoom;
-        let border_dist = max(outside_css_px.x, outside_css_px.y);
-        if (border_dist <= 1.0) {
-            // Crisp 1px dark artboard border matching coreShaders.ts
-            return vec4<f32>(0.086, 0.086, 0.086, 1.0);
-        }
-
-        // Soft drop shadow offset 10 CSS px downward in viewport space
-        let shadow_doc = phys_to_doc(in.pos.xy - vec2<f32>(0.0, 10.0 * max(0.05, u.dpr)));
-        let shadow_outside = max(vec2<f32>(0.0), max(-shadow_doc, shadow_doc - u.doc_size));
-        let shadow_dist = length(shadow_outside * safe_zoom);
-        let shadow_a = 0.55 * exp(-(shadow_dist * shadow_dist) / 520.0) * smoothstep(48.0, 0.0, shadow_dist);
-        let matte = u.matte_color.rgb;
-        let shaded = matte * (1.0 - shadow_a);
-        return vec4<f32>(shaded, 1.0);
+        return vec4<f32>(u.matte_color.rgb, 1.0);
     }
 
     // Artboard background: 16px document-space checkerboard or crisp white paper

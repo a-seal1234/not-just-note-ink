@@ -210,6 +210,7 @@ describe('IPC contracts and bug-audit regression suite', () => {
         gamma: 1.25,
         outBlack: 5,
         outWhite: 250,
+        channel: 'rgb',
       });
 
       const filter = toNativeFilterSpec('film-grain', {

@@ -1,6 +1,6 @@
 [package]
 name = "ink-studio"
-version = "2.1.0"
+version = "2.4.1"
 description = "Collaborative Drawing Studio"
 authors = ["Sora"]
 license = "GPL-3.0"
@@ -25,7 +25,9 @@ ink-engine = { path = "../crates/ink-engine" }
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
 rtrb = "0.4"
-tauri = { version = "2", features = [] }
+# `macos-private-api` (transparent WKWebView) matches `app.macOSPrivateApi` in tauri.conf.json;
+# it changes nothing on Windows and Linux.
+tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-opener = "2"
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
@@ -45,6 +47,8 @@ flate2 = "1.0"
 rusqlite = { version = "0.32", features = ["bundled", "serialize"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Installed font families for the Text tool.
+fontdb = "0.24"
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -101,6 +105,18 @@ wayland-protocols = { version = "0.32", features = ["client"] }
 [target.'cfg(target_os = "android")'.dependencies]
 # TASK-198: android_host resolves the C++ bridge callbacks via dlopen/dlsym.
 libc = "0.2"
+# macOS compositing host and input. The objc2 / block2 versions are the ones wry and tao already
+# pull in (Cargo.lock), so nothing is compiled twice.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+# Native NSOpenPanel / NSSavePanel file dialogs.
+rfd = { version = "0.18", default-features = false }
+fontdb = "0.24"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"

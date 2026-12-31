@@ -1,8 +1,6 @@
 import * as THREE from 'three';
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
-export type PosePresetName = 'standing' | 'action' | 'sitting' | 'fists' | 'relaxed_palm';
-
 export interface HumanoidBones {
   root?: THREE.Bone;
   hips?: THREE.Bone;
@@ -551,102 +549,4 @@ export function createIKHandles(): {
   }
 
   return { container, handles };
-}
-
-/**
- * Applies studio pose presets to humanoid mannequin bones.
- */
-export function applyPosePreset(bones: HumanoidBones, preset: PosePresetName): void {
-  // Reset all bones to identity rotation and restore default hip height first
-  for (const key of Object.keys(bones)) {
-    const b = bones[key];
-    if (b) {
-      b.quaternion.identity();
-    }
-  }
-  if (bones.hips) {
-    bones.hips.position.set(0, 0.95, 0);
-  }
-
-  const rad = (deg: number) => (deg * Math.PI) / 180;
-
-  switch (preset) {
-    case 'standing': {
-      // Natural upright hero pose: slightly relaxed arms and shoulders
-      if (bones.leftUpperArm) bones.leftUpperArm.rotation.set(rad(8), 0, rad(12));
-      if (bones.rightUpperArm) bones.rightUpperArm.rotation.set(rad(8), 0, rad(-12));
-      if (bones.leftLowerArm) bones.leftLowerArm.rotation.set(rad(-14), 0, 0);
-      if (bones.rightLowerArm) bones.rightLowerArm.rotation.set(rad(-14), 0, 0);
-      if (bones.leftUpperLeg) bones.leftUpperLeg.rotation.set(0, 0, rad(4));
-      if (bones.rightUpperLeg) bones.rightUpperLeg.rotation.set(0, 0, rad(-4));
-      break;
-    }
-
-    case 'action': {
-      // Dynamic manga action battle pose
-      if (bones.hips) bones.hips.rotation.set(rad(12), rad(-20), 0);
-      if (bones.chest) bones.chest.rotation.set(rad(-8), rad(25), 0);
-      if (bones.head) bones.head.rotation.set(rad(-10), rad(-15), 0);
-
-      // Guard arm (Left)
-      if (bones.leftUpperArm) bones.leftUpperArm.rotation.set(rad(-45), rad(20), rad(30));
-      if (bones.leftLowerArm) bones.leftLowerArm.rotation.set(rad(-85), 0, 0);
-
-      // Cocked punch arm (Right)
-      if (bones.rightUpperArm) bones.rightUpperArm.rotation.set(rad(25), rad(-30), rad(-40));
-      if (bones.rightLowerArm) bones.rightLowerArm.rotation.set(rad(-110), 0, 0);
-
-      // Deep battle stance legs
-      if (bones.leftUpperLeg) bones.leftUpperLeg.rotation.set(rad(-35), rad(-15), rad(10));
-      if (bones.leftLowerLeg) bones.leftLowerLeg.rotation.set(rad(60), 0, 0);
-
-      if (bones.rightUpperLeg) bones.rightUpperLeg.rotation.set(rad(25), rad(20), rad(-15));
-      if (bones.rightLowerLeg) bones.rightLowerLeg.rotation.set(rad(35), 0, 0);
-      break;
-    }
-
-    case 'sitting': {
-      // Seated pose (90 degree hips, 90 degree knees)
-      if (bones.hips) bones.hips.position.y = 0.55;
-      if (bones.spine) bones.spine.rotation.set(rad(6), 0, 0);
-
-      if (bones.leftUpperLeg) bones.leftUpperLeg.rotation.set(rad(-85), rad(10), 0);
-      if (bones.leftLowerLeg) bones.leftLowerLeg.rotation.set(rad(90), 0, 0);
-
-      if (bones.rightUpperLeg) bones.rightUpperLeg.rotation.set(rad(-85), rad(-10), 0);
-      if (bones.rightLowerLeg) bones.rightLowerLeg.rotation.set(rad(90), 0, 0);
-
-      // Hands resting on knees
-      if (bones.leftUpperArm) bones.leftUpperArm.rotation.set(rad(-15), 0, rad(12));
-      if (bones.leftLowerArm) bones.leftLowerArm.rotation.set(rad(-55), 0, 0);
-
-      if (bones.rightUpperArm) bones.rightUpperArm.rotation.set(rad(-15), 0, rad(-12));
-      if (bones.rightLowerArm) bones.rightLowerArm.rotation.set(rad(-55), 0, 0);
-      break;
-    }
-
-    case 'fists': {
-      // Clenched fist rotations on wrists and arm readiness
-      if (bones.leftHand) bones.leftHand.rotation.set(rad(-20), rad(10), rad(15));
-      if (bones.rightHand) bones.rightHand.rotation.set(rad(-20), rad(-10), rad(-15));
-      if (bones.leftLowerArm) bones.leftLowerArm.rotation.set(rad(-35), 0, 0);
-      if (bones.rightLowerArm) bones.rightLowerArm.rotation.set(rad(-35), 0, 0);
-      break;
-    }
-
-    case 'relaxed_palm': {
-      // Natural open resting palms
-      if (bones.leftHand) bones.leftHand.rotation.set(rad(5), rad(-8), 0);
-      if (bones.rightHand) bones.rightHand.rotation.set(rad(5), rad(8), 0);
-      if (bones.leftLowerArm) bones.leftLowerArm.rotation.set(rad(-10), 0, 0);
-      if (bones.rightLowerArm) bones.rightLowerArm.rotation.set(rad(-10), 0, 0);
-      break;
-    }
-  }
-
-  // Update matrix world for all bones
-  for (const key of Object.keys(bones)) {
-    const b = bones[key];
-    if (b) b.updateMatrixWorld(true);
-  }
 }

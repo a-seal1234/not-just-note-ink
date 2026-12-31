@@ -79,7 +79,7 @@ describe('uploadPdfBaseQuadToEngine', () => {
     const order: string[] = [];
     vi.mocked(clearNativeLayerQuad).mockImplementation(async (p) => {
       order.push(`clear:${p.slot}`);
-      return null;
+      return undefined as unknown as void;
     });
     vi.mocked(setNativeLayerQuad).mockImplementation(async (p) => {
       order.push(`set:${p.slot}`);
@@ -134,7 +134,7 @@ describe('uploadPdfBaseQuadToEngine', () => {
     });
     vi.mocked(clearNativeLayerQuad).mockImplementation(async (p) => {
       order.push(`clear:${p.slot}`);
-      return null;
+      return undefined as unknown as void;
     });
 
     const layerId = 'pdf-layer-serial';

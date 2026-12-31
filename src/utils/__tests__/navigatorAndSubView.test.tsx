@@ -13,6 +13,7 @@ import {
   useSubViewStore,
 } from '../../stores/useSubViewStore';
 import { useToolStore } from '../../stores/useToolStore';
+import { performanceManager } from '../performanceManager';
 
 const mockNativePreview = vi.hoisted(() => ({
   renderNativeNavigatorPreview: vi.fn(),
@@ -689,7 +690,7 @@ describe('NavigatorPanel Geometry, Throttled Preview & Smooth Pan', () => {
     }
   });
 
-  it('re-syncs with the main canvas on collaborator pixel deltas and layer style edits', () => {
+  it('re-syncs with the main canvas on collaborator pixel deltas, layer style edits, and cache purges', async () => {
     vi.useFakeTimers();
     const dom = installMiniDom();
     let root: Root | null = null;
@@ -762,6 +763,12 @@ describe('NavigatorPanel Geometry, Throttled Preview & Smooth Pan', () => {
         vi.advanceTimersByTime(220);
       });
       expect(calls()).toBe(3);
+
+      await act(async () => {
+        await performanceManager.purgeMemory('gpu');
+        vi.advanceTimersByTime(220);
+      });
+      expect(calls()).toBe(4);
     } finally {
       if (root) {
         act(() => {

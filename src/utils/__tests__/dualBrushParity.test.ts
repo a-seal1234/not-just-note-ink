@@ -37,7 +37,7 @@ describe('CSP Dual Brush Config, Combine Math & Phase 5 Native Routing', () => {
         variantValues: new Map<string, unknown>([
           ['brushsize', 50],
           ['usedualbrush', 1],
-          ['dualbrushcompositemode', 28], // height
+          ['dualbrushcompositemode', 12], // height (linear)
           ['dualbrushlinksize', 1],
           ['dualbrushhardness', 3], // 0.6
           ['dualbrushdensity', 70], // 0.7
@@ -60,7 +60,7 @@ describe('CSP Dual Brush Config, Combine Math & Phase 5 Native Routing', () => {
       expect(brush.dualBrush).toBe(true);
       expect(brush.dualBrushConfig).toBeDefined();
       expect(brush.dualBrushConfig!.enabled).toBe(true);
-      expect(brush.dualBrushConfig!.compositeMode).toBe('height');
+      expect(brush.dualBrushConfig!.compositeMode).toBe('height-linear');
       expect(brush.dualBrushConfig!.linkSizeWithMain).toBe(true);
       expect(brush.dualBrushConfig!.size).toBe(25);
       expect(brush.dualBrushConfig!.sizeRatio).toBeCloseTo(0.5, 4);
@@ -75,6 +75,72 @@ describe('CSP Dual Brush Config, Combine Math & Phase 5 Native Routing', () => {
       expect(brush.dualBrushConfig!.flipV).toBe('alternate');
       expect(brush.dualBrushConfig!.subTipOrder).toBe('random-no-repeat');
       expect(brush.dualBrushConfig!.isRibbon).toBe(true);
+    });
+
+    it('reads the Dual* column names Clip Studio 5 writes on the brush row', async () => {
+      const brush = await parseSutExtractedData({
+        nodeName: 'METALLIC 5',
+        variantId: 7727,
+        variantValues: new Map<string, unknown>([
+          ['brushsize', 60],
+          ['usedualbrush', 1],
+          ['dualbrushcompositemode', 1],
+          ['syncdualbrushsize', 1],
+          ['dualsize', 446.8],
+          ['dualsizeunit', 0],
+          ['dualflow', 75],
+          ['dualadjustflowbyinterval', 0],
+          ['dualhardness', 100],
+          ['dualinterval', 1],
+          ['dualautointervaltype', 3],
+          ['dualthickness', 80],
+          ['dualverticalthicknes', 1],
+          ['dualrotation', 30],
+          ['dualrotationeffector', 131], // 0x83 = random
+          ['dualrotationrandomscale', 50],
+          ['dualpatternordertype', 3],
+          ['dualpatternreversehorizontal', 2],
+          ['dualpatternreversevertical', 2],
+          ['dualribbon', 0],
+        ]),
+        materials: [],
+      });
+
+      expect(brush.dualBrushConfig).toMatchObject({
+        linkSizeWithMain: true,
+        size: 446.8,
+        density: 0.75,
+        adjustDensityByGap: false,
+        hardness: 1,
+        spacing: 0.04, // 3 = Narrow
+        thickness: 0.8,
+        thicknessVertical: false,
+        angle: 30,
+        angleDynamics: 'random',
+        rotationRandomScale: 0.5,
+        isRibbon: false,
+      });
+      expect(brush.dualBrushConfig!.sizeRatio).toBeCloseTo(446.8 / 60, 4);
+      expect(brush.dualBrushConfig!.subTipOrder).toBeDefined();
+      expect(brush.dualBrushConfig!.flipH).toBeDefined();
+      expect(brush.dualBrushConfig!.flipV).toBeDefined();
+    });
+
+    it('keeps the dual brush on when it blends color (Apply RGB value)', async () => {
+      const brush = await parseSutExtractedData({
+        nodeName: 'WATER 3',
+        variantId: 7445,
+        variantValues: new Map<string, unknown>([
+          ['brushsize', 26.5],
+          ['usedualbrush', 1],
+          ['changergbbydual', 1],
+          ['dualsize', 102.47],
+        ]),
+        materials: [],
+      });
+      expect(brush.dualBrush).toBe(true);
+      expect(brush.dualBrushConfig).toMatchObject({ enabled: true, blendColor: true, size: 102.47 });
+      expect(resolveDualBrushConfig(brush as unknown as BrushSettings)).toMatchObject({ blendColor: true });
     });
 
     it('resolves legacy flat dual* fields cleanly and respects linkSizeWithMain', () => {
@@ -124,9 +190,9 @@ describe('CSP Dual Brush Config, Combine Math & Phase 5 Native Routing', () => {
   });
 
   describe('2. Exact CSP Dual Brush Combine Modes (Math & Raster)', () => {
-    it('assigns unique GPU shader indices 0..11 to all 12 CSP Dual Brush composite modes', () => {
+    it('assigns unique GPU shader indices 0..14 to all 15 CSP Dual Brush composite modes', () => {
       const indices = DUAL_BRUSH_COMPOSITE_MODES.map((m) => dualBrushCompositeModeToIndex(m));
-      expect(indices).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+      expect(indices).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     });
 
     it('evaluates exact combine semantics for every DualBrushCompositeMode', () => {
@@ -150,6 +216,10 @@ describe('CSP Dual Brush Config, Combine Math & Phase 5 Native Routing', () => {
       expect(combineDualBrushAlpha(0.6, 0.5, 'hard-mix')).toBe(1.0);
       expect(combineDualBrushAlpha(0.4, 0.5, 'hard-mix')).toBe(0.0);
       expect(combineDualBrushAlpha(0.8, 0.5, 'normal')).toBeCloseTo(0.9, 5);
+
+      expect(combineDualBrushAlpha(0.5, 0.25, 'add-glow')).toBeCloseTo(0.75, 5);
+      expect(combineDualBrushAlpha(0.4, 0.5, 'color-dodge')).toBeCloseTo(0.8, 5);
+      expect(combineDualBrushAlpha(0.5, 1, 'height-linear')).toBeCloseTo(0.4, 5);
 
       expect(combineDualBrushAlpha(0.4, 0.5, 'height')).toBe(0);
       expect(combineDualBrushAlpha(1.0, 0.0, 'height')).toBe(0);

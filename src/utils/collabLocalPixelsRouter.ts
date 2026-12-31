@@ -1,5 +1,5 @@
 import type { CollabRole } from '../types/multiplayer';
-import type { LayerItem } from '../types/editor';
+import { isPixelOnlyVectorLayer, type LayerItem } from '../types/editor';
 import type { NativeCollabLocalPixelsEvent } from './nativeEngineBridge';
 import { canMutateCanvas } from './collabPermissions';
 
@@ -9,7 +9,7 @@ export interface CollabLocalPixelsRouteContext {
   role: CollabRole;
   activeDocumentId: string | null;
   /** Current local layer list (read after a tree flush). */
-  getLayers: () => ReadonlyArray<Pick<LayerItem, 'id' | 'type' | 'hasMask'>>;
+  getLayers: () => ReadonlyArray<Pick<LayerItem, 'id' | 'type' | 'hasMask' | 'vectorStrokes'>>;
   /** Layer ids peers already know (the last synced wire tree). */
   getKnownLayerIds: () => ReadonlySet<string>;
   /**
@@ -32,6 +32,11 @@ export interface CollabLocalPixelsRouteResult {
 
 const NOTHING: CollabLocalPixelsRouteResult = { streamedLayerIds: [], maskLayerIds: [] };
 
+/** Peers draw text and vector strokes themselves. */
+function isDrawnByPeers(layer: Pick<LayerItem, 'type' | 'vectorStrokes'> | undefined): boolean {
+  return layer?.type === 'text' || (layer?.type === 'vector' && !isPixelOnlyVectorLayer(layer));
+}
+
 /**
  * Mirrors one LOCAL non-brush tool mutation (`native-engine://collab-local-pixels`) to peers:
  * exactly the changed / emptied tiles of the Rust CoW capture, plus changed masks.
@@ -41,7 +46,8 @@ const NOTHING: CollabLocalPixelsRouteResult = { streamedLayerIds: [], maskLayerI
  *   without a full tile stream: this event carries its exact tiles); a layer still unknown
  *   afterwards has not reached React yet and is skipped, because the tree diff that announces it
  *   later streams all of its tiles.
- * - Text / vector layers are skipped: they reach peers as their own data.
+ * - Text / vector layers are skipped: they reach peers as their own data. A vector layer without
+ *   strokes has only pixels and is sent like a raster layer.
  */
 export function routeCollabLocalPixels(
   ev: NativeCollabLocalPixelsEvent,
@@ -61,8 +67,7 @@ export function routeCollabLocalPixels(
   if (targets.some((id) => !known.has(id))) {
     // Only layers this function will stream itself (text / vector keep the full stream).
     const exact = Object.keys(changedTiles).filter((id) => {
-      const type = ctx.getLayers().find((l) => l.id === id)?.type;
-      return type !== 'text' && type !== 'vector';
+      return !isDrawnByPeers(ctx.getLayers().find((l) => l.id === id));
     });
     ctx.flushLayerTree(exact);
     known = ctx.getKnownLayerIds();
@@ -78,7 +83,7 @@ export function routeCollabLocalPixels(
     if (!layerId || !Array.isArray(coords) || coords.length === 0) continue;
     if (!known.has(layerId)) continue;
     const layer = byId.get(layerId);
-    if (!layer || layer.type === 'text' || layer.type === 'vector') continue;
+    if (!layer || isDrawnByPeers(layer)) continue;
     ctx.streamTiles(layerId, {
       coords,
       docId,

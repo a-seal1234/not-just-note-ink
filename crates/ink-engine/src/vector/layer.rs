@@ -2,8 +2,11 @@
 //! deterministic `BTreeMap` layout, Host-assigned `VecNum`, pending promotion,
 //! and bounded op-log Undo/Redo.
 
+use super::cache::VectorGeometryCache;
+use super::widths::StrokeDefaultDynamics;
 use super::input::{VectorLayerSummary, VectorStrokeSummaryItem};
 use super::runtime::compute_world_bounds;
+use super::widths::stroke_world_bounds;
 use super::stroke::{
     Bounds, BrushOverrides, TempId, VecNum, VectorCapStyle, VectorJoinStyle, VectorKnot,
     VectorNodeId, VectorStroke,
@@ -210,6 +213,10 @@ pub struct VectorLayerStateWire {
     pub order: Vec<VecNum>,
     #[serde(default)]
     pub history: VecDeque<VectorOp>,
+    /// Phase C: content hash of the layer's active brush snapshot (persists across
+    /// save/reload). `None` for legacy files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_brush_hash: Option<String>,
 }
 
 /// Borrowed serialization helper so `Serialize` never clones `strokes`, `order`, or `history`.
@@ -220,6 +227,8 @@ struct VectorLayerStateRef<'a> {
     strokes: &'a BTreeMap<VecNum, Arc<VectorStroke>>,
     order: &'a [VecNum],
     history: &'a VecDeque<VectorOp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer_brush_hash: &'a Option<String>,
 }
 
 /// Source of truth for a single Vector Layer inside `ink-engine` (schema v2).
@@ -231,6 +240,8 @@ pub struct VectorLayerState {
     pub strokes: BTreeMap<VecNum, Arc<VectorStroke>>,
     pub order: Vec<VecNum>,
     pub history: VecDeque<VectorOp>,
+    /// Phase C persisted layer-level brush content hash (brush swap for the whole layer).
+    pub layer_brush_hash: Option<String>,
 
     // --- Runtime-only (never serialized to `.ink`/`.noteink`/OPFS) ---
     pub pending_strokes: HashMap<TempId, VectorStroke>,
@@ -239,6 +250,12 @@ pub struct VectorLayerState {
     pub mesh_dirty: bool,
     pub redo_stack: VecDeque<VectorOp>,
     pub max_history_len: usize,
+    /// Bumped whenever the layer's brush defaults change -> invalidates cached geometry.
+    pub layer_brush_rev: u64,
+    /// Per-stroke RAM geometry cache keyed by `(stroke.rev, layer_brush_rev)`.
+    pub geometry_cache: VectorGeometryCache,
+    /// Active brush width defaults used to evaluate non-baked strokes in this layer.
+    pub layer_brush_defaults: Option<std::sync::Arc<StrokeDefaultDynamics>>,
 }
 
 impl Default for VectorLayerState {
@@ -248,12 +265,16 @@ impl Default for VectorLayerState {
             strokes: BTreeMap::new(),
             order: Vec::new(),
             history: VecDeque::new(),
+            layer_brush_hash: None,
             pending_strokes: HashMap::new(),
             pending_order: Vec::new(),
             spatial_index: VectorSpatialIndex { dirty: true },
             mesh_dirty: true,
             redo_stack: VecDeque::new(),
             max_history_len: DEFAULT_MAX_VECTOR_HISTORY,
+            layer_brush_rev: 0,
+            geometry_cache: VectorGeometryCache::new(),
+            layer_brush_defaults: None,
         }
     }
 }
@@ -276,12 +297,16 @@ impl Clone for VectorLayerState {
             strokes: self.strokes.clone(),
             order: self.order.clone(),
             history: self.history.clone(),
+            layer_brush_hash: self.layer_brush_hash.clone(),
             pending_strokes: HashMap::new(),
             pending_order: Vec::new(),
             spatial_index: VectorSpatialIndex { dirty: true },
             mesh_dirty: true,
             redo_stack: VecDeque::new(),
             max_history_len: self.max_history_len,
+            layer_brush_rev: self.layer_brush_rev,
+            geometry_cache: VectorGeometryCache::new(),
+            layer_brush_defaults: self.layer_brush_defaults.clone(),
         }
     }
 }
@@ -296,6 +321,7 @@ impl Serialize for VectorLayerState {
             strokes: &self.strokes,
             order: &self.order,
             history: &self.history,
+            layer_brush_hash: &self.layer_brush_hash,
         };
         view.serialize(serializer)
     }
@@ -338,12 +364,16 @@ impl From<VectorLayerStateWire> for VectorLayerState {
             strokes: w.strokes,
             order,
             history,
+            layer_brush_hash: w.layer_brush_hash.filter(|h| !h.is_empty()),
             pending_strokes: HashMap::new(),
             pending_order: Vec::new(),
             spatial_index: VectorSpatialIndex { dirty: true },
             mesh_dirty: true,
             redo_stack: VecDeque::new(),
             max_history_len: DEFAULT_MAX_VECTOR_HISTORY,
+            layer_brush_rev: 0,
+            geometry_cache: VectorGeometryCache::new(),
+            layer_brush_defaults: None,
         }
     }
 }
@@ -357,6 +387,16 @@ impl VectorLayerState {
         Self {
             max_history_len,
             ..Self::default()
+        }
+    }
+
+    /// Sets the layer's persisted brush content hash and bumps `layer_brush_rev` so the
+    /// geometry cache re-evaluates non-baked strokes against the new brush defaults.
+    pub fn set_layer_brush_hash(&mut self, hash: Option<String>) {
+        let normalized = hash.filter(|h| !h.is_empty());
+        if self.layer_brush_hash != normalized {
+            self.layer_brush_hash = normalized;
+            self.bump_layer_brush_rev();
         }
     }
 
@@ -581,6 +621,7 @@ impl VectorLayerState {
         let order_index = self.order.iter().position(|&n| n == vec_num)?;
         let snapshot = self.strokes.remove(&vec_num)?;
         self.order.remove(order_index);
+        self.geometry_cache.remove(vec_num);
         self.push_op(VectorOp::Delete {
             vec_num,
             order_index,
@@ -588,6 +629,56 @@ impl VectorLayerState {
         });
         self.mark_dirty();
         Some(snapshot)
+    }
+
+    /// Restores strokes hard-deleted during an in-progress eraser drag: for each `vec_num`,
+    /// the most recent matching `VectorOp::Delete` snapshot is reinserted into `strokes`
+    /// and `order` (at its recorded position), and that Delete op is removed from `history`
+    /// so the cancelled drag leaves no ghost undo entry. Returns the number restored.
+    pub fn cancel_erased(&mut self, erased: &[VecNum]) -> usize {
+        // Each Delete op recorded `order_index` in the order state at deletion time, so
+        // restoring in reverse deletion order reconstructs the original positions.
+        let mut restores: Vec<(usize, VecNum, usize, Arc<VectorStroke>)> = Vec::new();
+        for &vec_num in erased {
+            if self.strokes.contains_key(&vec_num) {
+                continue;
+            }
+            let found = self
+                .history
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(pos, op)| match op {
+                    VectorOp::Delete {
+                        vec_num: v,
+                        order_index,
+                        snapshot,
+                    } if *v == vec_num => Some((pos, vec_num, *order_index, Arc::clone(snapshot))),
+                    _ => None,
+                });
+            if let Some(found) = found {
+                restores.push(found);
+            }
+        }
+        restores.sort_by(|a, b| b.0.cmp(&a.0));
+        // Remove ops from the back so earlier indices stay valid.
+        restores.dedup_by_key(|r| r.0);
+        let mut removed_positions: Vec<usize> = restores.iter().map(|r| r.0).collect();
+        removed_positions.sort_unstable();
+        for &pos in removed_positions.iter().rev() {
+            self.history.remove(pos);
+        }
+        let mut restored = 0usize;
+        for (_, vec_num, order_index, snapshot) in restores {
+            self.strokes.insert(vec_num, snapshot);
+            let idx = order_index.min(self.order.len());
+            self.order.insert(idx, vec_num);
+            restored += 1;
+        }
+        if restored > 0 {
+            self.mark_dirty();
+        }
+        restored
     }
 
     /// Moves a stroke in `order` without modifying `strokes` data.
@@ -629,10 +720,12 @@ impl VectorLayerState {
     pub fn undo(&mut self) -> Option<VectorOpKind> {
         let op = self.history.pop_back()?;
         let kind = op.kind();
+        let brush_defaults = self.brush_defaults();
         match &op {
             VectorOp::Add { vec_num, .. } => {
                 self.strokes.remove(vec_num);
                 self.order.retain(|n| n != vec_num);
+                self.geometry_cache.remove(*vec_num);
             }
             VectorOp::Delete {
                 vec_num,
@@ -664,8 +757,13 @@ impl VectorLayerState {
                 if let Some(stroke_arc) = self.strokes.get_mut(vec_num) {
                     let s = Arc::make_mut(stroke_arc);
                     s.transform = *before;
-                    // Recompute bounds from the restored transform + knots
-                    s.bounds = compute_world_bounds(&s.knots, &s.transform, s.base_width);
+                    // Recompute bounds from the restored transform + knots via evaluated widths
+                    // (baked strokes use knot.width; non-baked derive pressure/taper).
+                    s.bounds = if s.baked_widths {
+                        compute_world_bounds(&s.knots, &s.transform, s.base_width)
+                    } else {
+                        stroke_world_bounds(s, &brush_defaults)
+                    };
                     s.rev = *prev_rev;
                 }
             }
@@ -704,6 +802,7 @@ impl VectorLayerState {
     pub fn redo(&mut self) -> Option<VectorOpKind> {
         let op = self.redo_stack.pop_back()?;
         let kind = op.kind();
+        let brush_defaults = self.brush_defaults();
         match &op {
             VectorOp::Add {
                 vec_num,
@@ -717,6 +816,7 @@ impl VectorLayerState {
             VectorOp::Delete { vec_num, .. } => {
                 self.strokes.remove(vec_num);
                 self.order.retain(|n| n != vec_num);
+                self.geometry_cache.remove(*vec_num);
             }
             VectorOp::Patch {
                 vec_num,
@@ -739,8 +839,12 @@ impl VectorLayerState {
                 if let Some(stroke_arc) = self.strokes.get_mut(vec_num) {
                     let s = Arc::make_mut(stroke_arc);
                     s.transform = *after;
-                    // Recompute bounds from the applied transform + knots
-                    s.bounds = compute_world_bounds(&s.knots, &s.transform, s.base_width);
+                    // Recompute bounds from the applied transform + knots via evaluated widths.
+                    s.bounds = if s.baked_widths {
+                        compute_world_bounds(&s.knots, &s.transform, s.base_width)
+                    } else {
+                        stroke_world_bounds(s, &brush_defaults)
+                    };
                     s.rev = *next_rev;
                 }
             }
@@ -773,6 +877,35 @@ impl VectorLayerState {
         self.history.push_back(op);
         self.mark_dirty();
         Some(kind)
+    }
+
+    /// Returns the layer's current brush width defaults (or neutral defaults).
+    pub fn brush_defaults(&self) -> StrokeDefaultDynamics {
+        self.layer_brush_defaults
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Replaces the layer's brush width defaults and bumps `layer_brush_rev` (invalidating
+    /// every cached stroke geometry).
+    pub fn set_layer_brush_defaults(&mut self, defaults: StrokeDefaultDynamics) {
+        if self
+            .layer_brush_defaults
+            .as_deref()
+            .is_some_and(|cur| *cur == defaults)
+        {
+            return;
+        }
+        self.layer_brush_defaults = Some(std::sync::Arc::new(defaults));
+        self.bump_layer_brush_rev();
+    }
+
+    /// Bumps the layer-wide brush-defaults revision, invalidating every cached stroke's
+    /// evaluated geometry (widths/bounds/paths) at the next access.
+    pub fn bump_layer_brush_rev(&mut self) {
+        self.layer_brush_rev = self.layer_brush_rev.wrapping_add(1);
+        self.mark_dirty();
     }
 
     #[inline]
@@ -869,8 +1002,13 @@ mod tests {
             join_style: Default::default(),
             miter_limit: Some(4.0),
             brush_id: Some("g-pen".to_string()),
+            brush_hash: None,
+            asset_hash: None,
+            active_mask_hash: None,
             brush_overrides: None,
             seed: Some(42),
+            draw_zoom: None,
+            baked_widths: true,
             knots: vec![VectorKnot {
                 x: 10.0,
                 y: 20.0,
@@ -884,6 +1022,8 @@ mod tests {
                 tilt_x: Some(0.1),
                 tilt_y: None,
                 twist: None,
+
+                velocity: None,
             }],
             transform: identity_transform(),
             bounds: Bounds {
@@ -1057,5 +1197,49 @@ mod tests {
         assert!(cloned.pending_order.is_empty());
         assert!(cloned.mesh_dirty);
         assert!(cloned.spatial_index.dirty);
+    }
+
+    #[test]
+    fn cancel_erased_restores_strokes_and_order_without_ghost_delete_history() {
+        let mut state = VectorLayerState::new();
+        let a = state.insert_stroke(sample_stroke("#111111"));
+        let b = state.insert_stroke(sample_stroke("#222222"));
+        let c = state.insert_stroke(sample_stroke("#333333"));
+        assert_eq!(state.order, vec![a, b, c]);
+
+        // Erase the middle then the last stroke.
+        assert!(state.delete_stroke(b).is_some());
+        assert!(state.delete_stroke(c).is_some());
+        assert_eq!(state.order, vec![a]);
+        assert!(!state.strokes.contains_key(&b));
+        assert!(!state.strokes.contains_key(&c));
+        let delete_ops_before = state
+            .history
+            .iter()
+            .filter(|op| matches!(op, VectorOp::Delete { vec_num, .. } if *vec_num == b || *vec_num == c))
+            .count();
+        assert_eq!(delete_ops_before, 2);
+
+        let restored = state.cancel_erased(&[b, c]);
+        assert_eq!(restored, 2);
+        assert_eq!(state.order, vec![a, b, c]);
+        assert!(state.strokes.contains_key(&b));
+        assert!(state.strokes.contains_key(&c));
+        assert_eq!(
+            state
+                .history
+                .iter()
+                .filter(|op| matches!(op, VectorOp::Delete { .. }))
+                .count(),
+            0,
+            "cancelled erase must leave no ghost Delete op in history"
+        );
+        // Restoring again is a no-op (strokes already present).
+        assert_eq!(state.cancel_erased(&[b, c]), 0);
+        // Missing vec_num is skipped.
+        assert_eq!(state.cancel_erased(&[999]), 0);
+
+        // Undo now pops the latest Add (the last inserted stroke), not a stale Delete.
+        assert_eq!(state.undo(), Some(crate::vector::layer::VectorOpKind::Add));
     }
 }

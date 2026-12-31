@@ -46,3 +46,6 @@ src/wasm-pkg/
 
 # DXC shader compiler staged from the Windows SDK by src-tauri/build.rs
 /src-tauri/dxc/
+
+# Changelog notes for the next release, pasted into CHANGELOG.md when it ships
+/CHANGELOG.draft.md

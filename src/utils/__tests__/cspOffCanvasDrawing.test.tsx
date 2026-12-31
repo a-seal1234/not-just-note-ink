@@ -456,6 +456,88 @@ describe('CSP-Style Off-Canvas Drawing & Manga Bleed Frames', () => {
     expect(createdFrames).toHaveLength(2);
   });
 
+  it('constrains the dividing line with Shift and cuts the folder it crosses', async () => {
+    const makeFolder = (id: string, x: number): LayerItem => ({
+      ...BASE_LAYER,
+      id,
+      type: 'frame-folder',
+      comicFrames: [createRectFrame(id, x, 100, 300, 800)],
+    });
+    const activeFolder = makeFolder('ff-left', 50);
+    const otherFolder = makeFolder('ff-right', 450);
+    const divideFrameFolder = vi.fn((..._args: unknown[]) => ({ divided: true }));
+
+    let hookApi: ReturnType<typeof useShapeAndFillTools> | null = null;
+    function Harness() {
+      hookApi = useShapeAndFillTools({
+        layers: [activeFolder, otherFolder],
+        activeLayer: activeFolder,
+        activeLayerId: 'ff-left',
+        selectedLayerIds: ['ff-left'],
+        dimensions: { width: 800, height: 1000, dpi: 600 },
+        colorMode: 'color',
+        selection: null,
+        getCanvasCoords: (e: any) => ({ x: e.clientX, y: e.clientY }),
+        isLayerEffectivelyVisible: () => true,
+        getEffectiveOpacity: () => 1,
+        updateLayerThumbnail: () => {},
+        pushHistoryStep: () => {},
+        setActiveLayerId: () => {},
+        upsertTextLayer: () => BASE_LAYER,
+        createFrameFolder: vi.fn() as any,
+        divideFrameFolder: divideFrameFolder as any,
+      });
+      return null;
+    }
+
+    toolStoreActions.selectTool('frame');
+    toolStoreActions.updateFrameSettings({ mode: 'divide', gutterVerticalMm: 2.54, gutterHorizontalMm: 12.7 });
+    root = createRoot(dom.container);
+    act(() => {
+      root!.render(<Harness />);
+    });
+
+    const targetEl = dom.doc.createElement('div');
+    const makeEvt = (x: number, y: number, shiftKey: boolean) =>
+      ({
+        pointerId: 7,
+        button: 0,
+        clientX: x,
+        clientY: y,
+        shiftKey,
+        altKey: false,
+        currentTarget: targetEl,
+        target: targetEl,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      }) as any;
+
+    act(() => {
+      hookApi!.handleShapeFillPointerDown(makeEvt(420, 500, false), { x: 420, y: 500 });
+    });
+    act(() => {
+      hookApi!.handleShapeFillPointerMove(makeEvt(780, 520, true));
+    });
+    expect(hookApi!.frameDragPreview?.end.y).toBe(500);
+    // Later moves are flushed once per animation frame
+    await act(async () => {
+      hookApi!.handleShapeFillPointerMove(makeEvt(780, 520, false));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(hookApi!.frameDragPreview?.end).toEqual({ x: 780, y: 520 });
+
+    act(() => {
+      hookApi!.handleShapeFillPointerUp(makeEvt(780, 520, true), { x: 780, y: 520 });
+    });
+    expect(divideFrameFolder).toHaveBeenCalledTimes(1);
+    const [folderId, start, end, , mode, , gutters] = divideFrameFolder.mock.calls[0] as any[];
+    expect(folderId).toBe('ff-right');
+    expect(end.y).toBe(start.y);
+    expect(mode).toBe('split-folders');
+    expect(gutters.verticalPx).toBeCloseTo(60);
+    expect(gutters.horizontalPx).toBeCloseTo(300);
+  });
+
   it('bisects a bleed manga frame cleanly with a cut line starting and ending outside the canvas', () => {
     const bleedFrame = createRectFrame('ff-1', -100, -100, 1000, 700, { dpi: 300 });
     const cutStart = { x: -200, y: 250 };
@@ -559,6 +641,16 @@ describe('CSP-Style Off-Canvas Drawing & Manga Bleed Frames', () => {
     });
     expect(selApi!.selection?.type).toBe('lasso');
     expect(selApi!.selection?.polygon?.length).toBeGreaterThanOrEqual(3);
+
+    // 2b. Every pen position between two events is kept, down to sub-pixel steps (zoomed-in curves)
+    const curve = Array.from({ length: 20 }, (_, i) => ({ x: 100 + i, y: 300 + i * i * 0.1 }));
+    act(() => {
+      selApi!.handleDeselect();
+      selApi!.handleSelectionPointerDown(makeEvt(14), { x: 99, y: 300 });
+      selApi!.handleSelectionPointerMove(curve[curve.length - 1], curve);
+      selApi!.handleSelectionPointerUp(curve[curve.length - 1], makeEvt(14));
+    });
+    expect(selApi!.selection?.polygon).toEqual([{ x: 99, y: 300 }, ...curve]);
 
     // 3. Lasso drawn completely off-canvas in empty pasteboard -> clears selection cleanly
     act(() => {

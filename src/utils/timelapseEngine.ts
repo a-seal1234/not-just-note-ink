@@ -1178,7 +1178,7 @@ export class TimelapseRecorderManager {
   public getRecoveryMetadata(documentId: string | null): InkTimelapseMetadata | null {
     if (!documentId) return null;
     const sess = this.sessions.get(documentId);
-    if (!sess || (!sess.enabled && sess.frames.length === 0)) return null;
+    if (!sess) return null;
     return {
       recordingId: sess.recordingId,
       storageMode: 'external',

@@ -13,6 +13,7 @@ import {
   DEFAULT_BRUSH_DYNAMICS,
   DEFAULT_IMPASTO_SETTINGS,
   DEFAULT_NATURAL_PAINT_SETTINGS,
+  DEFAULT_PIGMENT_STRENGTH,
 } from '../../types/editor';
 import { cleanNativeDirtyBrush as cleanDirtyBrush } from '../../utils/nativeEngineBridge';
 import { useToolStore } from '../../stores';
@@ -32,6 +33,7 @@ import {
 } from './BrushStudioControls';
 import type { BrushStudioTabProps } from './BrushStudioTabsPrimary';
 import { useI18n } from '../../i18n';
+import { localizeCspImportWarning } from '../../utils/cspImportWarnings';
 
 export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => {
   const { t, tc } = useI18n();
@@ -105,7 +107,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
           strengthLabel="Pigment Strength"
           enabled={bs.perceptualMixing !== false}
           onEnabledChange={(enabled) => onPatch({ perceptualMixing: enabled })}
-          strength={np.pigmentMixingStrength}
+          strength={bs.naturalPaint?.pigmentMixingStrength ?? DEFAULT_PIGMENT_STRENGTH}
           onStrengthChange={(s) =>
             onPatch({
               perceptualMixing: true,
@@ -693,7 +695,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
           </div>
           <ul className="pl-4 list-disc space-y-1 text-[10.5px] leading-snug text-ui-primary">
             {bs.importWarnings.map((w, idx) => (
-              <li key={idx}>{w}</li>
+              <li key={idx}>{localizeCspImportWarning(w)}</li>
             ))}
           </ul>
         </div>
@@ -720,6 +722,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
           <select
             value={category}
             onChange={(e) => onCategoryChange(e.target.value as BrushCategory | 'custom')}
+            disabled={category === 'eraser'}
             className="w-full h-[var(--ui-control-height)] px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:border-ui-default text-[11.5px] text-ui-primary transition-colors"
           >
             <option value="pen">{t('Pen')}</option>
@@ -727,6 +730,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
             <option value="brush">{t('Brush')}</option>
             <option value="blend">{t('Blend')}</option>
             <option value="natural-paint">{t('Natural Paint')}</option>
+            {category === 'eraser' && <option value="eraser">{t('Eraser')}</option>}
             <option value="custom">{t('Custom')}</option>
           </select>
         </div>
@@ -782,7 +786,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
           <input
             ref={importRef}
             type="file"
-            accept=".inkb,.sut"
+            accept=".inkb,.sut,.sutg"
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];

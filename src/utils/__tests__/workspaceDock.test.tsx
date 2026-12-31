@@ -727,6 +727,57 @@ describe('Activated Components (BrushSizePalette, StatusBar, DocumentTabBar) in 
     expect(popoverInBody!.style.left).toBe('220px');
   });
 
+  it('opens the Brush Size menu over the page, inside the window, until a press elsewhere, Escape or a resize', () => {
+    const onResetSizeToDefault = vi.fn();
+    act(() => {
+      if (!root) root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <BrushSizePalette
+          currentSize={12}
+          onSelectSize={() => {}}
+          activeBrushName="G-Pen"
+          tool="brush"
+          onResetSizeToDefault={onResetSizeToDefault}
+        />
+      );
+    });
+    const body = document.body as unknown as MiniEl;
+    const click = (el: MiniEl | null) => {
+      const key = Object.keys(el!).find((k) => k.startsWith('__reactProps'))!;
+      act(() => (el as unknown as Record<string, { onClick: () => void }>)[key].onClick());
+    };
+    const button = dom.container.findByAttr('title', 'Brush Size Options')!;
+    const menu = () => body.findByAttr('data-testid', 'brush-size-menu');
+    const placeButton = (left: number, bottom: number) => {
+      button.getBoundingClientRect = () =>
+        ({ left, bottom, right: left + 22, top: bottom - 22, width: 22, height: 22, x: left, y: bottom - 22 }) as DOMRect;
+    };
+
+    placeButton(40, 100);
+    click(button);
+    expect(dom.container.findByAttr('data-testid', 'brush-size-menu')).toBeNull();
+    expect([menu()!.style.left, menu()!.style.top]).toEqual(['40px', '102px']);
+    for (const type of ['pointerdown', 'resize', 'keydown']) {
+      if (!menu()) click(button);
+      expect(menu()).not.toBeNull();
+      act(() => void window.dispatchEvent(Object.assign(new Event(type), { key: 'Escape' })));
+      expect(menu()).toBeNull();
+    }
+    // In the lower right corner
+    placeButton(window.innerWidth - 30, window.innerHeight - 10);
+    click(button);
+    expect(parseInt(menu()!.style.left) + 176).toBeLessThan(window.innerWidth);
+    expect(parseInt(menu()!.style.top) + 92).toBeLessThan(window.innerHeight);
+    // With the interface scaled in the web build
+    click(button);
+    const html = document.documentElement;
+    html.style.zoom = '1.5';
+    placeButton(300, 150);
+    click(button);
+    expect([menu()!.style.left, menu()!.style.top]).toEqual(['200px', '102px']);
+    html.style.zoom = '';
+  });
+
   it('renders FloatingPanelWindow with collapse ("-"), pin/reattach, and close controls that toggle body visibility', () => {
     const prevStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
     Object.defineProperty(globalThis, 'localStorage', {
@@ -801,6 +852,23 @@ describe('Activated Components (BrushSizePalette, StatusBar, DocumentTabBar) in 
       expect(getFp().collapsed).toBe(false);
       renderFloating();
       expect(body.findByAttr('data-testid', 'floating-panel-body-sub-view')).not.toBeNull();
+
+      // At the narrowest width only the menu and the close button fit
+      const wide = getFp();
+      act(() => {
+        root!.render(
+          <FloatingPanelWindow
+            panel={{ ...wide, width: 72 }}
+            renderPanelIcon={renderPanelIcon}
+            renderPanelBody={() => null}
+            onStartHeaderDrag={() => {}}
+            onStartTabDrag={() => {}}
+          />
+        );
+      });
+      expect(body.findByAttr('data-testid', 'floating-collapse-btn-sub-view')).toBeNull();
+      expect(body.findByAttr('data-testid', 'floating-close-btn-sub-view')).not.toBeNull();
+      renderFloating();
 
       // Tap Pin button to reattach back to dock
       const pinBtn = body.findByAttr('data-testid', 'floating-pin-btn-sub-view');

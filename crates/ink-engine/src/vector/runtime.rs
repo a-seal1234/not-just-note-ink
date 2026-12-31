@@ -3,11 +3,19 @@
 
 use super::input::{ActiveVectorToolStyle, InFlightVectorStroke, RawPointerSample};
 use super::layer::VectorLayerState;
+use super::simplify::{
+    apply_csp_taper_to_vector_knots, simplify_vector_knots_with_zoom,
+    simplify_vector_knots_with_zoom_and_widths,
+};
+use super::widths::{
+    compute_world_bounds_with_widths, evaluate_stroke_widths, knots_with_evaluated_widths,
+    StrokeDefaultDynamics,
+};
 use super::stroke::{
     identity_transform, BezierHandleType, Bounds, VecNum, VectorCapStyle, VectorKnot, VectorStroke,
     VectorTool,
 };
-use crate::stroke::{evaluate_csp_taper_factors, CspTaperSettings, StrokePoint};
+use crate::stroke::{CspTaperSettings, StrokePoint};
 use crate::types::CameraState;
 use crate::vector_mesh::VectorMeshData;
 
@@ -82,43 +90,6 @@ pub fn compute_world_bounds(knots: &[VectorKnot], transform: &[f64; 6], base_wid
     }
 }
 
-/// Converts a raw pointer sample into a `VectorKnot` with optional exponential smoothing.
-pub fn sample_to_knot(
-    doc_x: f64,
-    doc_y: f64,
-    sample: &RawPointerSample,
-    style: &ActiveVectorToolStyle,
-    prev: Option<&VectorKnot>,
-) -> VectorKnot {
-    let stab = style.stabilization.clamp(0.0, 0.95) as f64;
-    let (x, y) = if let Some(p) = prev {
-        if stab > 0.0 {
-            let alpha = 1.0 - stab;
-            (p.x + (doc_x - p.x) * alpha, p.y + (doc_y - p.y) * alpha)
-        } else {
-            (doc_x, doc_y)
-        }
-    } else {
-        (doc_x, doc_y)
-    };
-    let pressure = sample.pressure.clamp(0.0, 1.0);
-    let width = (style.base_width.max(0.1)) * (0.2 + 0.8 * pressure);
-    VectorKnot {
-        x,
-        y,
-        pressure,
-        width,
-        timestamp: sample.timestamp_ms,
-        angle: None,
-        handle_in: None,
-        handle_out: None,
-        handle_type: None,
-        tilt_x: sample.tilt_x,
-        tilt_y: sample.tilt_y,
-        twist: sample.twist,
-    }
-}
-
 /// Builds a committed/pending `VectorStroke` from an in-flight stroke buffer.
 pub fn finalize_in_flight_stroke(in_flight: &InFlightVectorStroke) -> VectorStroke {
     let transform = identity_transform();
@@ -141,8 +112,13 @@ pub fn finalize_in_flight_stroke(in_flight: &InFlightVectorStroke) -> VectorStro
         join_style: in_flight.style.join_style,
         miter_limit: in_flight.style.miter_limit,
         brush_id: in_flight.style.brush_id.clone(),
+        brush_hash: None,
+        asset_hash: None,
+        active_mask_hash: None,
         brush_overrides: in_flight.style.brush_overrides.clone(),
         seed: in_flight.style.seed,
+        draw_zoom: in_flight.style.zoom.filter(|z| z.is_finite() && *z > 0.0),
+        baked_widths: true,
         knots: in_flight.knots.clone(),
         transform,
         bounds,
@@ -182,128 +158,43 @@ pub fn stroke_point_to_vector_knot(pt: &StrokePoint) -> VectorKnot {
         } else {
             None
         },
+        velocity: None,
     }
 }
 
-/// Applies CSP Starting/Ending taper (`CspTaperSettings`) to knot widths by cumulative arc length.
-/// Runs BEFORE RDP simplification so the width metric keeps the taper's curvature at the tips.
-pub fn apply_csp_taper_to_vector_knots(
-    knots: &mut [VectorKnot],
-    taper: &CspTaperSettings,
-    exit_velocity: f64,
-) {
-    if !taper.is_active() || !taper.affect_size || knots.len() < 2 {
-        return;
+/// Computes per-knot speed (doc px/ms) pre-RDP from consecutive original stroke samples.
+/// Emits `None` when timestamp deltas are non-positive/non-finite or speed is non-finite.
+fn compute_pre_rdp_velocities(points: &[StrokePoint]) -> Vec<Option<f32>> {
+    let n = points.len();
+    let mut out = vec![None; n];
+    if n < 2 {
+        return out;
     }
-    let mut cum = Vec::with_capacity(knots.len());
-    let mut s = 0.0f64;
-    cum.push(0.0f64);
-    for i in 1..knots.len() {
-        s += (knots[i].x - knots[i - 1].x).hypot(knots[i].y - knots[i - 1].y);
-        cum.push(s);
-    }
-    let total_len = cum[knots.len() - 1];
-    if total_len <= 1e-9 {
-        return;
-    }
-    for (i, k) in knots.iter_mut().enumerate() {
-        let factors = evaluate_csp_taper_factors(taper, cum[i], Some(total_len), exit_velocity);
-        k.width = (k.width * factors.size).max(0.0);
-    }
-}
-
-/// Width-aware Ramer douglas-Peucker simplification (parity with `simplifyPathPoints` in
-/// `vectorEngine.ts`): preserves corner anchors (`handle_type == Corner`) and sharp width
-/// changes so tapered tips and stabilizer corners never get removed.
-pub fn simplify_vector_knots(knots: &[VectorKnot], tolerance: f64) -> Vec<VectorKnot> {
-    if knots.len() <= 2 || tolerance <= 0.0 {
-        return knots.to_vec();
-    }
-    let sq_tolerance = tolerance * tolerance;
-
-    // Corner anchors split the stroke into fixed sub-ranges: RDP never crosses them.
-    let mut boundaries: Vec<usize> = vec![0];
-    for (i, k) in knots.iter().enumerate() {
-        if i > 0 && i < knots.len() - 1 && k.handle_type == Some(BezierHandleType::Corner) {
-            boundaries.push(i);
-        }
-    }
-    let end = knots.len() - 1;
-    if *boundaries.last().unwrap() != end {
-        boundaries.push(end);
-    }
-
-    let mut result: Vec<VectorKnot> = Vec::with_capacity(knots.len());
-    for pair in boundaries.windows(2) {
-        let section = rdp_section(knots, pair[0], pair[1], sq_tolerance);
-        if result.is_empty() {
-            result.extend(section);
-        } else {
-            // Drop the duplicated junction anchor between sub-ranges.
-            result.extend(section.into_iter().skip(1));
-        }
-    }
-    if result.len() < 2 {
-        return knots.to_vec();
-    }
-    result
-}
-
-/// Iterative RDP over `[start, end]` with a width-aware distance metric.
-fn rdp_section(
-    knots: &[VectorKnot],
-    start: usize,
-    end: usize,
-    sq_tolerance: f64,
-) -> Vec<VectorKnot> {
-    let mut keep = vec![false; knots.len()];
-    keep[start] = true;
-    keep[end] = true;
-    let mut stack: Vec<(usize, usize)> = vec![(start, end)];
-    while let Some((a, b)) = stack.pop() {
-        if b <= a + 1 {
+    for i in 0..n {
+        // Forward segment when available, otherwise the incoming segment for the tail.
+        let (a, b) = if i + 1 < n { (i, i + 1) } else { (i - 1, i) };
+        let dt = points[b].timestamp_ms - points[a].timestamp_ms;
+        if !dt.is_finite() || dt <= 0.0 {
+            out[i] = Some(0.0);
             continue;
         }
-        let p1 = knots[a];
-        let p2 = knots[b];
-        let dx = p2.x - p1.x;
-        let dy = p2.y - p1.y;
-        let len_sq = dx * dx + dy * dy;
-        let mut max_sq_dist = 0.0f64;
-        let mut index = a;
-        for i in (a + 1)..b {
-            let p = knots[i];
-            let sq_dist = if len_sq < 1e-9 {
-                let d_x = p.x - p1.x;
-                let d_y = p.y - p1.y;
-                let d_w = ((p.width - p1.width) as f64) * 0.5;
-                d_x * d_x + d_y * d_y + d_w * d_w
-            } else {
-                let t = (((p.x - p1.x) * dx + (p.y - p1.y) * dy) / len_sq).clamp(0.0, 1.0);
-                let proj_x = p1.x + t * dx;
-                let proj_y = p1.y + t * dy;
-                let proj_w = p1.width + (t as f32) * (p2.width - p1.width);
-                let d_x = p.x - proj_x;
-                let d_y = p.y - proj_y;
-                let d_w = ((p.width - proj_w) as f64) * 0.5;
-                d_x * d_x + d_y * d_y + d_w * d_w
-            };
-            if sq_dist > max_sq_dist {
-                max_sq_dist = sq_dist;
-                index = i;
-            }
-        }
-        if max_sq_dist > sq_tolerance {
-            keep[index] = true;
-            stack.push((a, index));
-            stack.push((index, b));
+        let dist = (points[b].x - points[a].x).hypot(points[b].y - points[a].y);
+        let v = dist / dt;
+        if v.is_finite() {
+            out[i] = Some(v as f32);
         }
     }
-    (start..=end).filter(|&i| keep[i]).map(|i| knots[i]).collect()
+    out
 }
 
 /// Builds the finalized `VectorStroke` from pipeline output for all/P2R: converts stabilized
-/// points to knots, applies CSP taper, runs width-aware RDP, and computes world bounds.
+/// points to knots, captures dynamics (non-baked widths), runs attribute-aware RDP, and
+/// computes world bounds.
+///
+/// Phase B: stylus strokes are non-destructive (`baked_widths == false`). CSP taper is
+/// captured in `brush_overrides.taper` and evaluated at render/export time via
+/// [`evaluate_stroke_widths`]; `knot.width` is never tapered or baked. `taper` overrides
+/// any taper already carried on `style.brush_overrides`.
 pub fn finalize_vector_stroke_from_points(
     in_flight: &InFlightVectorStroke,
     finalized_points: &[StrokePoint],
@@ -314,16 +205,24 @@ pub fn finalize_vector_stroke_from_points(
         .iter()
         .map(stroke_point_to_vector_knot)
         .collect();
+    // Velocity is computed pre-RDP from the original samples so cusp heuristics see the
+    // true local velocity, even for knots that would later be simplified away.
+    let velocities = compute_pre_rdp_velocities(finalized_points);
+    for (k, v) in knots.iter_mut().zip(velocities.into_iter()) {
+        k.velocity = v;
+    }
+
+    let mut overrides = in_flight.style.brush_overrides.clone().unwrap_or_default();
     if let Some(t) = taper {
-        let exit_vel = finalized_points.last().map(|p| p.velocity).unwrap_or(0.0);
-        apply_csp_taper_to_vector_knots(&mut knots, t, exit_vel);
+        if t.is_active() {
+            overrides.taper = Some(t.clone());
+        }
     }
-    if simplify_tolerance > 0.0 && knots.len() > 2 {
-        knots = simplify_vector_knots(&knots, simplify_tolerance);
-    }
-    let transform = identity_transform();
-    let bounds = compute_world_bounds(&knots, &transform, in_flight.style.base_width);
-    VectorStroke {
+    let baked_widths = false;
+
+    // Probe the non-baked dynamics so RDP sees evaluated widths (pressure + taper)
+    // rather than the pipeline's baked `knot.width` values.
+    let probe = VectorStroke {
         vec_num: 0,
         layer_id: in_flight.layer_id.clone(),
         parent_id: None,
@@ -341,13 +240,76 @@ pub fn finalize_vector_stroke_from_points(
         join_style: in_flight.style.join_style,
         miter_limit: in_flight.style.miter_limit,
         brush_id: in_flight.style.brush_id.clone(),
-        brush_overrides: in_flight.style.brush_overrides.clone(),
+        brush_hash: in_flight.style.brush_hash.clone(),
+        asset_hash: None,
+        active_mask_hash: None,
+        brush_overrides: Some(overrides.clone()),
         seed: in_flight.style.seed,
+        draw_zoom: in_flight.style.zoom.filter(|z| z.is_finite() && *z > 0.0),
+        baked_widths,
+        knots: knots.clone(),
+        transform: identity_transform(),
+        bounds: Bounds::default(),
+        rev: 0,
+    };
+    let probe_widths = evaluate_stroke_widths(&probe, &StrokeDefaultDynamics::default());
+    let zoom = in_flight
+        .style
+        .zoom
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .map(f64::from)
+        .unwrap_or(1.0);
+    if simplify_tolerance.is_finite() && simplify_tolerance > 0.0 && knots.len() > 2 {
+        knots = simplify_vector_knots_with_zoom_and_widths(
+            &knots,
+            simplify_tolerance,
+            zoom,
+            Some(&probe_widths),
+        );
+    }
+    // `knot.width` is not authoritative for non-baked strokes; keep the per-knot pipeline
+    // width in place for backward compatibility of any legacy reader, but bounds and all
+    // consumers resolve through `evaluate_stroke_widths`.
+    let transform = identity_transform();
+    let mut stroke = VectorStroke {
+        vec_num: 0,
+        layer_id: in_flight.layer_id.clone(),
+        parent_id: None,
+        name: None,
+        visible: true,
+        locked: false,
+        tool: in_flight.style.tool,
+        curve_type: in_flight.style.curve_type,
+        closed: false,
+        color: in_flight.style.color.clone(),
+        fill_color: in_flight.style.fill_color.clone(),
+        base_width: in_flight.style.base_width,
+        opacity: in_flight.style.opacity,
+        cap_style: in_flight.style.cap_style,
+        join_style: in_flight.style.join_style,
+        miter_limit: in_flight.style.miter_limit,
+        brush_id: in_flight.style.brush_id.clone(),
+        brush_hash: in_flight.style.brush_hash.clone(),
+        asset_hash: in_flight.style.asset_hash.clone(),
+        active_mask_hash: in_flight.style.active_mask_hash.clone(),
+        brush_overrides: Some(overrides),
+        seed: in_flight.style.seed,
+        draw_zoom: in_flight.style.zoom.filter(|z| z.is_finite() && *z > 0.0),
+        baked_widths,
         knots,
         transform,
-        bounds,
+        bounds: Bounds::default(),
         rev: 0,
-    }
+    };
+    // Bounds use evaluated (non-baked) widths so culling covers taper/pressure modulation.
+    let final_widths = evaluate_stroke_widths(&stroke, &StrokeDefaultDynamics::default());
+    stroke.bounds = compute_world_bounds_with_widths(
+        &stroke.knots,
+        &stroke.transform,
+        &final_widths,
+        stroke.base_width,
+    );
+    stroke
 }
 
 #[inline]
@@ -376,6 +338,7 @@ pub fn hit_test_layer(
     tolerance_doc: f64,
 ) -> Option<VecNum> {
     let tol = tolerance_doc.max(0.5);
+    let defaults = state.brush_defaults();
     for &vec_num in state.order.iter().rev() {
         let Some(stroke) = state.strokes.get(&vec_num) else {
             continue;
@@ -395,9 +358,11 @@ pub fn hit_test_layer(
             .hypot(stroke.transform[1])
             .max(stroke.transform[2].hypot(stroke.transform[3]))
             .max(1e-6);
+        let widths = evaluate_stroke_widths(stroke, &defaults);
         if stroke.knots.len() == 1 {
             let (wx, wy) = apply_affine(&stroke.transform, stroke.knots[0].x, stroke.knots[0].y);
-            let r = tol + (stroke.knots[0].width.max(stroke.base_width) as f64) * 0.5 * scale;
+            let w0 = widths.first().copied().unwrap_or(stroke.base_width);
+            let r = tol + (w0.max(stroke.base_width) as f64) * 0.5 * scale;
             if (doc_x - wx).hypot(doc_y - wy) <= r {
                 return Some(vec_num);
             }
@@ -413,8 +378,12 @@ pub fn hit_test_layer(
             let k1 = &stroke.knots[(i + 1) % stroke.knots.len()];
             let (ax, ay) = apply_affine(&stroke.transform, k0.x, k0.y);
             let (bx, by) = apply_affine(&stroke.transform, k1.x, k1.y);
-            let r = tol
-                + (k0.width.max(k1.width).max(stroke.base_width) as f64) * 0.5 * scale;
+            let w0 = widths.get(i).copied().unwrap_or(k0.width);
+            let w1 = widths
+                .get((i + 1) % stroke.knots.len())
+                .copied()
+                .unwrap_or(k1.width);
+            let r = tol + (w0.max(w1).max(stroke.base_width) as f64) * 0.5 * scale;
             if point_to_segment_dist_sq(doc_x, doc_y, ax, ay, bx, by) <= r * r {
                 return Some(vec_num);
             }
@@ -589,6 +558,7 @@ pub fn parse_css_color_opt(raw: &str) -> Option<[f32; 4]> {
 
 fn append_stroke_quad_strip(
     knots: &[VectorKnot],
+    widths: &[f32],
     transform: &[f64; 6],
     base_width: f32,
     cap_style: VectorCapStyle,
@@ -599,12 +569,22 @@ fn append_stroke_quad_strip(
     if knots.is_empty() {
         return;
     }
+    let width_at = |i: usize| -> f32 {
+        widths.get(i).copied().unwrap_or_else(|| {
+            let k: &VectorKnot = &knots[i];
+            if k.width > 0.0 && k.width.is_finite() {
+                k.width
+            } else {
+                base_width
+            }
+        })
+    };
 
     // Single-point dot: 12-segment disc fan.
     if knots.len() == 1 {
         let k = &knots[0];
         let (cx, cy) = apply_affine(transform, k.x, k.y);
-        let r = (k.width.max(base_width).max(0.5) as f64) * 0.5;
+        let r = (width_at(0).max(base_width).max(0.5) as f64) * 0.5;
         let center_idx = (vertices.len() / 2) as u32;
         vertices.extend_from_slice(&[cx, cy]);
         const SEGS: usize = 12;
@@ -673,7 +653,7 @@ fn append_stroke_quad_strip(
         }
         let nx = -ty;
         let ny = tx;
-        let half_w = (knots[i].width.max(base_width * 0.2).max(0.25) as f64) * 0.5;
+        let half_w = (width_at(i).max(base_width * 0.2).max(0.25) as f64) * 0.5;
 
         let li = (vertices.len() / 2) as u32;
         vertices.extend_from_slice(&[px + nx * half_w, py + ny * half_w]);
@@ -699,7 +679,7 @@ fn append_stroke_quad_strip(
     if !closed && cap_style == VectorCapStyle::Round {
         for end in [0usize, n - 1] {
             let (cx, cy) = apply_affine(transform, knots[end].x, knots[end].y);
-            let r = (knots[end].width.max(base_width * 0.2).max(0.25) as f64) * 0.5;
+            let r = (width_at(end).max(base_width * 0.2).max(0.25) as f64) * 0.5;
             let c_idx = (vertices.len() / 2) as u32;
             vertices.extend_from_slice(&[cx, cy]);
             const CAP_SEGS: usize = 8;
@@ -718,6 +698,49 @@ fn append_stroke_quad_strip(
     }
 }
 
+/// Builds a lightweight in-flight preview `VectorStroke` (baked_widths=false, dynamics kept)
+/// so non-baked width evaluation works for the live stroke too.
+pub fn preview_stroke_from_in_flight(active: &InFlightVectorStroke) -> VectorStroke {
+    // Keep the live preview width-consistent with the finalized stroke: taper from the
+    // per-stroke style takes precedence and is carried in `brush_overrides.taper`.
+    let mut overrides = active.style.brush_overrides.clone().unwrap_or_default();
+    if overrides.taper.is_none() {
+        if let Some(t) = active.style.taper.as_ref().filter(|t| t.is_active()) {
+            overrides.taper = Some(t.clone());
+        }
+    }
+    VectorStroke {
+        vec_num: 0,
+        layer_id: active.layer_id.clone(),
+        parent_id: None,
+        name: None,
+        visible: true,
+        locked: false,
+        tool: active.style.tool,
+        curve_type: active.style.curve_type,
+        closed: false,
+        color: active.style.color.clone(),
+        fill_color: active.style.fill_color.clone(),
+        base_width: active.style.base_width,
+        opacity: active.style.opacity,
+        cap_style: active.style.cap_style,
+        join_style: active.style.join_style,
+        miter_limit: active.style.miter_limit,
+        brush_id: active.style.brush_id.clone(),
+        brush_hash: active.style.brush_hash.clone(),
+        asset_hash: active.style.asset_hash.clone(),
+        active_mask_hash: active.style.active_mask_hash.clone(),
+        brush_overrides: Some(overrides),
+        seed: active.style.seed,
+        draw_zoom: active.style.zoom.filter(|z| z.is_finite() && *z > 0.0),
+        baked_widths: false,
+        knots: active.knots.clone(),
+        transform: identity_transform(),
+        bounds: Bounds::default(),
+        rev: 0,
+    }
+}
+
 /// Builds a combined `VectorMeshData` for a layer directly in Rust:
 /// committed `strokes` (in `order`) + `pending_strokes` (in `pending_order`) +
 /// optional active `in_flight` preview stroke.
@@ -729,6 +752,7 @@ pub fn build_layer_mesh(
     let mut indices = Vec::<u32>::new();
     let mut first_color: Option<[f32; 4]> = None;
     let mut first_opacity: f32 = 1.0;
+    let defaults = state.brush_defaults();
 
     for &vec_num in &state.order {
         let Some(stroke) = state.strokes.get(&vec_num) else {
@@ -746,8 +770,10 @@ pub fn build_layer_mesh(
             first_color = Some(parse_hex_color(color_hex));
             first_opacity = stroke.opacity;
         }
+        let widths = evaluate_stroke_widths(stroke, &defaults);
         append_stroke_quad_strip(
             &stroke.knots,
+            &widths,
             &stroke.transform,
             stroke.base_width,
             stroke.cap_style,
@@ -773,8 +799,10 @@ pub fn build_layer_mesh(
             first_color = Some(parse_hex_color(color_hex));
             first_opacity = stroke.opacity;
         }
+        let widths = evaluate_stroke_widths(stroke, &defaults);
         append_stroke_quad_strip(
             &stroke.knots,
+            &widths,
             &stroke.transform,
             stroke.base_width,
             stroke.cap_style,
@@ -795,8 +823,11 @@ pub fn build_layer_mesh(
                 first_color = Some(parse_hex_color(color_hex));
                 first_opacity = active.style.opacity;
             }
+            let preview = preview_stroke_from_in_flight(active);
+            let widths = evaluate_stroke_widths(&preview, &defaults);
             append_stroke_quad_strip(
                 &active.knots,
+                &widths,
                 &identity_transform(),
                 active.style.base_width,
                 active.style.cap_style,
@@ -836,6 +867,9 @@ mod tests {
             join_style: VectorJoinStyle::Round,
             miter_limit: None,
             brush_id: None,
+            brush_hash: None,
+            asset_hash: None,
+            active_mask_hash: None,
             brush_overrides: None,
             seed: None,
             stabilization: 0.0,
@@ -855,6 +889,7 @@ mod tests {
             natural_pressure_tips: None,
             taper: None,
             simplify_tolerance: None,
+            zoom: None,
         }
     }
 
@@ -936,36 +971,26 @@ mod tests {
             knots: vec![],
             erased_vec_nums: vec![],
         };
-        in_flight.knots.push(sample_to_knot(
-            10.0,
-            10.0,
-            &RawPointerSample {
-                screen_x: 10.0,
-                screen_y: 10.0,
-                pressure: 1.0,
-                tilt_x: None,
-                tilt_y: None,
-                twist: None,
-                timestamp_ms: 0.0,
-            },
-            &style,
-            None,
-        ));
-        in_flight.knots.push(sample_to_knot(
-            100.0,
-            10.0,
-            &RawPointerSample {
-                screen_x: 100.0,
-                screen_y: 10.0,
-                pressure: 1.0,
-                tilt_x: None,
-                tilt_y: None,
-                twist: None,
-                timestamp_ms: 10.0,
-            },
-            &style,
-            in_flight.knots.last(),
-        ));
+        let p0 = StrokePoint {
+            x: 10.0,
+            y: 10.0,
+            pressure: 1.0,
+            width: style.base_width,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            velocity: 0.0,
+            timestamp_ms: 0.0,
+            is_corner: false,
+        };
+        let p1 = StrokePoint {
+            x: 100.0,
+            y: 10.0,
+            timestamp_ms: 10.0,
+            ..p0
+        };
+        in_flight.knots.push(stroke_point_to_vector_knot(&p0));
+        in_flight.knots.push(stroke_point_to_vector_knot(&p1));
         let v = state.insert_stroke(finalize_in_flight_stroke(&in_flight));
         assert_eq!(hit_test_layer(&state, 50.0, 12.0, 2.0), Some(v));
         assert_eq!(hit_test_layer(&state, 50.0, 80.0, 2.0), None);
@@ -1008,79 +1033,6 @@ mod tests {
         assert_eq!(kz.tilt_x, None);
         assert_eq!(kz.tilt_y, None);
         assert_eq!(kz.twist, None);
-    }
-
-    #[test]
-    fn simplify_vector_knots_preserves_corners_and_width_changes() {
-        // A mostly-straight path with one sharp corner in the middle: RDP may
-        // remove collinear interior points, but the corner and width spike survive.
-        let mut knots: Vec<VectorKnot> = (0..10)
-            .map(|i| VectorKnot {
-                x: i as f64 * 10.0,
-                y: if i < 5 { 0.0 } else { 100.0 },
-                pressure: 1.0,
-                width: 2.0,
-                timestamp: i as f64,
-                angle: None,
-                handle_in: None,
-                handle_out: None,
-                handle_type: if i == 5 {
-                    Some(BezierHandleType::Corner)
-                } else {
-                    None
-                },
-                tilt_x: None,
-                tilt_y: None,
-                twist: None,
-            })
-            .collect();
-        knots[3].width = 8.0; // sharp width change must not be simplified away
-        let simplified = simplify_vector_knots(&knots, 0.5);
-        assert!(
-            simplified.len() < knots.len(),
-            "collinear segments should simplify"
-        );
-        assert!(
-            simplified
-                .iter()
-                .any(|k| k.handle_type == Some(BezierHandleType::Corner)),
-            "corner anchor must survive RDP"
-        );
-        assert!(
-            simplified.iter().any(|k| (k.width - 8.0).abs() < 1e-6),
-            "sharp width change must survive RDP"
-        );
-    }
-
-    #[test]
-    fn apply_csp_taper_to_vector_knots_scales_head_and_tail() {
-        let mut knots: Vec<VectorKnot> = (0..20)
-            .map(|i| VectorKnot {
-                x: i as f64 * 10.0,
-                y: 0.0,
-                pressure: 1.0,
-                width: 10.0,
-                timestamp: i as f64,
-                angle: None,
-                handle_in: None,
-                handle_out: None,
-                handle_type: None,
-                tilt_x: None,
-                tilt_y: None,
-                twist: None,
-            })
-            .collect();
-        let taper = CspTaperSettings {
-            use_in: true,
-            in_length: 50.0,
-            use_out: true,
-            out_length: 50.0,
-            ..Default::default()
-        };
-        apply_csp_taper_to_vector_knots(&mut knots, &taper, 0.0);
-        assert!(knots[0].width < 5.0, "head should taper");
-        assert!(knots[19].width < 5.0, "tail should taper");
-        assert!(knots[10].width > 8.0, "middle keeps full width");
     }
 
     #[test]
@@ -1194,5 +1146,46 @@ mod tests {
         let pt = pipe.committed_points()[0];
         assert!((pt.x - 100.0).abs() < 1e-6);
         assert!((pt.y - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn phase_c_seed_and_brush_hash_propagate_from_style_to_stroke() {
+        let mut style = test_style(VectorTool::Brush);
+        style.base_width = 10.0;
+        style.simplify_tolerance = Some(0.0);
+        style.seed = Some(0xDEAD_BEEF);
+        style.brush_hash = Some("a".repeat(64));
+        style.active_mask_hash = Some("c".repeat(64));
+        let in_flight = InFlightVectorStroke {
+            doc_id: "d".into(),
+            layer_id: "l".into(),
+            temp_id: "t".into(),
+            style,
+            knots: Vec::new(),
+            erased_vec_nums: Vec::new(),
+        };
+        let pts: Vec<StrokePoint> = (0..4)
+            .map(|i| StrokePoint {
+                x: (i as f64) * 5.0,
+                y: 0.0,
+                pressure: 0.8,
+                width: 6.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                velocity: 0.0,
+                timestamp_ms: (i as f64) * 10.0,
+                is_corner: false,
+            })
+            .collect();
+        let stroke = finalize_vector_stroke_from_points(&in_flight, &pts, None, 0.0);
+        assert_eq!(stroke.seed, Some(0xDEAD_BEEF), "deterministic seed persists on stroke");
+        assert_eq!(stroke.brush_hash.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(stroke.active_mask_hash.as_deref(), Some("c".repeat(64).as_str()));
+        // Live preview carries the same refs/seed.
+        let preview = preview_stroke_from_in_flight(&in_flight);
+        assert_eq!(preview.seed, stroke.seed);
+        assert_eq!(preview.brush_hash, stroke.brush_hash);
+        assert_eq!(preview.active_mask_hash, stroke.active_mask_hash);
     }
 }

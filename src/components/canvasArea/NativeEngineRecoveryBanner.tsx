@@ -10,7 +10,7 @@ import {
 import { performanceManager } from '../../utils/performanceManager';
 import { loadAppSettings, saveAppSettings } from '../../types/settings';
 import { t } from '../../i18n';
-import { isLinuxDesktopApp, nativeGpuBackendLabel } from '../../utils/nativeGpuApi';
+import { isLinuxDesktopApp, isMacDesktopApp, nativeGpuBackendLabel } from '../../utils/nativeGpuApi';
 
 interface NativeEngineRecoveryBannerProps {
   nativeActive: boolean;
@@ -76,8 +76,9 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
   }
 
   const isCrash = crashMessage !== null;
-  // Windows keeps its DirectX 12 wording; Linux names its Vulkan renderer.
+  // Windows keeps its DirectX 12 wording; Linux names its Vulkan renderer, macOS its Metal one.
   const isLinux = isLinuxDesktopApp();
+  const isMac = isMacDesktopApp();
   const backendLabel = nativeGpuBackendLabel();
   // Already on the CPU renderer (or legacy WARP): switching again would only replay the failure.
   const alreadySoftware = /basic render|warp|software/i.test(status.adapterName || '');
@@ -92,7 +93,9 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
         <div className="flex items-center gap-3 px-4 py-3 rounded-ui-md bg-ui-panel/95 border border-ui-default shadow-xl text-ui-primary text-xs">
           <Loader2 className="w-4 h-4 text-ui-accent animate-spin shrink-0" />
           <span>
-            {isLinux
+            {isMac
+              ? t('Initializing Metal graphics engine...')
+              : isLinux
               ? t('Initializing Vulkan graphics engine...')
               : t('Initializing DirectX 12 graphics engine...')}
           </span>
@@ -185,7 +188,15 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
                 : t('Graphics Engine Failed to Initialize')}
             </h2>
             <p className="text-xs text-ui-secondary leading-relaxed">
-              {isCrash && isLinux
+              {isMac
+                ? isCrash
+                  ? t(
+                      'The Metal canvas renderer stopped unexpectedly, so the canvas can no longer be drawn on. Save your work if you can, then restart Ink Studio.'
+                    )
+                  : t(
+                      'Ink Studio could not start its Metal canvas renderer. Restart Ink Studio; if it keeps happening, send the copied diagnostics to the developer.'
+                    )
+                : isCrash && isLinux
                 ? t(
                     'The Vulkan canvas renderer stopped unexpectedly, so the canvas can no longer be drawn on. Save your work if you can, then restart Ink Studio. If it keeps happening, CPU Compatibility Mode draws the canvas without the graphics card and avoids GPU driver problems.'
                   )
@@ -209,7 +220,9 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
             {isCrash
               ? crashMessage
               : status.initError ||
-                (isLinux
+                (isMac
+                  ? t('Metal renderer did not become active.')
+                  : isLinux
                   ? t('Vulkan renderer did not become active.')
                   : t('DirectX 12 renderer did not become active.'))}
           </div>
@@ -246,7 +259,8 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
               <span>{isRestarting ? t('Restarting...') : t('Restart Ink Studio')}</span>
             </button>
           )}
-          {!alreadySoftware && (
+          {/* macOS has no CPU renderer to switch to. */}
+          {!alreadySoftware && !isMac && (
           <button
             type="button"
             disabled={isRestarting}

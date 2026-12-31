@@ -23,8 +23,8 @@
 //!    zero CPU `readPixels` stalls and smooth interactive GPU frame times.
 
 use crate::brush::{
-    BristleProfilePreset, BristleSettings, BrushRenderMode, BrushTextureKind, CspDualBrushConfig,
-    CspPaperTextureMode, CspSensorConfig, CspSubTipOrder, CspTipFlipMode, DualBrushCompositeMode,
+    BristleProfilePreset, BristleSettings, BrushRenderMode, BrushTextureKind, CspBrushCombineMode,
+    CspDualBrushConfig, CspPaperTextureMode, CspSensorConfig, CspSubTipOrder, CspTipFlipMode, DualBrushCompositeMode,
     ImpastoSettings, NativeBrushConfig, NaturalMixingMode, NaturalPaintSettings, RibbonRepeatMode,
     StrokeDabEmitter,
 };
@@ -1294,7 +1294,7 @@ fn test_p5_native_mask_mode_stroke_and_gpu_brush_preview() {
     producers.wintab.push_batch(&samples);
 
     let mut committed = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::COLD_SHADER_TIMEOUT;
     while Instant::now() < deadline && !committed {
         for ev in handle.events().try_iter() {
             if matches!(ev, EngineEvent::StrokeCommitted { .. }) {
@@ -1353,7 +1353,7 @@ fn test_p5_native_mask_mode_stroke_and_gpu_brush_preview() {
             reply: tx,
         });
         let (pw, ph, rgba) = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::COLD_SHADER_TIMEOUT)
             .expect("receive preview")
             .expect("preview ok");
         assert_eq!((pw, ph), (180, 48));
@@ -3288,6 +3288,80 @@ fn test_live_direct_replace_projection_binarizes_monochrome_when_zoomed_out() {
     assert!(px(156, 156) > 240, "0.3-alpha ink must be hidden on a Monochrome layer");
     assert!(px(204, 156) < 15, "0.7-alpha ink must show as solid black on a Monochrome layer");
     eprintln!("mono direct-replace projection: worst channel diff = {worst}");
+}
+
+/// Ordinary brushes (no Color Mixing, no bristles) lay translucent paint that mixes as pigment when
+/// Color Blending is "Pigment", and the stroke must not change colour on pen-up.
+#[test]
+fn test_ordinary_brush_merges_as_pigment_live_and_committed() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 512, 512, 512) else {
+        return;
+    };
+    let cam = CameraState { pan_x: 256.0, pan_y: 256.0, zoom: 1.0, ..CameraState::default() };
+    let whole = crate::compositor::stack_cache::DocBounds { min_x: 0, min_y: 0, max_x: 512, max_y: 512 };
+    let base = [252u8, 211, 0, 153];
+    let blue = [0.0, 0.13, 0.52];
+    for (n, (mode, locked, pigment)) in [
+        (CspBrushCombineMode::Normal, false, true),
+        (CspBrushCombineMode::Normal, true, true),
+        (CspBrushCombineMode::Behind, false, true),
+        (CspBrushCombineMode::CompareDensity, false, true),
+        (CspBrushCombineMode::Normal, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let label = format!("{mode:?} locked={locked} pigment={pigment}");
+        let mut doc = make_paper_doc(&format!("pigment-merge-{n}"), 512, 512, CanvasColorMode::Color);
+        let layer_id = doc.layers[0].meta.id.clone();
+        doc.active_layer_id = Some(layer_id.clone());
+        fill_layer_rect(&mut doc, &layer_id, 64, 64, 384, 128, base);
+        doc.layer_mut(&layer_id).unwrap().meta.alpha_locked = Some(locked);
+        let _ = renderer.sync_document(&mut doc, None);
+
+        let brush = NativeBrushConfig {
+            color_mixing: false,
+            opacity: 0.5,
+            perceptual_mixing: pigment,
+            brush_combine_mode: mode,
+            ..cmix_stamp_brush(blue, 48.0, 0.1)
+        };
+        let mut dabs = Vec::new();
+        row_dabs(&mut renderer, &brush, 100.0, 128.0, 400.0, 128.0, 77, &mut dabs);
+        renderer.begin_gpu_stroke(512, 512, false, brush.clone(), [0.0, 0.0]);
+        let _ = renderer.stamp_gpu_stroke_dabs(&dabs, &[]);
+        let live = render_viewport_rgba(&mut renderer, &doc, &cam, true, Some(whole));
+
+        let committed = renderer
+            .commit_gpu_stroke_to_layer_with_selection(
+                &doc.id, &layer_id, &doc.layer(&layer_id).unwrap().grid, None, None, locked, false,
+            )
+            .expect("commit");
+        let _ = doc.layer_mut(&layer_id).unwrap().grid.apply_gpu_committed_tiles(
+            &layer_id, committed.tiles, &HashMap::new(), 128,
+        );
+        renderer.clear_live_stroke();
+        let _ = renderer.sync_document(&mut doc, None);
+        let done = render_viewport_rgba(&mut renderer, &doc, &cam, false, Some(whole));
+
+        let mut worst = 0;
+        for y in 100..156usize {
+            for x in 80..420usize {
+                let o = (y * 512 + x) * 4;
+                for c in 0..3 {
+                    worst = worst.max((i32::from(live[o + c]) - i32::from(done[o + c])).abs());
+                }
+            }
+        }
+        assert!(worst <= 3, "{label}: the stroke changes by {worst} on pen-up");
+
+        let px = doc.layer(&layer_id).unwrap().grid.get_pixel_rgba8(250, 128, None);
+        eprintln!("{label}: {px:?}, live vs committed {worst}");
+        if mode == CspBrushCombineMode::Normal {
+            assert_eq!(px[1] > px[0].saturating_add(15), pigment, "{label}: {px:?}");
+        }
+    }
 }
 
 /// A long Color Mixing stroke on a big canvas touches more than 256 tiles. The Natural Paint pool

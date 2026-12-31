@@ -20,11 +20,10 @@ jobs:
           # 22.04 on purpose: glibc 2.35 keeps the AppImage running on every current distro.
           - platform: ubuntu-22.04
             args: ''
-          # Ready to enable when macOS releases are desired:
-          # - platform: macos-latest
-          #   args: '--target aarch64-apple-darwin'
-          # - platform: macos-latest
-          #   args: '--target x86_64-apple-darwin'
+          # Apple Silicon beta: ad-hoc signed, not notarized (see the note added to the release
+          # body). The runner is arm64, so no `--target`. Intel Macs are not built.
+          - platform: macos-15
+            args: ''
 
     runs-on: ${{ matrix.platform }}
 
@@ -86,7 +85,20 @@ jobs:
               }
               if (capturing) out.push(line);
             }
-            const body = out.join("\n").trim() || "See the assets below to download and install Ink Studio.";
+            const notes = out.join("\n").trim() || "See the assets below to download and install Ink Studio.";
+            const macNote = [
+              "### macOS (Apple Silicon, beta)",
+              "",
+              "The macOS build is not notarized by Apple yet, so macOS blocks it at first launch. " +
+                "After dragging Ink Studio into Applications, run once in Terminal:",
+              "",
+              "```",
+              "xattr -cr \"/Applications/Ink Studio.app\"",
+              "```",
+              "",
+              "Updates on macOS are installed by downloading the new `.dmg` from this page.",
+            ].join("\n");
+            const body = `${notes}\n\n${macNote}`;
             const delimiter = "RELEASE_NOTES_EOF_" + Math.random().toString(36).slice(2);
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `body<<${delimiter}\n${body}\n${delimiter}\n`);
           '
@@ -274,7 +286,7 @@ jobs:
             });
           '
 
-  # Both matrix jobs merge their platform into the same latest.json on the draft release, so a
+  # The matrix jobs merge their platform into the same latest.json on the draft release, so a
   # race can drop one. This fails loudly instead of shipping an updater feed without a platform.
   verify-updater-json:
     needs: publish-tauri
@@ -296,7 +308,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_ID: ${{ needs.publish-tauri.outputs.release_id }}
-          REQUIRED_PLATFORMS: windows-x86_64,linux-x86_64
+          REQUIRED_PLATFORMS: windows-x86_64,linux-x86_64,darwin-aarch64
         run: |
           version=$(node -p 'require("./src-tauri/tauri.conf.json").version')
           EXPECTED_VERSION="$version" TAG_NAME="v$version" node .github/scripts/verify-updater-json.mjs

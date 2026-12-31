@@ -5,6 +5,7 @@ import { CspBrush } from '../../types/editor';
 import {
   BRUSH_INDEX_LS_KEY,
   CUSTOM_BRUSHES_CHANGED_EVENT,
+  deleteCustomBrush,
   getCachedCustomBrushes,
   hydrateCustomBrush,
   loadCustomBrushes,
@@ -477,6 +478,23 @@ describe('Startup imported brush hydration & preview regression', () => {
     g.cancelAnimationFrame = prevCancelRaf;
     g.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
     useToolStore.reset();
+  });
+
+  it('does not bring a brush back when it is deleted while the library is loading', async () => {
+    const make = (id: string) =>
+      ({ id, name: id, category: 'custom', badge: 'CSP', importedAt: 1 }) as unknown as CspBrush;
+    await saveCustomBrush(make('keep'));
+    await saveCustomBrush(make('gone'));
+
+    const loading = loadCustomBrushes();
+    const deleting = deleteCustomBrush('gone');
+    const loaded = await loading;
+    await deleting;
+
+    expect(loaded.map((b) => b.id)).toEqual(['keep']);
+    expect(getCachedCustomBrushes().map((b) => b.id)).toEqual(['keep']);
+    resetBrushStorageCache(); // app restart
+    expect((await loadCustomBrushes()).map((b) => b.id)).toEqual(['keep']);
   });
 
   it('hydrates an imported brush selected at startup without requiring a brush switch', async () => {

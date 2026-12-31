@@ -49,6 +49,13 @@
         "description": "Ink Studio Brush Preset File",
         "role": "Editor",
         "mimeType": "application/x-inkstudio-brush"
+      },
+      {
+        "ext": ["inkproj"],
+        "name": "Ink Studio Comic Project",
+        "description": "Ink Studio Comic Project File",
+        "role": "Editor",
+        "mimeType": "application/x-inkstudio-comic"
       }
     ],
     "linux": {

@@ -13,7 +13,9 @@ import {
   computeBatchReorderLayers,
   computeGroupLayers,
   computeMoveLayerStep,
+  computeMoveLayerToFolder,
   createLayerTreeSnapshotDelta,
+  normalizeLayerTreeOrder,
 } from './layerTreeOps';
 import { LayerManagerContext } from './types';
 import { t } from '../../i18n';
@@ -107,6 +109,8 @@ export function useLayerCrud(ctx: LayerManagerContext) {
         monoThreshold: currentActiveLayer?.monoThreshold ?? 128,
         monoExpressBlack: currentActiveLayer?.monoExpressBlack ?? true,
         monoExpressWhite: currentActiveLayer?.monoExpressWhite ?? true,
+        // Without a list the layer would count as pixel-only, see isPixelOnlyVectorLayer
+        ...(type === 'vector' ? { vectorStrokes: [] } : {}),
       };
 
       let nextLayers = beforeLayers;
@@ -180,7 +184,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
 
       // Folder subtree clone: O(1) Rust CoW duplication for every child layer
       const clonedItems: LayerItem[] = [];
-      const dupPairs: Array<{ srcId: string; dstId: string }> = [];
+      const duplicates: Array<[string, string]> = [];
       const cloneSubtree = (
         folder: LayerItem,
         targetParentId: string | null,
@@ -203,7 +207,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
             cloneSubtree(child, folderCopy.id, false);
           } else {
             const childNewId = `${child.type}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-            dupPairs.push({ srcId: child.id, dstId: childNewId });
+            duplicates.push([child.id, childNewId]);
             clonedItems.push({
               ...child,
               id: childNewId,
@@ -230,12 +234,10 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       setLayers(nextLayers);
       setActiveLayerId(nextActiveId);
       if (docId) {
-        void (async () => {
-          for (const pair of dupPairs) {
-            await duplicateNativeLayer(docId, pair.srcId, pair.dstId, false);
-          }
-          await syncNativeLayers(docId, nextLayers, nextActiveId);
-        })();
+        // One call, so that no other change of the layers gets in between
+        void syncNativeLayers(docId, nextLayers, nextActiveId, { duplicates }).catch((err) =>
+          console.warn('[Layers] Duplicating a folder failed:', err)
+        );
       }
       recordLayerHistory(
         t('Duplicate Layer'),
@@ -401,27 +403,17 @@ export function useLayerCrud(ctx: LayerManagerContext) {
   const moveLayerToFolder = useCallback(
     (id: string, targetFolderId: string | null) => {
       const prev = layersRef.current;
-      const item = prev.find((l) => l.id === id);
-      if (!item || item.id === targetFolderId || item.parentId === targetFolderId) return;
-
-      if (isFolderLikeLayer(item) && targetFolderId) {
-        let curr: LayerItem | undefined = prev.find((l) => l.id === targetFolderId);
-        while (curr) {
-          if (curr.id === id) return;
-          curr = prev.find((l) => l.id === curr?.parentId);
-        }
-      }
-
-      const next = prev.map((l) => (l.id === id ? { ...l, parentId: targetFolderId } : l));
+      const next = computeMoveLayerToFolder(prev, id, targetFolderId);
+      if (next === prev) return;
       layersRef.current = next;
       setLayers(next);
       const docId = activeSessionIdRef.current;
       if (docId) {
-        void updateNativeLayer(docId, id, {
-          parentId: targetFolderId,
-          recordHistory: true,
-          historyLabel: t('Move Layer to Folder'),
-        });
+        const parentOverrides: Record<string, string | null> = {};
+        for (const l of next) {
+          parentOverrides[l.id] = l.parentId ?? null;
+        }
+        void reorderNativeLayers(docId, next.map((l) => l.id), parentOverrides, true);
       }
     },
     [activeSessionIdRef, layersRef, setLayers]
@@ -504,15 +496,16 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       }
 
       remaining.splice(insertIdx, 0, ...movingItems);
-      layersRef.current = remaining;
-      setLayers(remaining);
+      const normalized = normalizeLayerTreeOrder(remaining);
+      layersRef.current = normalized;
+      setLayers(normalized);
       const docId = activeSessionIdRef.current;
       if (docId) {
         const parentOverrides: Record<string, string | null> = {};
-        for (const l of remaining) {
+        for (const l of normalized) {
           parentOverrides[l.id] = l.parentId ?? null;
         }
-        void reorderNativeLayers(docId, remaining.map((l) => l.id), parentOverrides, true);
+        void reorderNativeLayers(docId, normalized.map((l) => l.id), parentOverrides, true);
       }
     },
     [activeLayerIdRef, activeSessionIdRef, layersRef, selectedLayerIdsRef, setLayers]

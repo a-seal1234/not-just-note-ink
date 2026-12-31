@@ -217,6 +217,17 @@ export const AboutModal: React.FC<AboutModalProps> = ({
               </button>
             </div>
 
+            <div className="px-3 py-2 flex items-start justify-between gap-2">
+              <span className="text-ui-muted shrink-0">{t('3D Skeleton')}</span>
+              <button
+                type="button"
+                onClick={() => void openExternalUrl('https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html')}
+                className="text-right text-ui-primary hover:text-ui-accent transition-colors cursor-pointer"
+              >
+                BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International ({t('modified')})
+              </button>
+            </div>
+
             <div className="px-3 py-2 flex items-center justify-between gap-2">
               <span className="text-ui-muted">{t('Stack')}</span>
               <span className="font-ui-mono text-ui-secondary">

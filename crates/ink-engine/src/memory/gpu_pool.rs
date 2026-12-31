@@ -9,6 +9,7 @@
 //! already 8-bit on the CPU). Active-stroke surfaces stay `Rgba16Float` (see `sparse_stroke.rs`);
 //! stroke commits bake into 8 bits with the same ordered dither the CPU copy gets.
 
+use crate::gpu_texture::EngineTextures;
 use crate::memory::ScratchBackend;
 use crate::tiles::{
     SparseLayerGrid, TileCoord, TileData, TileFormat, BYTES_32BIT, BYTES_R16F, TILE_SIZE,
@@ -221,10 +222,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-struct SlotToF16 {
+pub(crate) struct SlotToF16 {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    bind_group: Option<(u64, wgpu::BindGroup)>,
 }
 
 #[repr(C)]
@@ -427,7 +427,9 @@ pub struct GpuTilePool {
     mipmap_uniform_staging: Vec<u8>,
     mipmap_bind_group: Option<wgpu::BindGroup>,
     mipmap_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
-    slot_to_f16: Option<SlotToF16>,
+    slot_to_f16: Arc<OnceLock<SlotToF16>>,
+    /// Bind group for the atlas with this id.
+    slot_to_f16_bind_group: Option<(u64, wgpu::BindGroup)>,
 
     // Lazily-allocated R8Unorm 2D array pool for non-destructive 8-bit layer mask tiles (64 KB/slot)
     mask_atlas: Option<MaskGpuAtlas>,
@@ -580,7 +582,8 @@ impl GpuTilePool {
             mipmap_uniform_staging: Vec::with_capacity(64 * MIPMAP_UNIFORM_STRIDE as usize),
             mipmap_bind_group: Some(mipmap_bind_group),
             mipmap_pipeline,
-            slot_to_f16: None,
+            slot_to_f16: Arc::new(OnceLock::new()),
+            slot_to_f16_bind_group: None,
             mask_atlas: None,
             mask_desired_capacity,
             mask_max_capacity,
@@ -666,6 +669,7 @@ impl GpuTilePool {
         device: &wgpu::Device,
         mipmap_bgl: &wgpu::BindGroupLayout,
     ) -> wgpu::ComputePipeline {
+        let _stall = crate::shader_stall::compiling("mipmap_pipeline");
         let mipmap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-mipmap-compute-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIPMAP_COMPUTE_WGSL)),
@@ -724,7 +728,7 @@ impl GpuTilePool {
         layers: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
         let layers = layers.max(1);
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-mipmap-scratch-rgba8"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32 * layers,
@@ -768,6 +772,68 @@ impl GpuTilePool {
         ));
     }
 
+    pub(crate) fn slot_to_f16_handle(&self) -> Arc<OnceLock<SlotToF16>> {
+        Arc::clone(&self.slot_to_f16)
+    }
+
+    pub(crate) fn with_slot_to_f16(mut self, cell: Arc<OnceLock<SlotToF16>>) -> Self {
+        self.slot_to_f16 = cell;
+        self.slot_to_f16_bind_group = None;
+        self
+    }
+
+    pub(crate) fn compile_slot_to_f16(device: &wgpu::Device) -> SlotToF16 {
+        let _stall = crate::shader_stall::compiling("slot_to_f16");
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-atlas-slot-to-f16-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-atlas-slot-to-f16"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SLOT_TO_F16_WGSL)),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-atlas-slot-to-f16-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ink-atlas-slot-to-f16-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        SlotToF16 { bgl, pipeline }
+    }
+
     /// Encodes a render pass that expands RGBA8 atlas slot `src_slot` into the `Rgba16Float`
     /// 256×256 render target `dst` (a stroke working-tile slice).
     pub fn encode_copy_slot_to_rgba16f(
@@ -778,61 +844,10 @@ impl GpuTilePool {
         dst: &wgpu::TextureView,
     ) {
         let atlas_id = self.atlas_id;
-        let stf = self.slot_to_f16.get_or_insert_with(|| {
-            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("ink-atlas-slot-to-f16-bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                }],
-            });
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("ink-atlas-slot-to-f16"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SLOT_TO_F16_WGSL)),
-            });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("ink-atlas-slot-to-f16-pl"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("ink-atlas-slot-to-f16-pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-            SlotToF16 {
-                bgl,
-                pipeline,
-                bind_group: None,
-            }
-        });
-        if stf.bind_group.as_ref().map(|(id, _)| *id) != Some(atlas_id) {
+        let stf = self
+            .slot_to_f16
+            .get_or_init(|| Self::compile_slot_to_f16(device));
+        if self.slot_to_f16_bind_group.as_ref().map(|(id, _)| *id) != Some(atlas_id) {
             let view = &self
                 .color_atlas
                 .as_ref()
@@ -846,9 +861,9 @@ impl GpuTilePool {
                     resource: wgpu::BindingResource::TextureView(view),
                 }],
             });
-            stf.bind_group = Some((atlas_id, bg));
+            self.slot_to_f16_bind_group = Some((atlas_id, bg));
         }
-        let bg = &stf.bind_group.as_ref().expect("slot-to-f16 bind group").1;
+        let bg = &self.slot_to_f16_bind_group.as_ref().expect("slot-to-f16 bind group").1;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ink-atlas-slot-to-f16-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -959,7 +974,7 @@ impl GpuTilePool {
     }
 
     fn create_dummy_impasto_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-dummy-impasto-r16f"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -982,7 +997,7 @@ impl GpuTilePool {
     }
 
     fn create_impasto_atlas(device: &wgpu::Device, capacity: u32) -> ImpastoGpuAtlas {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-l1-impasto-atlas-r16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1024,7 +1039,7 @@ impl GpuTilePool {
         device: &wgpu::Device,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-l1-tile-atlas-rgba8"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1050,7 +1065,7 @@ impl GpuTilePool {
     }
 
     fn create_dummy_mask_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-dummy-mask-r8"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -1094,7 +1109,7 @@ impl GpuTilePool {
         device: &wgpu::Device,
         capacity: u32,
     ) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-l1-mask-atlas-r8"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1242,6 +1257,30 @@ impl GpuTilePool {
         }
     }
 
+    /// Most mask tiles the atlas can hold at once, after growing.
+    pub fn mask_slot_limit(&self) -> usize {
+        let current = self.mask_atlas.as_ref().map_or(0, |atlas| atlas.capacity);
+        self.mask_max_capacity.max(current) as usize
+    }
+
+    /// Mask tiles that fit without overwriting a pinned one.
+    pub fn unpinned_mask_slots(&self) -> usize {
+        let pinned = self
+            .mask_atlas
+            .as_ref()
+            .map_or(0, |atlas| atlas.slots.iter().filter(|rec| rec.pin_count > 0).count());
+        self.mask_slot_limit() - pinned
+    }
+
+    /// Unpins every mask atlas slot. Draws that use them must be submitted before.
+    pub fn unpin_all_mask_slots(&mut self) {
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            for rec in &mut atlas.slots {
+                rec.pin_count = 0;
+            }
+        }
+    }
+
     /// Pins an impasto heightfield atlas slot so LRU eviction will not evict it until unpinned.
     #[inline]
     pub fn pin_impasto_slot(&mut self, slot: u32) {
@@ -1270,11 +1309,7 @@ impl GpuTilePool {
         }
         self.pinned_slots_count = 0;
         self.in_flight_gen = 0;
-        if let Some(atlas) = self.mask_atlas.as_mut() {
-            for rec in &mut atlas.slots {
-                rec.pin_count = 0;
-            }
-        }
+        self.unpin_all_mask_slots();
         if let Some(atlas) = self.impasto_atlas.as_mut() {
             for rec in &mut atlas.slots {
                 rec.pin_count = 0;
@@ -1791,7 +1826,7 @@ impl GpuTilePool {
         if new_cap <= old_cap {
             return false;
         }
-        let new_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let new_atlas_tex = device.create_engine_texture(&wgpu::TextureDescriptor {
             label: Some("ink-l1-impasto-atlas-r16f"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
@@ -1842,7 +1877,7 @@ impl GpuTilePool {
             submission_index: Some(submission_idx),
             timeout: Some(std::time::Duration::from_millis(500)),
         });
-        old_tex.destroy();
+        // No `destroy()`: commands recorded earlier in this frame can still use the old atlas
         drop(old_tex);
         let _ = device.poll(wgpu::PollType::Poll);
         atlas.capacity = new_cap;
@@ -1904,7 +1939,7 @@ impl GpuTilePool {
             submission_index: Some(submission_idx),
             timeout: Some(std::time::Duration::from_millis(500)),
         });
-        old_tex.destroy();
+        // No `destroy()`: commands recorded earlier in this frame can still use the old atlas
         drop(old_tex);
         let _ = device.poll(wgpu::PollType::Poll);
         atlas.capacity = new_cap;
@@ -2012,14 +2047,13 @@ impl GpuTilePool {
             texture: new_tex,
             view: new_view,
         });
-        // Retire the copy submission promptly and explicitly destroy the old D3D12 atlas so
-        // VRAM / UMA private bytes are reclaimed immediately instead of stacking in flight!
+        // Retire the copy submission promptly so the old atlas is freed at once. No `destroy()`:
+        // commands recorded earlier in this frame can still use it.
         let _ = device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission_idx),
             timeout: Some(std::time::Duration::from_millis(500)),
         });
         if let Some(old) = old_atlas {
-            old.texture.destroy();
             drop(old);
             let _ = device.poll(wgpu::PollType::Poll);
         }

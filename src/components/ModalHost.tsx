@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import {
+  AdjustmentType,
   AdjustmentLayerData,
   CanvasTextureSettings,
   FilterType,
@@ -13,16 +14,33 @@ import { CollabPeer, CollabRole, ConnectionStatus, SessionHostInfo } from '../ty
 import { ParsedCollabTarget } from '../services/multiplayerService';
 import { CrashedSessionInfo } from '../services/recoveryService';
 import { TonalCorrectionType } from '../utils/toolConfigs';
+import { isAdjustmentFilter, type AdjustmentFilterType } from '../utils/filterDefinitions';
 import { AnyFilterParams, AnyTonalParams } from '../hooks/useTonalAndFilterActions';
 import { useDocumentStore, useUiStore, uiStoreActions } from '../stores';
+import { useProjectStore } from '../stores/useProjectStore';
 import { useUpdaterStore } from '../stores/useUpdaterStore';
 import type { SettingsTab } from './SettingsModal';
 import type { SimpleToneSettings } from './SimpleToneModal';
 import { SaveDocumentResult } from '../utils/appCloseFlow';
 import { useI18n } from '../i18n';
 
+const ADJUSTMENT_TYPE_OF_FILTER = {
+  'tone-curve': 'curves',
+  'gradient-map': 'gradient-map',
+  'color-balance': 'color-balance',
+} as const satisfies Record<AdjustmentFilterType, string>;
+
 const CrashRecoveryModal = React.lazy(() =>
   import('./CrashRecoveryModal').then((m) => ({ default: m.CrashRecoveryModal }))
+);
+const NewProjectModal = React.lazy(() =>
+  import('./NewProjectModal').then((m) => ({ default: m.NewProjectModal }))
+);
+const ExportPagesModal = React.lazy(() =>
+  import('./ExportPagesModal').then((m) => ({ default: m.ExportPagesModal }))
+);
+const PageNumbersModal = React.lazy(() =>
+  import('./PageNumbersModal').then((m) => ({ default: m.PageNumbersModal }))
 );
 const NewCanvasModal = React.lazy(() =>
   import('./NewCanvasModal').then((m) => ({ default: m.NewCanvasModal }))
@@ -30,11 +48,17 @@ const NewCanvasModal = React.lazy(() =>
 const CanvasTextureModal = React.lazy(() =>
   import('./CanvasTextureModal').then((m) => ({ default: m.CanvasTextureModal }))
 );
+const ClipStudioImportModal = React.lazy(() =>
+  import('./ClipStudioImportModal').then((m) => ({ default: m.ClipStudioImportModal }))
+);
 const ResizeCanvasModal = React.lazy(() =>
   import('./ResizeCanvasModal').then((m) => ({ default: m.ResizeCanvasModal }))
 );
 const SettingsModal = React.lazy(() =>
   import('./SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const FontsModal = React.lazy(() =>
+  import('./FontsModal').then((m) => ({ default: m.FontsModal }))
 );
 const AboutModal = React.lazy(() =>
   import('./AboutModal').then((m) => ({ default: m.AboutModal }))
@@ -109,11 +133,14 @@ export interface ModalHostProps {
     enabled: boolean
   ) => void;
   handleApplyFilter: (type: FilterType, params?: AnyFilterParams) => void;
+  handleFilterPreviewChange: (type: FilterType, params: AnyFilterParams, enabled: boolean) => void;
+  handleFilterClose: () => void;
   handleApplyAdjustment: (
-    type: 'curves' | 'gradient-map' | 'levels' | 'color-balance',
+    type: AdjustmentType,
     data: AdjustmentLayerData
   ) => void;
   handleApplyLayerStyles: (styles: LayerStyles) => void;
+  handlePreviewLayerStyles: (styles: LayerStyles | null) => void;
   handleConfirmTone: (settings: SimpleToneSettings) => void;
   // Multiplayer modal props
   isHostModalOpen: boolean;
@@ -196,8 +223,11 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     handleTonalApply,
     handleTonalPreviewChange,
     handleApplyFilter,
+    handleFilterPreviewChange,
+    handleFilterClose,
     handleApplyAdjustment,
     handleApplyLayerStyles,
+    handlePreviewLayerStyles,
     handleConfirmTone,
     isHostModalOpen,
     setIsHostModalOpen,
@@ -243,16 +273,29 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     const isRecoveryModalOpen = useUiStore((s) => s.isRecoveryModalOpen);
     const crashedSessions = useUiStore((s) => s.crashedSessions);
     const isNewCanvasModalOpen = useUiStore((s) => s.isNewCanvasModalOpen);
+    const isNewProjectModalOpen = useUiStore((s) => s.isNewProjectModalOpen);
+    const isExportPagesModalOpen = useUiStore((s) => s.isExportPagesModalOpen);
+    const isPageNumbersModalOpen = useUiStore((s) => s.isPageNumbersModalOpen);
+    const isProjectSettingsModalOpen = useUiStore((s) => s.isProjectSettingsModalOpen);
+    const project = useProjectStore((s) => s.project);
     const isCanvasTextureModalOpen = useUiStore((s) => s.isCanvasTextureModalOpen);
+    const isClipStudioImportOpen = useUiStore((s) => s.isClipStudioImportOpen);
     const isResizeCanvasModalOpen = useUiStore((s) => s.isResizeCanvasModalOpen);
     const isSettingsModalOpen = useUiStore((s) => s.isSettingsModalOpen);
     const settingsModalInitialTab = useUiStore((s) => s.settingsModalInitialTab);
     const settingsModalInitialSearch = useUiStore((s) => s.settingsModalInitialSearch);
     const isAboutModalOpen = useUiStore((s) => s.isAboutModalOpen);
+    const isFontsModalOpen = useUiStore((s) => s.isFontsModalOpen);
     const appSettings = useUiStore((s) => s.appSettings);
     const tonalModalState = useUiStore((s) => s.tonalModalState);
     const filterModalState = useUiStore((s) => s.filterModalState);
     const adjustmentModalState = useUiStore((s) => s.adjustmentModalState);
+    const handleAdjustmentFilterPreview = useCallback(
+      (data: AdjustmentLayerData | null, enabled: boolean) => {
+        if (data) handleFilterPreviewChange(filterModalState.type, data, enabled);
+      },
+      [handleFilterPreviewChange, filterModalState.type]
+    );
     const layerStylesModalState = useUiStore((s) => s.layerStylesModalState);
     const isToneModalOpen = useUiStore((s) => s.isToneModalOpen);
     const isTimelapseExportModalOpen = useUiStore((s) => s.isTimelapseExportModalOpen);
@@ -302,6 +345,32 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
           </React.Suspense>
         )}
 
+        {isNewProjectModalOpen && (
+          <React.Suspense fallback={null}>
+            <NewProjectModal onClose={() => uiStoreActions.setNewProjectModalOpen(false)} />
+          </React.Suspense>
+        )}
+
+        {isExportPagesModalOpen && (
+          <React.Suspense fallback={null}>
+            <ExportPagesModal onClose={() => uiStoreActions.setExportPagesModalOpen(false)} />
+          </React.Suspense>
+        )}
+
+        {isPageNumbersModalOpen && (
+          <React.Suspense fallback={null}>
+            <PageNumbersModal onClose={() => uiStoreActions.setPageNumbersModalOpen(false)} />
+          </React.Suspense>
+        )}
+        {isProjectSettingsModalOpen && project && (
+          <React.Suspense fallback={null}>
+            <NewProjectModal
+              project={project}
+              onClose={() => uiStoreActions.setProjectSettingsModalOpen(false)}
+            />
+          </React.Suspense>
+        )}
+
         {isCanvasTextureModalOpen && (
           <React.Suspense fallback={null}>
             <CanvasTextureModal
@@ -311,6 +380,12 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
               onApply={(next, initial) => handleApplyCanvasTexture?.(next, initial)}
               onClose={() => uiStoreActions.setCanvasTextureModalOpen(false)}
             />
+          </React.Suspense>
+        )}
+
+        {isClipStudioImportOpen && (
+          <React.Suspense fallback={null}>
+            <ClipStudioImportModal onClose={() => uiStoreActions.setClipStudioImportOpen(false)} />
           </React.Suspense>
         )}
 
@@ -338,6 +413,12 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
               onUpdateSettings={handleUpdateSettings}
               onShowToast={showToast}
             />
+          </React.Suspense>
+        )}
+
+        {isFontsModalOpen && (
+          <React.Suspense fallback={null}>
+            <FontsModal onClose={() => uiStoreActions.setFontsModalOpen(false)} />
           </React.Suspense>
         )}
 
@@ -377,12 +458,26 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
 
         {filterModalState.isOpen && (
           <React.Suspense fallback={null}>
-            <FilterModal
-              isOpen={filterModalState.isOpen}
-              type={filterModalState.type}
-              onClose={() => uiStoreActions.closeFilterModal()}
-              onApply={handleApplyFilter}
-            />
+            {isAdjustmentFilter(filterModalState.type) ? (
+              <AdjustmentModal
+                key={filterModalState.type}
+                isOpen
+                mode="filter"
+                initialType={ADJUSTMENT_TYPE_OF_FILTER[filterModalState.type]}
+                onClose={handleFilterClose}
+                onApply={(_type, data) => handleApplyFilter(filterModalState.type, data)}
+                onPreviewChange={handleAdjustmentFilterPreview}
+              />
+            ) : (
+              <FilterModal
+                key={filterModalState.type}
+                isOpen
+                type={filterModalState.type}
+                onClose={handleFilterClose}
+                onApply={handleApplyFilter}
+                onPreviewChange={handleFilterPreviewChange}
+              />
+            )}
           </React.Suspense>
         )}
 
@@ -413,6 +508,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
               initialStyles={layers.find((l) => l.id === layerStylesModalState.layerId)?.styles}
               onClose={() => uiStoreActions.setLayerStylesModalState({ isOpen: false })}
               onApply={handleApplyLayerStyles}
+              onPreview={handlePreviewLayerStyles}
             />
           </React.Suspense>
         )}
@@ -426,6 +522,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
               initialFrequency={activeLayer?.toneFrequency || activeDoc?.defaultFrequency || 60}
               initialDensity={activeLayer?.toneDensity || 40}
               dpi={dimensions.dpi ?? 600}
+              hasSelection={Boolean(selectionBounds)}
             />
           </React.Suspense>
         )}

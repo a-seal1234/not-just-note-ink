@@ -4,10 +4,11 @@ import {
   ALL_BUILTIN_BRUSH_SECTIONS,
   BUILTIN_BRUSH_SECTIONS,
   DECORATION_BRUSH_SECTIONS,
+  isBuiltinEraserPresetId,
   isDecorationCategory,
 } from './presetBrushes';
-import { ERASER_PRESET_ID, migrateLegacyPresetId } from './brushPresetManager';
-import { isBuiltinBrushDeleted } from './brushStorage';
+import { migrateLegacyPresetId } from './brushPresetManager';
+import { getCachedCustomBrushes, isBuiltinBrushDeleted } from './brushStorage';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from './safeStorage';
 
 export const SUBTOOL_GROUPS_STORAGE_KEY = 'ink_studio_subtool_groups_v1';
@@ -73,7 +74,7 @@ export function isDecorationCustomGroup(group: CustomSubToolGroup): boolean {
 /**
  * Active tab filter in the Sub Tool palette:
  * - 'all': show every group (default, full list view)
- * - BrushCategory: built-in section ('pen' | 'sketch' | 'brush' | 'blend' | 'natural-paint')
+ * - BrushCategory: built-in section ('pen' | 'sketch' | 'brush' | 'blend' | 'natural-paint' | 'eraser')
  * - 'custom': Imported/Custom brushes section
  * - string: a CustomSubToolGroup.id
  */
@@ -112,7 +113,7 @@ export function createSubToolGroupId(): string {
 export function normalizeBrushIdForGroup(presetId: string): BrushPresetId | null {
   if (!presetId || typeof presetId !== 'string') return null;
   const trimmed = presetId.trim();
-  if (!trimmed || trimmed === ERASER_PRESET_ID || trimmed === 'eraser') return null;
+  if (!trimmed) return null;
   return migrateLegacyPresetId(trimmed);
 }
 
@@ -387,6 +388,24 @@ export function getEffectiveBrushGroupId(
   const override = brushGroupOverrides[norm] ?? brushGroupOverrides[presetId];
   if (override) return override;
   return getFactoryGroupIdForBrush(presetId, customBrushes);
+}
+
+/**
+ * Whether picking this preset switches to the Eraser tool: every built-in eraser, any custom
+ * brush saved as an eraser, and any brush the user moved into the Eraser section.
+ */
+export function isEraserSubTool(
+  presetId: BrushPresetId,
+  customGroups: readonly CustomSubToolGroup[],
+  brushGroupOverrides: BrushGroupOverridesMap = {},
+  customBrushes: readonly CspBrush[] = getCachedCustomBrushes()
+): boolean {
+  if (isBuiltinEraserPresetId(migrateLegacyPresetId(presetId))) return true;
+  if (customBrushes.find((b) => b.id === presetId)?.category === 'eraser') return true;
+  return (
+    getEffectiveBrushGroupId(presetId, customGroups, brushGroupOverrides, customBrushes) ===
+    'eraser'
+  );
 }
 
 /**

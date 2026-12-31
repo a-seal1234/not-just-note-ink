@@ -8,6 +8,7 @@ import {
   parseClipStudioColorSet,
   parsePngColorSet,
 } from '../utils/colorSetImport';
+import { t } from '../i18n';
 
 export const COLOR_SETS_STORAGE_KEY = 'ink_studio_color_sets_v1';
 export const COLOR_SET_EXPORT_FORMAT = 'ink-studio-color-set' as const;
@@ -493,7 +494,7 @@ export const colorSetsStoreActions = {
   createSet(name?: string, initialSwatches?: Array<{ hex: string; name?: string }>): ColorSet {
     const state = useColorSetsStore.getState();
     const trimmed = typeof name === 'string' ? name.trim().slice(0, 48) : '';
-    const resolvedName = trimmed || `Custom Set ${state.sets.length + 1}`;
+    const resolvedName = trimmed || t('Custom Set {n}', { n: state.sets.length + 1 });
     const swatches = initialSwatches ? sanitizeSwatches(initialSwatches) : [];
     const newSet: ColorSet = {
       id: makeId('set'),

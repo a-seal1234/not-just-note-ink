@@ -1,12 +1,16 @@
 import {
+  SelectionToolType,
   ToolType,
+  isSelectionTool,
   BrushSettings,
   BrushPresetId,
   CanvasColorMode,
   CspBrush,
+  SelectionCombineMode,
   WandSettings,
   FillSettings,
   TextSettings,
+  ComicFrame,
   FrameSettings,
   LiquifySettings,
   ShapeSettings,
@@ -43,14 +47,19 @@ import {
   saveActivePresetId,
   getActiveDecorationPresetId,
   saveActiveDecorationPresetId,
+  getActiveEraserPresetId,
+  saveActiveEraserPresetId,
+  getFallbackEraserPresetId,
+  migrateLegacyPresetId,
   mergeDualBrushConfigPreservingAssets,
-  ERASER_PRESET_ID,
   DEFAULT_BRUSH_PRESET_ID,
   NEUTRAL_BRUSH_DEFAULTS,
 } from '../utils/brushPresetManager';
-import { DEFAULT_DECORATION_PRESET_ID } from '../utils/presetBrushes';
+import { DEFAULT_DECORATION_PRESET_ID, isBuiltinEraserPresetId } from '../utils/presetBrushes';
+import { isEraserSubTool } from '../utils/subToolGroups';
 import {
   getCachedCustomBrushes,
+  isBuiltinBrushDeleted,
   loadCustomBrushes,
   preloadTipImage,
   prepareBrushSettingsForCsp,
@@ -59,6 +68,7 @@ import { enforceColorMode, isValidHex } from '../utils/colorUtils';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from '../utils/safeStorage';
 import { createStore } from './createStore';
 import { useDocumentStore } from './useDocumentStore';
+import { useSubToolGroupStore } from './useSubToolGroupStore';
 import { uiStoreActions } from './useUiStore';
 import { store3DActions } from './use3DStore';
 
@@ -74,15 +84,21 @@ export interface ToolStoreState {
   activePresetId: BrushPresetId;
   activeBrushPresetId: BrushPresetId;
   activeDecorationPresetId: BrushPresetId;
+  /** Eraser used by the Eraser tool; `activePresetId` keeps naming the last paint brush. */
+  activeEraserPresetId: BrushPresetId;
   lastPaintTool: 'brush' | 'decoration';
+  /** Selection tool that the Selection button brings back. */
+  lastSelectionTool: SelectionToolType;
   brushSettings: BrushSettings;
   lastBrushSettings: BrushSettings | null;
   lastDecorationSettings: BrushSettings | null;
+  lastEraserSettings: BrushSettings | null;
   primaryColor: string;
   secondaryColor: string;
   isTransparentColor: boolean;
   recentColors: string[];
   quickModifiers: QuickModifiersState;
+  selectionMode: SelectionCombineMode;
   wandSettings: WandSettings;
   fillSettings: FillSettings;
   textSettings: TextSettings;
@@ -98,7 +114,14 @@ export interface ToolStoreState {
   activePenPointCount: number;
   activePenClosed: boolean;
   activePenSelectedAnchor: number | null;
+  /** Style of the panel selected by the Frame tool's Edit mode. */
+  selectedFramePanel: SelectedFramePanelStyle | null;
 }
+
+export type SelectedFramePanelStyle = Pick<
+  ComicFrame,
+  'borderWidth' | 'strokeColor' | 'fillBackground' | 'fillColor'
+>;
 
 export const COLOR_HISTORY_STORAGE_KEY = 'ink_studio_color_history_v1';
 export const MAX_COLOR_HISTORY = 96;
@@ -182,6 +205,7 @@ function createInitialBrushSettings(): { presetId: BrushPresetId; brushSettings:
       usePressure: effective.usePressure ?? true,
       smoothing: effective.smoothing ?? true,
       stabilization: effective.stabilization ?? 6,
+      simplifyTolerance: effective.simplifyTolerance ?? 0.35,
       hardness: effective.hardness ?? 1.0,
       ...effective,
     } as BrushSettings,
@@ -266,6 +290,19 @@ function loadInitialGradientSettings(): GradientSettings {
           return {
             ...DEFAULT_GRADIENT_SETTINGS,
             ...rec,
+            // Older options bars saved values the engine rejects ('none', 'mirror', 'darken', 'lighten').
+            repeat:
+              (rec.repeat as string) === 'mirror'
+                ? 'reflect'
+                : rec.repeat === 'repeat' || rec.repeat === 'reflect'
+                  ? rec.repeat
+                  : 'clamp',
+            blendMode:
+              rec.blendMode === 'multiply' ||
+              rec.blendMode === 'screen' ||
+              rec.blendMode === 'overlay'
+                ? rec.blendMode
+                : 'normal',
             stops:
               validStops.length >= 2
                 ? validStops
@@ -325,10 +362,13 @@ const createInitialToolState = (): ToolStoreState => {
     activePresetId: presetId,
     activeBrushPresetId: presetId,
     activeDecorationPresetId: decorationPresetId,
+    activeEraserPresetId: getActiveEraserPresetId(),
     lastPaintTool: 'brush',
+    lastSelectionTool: 'select-rect',
     brushSettings,
     lastBrushSettings: brushSettings,
     lastDecorationSettings: null,
+    lastEraserSettings: null,
     primaryColor: '#000000',
     secondaryColor: '#ffffff',
     isTransparentColor: false,
@@ -339,6 +379,7 @@ const createInitialToolState = (): ToolStoreState => {
       isShiftDown: false,
       isRotateModifier: false,
     },
+    selectionMode: 'replace',
     wandSettings: {
       tolerance: 32,
       contiguous: true,
@@ -354,11 +395,12 @@ const createInitialToolState = (): ToolStoreState => {
       smartCloseGap: 10,
       smartAreaScale: 1,
       brushSize: 24,
+      easyFillDetail: 8,
     },
     textSettings: loadInitialTextSettings(),
     frameSettings: {
       mode: 'create',
-      divideMode: 'same-folder',
+      divideMode: 'split-folders',
       thickness: 4,
       fillBackground: true,
       fillColor: '#ffffff',
@@ -377,13 +419,21 @@ const createInitialToolState = (): ToolStoreState => {
     activePenPointCount: 0,
     activePenClosed: false,
     activePenSelectedAnchor: null,
+    selectedFramePanel: null,
   };
 };
 
 export const useToolStore = createStore<ToolStoreState>(createInitialToolState);
 
+/** Preset the current tool draws with: the active eraser for the Eraser, else the paint brush. */
+export function selectActiveSubToolPresetId(
+  state: Pick<ToolStoreState, 'tool' | 'activePresetId' | 'activeEraserPresetId'>
+): BrushPresetId {
+  return state.tool === 'eraser' ? state.activeEraserPresetId : state.activePresetId;
+}
+
 function isValidBrushPresetId(presetId?: string | null): presetId is BrushPresetId {
-  return Boolean(presetId && presetId !== ERASER_PRESET_ID && presetId !== 'eraser');
+  return Boolean(presetId && !isBuiltinEraserPresetId(migrateLegacyPresetId(presetId)));
 }
 
 function resolveBrushPresetId(state: ToolStoreState): BrushPresetId {
@@ -572,7 +622,7 @@ export async function hydrateStartupActiveBrush(): Promise<void> {
   const initialPresetId = initialState.brushSettings.preset;
 
   // Fast path: active preset is already a known custom brush in cache/localStorage index.
-  if (initialPresetId && initialPresetId !== ERASER_PRESET_ID) {
+  if (initialPresetId && !isBuiltinEraserPresetId(initialPresetId)) {
     const cachedMatch = getCachedCustomBrushes().find((b) => b.id === initialPresetId);
     if (cachedMatch) {
       if (
@@ -768,6 +818,60 @@ export function hydrateMissingBrushImages(settings: BrushSettings): void {
   })();
 }
 
+/** Tip/texture images are too heavy for saved settings, so they are carried over in memory. */
+const ERASER_ASSET_KEYS = [
+  'customTipDataUrl',
+  'customTipImage',
+  'isColorTip',
+  'subTips',
+  'subTipImages',
+  'paperTexture',
+  'paperTextureImage',
+  'dualTipDataUrl',
+  'dualTipImage',
+  'dualSubTips',
+  'dualSubTipImages',
+] as const;
+
+function restoreEraserAssets(
+  settings: Partial<BrushSettings>,
+  last: BrushSettings | null
+): Partial<BrushSettings> {
+  if (!last || last.preset !== settings.preset) return settings;
+  const restored: Record<string, unknown> = { ...settings };
+  for (const key of ERASER_ASSET_KEYS) restored[key] = last[key];
+  if (settings.dualBrushConfig) {
+    restored.dualBrushConfig = mergeDualBrushConfigPreservingAssets(
+      last.dualBrushConfig,
+      settings.dualBrushConfig
+    );
+  }
+  return restored as Partial<BrushSettings>;
+}
+
+/** Settings for an eraser preset, falling back to an available one if it no longer exists. */
+function buildEraserBrushSettings(
+  state: ToolStoreState,
+  presetId: BrushPresetId,
+  last: BrushSettings | null
+): BrushSettings {
+  const { groups, brushGroupOverrides } = useSubToolGroupStore.getState();
+  let effective: Partial<BrushSettings> | null = null;
+  if (!isBuiltinBrushDeleted(presetId) && isEraserSubTool(presetId, groups, brushGroupOverrides)) {
+    effective = getEffectiveBrushSettings(presetId);
+  }
+  if (effective?.preset !== presetId) {
+    effective = getEffectiveBrushSettings(getFallbackEraserPresetId());
+  }
+  return {
+    ...state.brushSettings,
+    ...restoreEraserAssets(effective, last),
+    color: state.primaryColor,
+    secondaryColor: state.secondaryColor,
+    isTransparentInk: state.isTransparentColor,
+  };
+}
+
 export const toolStoreActions = {
   selectTool(newTool: ToolType): void {
     const state = useToolStore.getState();
@@ -782,6 +886,10 @@ export const toolStoreActions = {
       }
     }
     if (prevTool === newTool) return;
+    if (isSelectionTool(newTool)) useToolStore.setState({ lastSelectionTool: newTool });
+    if (prevTool === 'eraser') {
+      useToolStore.setState({ lastEraserSettings: state.brushSettings });
+    }
 
     const savedBrushSettings =
       prevTool === 'brush' && isValidBrushPresetId(state.brushSettings.preset)
@@ -800,22 +908,21 @@ export const toolStoreActions = {
 
     if (newTool === 'eraser') {
       const preservedPresetId = resolveCurrentPaintPresetId(state);
-      const eraserSettings = getEffectiveBrushSettings(ERASER_PRESET_ID);
+      const eraserSettings = buildEraserBrushSettings(
+        state,
+        state.activeEraserPresetId,
+        state.lastEraserSettings
+      );
       useToolStore.setState({
         tool: newTool,
         activePresetId: preservedPresetId,
+        activeEraserPresetId: eraserSettings.preset as BrushPresetId,
         lastPaintTool: nextLastPaintTool,
         lastBrushSettings: savedBrushSettings,
         lastDecorationSettings: savedDecoSettings,
-        brushSettings: {
-          ...state.brushSettings,
-          ...eraserSettings,
-          preset: ERASER_PRESET_ID,
-          color: state.primaryColor,
-          secondaryColor: state.secondaryColor,
-          isTransparentInk: state.isTransparentColor,
-        },
+        brushSettings: eraserSettings,
       });
+      hydrateMissingBrushImages(eraserSettings);
       return;
     }
 
@@ -855,8 +962,7 @@ export const toolStoreActions = {
 
     const needsBrushRestore =
       prevTool === 'eraser' ||
-      state.brushSettings.preset === ERASER_PRESET_ID ||
-      state.brushSettings.preset === 'eraser';
+      Boolean(state.brushSettings.preset && !isValidBrushPresetId(state.brushSettings.preset));
 
     if (needsBrushRestore) {
       const targetIsDeco = nextLastPaintTool === 'decoration';
@@ -888,6 +994,26 @@ export const toolStoreActions = {
     });
   },
 
+  /** Picks an eraser preset, switching to the Eraser tool if needed. It stays the one E returns to. */
+  selectEraserPreset(presetId: BrushPresetId): void {
+    const targetId = migrateLegacyPresetId(presetId);
+    saveActiveEraserPresetId(targetId);
+    const state = useToolStore.getState();
+    if (state.tool !== 'eraser') {
+      useToolStore.setState({ activeEraserPresetId: targetId });
+      toolStoreActions.selectTool('eraser');
+      return;
+    }
+    if (state.activeEraserPresetId === targetId) return;
+    const eraserSettings = buildEraserBrushSettings(state, targetId, state.lastEraserSettings);
+    useToolStore.setState({
+      activeEraserPresetId: eraserSettings.preset as BrushPresetId,
+      brushSettings: eraserSettings,
+      lastEraserSettings: state.brushSettings,
+    });
+    hydrateMissingBrushImages(eraserSettings);
+  },
+
   setToolRaw(tool: ToolType): void {
     useToolStore.setState({ tool });
   },
@@ -899,7 +1025,7 @@ export const toolStoreActions = {
     const next: BrushSettings = { ...state.brushSettings, ...newSettings };
     const nextValidPreset = isValidBrushPresetId(next.preset) ? next.preset : null;
     const targetPresetId = isEraser
-      ? ERASER_PRESET_ID
+      ? state.activeEraserPresetId
       : nextValidPreset || resolveCurrentPaintPresetId(state);
     const isEphemeralShared =
       typeof targetPresetId === 'string' && targetPresetId.startsWith('collab-shared-');
@@ -956,6 +1082,8 @@ export const toolStoreActions = {
 
     useToolStore.setState({
       tool: targetTool,
+      lastEraserSettings:
+        state.tool === 'eraser' ? state.brushSettings : state.lastEraserSettings,
       activePresetId: presetId,
       activeBrushPresetId:
         targetTool === 'brush' ? presetId : state.activeBrushPresetId,
@@ -1011,7 +1139,7 @@ export const toolStoreActions = {
       isTransparentInk: false,
     };
     const targetPresetId = isEraser
-      ? ERASER_PRESET_ID
+      ? state.activeEraserPresetId
       : isValidBrushPresetId(nextBrush.preset)
         ? nextBrush.preset
         : resolveCurrentPaintPresetId(state);
@@ -1077,7 +1205,7 @@ export const toolStoreActions = {
       secondaryColor: effective,
     };
     const targetPresetId = isEraser
-      ? ERASER_PRESET_ID
+      ? state.activeEraserPresetId
       : isValidBrushPresetId(nextBrush.preset)
         ? nextBrush.preset
         : resolveCurrentPaintPresetId(state);
@@ -1123,7 +1251,7 @@ export const toolStoreActions = {
       isTransparentInk: false,
     };
     const targetPresetId = isEraser
-      ? ERASER_PRESET_ID
+      ? state.activeEraserPresetId
       : isValidBrushPresetId(nextBrush.preset)
         ? nextBrush.preset
         : resolveCurrentPaintPresetId(state);
@@ -1169,7 +1297,7 @@ export const toolStoreActions = {
       isTransparentInk: next,
     };
     const targetPresetId = isEraser
-      ? ERASER_PRESET_ID
+      ? state.activeEraserPresetId
       : isValidBrushPresetId(nextBrush.preset)
         ? nextBrush.preset
         : resolveCurrentPaintPresetId(state);
@@ -1203,6 +1331,10 @@ export const toolStoreActions = {
     }));
   },
 
+  setSelectionMode(selectionMode: SelectionCombineMode): void {
+    useToolStore.setState({ selectionMode });
+  },
+
   updateWandSettings(patch: Partial<WandSettings>): void {
     useToolStore.setState((prev) => ({
       wandSettings: { ...prev.wandSettings, ...patch },
@@ -1231,6 +1363,7 @@ export const toolStoreActions = {
   resetTextSettings(): void {
     const next: TextSettings = { ...DEFAULT_TEXT_SETTINGS };
     saveTextSettings(next);
+    interactiveToolBridge.fontChoice = undefined;
     useToolStore.setState({ textSettings: next });
   },
 
@@ -1372,6 +1505,10 @@ export const toolStoreActions = {
       activePenSelectedAnchor: selectedAnchor,
     });
   },
+
+  setSelectedFramePanel(style: SelectedFramePanelStyle | null): void {
+    useToolStore.setState({ selectedFramePanel: style });
+  },
 };
 
 export interface InteractiveToolActionsBridge {
@@ -1383,6 +1520,16 @@ export interface InteractiveToolActionsBridge {
   toggleClosePenPath?: () => void;
   deleteSelectedPenAnchor?: () => void;
   toggleSelectedPenAnchorSmooth?: () => void;
+  updateSelectedFramePanel?: (patch: Partial<SelectedFramePanelStyle>) => void;
+  deleteSelectedFramePanel?: () => void;
+  /** Set while a text editor waits for its font: keys belong to it. */
+  cancelTextOpening?: () => void;
+  /** Stands for the text in the editor: another object for each text that is opened. */
+  openText?: { isNew: boolean };
+  /** Counts the texts stored by the editor. */
+  textsStored: number;
+  /** The newest font choice that is not applied yet; a reset of the style takes it back. */
+  fontChoice?: object;
 }
 
-export const interactiveToolBridge: InteractiveToolActionsBridge = {};
+export const interactiveToolBridge: InteractiveToolActionsBridge = { textsStored: 0 };

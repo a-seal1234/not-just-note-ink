@@ -326,7 +326,7 @@ describe('Quick-Access Brush Panel State, Persistence, Shortcuts & UI', () => {
 
   it('persists quick brush panel settings, custom order, and sanitizes corrupt/legacy values', () => {
     const initial = useWorkspaceStore.getState().quickBrushPanel;
-    expect(initial.visible).toBe(true);
+    expect(initial.visible).toBe(false);
     expect(initial.orientation).toBe('vertical');
     expect(initial.keepVisibleWhenPalettesHidden).toBe(true);
     expect(DEFAULT_QUICK_BRUSH_IDS).toEqual([]);
@@ -458,11 +458,11 @@ describe('Quick-Access Brush Panel State, Persistence, Shortcuts & UI', () => {
       hasOpenDocument: false,
     };
     expect(isCommandDisabled('toggle-quick-brushes', handlers)).toBe(false);
-    expect(isCommandActive('toggle-quick-brushes', handlers, false)).toBe(true);
+    expect(isCommandActive('toggle-quick-brushes', handlers, false)).toBe(false);
 
     executeWorkspaceCommand('toggle-quick-brushes', handlers);
-    expect(useWorkspaceStore.getState().quickBrushPanel.visible).toBe(false);
-    expect(isCommandActive('toggle-quick-brushes', handlers, false)).toBe(false);
+    expect(useWorkspaceStore.getState().quickBrushPanel.visible).toBe(true);
+    expect(isCommandActive('toggle-quick-brushes', handlers, false)).toBe(true);
   });
 
   describe('UI Rendering, Panel Settings, Hide-UI Behavior & SubToolList Pinning', () => {
@@ -509,6 +509,7 @@ describe('Quick-Access Brush Panel State, Persistence, Shortcuts & UI', () => {
         });
       };
 
+      act(() => workspaceStoreActions.setQuickBrushPanelVisible(true));
       renderPanel();
 
       // Panel renders vertically by default and starts empty with an Add button

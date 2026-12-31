@@ -1157,10 +1157,8 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
             frequency: tier.frequency,
             angle: tier.angle,
             dotShape: 'circle',
-            specifiedDensity: tier.density,
-            densityType: 'specified',
+            density: tier.density,
             dpi: resolvedDpi,
-            antiAliasing: false,
           });
           finalToneCtx.drawImage(toneRenderCanvas, 0, 0, targetWidth, targetHeight);
         } finally {

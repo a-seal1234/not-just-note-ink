@@ -154,6 +154,8 @@ pub struct RetouchCommitResult {
 #[derive(Debug, Default)]
 pub struct RetouchSession {
     active: bool,
+    /// Peers' tiles of these layers wait until the session ends.
+    hold: Option<crate::collab::LayerHold>,
     doc_id: String,
     layer_id: LayerId,
     kind: RetouchKind,
@@ -195,6 +197,7 @@ impl RetouchSession {
         }
 
         self.active = true;
+        self.hold = Some(crate::collab::LayerHold::new(&doc.id, vec![layer_id.clone()]));
         self.doc_id = doc.id.clone();
         self.layer_id = layer_id;
         self.kind = params.settings.kind;
@@ -735,6 +738,8 @@ impl RetouchSession {
     pub fn commit(&mut self, doc: &mut Document) -> RetouchCommitResult {
         if !self.active || self.doc_id != doc.id {
             self.active = false;
+            self.hold = None;
+            self.hold = None;
             return RetouchCommitResult {
                 modified: false,
                 layer_id: String::new(),
@@ -779,6 +784,8 @@ impl RetouchSession {
         }
 
         self.active = false;
+        self.hold = None;
+        self.hold = None;
         self.before_tiles.clear();
         self.last_pos = None;
         self.spacing_phase = 0.0;
@@ -813,6 +820,8 @@ impl RetouchSession {
             }
         }
         self.active = false;
+        self.hold = None;
+        self.hold = None;
         self.before_tiles.clear();
         self.last_pos = None;
         self.spacing_phase = 0.0;

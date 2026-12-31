@@ -6,7 +6,7 @@ use tauri::Manager;
 const MAX_SAVE_DIALOG_BYTES: usize = 512 * 1024 * 1024; // 512 MB ceiling
 
 const KNOWN_DOC_EXTS: &[&str] = &[
-    "ink", "sora", "psd", "psb", "clip", "csp", "lip", "png", "jpg", "jpeg", "webp", "bmp", "gif",
+    "ink", "inkproj", "sora", "psd", "psb", "clip", "csp", "lip", "png", "jpg", "jpeg", "webp", "bmp", "gif",
     "svg",
 ];
 
@@ -174,6 +174,15 @@ pub fn normalize_chosen_save_path(chosen: &Path, expected_extensions: &[String])
 /// Atomically writes `data` to `target` using a sibling temporary file + flush + atomic replace,
 /// ensuring an existing `.ink` or image file is never truncated or corrupted mid-save.
 pub fn write_file_atomic(target: &Path, data: &[u8]) -> Result<(), String> {
+    write_atomic(target, data, None)
+}
+
+/// Like [`write_file_atomic`]; on Unix the new file can be read by the same people as `like`.
+pub fn write_file_atomic_as(target: &Path, data: &[u8], like: &Path) -> Result<(), String> {
+    write_atomic(target, data, Some(like))
+}
+
+fn write_atomic(target: &Path, data: &[u8], like: Option<&Path>) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -209,6 +218,14 @@ pub fn write_file_atomic(target: &Path, data: &[u8]) -> Result<(), String> {
     };
 
     let write_res = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        if let Some(like) = like {
+            std::fs::metadata(like)
+                .and_then(|m| file.set_permissions(m.permissions()))
+                .map_err(|e| format!("Failed to set the file permissions: {}", e))?;
+        }
+        #[cfg(not(unix))]
+        let _ = like;
         file.write_all(data)
             .map_err(|e| format!("Failed to write file data: {}", e))?;
         file.sync_all()
@@ -410,6 +427,40 @@ mod win_save_dialog {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
         fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
         fn CommDlgExtendedError() -> u32;
+    }
+
+    pub fn prompt_pick_folder(hwnd_raw: isize, title: Option<&str>) -> Result<Option<PathBuf>, String> {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+        use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
+            FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        };
+
+        let pick = || unsafe {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(
+                dialog.GetOptions()?
+                    | FOS_PICKFOLDERS
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_PATHMUSTEXIST
+                    | FOS_NOCHANGEDIR,
+            )?;
+            if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+                dialog.SetTitle(&HSTRING::from(title))?;
+            }
+            dialog.Show(Some(HWND(hwnd_raw as *mut c_void)))?;
+            let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string();
+            CoTaskMemFree(Some(name.0 as *const c_void));
+            Ok::<_, windows::core::Error>(PathBuf::from(path?))
+        };
+        match pick() {
+            Ok(path) => Ok(Some(path)),
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
+            Err(e) => Err(format!("Native folder dialog failed: {e}")),
+        }
     }
 
     pub fn prompt_pick_open_path(
@@ -718,7 +769,7 @@ where
 // ---------------------------------------------------------------------------------------------
 
 /// Filter extensions as bare lowercase tokens (`".PNG"`, `"*.png"` → `"png"`), empties dropped.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn clean_filter_extensions(extensions: &[String]) -> Vec<String> {
     extensions
         .iter()
@@ -737,7 +788,7 @@ fn clean_filter_extensions(extensions: &[String]) -> Vec<String> {
 
 /// Filters cleaned for the portal / GTK: NUL-free names, bare extensions, no empty filters.
 /// `index` keeps the position in the caller's list so `filter_index` maps back unchanged.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LinuxDialogFilter {
     index: usize,
@@ -747,7 +798,7 @@ struct LinuxDialogFilter {
 
 /// The caller's filters, default one first: XDG portals and GTK preselect the first filter, and
 /// neither reports which filter was active, so the default must lead.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn linux_dialog_filters(filters: &[SaveFilterSpec], default_filter_index: usize) -> Vec<LinuxDialogFilter> {
     let mut out: Vec<LinuxDialogFilter> = filters
         .iter()
@@ -773,7 +824,7 @@ fn linux_dialog_filters(filters: &[SaveFilterSpec], default_filter_index: usize)
     out
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn clamp_filter_index(filters: &[SaveFilterSpec], default_filter_index: usize) -> usize {
     if filters.is_empty() {
         0
@@ -785,7 +836,7 @@ fn clamp_filter_index(filters: &[SaveFilterSpec], default_filter_index: usize) -
 /// Which filter a chosen path belongs to: the dialog's own answer when it has one (GTK), else
 /// the default filter if it lists the path's extension, else the first filter that does, else
 /// the default filter (the extension is then appended by `normalize_chosen_save_path`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn infer_filter_index(
     chosen: &Path,
     filters: &[SaveFilterSpec],
@@ -810,7 +861,7 @@ fn infer_filter_index(
 
 /// Initial file name for a Save dialog: GTK and portals do not append a default extension the
 /// way Win32 `lpstrDefExt` does, so it is shown up front (`"Untitled"` → `"Untitled.ink"`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn linux_suggested_save_name(
     suggested_name: &str,
     filters: &[SaveFilterSpec],
@@ -829,7 +880,7 @@ fn linux_suggested_save_name(
         .to_string()
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn path_parts(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
     let file_name = path.file_name().and_then(|s| s.to_str()).map(str::to_string);
     let directory = path.parent().map(|p| p.to_string_lossy().to_string());
@@ -841,7 +892,7 @@ fn path_parts(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
 }
 
 /// Same contract as the Win32 Save path: normalized extension, `filter_index` into `filters`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn build_linux_save_result(
     chosen: Option<(PathBuf, Option<usize>)>,
     filters: &[SaveFilterSpec],
@@ -875,7 +926,7 @@ fn build_linux_save_result(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn build_linux_open_result(chosen: Option<PathBuf>) -> NativePickOpenPathResult {
     match chosen {
         None => NativePickOpenPathResult {
@@ -911,6 +962,8 @@ mod linux_dialog {
     pub struct Request {
         /// `Some(initial name)` for Save, `None` for Open.
         pub save_name: Option<String>,
+        /// Open: pick a folder instead of a file.
+        pub is_folder: bool,
         pub filters: Vec<LinuxDialogFilter>,
         pub title: Option<String>,
         pub initial_dir: Option<PathBuf>,
@@ -976,6 +1029,7 @@ mod linux_dialog {
         // with GTK's event loop (causing Wayland / UI crashes on KDE Plasma).
         let chosen = match req.save_name {
             Some(name) => dialog.set_file_name(name.replace('\0', "")).save_file(),
+            None if req.is_folder => dialog.pick_folder(),
             None => dialog.pick_file(),
         };
         // Portals do not report the active filter.
@@ -1007,6 +1061,8 @@ mod linux_dialog {
         let is_save = req.save_name.is_some();
         let action = if is_save {
             gtk::FileChooserAction::Save
+        } else if req.is_folder {
+            gtk::FileChooserAction::SelectFolder
         } else {
             gtk::FileChooserAction::Open
         };
@@ -1067,6 +1123,66 @@ mod linux_dialog {
     }
 }
 
+/// macOS file dialogs: the native AppKit panels through `rfd`, shown as a sheet of the main
+/// window. AppKit offers the union of all filter extensions, so the caller's filter index is
+/// inferred from the chosen extension.
+#[cfg(target_os = "macos")]
+mod mac_dialog {
+    use super::LinuxDialogFilter;
+    use std::path::PathBuf;
+    use tauri::Manager;
+
+    pub struct Request {
+        /// `Some(initial name)` for Save, `None` for Open.
+        pub save_name: Option<String>,
+        /// Open: pick a folder instead of a file.
+        pub is_folder: bool,
+        pub filters: Vec<LinuxDialogFilter>,
+        pub title: Option<String>,
+        pub initial_dir: Option<PathBuf>,
+    }
+
+    /// `Ok(None)` = canceled.
+    pub async fn run(
+        app: &tauri::AppHandle,
+        req: Request,
+    ) -> Result<Option<(PathBuf, Option<usize>)>, String> {
+        // The builder holds a raw window handle (not `Send`): it must not live across `await`.
+        let (pick, folder, save) = {
+            let mut dialog = rfd::AsyncFileDialog::new();
+            if let Some(title) = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                dialog = dialog.set_title(title.replace('\0', ""));
+            }
+            if let Some(dir) = &req.initial_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            for f in &req.filters {
+                dialog = dialog.add_filter(f.name.clone(), f.extensions.as_slice());
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                dialog = dialog.set_parent(&window);
+            }
+            match req.save_name {
+                Some(name) => (None, None, Some(dialog.set_file_name(name.replace('\0', "")).save_file())),
+                None if req.is_folder => (None, Some(dialog.pick_folder()), None),
+                None => (Some(dialog.pick_file()), None, None),
+            }
+        };
+        let chosen = match (pick, folder, save) {
+            (_, _, Some(future)) => future.await,
+            (_, Some(future), _) => future.await,
+            (Some(future), _, _) => future.await,
+            _ => None,
+        };
+        Ok(chosen.map(|handle| (handle.path().to_path_buf(), None)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+use linux_dialog as unix_dialog;
+#[cfg(target_os = "macos")]
+use mac_dialog as unix_dialog;
+
 pub async fn pick_open_path_with_dialog(
     app: &tauri::AppHandle,
     filters: Vec<SaveFilterSpec>,
@@ -1095,22 +1211,57 @@ pub async fn pick_open_path_with_dialog(
         .await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let request = linux_dialog::Request {
+        let request = unix_dialog::Request {
             save_name: None,
+            is_folder: false,
             filters: linux_dialog_filters(&filters, default_filter_index),
             title,
             initial_dir: validate_existing_dir(initial_dir_raw.as_deref()),
         };
-        let chosen = linux_dialog::run(app, request).await?;
+        let chosen = unix_dialog::run(app, request).await?;
         Ok(build_linux_open_result(chosen.map(|(path, _)| path)))
     }
 
-    #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "linux"), not(target_os = "macos")))]
     {
         let _ = (app, filters, default_filter_index, title, initial_dir_raw);
         Err("Native Open dialog is not supported on this platform".to_string())
+    }
+}
+
+/// Lets the user pick a folder. `Ok(None)` = canceled.
+pub async fn pick_folder_with_dialog(
+    app: &tauri::AppHandle,
+    title: Option<String>,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd_raw = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        run_on_sta_thread(move || win_save_dialog::prompt_pick_folder(hwnd_raw, title.as_deref())).await
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let request = unix_dialog::Request {
+            save_name: None,
+            is_folder: true,
+            filters: Vec::new(),
+            title,
+            initial_dir: None,
+        };
+        Ok(unix_dialog::run(app, request).await?.map(|(path, _)| path))
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        let _ = (app, title);
+        Err("Native folder dialog is not supported on this platform".to_string())
     }
 }
 
@@ -1144,19 +1295,20 @@ pub async fn pick_save_path_with_dialog(
         .await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let request = linux_dialog::Request {
+        let request = unix_dialog::Request {
             save_name: Some(linux_suggested_save_name(&suggested_name, &filters, default_filter_index)),
+            is_folder: false,
             filters: linux_dialog_filters(&filters, default_filter_index),
             title,
             initial_dir: validate_existing_dir(initial_dir_raw.as_deref()),
         };
-        let chosen = linux_dialog::run(app, request).await?;
+        let chosen = unix_dialog::run(app, request).await?;
         Ok(build_linux_save_result(chosen, &filters, default_filter_index))
     }
 
-    #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "linux"), not(target_os = "macos")))]
     {
         let _ = (
             app,
@@ -1207,7 +1359,7 @@ pub async fn save_file_with_dialog(
         .await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let extensions = parse_filter_extensions(&extensions_raw);
         let filters = if extensions.is_empty() {
@@ -1255,7 +1407,7 @@ pub async fn save_file_with_dialog(
         })
     }
 
-    #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "linux"), not(target_os = "macos")))]
     {
         let _ = (
             app,

@@ -8,4 +8,8 @@
     <comment>Ink Studio Brush Preset File</comment>
     <glob pattern="*.inkb"/>
   </mime-type>
+  <mime-type type="application/x-inkstudio-comic">
+    <comment>Ink Studio Comic Project File</comment>
+    <glob pattern="*.inkproj"/>
+  </mime-type>
 </mime-info>

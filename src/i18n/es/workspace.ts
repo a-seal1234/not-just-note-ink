@@ -44,14 +44,20 @@ export const ES_WORKSPACE: TranslationDictionary = {
   'Default Illustration': 'Ilustración predeterminada',
   'Photoshop Studio': 'Estudio Photoshop',
   'Clip Studio': 'Clip Studio',
+  'Animate Studio': 'Estudio Animate',
+  'Toonz Studio': 'Estudio Toonz',
+  'Everything on the right like in Adobe Animate: tools at the edge, properties next to them':
+    'Todo a la derecha como en Adobe Animate: herramientas en el borde y propiedades al lado',
+  'Like OpenToonz: tools left, options on top, color and palette right':
+    'Como OpenToonz: herramientas a la izquierda, opciones arriba, color y paleta a la derecha',
   'Manga Studio': 'Estudio de manga',
   'Minimalist Tablet': 'Tableta minimalista',
   'Balanced Atelier layout with brushes left & color/layers right':
     'Diseño de atelier equilibrado: pinceles a la izquierda y color/capas a la derecha',
   'Slim left tool rail, right Color/Brushes/Layers stack & top Options Bar':
     'Barra de herramientas estrecha a la izquierda, pila de Color/Pinceles/Capas a la derecha y barra de opciones arriba',
-  'Classic CSP SubTool / Property / Size left + Navigator / Color / Layers right':
-    'Configuración clásica de CSP: Subherramienta / Propiedades / Tamaño a la izquierda y Navegador / Color / Capas a la derecha',
+  'Classic CSP SubTool / Property / Color left + Navigator / Layers right':
+    'Configuración clásica de CSP: Subherramienta / Propiedades / Color a la izquierda y Navegador / Capas a la derecha',
   'Inking-first panels with dedicated Quick Access & Brush Size stack':
     'Paneles centrados en el entintado, con Acceso rápido y Tamaño del pincel siempre visibles',
   'Collapsed icon rails for maximum pen-display canvas space':
@@ -458,6 +464,8 @@ export const ES_WORKSPACE: TranslationDictionary = {
   'Desktop': 'Escritorio',
   'Web': 'Web',
   'License': 'Licencia',
+  '3D Skeleton': 'Esqueleto 3D',
+  'modified': 'modificado',
   'Stack': 'Tecnologías',
   "What's New in v{version}": 'Novedades de la versión v{version}',
   'Updates': 'Actualizaciones',
@@ -597,6 +605,7 @@ export const ES_WORKSPACE: TranslationDictionary = {
   'Active ({count})': 'Activas ({count})',
   'Move left': 'Mover a la izquierda',
   'Move right': 'Mover a la derecha',
+  'Right Side Buttons': 'Botones de la derecha',
   'Available Commands': 'Comandos disponibles',
 
   // Focus Floating Color Card
@@ -844,4 +853,22 @@ export const ES_WORKSPACE: TranslationDictionary = {
   // 'Rename' + 'Delete' live in common.ts (Cambiar nombre / Eliminar) — not
   // redefined here to avoid cross-domain value conflicts.
   'Backup': 'Copia de seguridad',
+  'Menus': 'Menús',
+  'Cmds': 'Com.',
+  'Command': 'Comando',
+  'No shortcuts. Click Edit to add menus, panels, tools, commands, brushes, or colors.': 'No hay accesos directos. Haz clic en Editar para añadir menús, paneles, herramientas, comandos, pinceles o colores.',
+  'Search menus, panels, tools...': 'Buscar menús, paneles, herramientas...',
+  'Clear Search': 'Borrar búsqueda',
+  'No matching items': 'No hay elementos coincidentes',
+  'No menu commands available': 'No hay comandos de menú disponibles',
+  'Retouch / Blend': 'Retoque / Fusión',
+  'Pen / Vector': 'Pluma / Vector',
+  'Symm': 'Sim.',
+  'View Mirror is active — click to reset view flip': 'El reflejo de la vista está activo. Haz clic para restablecer el volteo',
+  'Flip H+V': 'Voltear H+V',
+  'Live Value Check (B/W) is active — click or press Shift+Y to return to Color': 'La comprobación de valores (B/N) está activa. Haz clic o pulsa Shift+Y para volver al color',
+  'Toggle Symmetry Ruler': 'Activar/desactivar regla de simetría',
+  'Symmetry Ruler: ON ({mode}) — Click to disable': 'Regla de simetría: activada ({mode}). Haz clic para desactivarla',
+  'Quadrant': 'Cuadrantes',
+  'Kaleidoscope': 'Caleidoscopio',
 };

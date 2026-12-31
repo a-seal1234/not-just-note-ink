@@ -1,13 +1,21 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, ImagePlus, Pencil, Trash2 } from 'lucide-react';
-import type { ToneDotShape, ToneLayerSettings } from '../../types/editor';
+import { ChevronDown, ChevronRight, ImagePlus, Move, Pencil, Trash2 } from 'lucide-react';
+import {
+  isDedicatedToneLayer,
+  resolveToneDensityType,
+  type LayerItem,
+  type ToneDotShape,
+  type ToneLayerSettings,
+} from '../../types/editor';
 import { ScrubSlider, ToggleSwitch } from '../ui';
 import { useI18n } from '../../i18n';
 import {
   DEFAULT_ROUGHEN_TEXTURE_ID,
+  DEFAULT_TONE_POSTERIZE,
   DEFAULT_TONE_TEXTURE_ID,
   TONE_BUILTIN_TEXTURES,
   TONE_DEFAULTS,
+  TONE_FREQUENCY_PRESETS,
   TONE_SHAPE_CATALOG,
   builtinToneTextureMeta,
   toneShapeUsesLattice,
@@ -21,6 +29,7 @@ import {
   useToneTextureLibrary,
 } from '../../services/toneTextureLibrary';
 import type { NativeToneSwatchRequest } from '../../utils/nativeEngineBridge';
+import { TonePosterizeControl } from './TonePosterizeControl';
 import { ToneSwatch } from './ToneSwatch';
 import { useDocumentStore } from '../../stores';
 
@@ -62,8 +71,11 @@ export function toneSettingsToSwatchRequest(
   s: ToneLayerSettings,
   base: { width: number; height: number; dpi: number; density?: number; gradient?: boolean }
 ): NativeToneSwatchRequest {
+  const densityType = s.toneDensityType ?? 'image';
   return {
     dotShape: s.toneDotShape ?? 'circle',
+    densityType,
+    posterize: densityType === 'image' ? s.tonePosterize : undefined,
     frequency: s.toneFrequency ?? 60,
     angle: s.toneAngle ?? 45,
     noiseSize: s.toneNoiseSize,
@@ -373,29 +385,46 @@ export const ToneTexturePicker: React.FC<ToneTexturePickerProps> = ({ value, onC
 // ---------------------------------------------------------------------------
 
 export interface ToneSettingsPanelProps {
-  value: ToneLayerSettings;
+  value: ToneLayerSettings & Pick<LayerItem, 'isToneLayer'>;
   onChange: (patch: ToneLayerSettings) => void;
   /** Document DPI for the live preview strip (defaults to the active document's). */
   dpi?: number;
-  /** Show frequency / angle sliders (the new-tone dialog has its own). */
-  showLattice?: boolean;
+  /** For the new-tone dialog: it has its own frequency, angle and density. */
+  isNewTone?: boolean;
   /** Show the gradient preview strip. */
   showPreview?: boolean;
+  /** Starts or stops dragging the dots over the canvas. */
+  onMovePattern?: () => void;
+  isMovingPattern?: boolean;
   onError?: (message: string) => void;
 }
+
+const SELECT_CLASS =
+  'h-6 px-1 text-[10px] bg-ui-input border border-ui-subtle rounded-ui-xs text-ui-primary cursor-pointer';
 
 export const ToneSettingsPanel: React.FC<ToneSettingsPanelProps> = ({
   value,
   onChange,
   dpi: dpiProp,
-  showLattice = true,
+  isNewTone = false,
   showPreview = true,
+  onMovePattern,
+  isMovingPattern = false,
   onError,
 }) => {
   const { t } = useI18n();
   const docDpi = useDocumentStore((s) => s.dimensions?.dpi);
   const dpi = dpiProp ?? docDpi ?? 600;
   const [showAdvanced, setShowAdvanced] = useState(false);
+  // Imported tones can be outside the usual range. The wider range stays while the slider moves.
+  const [frequencyRange, setFrequencyRange] = useState({ min: 5, max: 85 });
+  const frequency = value.toneFrequency ?? 60;
+  if (frequency < frequencyRange.min || frequency > frequencyRange.max) {
+    setFrequencyRange({
+      min: Math.min(frequencyRange.min, Math.floor(frequency)),
+      max: Math.max(frequencyRange.max, Math.ceil(frequency)),
+    });
+  }
   const shape = value.toneDotShape ?? 'circle';
   const isTexture = shape === 'texture';
   const isNoise = shape === 'noise';
@@ -403,9 +432,24 @@ export const ToneSettingsPanel: React.FC<ToneSettingsPanelProps> = ({
   const mix = value.toneTextureMix ?? TONE_DEFAULTS.textureMix;
   const showTextureControls = isTexture || mix > 0;
 
+  const densityType = resolveToneDensityType(value);
+  // CSP names: the color puts white between the dots, the brightness leaves it empty
+  const source = isDedicatedToneLayer(value) ? 'specified' : value.toneWhite ? 'color' : 'brightness';
+  const posterize = value.tonePosterize ?? [];
+  // The offsets of a dragged pattern can be outside the usual range too
+  const offsetLimit = Math.max(
+    256,
+    Math.abs(value.toneOffsetX ?? 0),
+    Math.abs(value.toneOffsetY ?? 0)
+  );
+
   const previewRequest = useMemo(
-    () => toneSettingsToSwatchRequest(value, { width: 232, height: 30, dpi, gradient: true }),
-    [value, dpi]
+    () =>
+      toneSettingsToSwatchRequest(
+        { ...value, toneDensityType: densityType },
+        { width: 232, height: 30, dpi, gradient: true }
+      ),
+    [value, densityType, dpi]
   );
 
   return (
@@ -418,6 +462,103 @@ export const ToneSettingsPanel: React.FC<ToneSettingsPanelProps> = ({
         />
       )}
 
+      {!isNewTone && (
+        <>
+          {lattice && (
+            <div className="flex items-center gap-1">
+              <ScrubSlider
+                className="flex-1"
+                label={t('Frequency')}
+                size="xs"
+                min={frequencyRange.min}
+                max={frequencyRange.max}
+                step={0.5}
+                defaultValue={60}
+                unit=" LPI"
+                value={frequency}
+                onChange={(v) => onChange({ toneFrequency: v })}
+              />
+              <select
+                aria-label={t('Frequency presets')}
+                title={t('Frequency presets')}
+                value={TONE_FREQUENCY_PRESETS.includes(frequency) ? frequency : ''}
+                onChange={(e) => onChange({ toneFrequency: Number(e.target.value) })}
+                className={`${SELECT_CLASS} w-14 shrink-0`}
+              >
+                <option value="" hidden />
+                {TONE_FREQUENCY_PRESETS.map((lines) => (
+                  <option key={lines} value={lines} className="bg-ui-elevated text-ui-primary">
+                    {lines}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <label className="flex items-center gap-2 text-[10px] text-ui-muted">
+            {t('Density')}
+            <select
+              value={source}
+              data-testid="tone-density-source"
+              onChange={(e) =>
+                onChange(
+                  e.target.value === 'specified'
+                    ? { toneDensityType: 'specified', toneDensity: value.toneDensity ?? 40 }
+                    : { toneDensityType: 'image', toneWhite: e.target.value === 'color' }
+                )
+              }
+              className={`${SELECT_CLASS} flex-1 min-w-0`}
+            >
+              <option value="color" className="bg-ui-elevated text-ui-primary">
+                {t('Use color of image')}
+              </option>
+              <option value="brightness" className="bg-ui-elevated text-ui-primary">
+                {t('Use brightness of image')}
+              </option>
+              <option value="specified" className="bg-ui-elevated text-ui-primary">
+                {t('Use specified density')}
+              </option>
+            </select>
+          </label>
+          {source === 'specified' && (
+            <ScrubSlider
+              label={t('Density')}
+              size="xs"
+              min={1}
+              max={100}
+              step={1}
+              defaultValue={40}
+              unit="%"
+              value={value.toneDensity ?? 40}
+              onChange={(v) => onChange({ toneDensity: Math.round(v) })}
+            />
+          )}
+
+          <ToggleSwitch
+            size="xs"
+            label={t('Reflect layer opacity')}
+            title={t('On: layer opacity lowers tone density. Off: opacity fades the 1-bit tone instead.')}
+            checked={value.toneReflectOpacity !== false}
+            onChange={(c) => onChange({ toneReflectOpacity: c })}
+          />
+          {source !== 'specified' && (
+            <ToggleSwitch
+              size="xs"
+              label={t('Posterization')}
+              title={t('Draw the shades of the layer with a few densities')}
+              checked={posterize.length > 0}
+              onChange={(c) => onChange({ tonePosterize: c ? DEFAULT_TONE_POSTERIZE : [] })}
+            />
+          )}
+          {source !== 'specified' && posterize.length > 0 && (
+            <TonePosterizeControl
+              steps={posterize}
+              onChange={(steps) => onChange({ tonePosterize: steps })}
+            />
+          )}
+        </>
+      )}
+
       <ToneShapePicker
         value={shape}
         onChange={(s) => {
@@ -427,31 +568,18 @@ export const ToneSettingsPanel: React.FC<ToneSettingsPanelProps> = ({
         }}
       />
 
-      {showLattice && lattice && (
-        <>
-          <ScrubSlider
-            label={t('Frequency')}
-            size="xs"
-            min={5}
-            max={85}
-            step={0.5}
-            defaultValue={60}
-            unit=" LPI"
-            value={value.toneFrequency ?? 60}
-            onChange={(v) => onChange({ toneFrequency: v })}
-          />
-          <ScrubSlider
-            label={t('Angle')}
-            size="xs"
-            min={0}
-            max={90}
-            step={1}
-            defaultValue={45}
-            unit="°"
-            value={value.toneAngle ?? 45}
-            onChange={(v) => onChange({ toneAngle: Math.round(v) })}
-          />
-        </>
+      {!isNewTone && lattice && (
+        <ScrubSlider
+          label={t('Angle')}
+          size="xs"
+          min={0}
+          max={359}
+          step={1}
+          defaultValue={45}
+          unit="°"
+          value={value.toneAngle ?? 45}
+          onChange={(v) => onChange({ toneAngle: Math.round(v) })}
+        />
       )}
 
       {isNoise && (
@@ -535,15 +663,15 @@ export const ToneSettingsPanel: React.FC<ToneSettingsPanelProps> = ({
         className="flex items-center gap-1 text-[10px] text-ui-muted hover:text-ui-primary cursor-pointer"
       >
         {showAdvanced ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-        {t('Position & opacity')}
+        {t('Dot position')}
       </button>
       {showAdvanced && (
         <div className="space-y-2 pl-1">
           <ScrubSlider
             label={t('Offset X')}
             size="xs"
-            min={-256}
-            max={256}
+            min={-offsetLimit}
+            max={offsetLimit}
             step={1}
             defaultValue={0}
             unit=" px"
@@ -553,22 +681,31 @@ export const ToneSettingsPanel: React.FC<ToneSettingsPanelProps> = ({
           <ScrubSlider
             label={t('Offset Y')}
             size="xs"
-            min={-256}
-            max={256}
+            min={-offsetLimit}
+            max={offsetLimit}
             step={1}
             defaultValue={0}
             unit=" px"
             value={value.toneOffsetY ?? 0}
             onChange={(v) => onChange({ toneOffsetY: Math.round(v) })}
           />
-          <ToggleSwitch
-            size="xs"
-            label={t('Reflect layer opacity')}
-            title={t('On: layer opacity lowers tone density. Off: opacity fades the 1-bit tone instead.')}
-            checked={value.toneReflectOpacity !== false}
-            onChange={(c) => onChange({ toneReflectOpacity: c })}
-          />
         </div>
+      )}
+      {onMovePattern && (
+        <button
+          type="button"
+          aria-pressed={isMovingPattern}
+          title={t('Drag the dots over the canvas. The area of the tone stays in place')}
+          onClick={onMovePattern}
+          className={`w-full h-6 px-2 flex items-center justify-center gap-1.5 rounded-ui-xs text-[10px] border cursor-pointer transition-colors ${
+            isMovingPattern
+              ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent'
+              : 'bg-ui-control hover:bg-ui-control-hover text-ui-primary border-ui-subtle'
+          }`}
+        >
+          <Move className="w-3 h-3" />
+          {t('Move tone pattern')}
+        </button>
       )}
     </div>
   );

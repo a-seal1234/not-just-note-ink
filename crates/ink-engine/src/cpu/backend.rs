@@ -144,12 +144,14 @@ impl CpuBackend {
         }
         let mut dirty = PxRect::union_opt(stats.dirty, extra);
 
-        // 3. Selection floating pixels + animated marching ants.
+        // 3. Selection floating pixels + animated marching ants (including live Select Pen / Select Eraser strokes).
+        let live_sel_stroke = self.stroke.as_ref().filter(|s| s.is_selection_stroke());
         let sel_dirty = self.selection.draw(
             &mut self.viewport.canvas,
             self.viewport.width,
             self.viewport.height,
             doc,
+            live_sel_stroke,
             params,
             ants_time_sec,
             if stats.full_redraw { None } else { prev_fl_rect },
