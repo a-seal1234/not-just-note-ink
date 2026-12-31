@@ -1233,7 +1233,7 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             let doc_id = doc_id_of(app, &args);
             let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
             let vec_num: u64 = typed_arg(&args, "vecNum")?.ok_or("vecNum required")?;
-            let deleted = {
+            let (deleted, snapshot) = {
                 let docs = app.handle.documents();
                 let mut mgr = docs.write();
                 let doc = mgr
@@ -1258,7 +1258,7 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 if deleted {
                     layer.grid.bump_version();
                 }
-                deleted
+                (deleted, snapshot)
             };
             // Phase D: append DeleteStroke to command log with snapshot.
             {
