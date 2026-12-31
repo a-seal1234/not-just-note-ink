@@ -253,6 +253,17 @@ export function useCanvasEffects({
           if (rect) {
             const localX = detail.clientX - rect.left;
             const localY = detail.clientY - rect.top;
+            // DEBUG: Log runtime cursor state for vector layer troubleshooting
+            console.log('[CursorRing Debug]', {
+              nativeCanvasActive: nativeCanvasActiveRef.current,
+              shouldHide: shouldHideCursorRingRef.current,
+              tool: cursorToolRef.current,
+              display: cursorRingRef.current?.style.display,
+              localX,
+              localY,
+              clientX: detail.clientX,
+              clientY: detail.clientY,
+            });
             showRingAtLocalPosRef.current?.(
               localX,
               localY,
@@ -388,6 +399,8 @@ export function useCanvasEffects({
     ) => {
       const ring = cursorRingRef.current;
       if (!ring) return;
+      // DEBUG: Log cursor ring update
+      console.log('[showRingAtLocalPos]', { x, y, display: ring.style.display });
       const cfg = cursorConfigRef.current;
       if (cfg.followDirection) {
         const anchor = lastDirAnchorRef.current;
