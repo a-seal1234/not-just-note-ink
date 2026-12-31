@@ -56,7 +56,7 @@ describe('Vector Layer Hover Cursor', () => {
       onFlipVertical: () => {},
     };
 
-    const html = renderToStaticMarkup(<CanvasViewportHud {...mockProps} />);
+    const html = renderToStaticMarkup(<CanvasViewportHud {...mockProps as any} />);
 
     // The cursor ring div should be present (regardless of layer type)
     expect(html).toContain('data-cursor-rotating');
@@ -118,7 +118,7 @@ describe('Vector Layer Hover Cursor', () => {
       onFlipVertical: () => {},
     };
 
-    const html = renderToStaticMarkup(<CanvasViewportHud {...mockProps} />);
+    const html = renderToStaticMarkup(<CanvasViewportHud {...mockProps as any} />);
 
     expect(html).toContain('data-cursor-rotating');
 
