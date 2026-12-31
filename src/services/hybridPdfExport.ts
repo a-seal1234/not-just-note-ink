@@ -160,6 +160,12 @@ export interface HybridPdfPageInput {
   strokeOverlay?: HybridPdfStrokeOverlay | null;
   /** Force the transparent-raster fallback for this page (skip vector path). */
   rasterFallback?: boolean;
+  /** D4.4: Static media posters drawn in z-order (bounds + PNG bytes). */
+  mediaPosters?: ReadonlyArray<{
+    bounds: { x: number; y: number; width: number; height: number };
+    pngBytes: Uint8Array;
+    opacity?: number;
+  }>;
 }
 
 export interface HybridPdfExportInput {
@@ -181,6 +187,12 @@ export interface HybridPdfExportOptions {
    * false, ink operators are emitted plainly (no OCG structures at all).
    */
   inkOcg?: boolean;
+  /**
+   * D4.4: Lossless `.noteink` archive bytes to embed in `/Names` →
+   * `/EmbeddedFiles` so the exported PDF can be re-imported as an
+   * fully editable project (vector + HTML widgets intact).
+   */
+  noteinkBytes?: Uint8Array | null;
   /**
    * Checked BETWEEN pages (pages are processed sequentially). When the
    * signal is already aborted at the start of a page, the export throws
@@ -626,6 +638,32 @@ export async function exportHybridPdf(
         }
       }
 
+      // 3a-b. D4.4: Static media posters drawn in z-order (bounds + PNG).
+      if (pageInput.mediaPosters && pageInput.mediaPosters.length > 0) {
+        for (const poster of pageInput.mediaPosters) {
+          try {
+            const img = await outDoc.embedPng(
+              poster.pngBytes.slice().buffer as ArrayBuffer
+            );
+            const op = poster.opacity ?? 1.0;
+            if (op < 1.0) {
+              page.pushOperators(pushGraphicsState());
+            }
+            page.drawImage(img, {
+              x: poster.bounds.x,
+              y: poster.bounds.y,
+              width: poster.bounds.width,
+              height: poster.bounds.height,
+            });
+            if (op < 1.0) {
+              page.pushOperators(popGraphicsState());
+            }
+          } catch {
+            // Poster embed failure is non-fatal.
+          }
+        }
+      }
+
       // 3b. Variable-width vector outlines (filled path operators).
       if (vectorPaths.length > 0) {
         const overlayHeight =
@@ -651,6 +689,22 @@ export async function exportHybridPdf(
     }
 
     options?.onProgress?.(i + 1, total);
+  }
+
+  // D4.4: Embed the lossless .noteink archive in /Names → /EmbeddedFiles.
+  if (options?.noteinkBytes && options.noteinkBytes.byteLength > 0) {
+    try {
+      await outDoc.attach(
+        options.noteinkBytes.slice().buffer as ArrayBuffer,
+        'document.noteink',
+        {
+          mimeType: 'application/vnd.notjustnote.noteink+zip',
+          description: 'Editable Not-Just-Note Ink archive',
+        }
+      );
+    } catch {
+      // Attachment failure is non-fatal: the PDF is still a valid export.
+    }
   }
 
   const bytes = await outDoc.save();

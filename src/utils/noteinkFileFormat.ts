@@ -212,3 +212,49 @@ export async function detectNoteinkFile(file: File): Promise<NoteinkFilePayload 
     return null;
   }
 }
+
+/**
+ * D4.4 — Extracts a lossless `.noteink` archive embedded in a PDF's
+ * `/Names` → `/EmbeddedFiles` dictionary (written by the Hybrid PDF
+ * exporter). Returns `null` when no `.noteink` attachment is found.
+ */
+export async function extractEmbeddedNoteink(
+  pdfBytes: Uint8Array
+): Promise<Uint8Array | null> {
+  try {
+    const { PDFDocument } = await import('pdf-lib');
+    const doc = await PDFDocument.load(pdfBytes.slice().buffer as ArrayBuffer, {
+      throwOnInvalidObject: false,
+      updateMetadata: false,
+    });
+    const catalog = doc.context.lookup(doc.catalog) as any;
+    if (!catalog || !catalog.has('Names')) return null;
+    const names = catalog.get('Names');
+    if (!names || !names.asDict()) return null;
+    const { PDFName } = await import('pdf-lib');
+    const embeddedFiles = (names as any).lookup?.(PDFName.of('EmbeddedFiles'));
+    if (!embeddedFiles) return null;
+    // /EmbeddedFiles is a name tree: /Names is a flat array of [name, fileSpec] pairs.
+    const nameArray = embeddedFiles.get?.('Names');
+    if (!nameArray || !nameArray.asArray()) return null;
+    const pairs = (nameArray as any).asArray() as any[];
+    for (let i = 0; i < pairs.length - 1; i += 2) {
+      const nameRef = pairs[i];
+      const specRef = pairs[i + 1];
+      const fileName = doc.context.lookup(nameRef);
+      const nameStr = fileName?.toString?.() ?? '';
+      if (nameStr.toLowerCase().endsWith('.noteink')) {
+        const spec = doc.context.lookup(specRef) as any;
+        const ef = spec?.get?.('EF') as any;
+        const f = ef?.get?.('F') ?? spec?.get?.('F');
+        const fileBytes = doc.context.lookup(f) as any;
+        if (fileBytes && fileBytes.asArray()) {
+          return new Uint8Array((fileBytes as any).asArray().map((b: any) => b as number));
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
