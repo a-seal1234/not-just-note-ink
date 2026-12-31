@@ -535,6 +535,8 @@ impl WgpuCompositor {
                 camera,
                 dpr,
                 layer.grid.layer_version,
+                layer.meta.vector_strokes.as_ref().map(|s| s.layer_brush_rev).unwrap_or(0),
+                doc.preview_gen,
                 active_in_flight,
             );
             let cache_hit = self

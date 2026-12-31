@@ -312,6 +312,8 @@ pub fn compute_vector_layer_render_sig(
     camera: &CameraState,
     dpr: f64,
     layer_version: u64,
+    layer_brush_rev: u64,
+    preview_gen: u64,
     in_flight: Option<&InFlightVectorStroke>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -339,6 +341,8 @@ pub fn compute_vector_layer_render_sig(
     camera.flip_y.hash(&mut h);
     dpr.to_bits().hash(&mut h);
     layer_version.hash(&mut h);
+    layer_brush_rev.hash(&mut h);
+    preview_gen.hash(&mut h);
     if let Some(active) = in_flight {
         1u8.hash(&mut h);
         active.temp_id.hash(&mut h);

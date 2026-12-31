@@ -102,6 +102,13 @@ pub struct ActiveVectorToolStyle {
     /// Camera zoom at draw time; when absent Rust falls back to the live camera zoom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom: Option<f32>,
+    /// D2.2: when true, `base_width` is specified in screen px and must be normalized
+    /// to canvas space via `resolve_canvas_space_base_width` before storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brush_size_specified_by_screen: Option<bool>,
+    /// D2.2: raw screen-space brush size (px) when `brush_size_specified_by_screen` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_screen_size: Option<f32>,
 }
 
 const fn default_one() -> f32 {

@@ -78,6 +78,10 @@ export interface ActiveVectorToolStyle {
   taper?: import('../types/editor').CspTaperSettings;
   simplifyTolerance?: number;
   zoom?: number;
+  /// D2.2: when true, baseWidth is in screen px and must be normalized to canvas space.
+  brushSizeSpecifiedByScreen?: boolean;
+  /// D2.2: raw screen-space brush size (px) when brushSizeSpecifiedByScreen is true.
+  rawScreenSize?: number;
 }
 
 export interface VectorStrokeEndResult {

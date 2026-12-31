@@ -7,6 +7,7 @@ pub mod render;
 pub mod runtime;
 pub mod simplify;
 pub mod stroke;
+pub mod tile_cache;
 pub mod widths;
 
 pub use input::{

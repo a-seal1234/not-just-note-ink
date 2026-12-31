@@ -49,6 +49,30 @@ pub fn apply_affine(t: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
     (t[0] * x + t[2] * y + t[4], t[1] * x + t[3] * y + t[5])
 }
 
+/// D2.2: Normalizes a screen-space brush size to canvas-space document units.
+///
+/// When `size_on_screen == true` and a finite `raw_screen_size` is provided, the
+/// canvas-space width is `raw_screen_size / draw_zoom` (clamped to `[0.05, 2000.0]`),
+/// matching the TS conversion in `useBrushStrokeSession.ts`. Otherwise `base_width`
+/// is returned unchanged (already in canvas space).
+pub fn resolve_canvas_space_base_width(
+    base_width: f32,
+    size_on_screen: bool,
+    raw_screen_size: Option<f32>,
+    draw_zoom: f32,
+) -> f32 {
+    if !size_on_screen {
+        return base_width;
+    }
+    match raw_screen_size {
+        Some(raw) if raw.is_finite() && raw > 0.0 => {
+            let zoom = draw_zoom.max(0.05);
+            (raw / zoom).clamp(0.05, 2000.0)
+        }
+        _ => base_width,
+    }
+}
+
 /// Computes the world-space axis-aligned bounding box of `knots` after multiplying
 /// by `transform` and expanding by half of the maximum stroke width.
 pub fn compute_world_bounds(knots: &[VectorKnot], transform: &[f64; 6], base_width: f32) -> Bounds {
