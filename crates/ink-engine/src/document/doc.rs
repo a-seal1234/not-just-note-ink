@@ -134,6 +134,9 @@ pub struct Document {
     /// Stored as `command_log.json` outside `manifest.json`. Never duplicated into
     /// `Document::history` or `VectorLayerState::history`.
     pub command_log: crate::io::command_log::CommandLog,
+    /// Phase D: viewport-first preview generation counter. Incremented when brush
+    /// or dynamics change; stale renders with an older `preview_gen` are cancelled.
+    pub preview_gen: u64,
 }
 
 impl Document {
@@ -239,6 +242,7 @@ impl Document {
             last_accessed_ms: now,
             content_store: HashMap::new(),
             command_log: crate::io::command_log::CommandLog::new(),
+            preview_gen: 0,
         };
 
         // Generate tiny 64×64 PNG thumbnail for the background layer immediately
@@ -297,6 +301,7 @@ impl Document {
             last_accessed_ms: now,
             content_store: HashMap::new(),
             command_log: crate::io::command_log::CommandLog::new(),
+            preview_gen: 0,
         }
     }
 
@@ -2919,6 +2924,7 @@ impl Document {
             last_accessed_ms: self.last_accessed_ms,
             content_store: self.content_store.clone(),
             command_log: self.command_log.clone(),
+            preview_gen: self.preview_gen,
         }
     }
 

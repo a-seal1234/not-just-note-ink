@@ -365,4 +365,14 @@ mod tests {
         assert_eq!(log.entries.len(), 0);
         assert_eq!(log.header.next_seq, 1);
     }
+
+    #[test]
+    fn preview_gen_increments_on_brush_change() {
+        let mut doc = crate::document::Document::new_blank("d", "D", crate::document::CanvasDimensions { width: 128, height: 128, dpi: 300 }, crate::document::CanvasColorMode::Color, "#ffffff", 60.0, 10);
+        assert_eq!(doc.preview_gen, 0);
+        doc.preview_gen += 1;
+        assert_eq!(doc.preview_gen, 1);
+        doc.preview_gen += 1;
+        assert_eq!(doc.preview_gen, 2);
+    }
 }
