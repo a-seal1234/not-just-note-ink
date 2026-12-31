@@ -2605,6 +2605,22 @@ export function App() {
       coalescedEvents?: PointerEvent[],
       predictedEvents?: PointerEvent[]
     ) => {
+      // Always dispatch pointer stat to update status bar and cursor ring,
+      // regardless of tool or layer type. This ensures the cursor ring
+      // updates on Vector Layer even when the tool is not brush/decoration/eraser.
+      const pt = getCanvasCoords(e);
+      window.dispatchEvent(
+        new CustomEvent('canvas-pointer-stat', {
+          detail: {
+            x: Number.isFinite(pt.x) ? Math.round(pt.x) : null,
+            y: Number.isFinite(pt.y) ? Math.round(pt.y) : null,
+            pressure: 1,
+            clientX: e.clientX,
+            clientY: e.clientY,
+          },
+        })
+      );
+
       if (drawing.isDrawingRef.current) {
         drawing.handlePointerMove(e, coalescedEvents, predictedEvents);
         return;
