@@ -1208,22 +1208,32 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                 let docs = app.handle.documents();
                 let mut mgr = docs.write();
                 if let Some(doc) = mgr.get_document_mut(&doc_id) {
-                    if let Some(layer) = doc.layer_mut(&layer_id) {
-                        if let Some(state) = layer.meta.vector_strokes.as_ref() {
-                            if let Some(stroke_arc) = state.strokes.get(&vec_num) {
-                                doc.command_log.append(
-                                    ink_engine::io::command_log::DocOp::EditStroke {
-                                        layer_id: layer_id.clone(),
-                                        vec_num,
-                                        stroke: (**stroke_arc).clone(),
-                                        brush_hash: stroke_arc.brush_hash.clone(),
-                                        seed: stroke_arc.seed,
-                                        draw_zoom: stroke_arc.draw_zoom,
-                                        active_mask_hash: stroke_arc.active_mask_hash.clone(),
-                                    },
-                                );
-                            }
-                        }
+                    // Extract the post-transform stroke snapshot first (drops the layer borrow).
+                    let snapshot = doc
+                        .layer_mut(&layer_id)
+                        .and_then(|layer| layer.meta.vector_strokes.as_ref())
+                        .and_then(|state| state.strokes.get(&vec_num))
+                        .map(|stroke_arc| {
+                            (
+                                (**stroke_arc).clone(),
+                                stroke_arc.brush_hash.clone(),
+                                stroke_arc.seed,
+                                stroke_arc.draw_zoom,
+                                stroke_arc.active_mask_hash.clone(),
+                            )
+                        });
+                    if let Some((stroke, brush_hash, seed, draw_zoom, active_mask_hash)) = snapshot {
+                        doc.command_log.append(
+                            ink_engine::io::command_log::DocOp::EditStroke {
+                                layer_id: layer_id.clone(),
+                                vec_num,
+                                stroke,
+                                brush_hash,
+                                seed,
+                                draw_zoom,
+                                active_mask_hash,
+                            },
+                        );
                     }
                 }
             }
