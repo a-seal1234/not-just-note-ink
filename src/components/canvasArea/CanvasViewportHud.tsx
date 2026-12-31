@@ -715,8 +715,8 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
           transformOrigin: 'center center',
         }}
       >
-        {/* Fallback crosshair/dot for very small cursor sizes (< 4px) */}
-        {cursorWidth < 4 || cursorHeight < 4 ? (
+        {/* Fallback crosshair/dot for very small cursor sizes (<= 4px) */}
+        {cursorWidth <= 4 || cursorHeight <= 4 ? (
           <svg
             viewBox="0 0 12 12"
             className="w-full h-full overflow-visible pointer-events-none select-none"
