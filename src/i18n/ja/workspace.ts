@@ -869,4 +869,6 @@ export const JA_WORKSPACE: TranslationDictionary = {
   'Symmetry Ruler: ON ({mode}) — Click to disable': '対称定規: オン（{mode}）。クリックで無効化',
   'Quadrant': '4分割',
   'Kaleidoscope': '万華鏡',
+  'Size on Screen': '画面サイズ',
+  'Scale brush size with zoom so it appears constant on screen': 'ズームに連動してブラシサイズを調整し、画面上で一定の大きさを保ちます',
 };

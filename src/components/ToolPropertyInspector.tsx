@@ -2835,6 +2835,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               size: brushSettings.size < 10 ? brushSettings.size.toFixed(1) : Math.round(brushSettings.size),
             })}
           />
+          <ToggleSwitch
+            size="xs"
+            label={t('Size on Screen')}
+            title={t('Scale brush size with zoom so it appears constant on screen')}
+            checked={brushSettings.brushSizeSpecifiedByScreen ?? false}
+            onChange={(checked) => handleUpdateBrushSettings({ brushSizeSpecifiedByScreen: checked })}
+            data-testid="tool-property-screen-space-brush"
+          />
           <ScrubSlider
             label={t('Opacity')}
             {...TOOL_SLIDERS.brushOpacity}
