@@ -7445,7 +7445,7 @@ fn render_tree_node(
                     scissor,
                 );
             } else {
-                vec_log(&format!("[compositing] Raster branch for layer {} (type={:?})", layer.meta.id, layer.meta.layer_type));
+                // vec_log(&format!("[compositing] Raster branch for layer {} (type={:?})", layer.meta.id, layer.meta.layer_type));
                 render_raster_layer_tiles(
                     ctx,
                     encoder,
