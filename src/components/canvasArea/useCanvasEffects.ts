@@ -248,13 +248,19 @@ export function useCanvasEffects({
         // Also update cursor ring from the same source (canvas pointer stat)
         // to ensure it works on tablet where viewport pointermove may not fire
         if (detail.clientX !== undefined && detail.clientY !== undefined) {
-          showRingAtLocalPosRef.current?.(
-            detail.clientX,
-            detail.clientY,
-            undefined,
-            undefined,
-            undefined
-          );
+          // Convert client coordinates to viewport-local coordinates
+          const rect = viewportRef.current?.getBoundingClientRect();
+          if (rect) {
+            const localX = detail.clientX - rect.left;
+            const localY = detail.clientY - rect.top;
+            showRingAtLocalPosRef.current?.(
+              localX,
+              localY,
+              undefined,
+              undefined,
+              undefined
+            );
+          }
         }
       });
     };
