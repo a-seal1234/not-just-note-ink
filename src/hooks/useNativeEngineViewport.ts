@@ -1530,7 +1530,8 @@ export function useNativeEngineViewport({
       isZoomDragging ||
       isRotateModifier ||
       isResizingBrush ||
-      !isNativeStrokeTool(tool);
+      !isNativeStrokeTool(tool) ||
+      activeLayer?.type === 'vector';
 
     void setNativeCursor({
       size: Math.max(0.5, brushSettings.size || 12),

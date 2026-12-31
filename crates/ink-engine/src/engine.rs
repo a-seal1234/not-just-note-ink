@@ -5402,6 +5402,13 @@ impl EngineCore {
                     {
                         self.finish_and_commit_gpu_stroke(clock::now_ms());
                     }
+                    // Clear GPU cursor when hidden (e.g., on Vector Layer where DOM cursor ring owns the cursor)
+                    if !policy.native_stroke_enabled
+                        || !policy.active_tool.is_native_stroke_tool()
+                        || policy.modal_open
+                    {
+                        self.cursor_local_phys = None;
+                    }
                     if tool_changed || policy.modal_open {
                         self.dirty = true;
                     }

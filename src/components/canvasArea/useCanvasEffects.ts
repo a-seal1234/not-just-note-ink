@@ -247,23 +247,6 @@ export function useCanvasEffects({
           parts.push(`${Math.round(detail.pressure * 100)}%`);
         }
         el.textContent = parts.join('  ·  ');
-        // Also update cursor ring from the same source (canvas pointer stat)
-        // to ensure it works on tablet where viewport pointermove may not fire
-        if (detail.clientX !== undefined && detail.clientY !== undefined) {
-          // Convert client coordinates to viewport-local coordinates
-          const rect = viewportRef.current?.getBoundingClientRect();
-          if (rect) {
-            const localX = detail.clientX - rect.left;
-            const localY = detail.clientY - rect.top;
-            showRingAtLocalPosRef.current?.(
-              localX,
-              localY,
-              undefined,
-              undefined,
-              undefined
-            );
-          }
-        }
       });
     };
     window.addEventListener('canvas-pointer-stat', handlePointerStat);
@@ -340,6 +323,8 @@ export function useCanvasEffects({
   nativeCanvasActiveRef.current = nativeCanvasActive;
   const cursorToolRef = useRef(tool);
   cursorToolRef.current = tool;
+  const activeLayerTypeRef = useRef(activeLayer?.type);
+  activeLayerTypeRef.current = activeLayer?.type;
 
   const showRingAtLocalPosRef = useRef<
     ((x: number, y: number, tiltX?: number, tiltY?: number, twist?: number) => void) | null
@@ -489,7 +474,12 @@ export function useCanvasEffects({
       immediate: boolean = false
     ) => {
       // When native DX12 canvas owns the cursor & stroke, skip all DOM layout reads & style writes.
-      if (nativeCanvasActiveRef.current && isNativeStrokeTool(cursorToolRef.current)) {
+      // On Vector Layer, DOM cursor ring owns the cursor (native GPU cursor is hidden).
+      if (
+        nativeCanvasActiveRef.current &&
+        isNativeStrokeTool(cursorToolRef.current) &&
+        activeLayerTypeRef.current !== 'vector'
+      ) {
         return;
       }
       const ring = cursorRingRef.current;
@@ -530,14 +520,22 @@ export function useCanvasEffects({
     };
 
     const handleWindowPointerMove = (e: PointerEvent) => {
-      if (nativeCanvasActiveRef.current && isNativeStrokeTool(cursorToolRef.current)) {
+      if (
+        nativeCanvasActiveRef.current &&
+        isNativeStrokeTool(cursorToolRef.current) &&
+        activeLayerTypeRef.current !== 'vector'
+      ) {
         return;
       }
       updateCursorRingCoords(e.clientX, e.clientY, false, e.tiltX, e.tiltY, e.twist, false);
     };
 
     const handleViewportPointerEnterOrDown = (e: PointerEvent) => {
-      if (nativeCanvasActiveRef.current && isNativeStrokeTool(cursorToolRef.current)) {
+      if (
+        nativeCanvasActiveRef.current &&
+        isNativeStrokeTool(cursorToolRef.current) &&
+        activeLayerTypeRef.current !== 'vector'
+      ) {
         return;
       }
       updateCursorRingCoords(e.clientX, e.clientY, true, e.tiltX, e.tiltY, e.twist, true);

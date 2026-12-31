@@ -4,7 +4,7 @@ import { CanvasViewportHud } from '../CanvasViewportHud';
 
 describe('Vector Layer Hover Cursor', () => {
   it('renders cursor ring on vector layer with correct coordinates', () => {
-    // Simulate a vector layer scenario
+    // Simulate a vector layer scenario with native canvas active
     const mockBrushSettings = {
       size: 10,
       brushSizeSpecifiedByScreen: false,
@@ -45,7 +45,7 @@ describe('Vector Layer Hover Cursor', () => {
       resizePreviewY: 0,
       quickPalettePos: null,
       setQuickPalettePos: () => {},
-      nativeCanvasActive: false,
+      nativeCanvasActive: true, // Native canvas active, but DOM cursor ring owns cursor on vector layer
       brushSettings: mockBrushSettings,
       fillSettings: { brushSize: 24 },
       liquifySettings: { size: 100 },
@@ -107,7 +107,7 @@ describe('Vector Layer Hover Cursor', () => {
       resizePreviewY: 0,
       quickPalettePos: null,
       setQuickPalettePos: () => {},
-      nativeCanvasActive: false,
+      nativeCanvasActive: true, // Native canvas active, but DOM cursor ring owns cursor on vector layer
       brushSettings: mockBrushSettings,
       fillSettings: { brushSize: 24 },
       liquifySettings: { size: 100 },
@@ -172,7 +172,7 @@ describe('Vector Layer Hover Cursor', () => {
       resizePreviewY: 0,
       quickPalettePos: null,
       setQuickPalettePos: () => {},
-      nativeCanvasActive: false,
+      nativeCanvasActive: true, // Native canvas active, but DOM cursor ring owns cursor on vector layer
       brushSettings: mockBrushSettings,
       fillSettings: { brushSize: 24 },
       liquifySettings: { size: 100 },
