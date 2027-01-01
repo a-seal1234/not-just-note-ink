@@ -5767,6 +5767,16 @@ export function vectorExportLayer(
   return invokeNative('native_engine_vector_export_layer', { docId, layerId });
 }
 
+// D4.1: Fetch content-store asset bytes by hash (for HTML widget payload).
+export async function getAssetBytes(docId: string, hash: string): Promise<Uint8Array | null> {
+  try {
+    const result = await invokeNative<{ bytes: number[] }>('native_engine_get_asset_bytes', { docId, hash });
+    return new Uint8Array(result.bytes);
+  } catch {
+    return null;
+  }
+}
+
 // [NJN] Re-export helpers
 // [NJN] Re-export helpers
 export type { ActiveVectorToolStyle, RawPointerSample, VectorStrokeEndResult } from '../njn/bridgeHelpers';

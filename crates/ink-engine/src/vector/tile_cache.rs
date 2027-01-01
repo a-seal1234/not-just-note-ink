@@ -21,7 +21,7 @@ pub struct BakedVectorTile {
 pub type TileCoord = (i32, i32);
 
 /// Runtime cache of baked vector tiles + dirty-tile tracking.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct BakedVectorTileCache {
     pub tiles: HashMap<(TileCoord, u8), BakedVectorTile>,
     pub dirty_tiles: BTreeSet<TileCoord>,

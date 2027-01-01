@@ -11,9 +11,11 @@
  */
 
 import { useMemo } from 'react';
+import { useState, useEffect } from 'react';
 import type { LayerItem, MediaBounds } from '../types/editor';
 import type { CameraTransformState } from '../hooks/useCanvasNavigation';
 import { injectPosterBridge } from '../utils/posterCapture';
+import { getAssetBytes } from '../utils/nativeEngineBridge';
 
 export type WidgetInteractionMode = 'draw' | 'interact';
 
@@ -56,7 +58,69 @@ export function computeWidgetTransform(bounds: MediaBounds, camera: CameraTransf
   return `matrix(${a}, ${b}, ${c}, ${d}, ${e}, ${f})`;
 }
 
+/** D4.1: Fetch HTML widget payload from content store. */
+function useWidgetHtml(docId: string, entryAssetHash: string): string | null {
+  const [html, setHtml] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    getAssetBytes(docId, entryAssetHash).then((bytes) => {
+      if (!cancelled && bytes) {
+        setHtml(new TextDecoder().decode(bytes));
+      }
+    });
+    return () => { cancelled = true; };
+  }, [docId, entryAssetHash]);
+
+  return html;
+}
+
+/** D4.1: Individual widget iframe with fetched HTML content. */
+function MediaWidgetIframe({ docId, node, opacity, camera, pointerEvents }: {
+  docId: string;
+  node: NonNullable<LayerItem['mediaNode']>;
+  opacity: number;
+  camera: CameraTransformState;
+  pointerEvents: 'auto' | 'none';
+}) {
+  const htmlString = useWidgetHtml(docId, node.payload.kind === 'html' ? node.payload.entryAssetHash : '');
+  const fallbackHtml = `<div style="width:${node.bounds.width}px;height:${node.bounds.height}px;background:#fff;border:1px solid #ccc;display:flex;align-items:center;justify-content:center;font-family:sans-serif;">Widget: ${node.id}</div>`;
+  const srcdoc = injectPosterBridge(buildWidgetSrcdoc(htmlString ?? fallbackHtml));
+  const transform = computeWidgetTransform(node.bounds, camera);
+
+  return (
+    <div
+      data-testid={`media-widget-${node.id}`}
+      style={{
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        width: node.bounds.width,
+        height: node.bounds.height,
+        transform,
+        transformOrigin: '0 0',
+        opacity,
+        pointerEvents,
+        overflow: 'hidden',
+      }}
+    >
+      <iframe
+        sandbox="allow-scripts"
+        srcDoc={srcdoc}
+        style={{
+          width: '100%',
+          height: '100%',
+          border: 'none',
+          pointerEvents,
+        }}
+        title={`Media widget ${node.id}`}
+      />
+    </div>
+  );
+}
+
 export function MediaWidgetOverlay({
+  docId,
   layers,
   camera,
   isLayerEffectivelyVisible,
@@ -93,39 +157,15 @@ export function MediaWidgetOverlay({
         const node = layer.mediaNode!;
         if (node.payload.kind !== 'html') return null;
         const opacity = getEffectiveOpacity ? getEffectiveOpacity(layer) : layer.opacity ?? 1.0;
-        const srcdoc = injectPosterBridge(buildWidgetSrcdoc(
-          `<div style="width:${node.bounds.width}px;height:${node.bounds.height}px;background:#fff;border:1px solid #ccc;display:flex;align-items:center;justify-content:center;font-family:sans-serif;">Widget: ${node.id}</div>`,
-        ));
-        const transform = computeWidgetTransform(node.bounds, camera);
         return (
-          <div
+          <MediaWidgetIframe
             key={node.id}
-            data-testid={`media-widget-${node.id}`}
-            style={{
-              position: 'absolute',
-              left: 0,
-              top: 0,
-              width: node.bounds.width,
-              height: node.bounds.height,
-              transform,
-              transformOrigin: '0 0',
-              opacity,
-              pointerEvents,
-              overflow: 'hidden',
-            }}
-          >
-            <iframe
-              sandbox="allow-scripts"
-              srcDoc={srcdoc}
-              style={{
-                width: '100%',
-                height: '100%',
-                border: 'none',
-                pointerEvents,
-              }}
-              title={`Media widget ${node.id}`}
-            />
-          </div>
+            docId={docId ?? ''}
+            node={node}
+            opacity={opacity}
+            camera={camera}
+            pointerEvents={pointerEvents}
+          />
         );
       })}
     </div>

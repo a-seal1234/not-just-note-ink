@@ -833,6 +833,44 @@ pub fn composite_document_full_rgba(
         } else {
             layer.grid.read_rgba8_rect(rect, false, scratch)?
         };
+
+        // D3.2: Render media node poster as static fallback.
+        if let Some(ref media_node) = layer.meta.media_node {
+            if let Some(ref poster_hash) = media_node.poster_asset_hash {
+                if let Some(crate::io::content_store::StoredContent::Asset { bytes, encoding, .. }) = doc.content_store.get(poster_hash) {
+                    // Decode poster and blend into layer_rgba at bounds.
+                    let poster_pixels = if encoding == "png" {
+                        crate::io::png_codec::decode_png_rgba8(bytes).ok()
+                    } else if encoding == "rgba8" {
+                        Some((media_node.bounds.width as u32, media_node.bounds.height as u32, bytes.clone()))
+                    } else {
+                        None
+                    };
+                    if let Some((pw, ph, poster_pixels)) = poster_pixels {
+                        let bx = media_node.bounds.x as i32;
+                        let by = media_node.bounds.y as i32;
+                        for py in 0..ph {
+                            for px in 0..pw {
+                                let dx = bx + px as i32;
+                                let dy = by + py as i32;
+                                if dx < 0 || dy < 0 || dx >= w as i32 || dy >= h as i32 { continue; }
+                                let src_idx = ((py * pw + px) * 4) as usize;
+                                let dst_idx = ((dy as u32 * w + dx as u32) * 4) as usize;
+                                if dst_idx + 4 <= layer_rgba.len() && src_idx + 4 <= poster_pixels.len() {
+                                    // Premultiplied alpha blend.
+                                    let sa = poster_pixels[src_idx + 3] as f32 / 255.0;
+                                    layer_rgba[dst_idx] = ((poster_pixels[src_idx] as f32 * sa + layer_rgba[dst_idx] as f32 * (1.0 - sa)) as u8).min(255);
+                                    layer_rgba[dst_idx + 1] = ((poster_pixels[src_idx + 1] as f32 * sa + layer_rgba[dst_idx + 1] as f32 * (1.0 - sa)) as u8).min(255);
+                                    layer_rgba[dst_idx + 2] = ((poster_pixels[src_idx + 2] as f32 * sa + layer_rgba[dst_idx + 2] as f32 * (1.0 - sa)) as u8).min(255);
+                                    layer_rgba[dst_idx + 3] = (poster_pixels[src_idx + 3] as u16 + layer_rgba[dst_idx + 3] as u16).min(255) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if layer.meta.layer_color_enabled.unwrap_or(false) {
             let primary = layer
                 .meta

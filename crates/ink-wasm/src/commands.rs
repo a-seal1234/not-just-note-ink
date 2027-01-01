@@ -1769,6 +1769,21 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
         | "native_engine_selective_undo"
         | "native_engine_selective_redo" => Ok(stub_default(cmd)),
 
+        // D4.1: Fetch content-store asset bytes by hash (for HTML widget payload).
+        "native_engine_get_asset_bytes" => {
+            let doc_id = args.get("docId").and_then(|v| v.as_str()).ok_or("missing docId")?;
+            let hash = args.get("hash").and_then(|v| v.as_str()).ok_or("missing hash")?;
+            let docs = app.handle.documents();
+            let mgr = docs.read();
+            let doc = mgr.get_document(doc_id).ok_or_else(|| format!("document not found: {doc_id}"))?;
+            match doc.content_store.get(hash) {
+                Some(ink_engine::io::content_store::StoredContent::Asset { bytes, .. }) => {
+                    Ok(json!({ "bytes": bytes }))
+                }
+                _ => Err(format!("asset not found: {hash}")),
+            }
+        }
+
         _ => Err(format!("ink-wasm: command '{cmd}' not wired (TASK-208 scope)")),
     }
 }

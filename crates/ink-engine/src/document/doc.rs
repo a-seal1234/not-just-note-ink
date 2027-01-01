@@ -137,6 +137,9 @@ pub struct Document {
     /// Phase D: viewport-first preview generation counter. Incremented when brush
     /// or dynamics change; stale renders with an older `preview_gen` are cancelled.
     pub preview_gen: u64,
+    /// D2.2/D3.1: Runtime-only baked vector tile cache for zero-flicker pen-up re-bake.
+    /// Never serialized — populated by the tile baking pipeline at runtime.
+    pub baked_tile_cache: crate::vector::tile_cache::BakedVectorTileCache,
 }
 
 impl Document {
@@ -243,6 +246,7 @@ impl Document {
             content_store: HashMap::new(),
             command_log: crate::io::command_log::CommandLog::new(),
             preview_gen: 0,
+            baked_tile_cache: Default::default(),
         };
 
         // Generate tiny 64×64 PNG thumbnail for the background layer immediately
@@ -302,6 +306,7 @@ impl Document {
             content_store: HashMap::new(),
             command_log: crate::io::command_log::CommandLog::new(),
             preview_gen: 0,
+            baked_tile_cache: Default::default(),
         }
     }
 
@@ -2925,6 +2930,7 @@ impl Document {
             content_store: self.content_store.clone(),
             command_log: self.command_log.clone(),
             preview_gen: self.preview_gen,
+            baked_tile_cache: self.baked_tile_cache.clone(),
         }
     }
 

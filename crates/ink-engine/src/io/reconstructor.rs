@@ -128,7 +128,7 @@ pub fn reconstruct_and_render_rgba(
 }
 
 /// CPU tile baker for D2.2/D3.1: renders a single 256×256 vector tile (premultiplied RGBA8).
-/// Returns a zero-filled tile if the layer has no vector strokes or the tile is empty.
+/// Rasterizes all visible strokes in the layer that intersect this tile.
 pub fn bake_vector_layer_tile_cpu(
     state: &VectorLayerState,
     coord: (i32, i32),
@@ -136,11 +136,168 @@ pub fn bake_vector_layer_tile_cpu(
 ) -> Vec<u8> {
     let size = (tile_size as usize) * (tile_size as usize) * 4;
     let mut pixels = vec![0u8; size];
-    // D2.2 integration point: the full tile baker will be wired here in D3.1.
-    // For now, return the zero-filled tile (the live compositor handles rendering).
-    let _ = state;
-    let _ = coord;
+
+    // Tile bounds in document space.
+    let tile_x0 = coord.0 as f64 * tile_size as f64;
+    let tile_y0 = coord.1 as f64 * tile_size as f64;
+    let tile_x1 = tile_x0 + tile_size as f64;
+    let tile_y1 = tile_y0 + tile_size as f64;
+
+    // Rasterize each visible stroke that intersects this tile.
+    for vec_num in &state.order {
+        let Some(stroke_arc) = state.strokes.get(vec_num) else { continue };
+        let stroke = &**stroke_arc;
+        if !stroke.visible { continue; }
+
+        // Skip strokes that don't intersect the tile bounds.
+        let sb = &stroke.bounds;
+        if sb.max_x < tile_x0 || sb.min_x > tile_x1 || sb.max_y < tile_y0 || sb.min_y > tile_y1 {
+            continue;
+        }
+
+        // Get evaluated geometry from cache.
+        let cached = state.geometry_cache.get(*vec_num, stroke.rev, state.layer_brush_rev);
+        let Some(cached) = cached else { continue };
+
+        // Rasterize the outline or centerline as a simple polygon fill.
+        rasterize_stroke_to_tile(&mut pixels, tile_size, stroke, &cached, tile_x0, tile_y0);
+    }
+
     pixels
+}
+
+/// Rasterize a single stroke to the tile buffer (premultiplied RGBA8).
+fn rasterize_stroke_to_tile(
+    pixels: &mut [u8],
+    tile_size: u32,
+    stroke: &VectorStroke,
+    cached: &crate::vector::cache::CachedStrokeGeometry,
+    tile_x0: f64,
+    tile_y0: f64,
+) {
+    // Parse stroke color to RGBA.
+    let (r, g, b, a) = parse_color_to_rgba(&stroke.color, stroke.opacity);
+
+    // Try outline first, fall back to centerline.
+    let path = cached.outline.as_ref().or(cached.centerline.as_ref());
+    let Some(path) = path else { return };
+
+    // Sample the path and draw thick lines.
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    for el in path.elements() {
+        match el {
+            kurbo::PathEl::MoveTo(p) => {
+                points.push((p.x - tile_x0, p.y - tile_y0));
+            }
+            kurbo::PathEl::LineTo(p) => {
+                points.push((p.x - tile_x0, p.y - tile_y0));
+            }
+            kurbo::PathEl::CurveTo(c1, c2, p) => {
+                // Get the start point from the previous point or approximate.
+                let start = points.last().copied().unwrap_or((0.0, 0.0));
+                let p0 = (start.0 + tile_x0, start.1 + tile_y0);
+                let p1 = (c1.x, c1.y);
+                let p2 = (c2.x, c2.y);
+                let p3 = (p.x, p.y);
+                let n = 16;
+                for i in 0..=n {
+                    let t = i as f64 / n as f64;
+                    let pt = evaluate_curve_point(p0, p1, p2, p3, t);
+                    points.push((pt.0 - tile_x0, pt.1 - tile_y0));
+                }
+            }
+            kurbo::PathEl::QuadTo(c, p) => {
+                let start = points.last().copied().unwrap_or((0.0, 0.0));
+                let p0 = (start.0 + tile_x0, start.1 + tile_y0);
+                let p1 = (c.x, c.y);
+                let p2 = (p.x, p.y);
+                let n = 8;
+                for i in 0..=n {
+                    let t = i as f64 / n as f64;
+                    let mt = 1.0 - t;
+                    let x = mt*mt*p0.0 + 2.0*mt*t*p1.0 + t*t*p2.0;
+                    let y = mt*mt*p0.1 + 2.0*mt*t*p1.1 + t*t*p2.1;
+                    points.push((x - tile_x0, y - tile_y0));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if points.len() < 2 { return; }
+
+    // Draw thick polyline (approximate stroke width).
+    let avg_width = cached.widths.iter().sum::<f32>() as f64 / cached.widths.len().max(1) as f64;
+    let half_w = (avg_width as f64 * 0.5).max(1.0);
+
+    for window in points.windows(2) {
+        let (x0, y0) = window[0];
+        let (x1, y1) = window[1];
+        draw_thick_line(pixels, tile_size as usize, x0, y0, x1, y1, half_w, r, g, b, a);
+    }
+}
+
+/// Parse hex color string to RGBA with opacity.
+fn parse_color_to_rgba(color: &str, opacity: f32) -> (u8, u8, u8, u8) {
+    let hex = color.trim_start_matches('#');
+    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
+    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
+    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
+    let a = (opacity.clamp(0.0, 1.0) * 255.0) as u8;
+    (r, g, b, a)
+}
+
+/// Evaluate cubic Bezier curve point at parameter t.
+fn evaluate_curve_point(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), t: f64) -> (f64, f64) {
+    let mt = 1.0 - t;
+    let x = mt*mt*mt*p0.0 + 3.0*mt*mt*t*p1.0 + 3.0*mt*t*t*p2.0 + t*t*t*p3.0;
+    let y = mt*mt*mt*p0.1 + 3.0*mt*mt*t*p1.1 + 3.0*mt*t*t*p2.1 + t*t*t*p3.1;
+    (x, y)
+}
+
+/// Draw a thick line segment into the tile buffer (premultiplied alpha).
+fn draw_thick_line(
+    pixels: &mut [u8],
+    width: usize,
+    x0: f64, y0: f64,
+    x1: f64, y1: f64,
+    half_w: f64,
+    r: u8, g: u8, b: u8, a: u8,
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx*dx + dy*dy).sqrt();
+    if len < 0.001 { return; }
+
+    // Normalize direction.
+    let nx = -dy / len;
+    let ny = dx / len;
+
+    // Sample along the line and fill a circle at each point.
+    let steps = (len * 2.0) as usize;
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let cx = x0 + dx * t;
+        let cy = y0 + dy * t;
+
+        // Fill circle of radius half_w.
+        let r_int = half_w.ceil() as usize;
+        for py in (cy - half_w).floor() as i32..=(cy + half_w).ceil() as i32 {
+            for px in (cx - half_w).floor() as i32..=(cx + half_w).ceil() as i32 {
+                if px < 0 || py < 0 || (px as usize) >= width || (py as usize) >= width { continue; }
+                let dist_sq = ((px as f64 - cx).powi(2) + ((py as f64 - cy).powi(2)));
+                if dist_sq <= half_w * half_w {
+                    let idx = (py as usize * width + px as usize) * 4;
+                    // Premultiplied alpha blend.
+                    let sa = a as f32 / 255.0;
+                    pixels[idx] = ((r as f32 * sa + pixels[idx] as f32 * (1.0 - sa)) as u8).min(255);
+                    pixels[idx + 1] = ((g as f32 * sa + pixels[idx + 1] as f32 * (1.0 - sa)) as u8).min(255);
+                    pixels[idx + 2] = ((b as f32 * sa + pixels[idx + 2] as f32 * (1.0 - sa)) as u8).min(255);
+                    pixels[idx + 3] = (a as u16 + pixels[idx + 3] as u16).min(255) as u8;
+                }
+            }
+        }
+    }
 }
 
 /// Applies a single `DocOp` to the document during replay.

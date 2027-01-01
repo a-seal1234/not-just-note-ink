@@ -689,6 +689,10 @@ fn describe_dxgi_hresult(hr: i32) -> &'static str {
     }
 }
 
+/// Global mutex to serialize wgpu instance creation — prevents Vulkan loader race
+/// when multiple threads call `vkEnumerateInstanceExtensionProperties` simultaneously.
+static INSTANCE_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl GpuRenderer {
     pub fn new(target: SurfaceTarget, doc_width: u32, doc_height: u32) -> Result<Self, String> {
         Self::new_with_vram(target, doc_width, doc_height, 256 * 1024 * 1024)
@@ -2282,6 +2286,8 @@ impl GpuRenderer {
 
     #[cfg(not(target_os = "windows"))]
     fn create_platform_instance(_shader_compiler: wgpu::Dx12Compiler) -> wgpu::Instance {
+        // Serialize instance creation to prevent Vulkan loader race condition.
+        let _lock = INSTANCE_CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = Self::active_backends();
         desc.flags = if std::env::var_os("INK_ENGINE_GPU_VALIDATION").is_some() {

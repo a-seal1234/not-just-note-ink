@@ -39,11 +39,15 @@ struct Pending {
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
+/// Global lock to serialize early GPU start across test threads — prevents Vulkan loader race.
+static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Starts creating the device in the background. Does nothing for the software renderers.
 pub fn start(preferences: GpuInitPreferences) {
     if preferences.force_cpu_renderer || preferences.force_software_adapter {
         return;
     }
+    let _guard = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if pending.is_some() {
         return;
